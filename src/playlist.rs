@@ -336,7 +336,7 @@ impl Playlist {
         self.current = self.current.map(|c| new_pos[c]);
         self.queue = self.queue.iter().map(|&q| new_pos[q]).collect();
         self.cursor = self.cursor.filter(|&c| c < n).map(|c| new_pos[c]);
-        self.resume_at = None;
+        self.resume_at = self.resume_at.map(|r| if r < n { new_pos[r] } else { r });
         self.anchor = self.anchor.map(|a| new_pos[a]);
         self.selected = self.selected.iter().map(|&i| new_pos[i]).collect();
         self.invalidate_shuffle();
@@ -400,7 +400,7 @@ impl Playlist {
         self.current = self.current.map(|c| n - 1 - c);
         self.queue = self.queue.iter().map(|&q| n - 1 - q).collect();
         self.cursor = self.cursor.map(|c| n - 1 - c);
-        self.resume_at = None;
+        self.resume_at = self.resume_at.map(|r| if r < n { n - 1 - r } else { r });
         self.selected.clear();
         self.anchor = None;
         self.invalidate_shuffle();
@@ -698,6 +698,20 @@ mod tests {
 
     fn path_of(p: &Playlist) -> String {
         p.current_track().unwrap().path.display().to_string()
+    }
+
+    #[test]
+    fn move_and_reverse_keep_resume_point() {
+        let mut p = pl(5);
+        p.set_current(2);
+        p.remove(&[2].into());
+        p.selected = [0].into();
+        assert!(p.move_selected(2));
+        let i = p.peek_next(Repeat::Off, false, true).unwrap();
+        assert_eq!(p.tracks[i].path, PathBuf::from("/m/3.mp3"));
+        p.reverse();
+        let i = p.peek_next(Repeat::Off, false, true).unwrap();
+        assert_eq!(p.tracks[i].path, PathBuf::from("/m/3.mp3"));
     }
 
     #[test]

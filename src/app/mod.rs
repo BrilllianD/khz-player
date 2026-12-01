@@ -77,6 +77,8 @@ pub struct App {
     cfg_first_change: Option<Instant>,
     /// A playlist save failed and the user was told; reset by a good save.
     save_failed: bool,
+    /// Same for the config file.
+    cfg_save_failed: bool,
     pub theme: Theme,
     theme_watch: Option<ThemeWatcher>,
     pub nerd_font: bool,
@@ -204,10 +206,12 @@ impl App {
         let audio = AudioHandle::start(cfg.volume, cfg.balance, cfg.output_device.as_deref(), ctx.clone());
         let spectrum = Spectrum::new(audio.shared.out_rate());
 
+        let mut db_error = None;
         let db = match db::open(&db::default_path()) {
             Ok(c) => Some(c),
             Err(e) => {
                 tracing::error!("database: {e}");
+                db_error = Some(e.to_string());
                 None
             }
         };
@@ -224,16 +228,9 @@ impl App {
             p.dirty = true;
             playlists.push(p);
         }
-        let active = cfg
-            .last_playlist
-            .as_ref()
-            .and_then(|n| playlists.iter().position(|p| &p.name == n))
-            .unwrap_or(0);
-        if let Some(i) = cfg.last_track_index
-            && i < playlists[active].len()
-        {
-            playlists[active].current = Some(i);
-        }
+        let (active, current) =
+            persist::restore_point(&playlists, cfg.last_playlist.as_deref(), cfg.last_track_index);
+        playlists[active].current = current;
 
         let mpris = mpris::start(ctx.clone());
         let (user_presets, presets_error) = eq_presets::load_user();
@@ -247,6 +244,7 @@ impl App {
             cfg_changed: None,
             cfg_first_change: None,
             save_failed: false,
+            cfg_save_failed: false,
             theme,
             theme_watch,
             nerd_font,
@@ -313,6 +311,9 @@ impl App {
         // crash before exit does not leave only the `.broken` copy.
         if cfg_error.is_some() {
             app.mark_cfg();
+        }
+        if let Some(e) = db_error {
+            app.toast(format!("Library database unavailable, playlists and session are not saved: {e}"));
         }
         for e in cfg_error.into_iter().chain(presets_error) {
             app.toast(e);
@@ -553,6 +554,9 @@ impl eframe::App for App {
         // Without a database playlists are never saved, so ignore their flag.
         if self.cfg_changed.is_none()
             && self.db.is_some()
+            // A failed save is retried by the next save of any kind and at exit,
+            // not every second.
+            && !self.save_failed
             && self.playlists.iter().any(|p| p.dirty)
         {
             self.mark_cfg();

@@ -6,29 +6,12 @@ const SAVE_CAP: Duration = Duration::from_secs(10);
 
 impl App {
     pub(super) fn save_now(&mut self) {
-        let mut error = None;
-        let mut saved = false;
-        if let Some(db) = &mut self.db {
-            for (i, p) in self.playlists.iter_mut().enumerate() {
-                if !p.dirty {
-                    continue;
-                }
-                // Cleared even on failure: retrying every second would not help.
-                p.dirty = false;
-                match db::save_playlist(db, p, i) {
-                    Ok(()) => saved = true,
-                    Err(e) => error = Some(format!("Could not save playlist {}: {e}", p.name)),
-                }
-            }
-        }
-        match error {
-            Some(msg) if !self.save_failed => {
-                self.save_failed = true;
-                self.toast(msg);
-            }
-            Some(msg) => tracing::warn!("{msg}"),
-            None if saved => self.save_failed = false,
-            None => {}
+        let (saved, error) = match &mut self.db {
+            Some(db) => save_dirty(&mut self.playlists, |p, i| db::save_playlist(db, p, i)),
+            None => (false, None),
+        };
+        if let Some(m) = failure_toast(&mut self.save_failed, error, saved) {
+            self.toast(m);
         }
         // Remember the list that is playing, so the next start resumes it.
         let list = if self.now.is_some() {
@@ -36,12 +19,21 @@ impl App {
         } else {
             self.active
         };
-        self.cfg.last_playlist = self.playlists.get(list).map(|p| p.name.clone());
-        self.cfg.last_track_index = self.playlists.get(list).and_then(|p| p.current);
-        self.cfg.last_position_ms = (self.now.is_some() && self.state != PlayerState::Stopped)
-            .then(|| self.position().as_millis() as u64);
-        if let Err(e) = self.cfg.save() {
-            tracing::warn!("save config: {e}");
+        let playing = self.now.is_some() && self.state != PlayerState::Stopped;
+        if let Some(s) = session_keys(
+            self.db.is_some(),
+            self.playlists.get(list),
+            self.now.as_ref().map(|n| n.path.as_path()),
+            playing.then(|| self.position().as_millis() as u64),
+        ) {
+            self.cfg.last_playlist = s.playlist;
+            self.cfg.last_track_index = s.track_index;
+            self.cfg.last_position_ms = s.position_ms;
+        }
+        let r = self.cfg.save().err().map(|e| format!("Could not save settings: {e}"));
+        let ok = r.is_none();
+        if let Some(m) = failure_toast(&mut self.cfg_save_failed, r, ok) {
+            self.toast(m);
         }
         self.cfg_changed = None;
         self.cfg_first_change = None;
@@ -101,6 +93,92 @@ pub(super) fn should_save(first: Option<Instant>, last: Option<Instant>, now: In
     }
 }
 
+#[derive(Debug, PartialEq)]
+pub(super) struct SessionKeys {
+    pub playlist: Option<String>,
+    pub track_index: Option<usize>,
+    pub position_ms: Option<u64>,
+}
+
+/// G3.3. None: leave the config's session keys alone (no database).
+/// `position_ms` is Some only while a track is loaded and not stopped, and
+/// only when the list's current row is that track.
+pub(super) fn session_keys(
+    db_open: bool,
+    list: Option<&Playlist>,
+    now: Option<&Path>,
+    position_ms: Option<u64>,
+) -> Option<SessionKeys> {
+    if !db_open {
+        return None;
+    }
+    let track_index = list.and_then(|p| p.current);
+    let same = match (list, track_index, now) {
+        (Some(p), Some(i), Some(now)) => p.tracks.get(i).is_some_and(|t| t.path == now),
+        _ => false,
+    };
+    Some(SessionKeys {
+        playlist: list.map(|p| p.name.clone()),
+        track_index,
+        position_ms: position_ms.filter(|_| same),
+    })
+}
+
+/// Start-up restore: (active list, its `current`). An unknown list name gives
+/// list 0 with no `current`.
+pub(super) fn restore_point(
+    playlists: &[Playlist],
+    name: Option<&str>,
+    index: Option<usize>,
+) -> (usize, Option<usize>) {
+    let found = name.and_then(|n| playlists.iter().position(|p| p.name == n));
+    let current = found.and_then(|a| index.filter(|&i| i < playlists[a].len()));
+    (found.unwrap_or(0), current)
+}
+
+/// Saves dirty lists; `dirty` is cleared only on Ok. Returns (any saved, last error text).
+pub(super) fn save_dirty<E: std::fmt::Display>(
+    playlists: &mut [Playlist],
+    mut save: impl FnMut(&mut Playlist, usize) -> Result<(), E>,
+) -> (bool, Option<String>) {
+    let mut saved = false;
+    let mut error = None;
+    for (i, p) in playlists.iter_mut().enumerate() {
+        if !p.dirty {
+            continue;
+        }
+        match save(p, i) {
+            Ok(()) => {
+                p.dirty = false;
+                saved = true;
+            }
+            Err(e) => error = Some(format!("Could not save playlist {}: {e}", p.name)),
+        }
+    }
+    (saved, error)
+}
+
+/// The message to toast once per failure streak, or None (success, nothing to
+/// report, or already reported: then it is logged). Updates `failed`.
+pub(super) fn failure_toast(failed: &mut bool, error: Option<String>, succeeded: bool) -> Option<String> {
+    match error {
+        Some(msg) if !*failed => {
+            *failed = true;
+            Some(msg)
+        }
+        Some(msg) => {
+            tracing::warn!("{msg}");
+            None
+        }
+        None => {
+            if succeeded {
+                *failed = false;
+            }
+            None
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -127,5 +205,77 @@ mod tests {
         assert!(!zoom_settled(egui::vec2(275.0, 403.0), want, t0, dl));
         assert!(zoom_settled(egui::vec2(276.5, 398.5), want, t0, dl));
         assert!(zoom_settled(egui::vec2(550.0, 800.0), want, dl, dl));
+    }
+
+    fn list(name: &str, n: usize) -> Playlist {
+        let mut p = Playlist::new(name);
+        p.add((0..n).map(|i| Track::from_path(PathBuf::from(format!("/m/{i}.mp3")))));
+        p
+    }
+
+    #[test]
+    fn session_skips_foreign_position() {
+        let mut p = list("a", 2);
+        p.current = Some(1);
+        let k = |p: &Playlist, now: &str| {
+            session_keys(true, Some(p), Some(Path::new(now)), Some(5000)).unwrap()
+        };
+        let s = k(&p, "/m/0.mp3");
+        assert_eq!((s.track_index, s.position_ms), (Some(1), None));
+        assert_eq!(k(&p, "/m/1.mp3").position_ms, Some(5000));
+        p.current = None;
+        assert_eq!(k(&p, "/m/1.mp3").position_ms, None);
+    }
+
+    #[test]
+    fn session_untouched_without_db() {
+        let p = list("a", 2);
+        assert_eq!(session_keys(false, Some(&p), None, None), None);
+    }
+
+    #[test]
+    fn restore_unknown_list_sets_no_current() {
+        let ls = [list("a", 3), list("b", 3)];
+        assert_eq!(restore_point(&ls, Some("b"), Some(2)), (1, Some(2)));
+        assert_eq!(restore_point(&ls, Some("gone"), Some(2)), (0, None));
+        assert_eq!(restore_point(&ls, Some("a"), Some(7)), (0, None));
+        assert_eq!(restore_point(&ls, None, Some(1)), (0, None));
+    }
+
+    #[test]
+    fn failed_save_stays_dirty_and_retries() {
+        let mut ls = [list("a", 1), list("b", 1)];
+        ls[0].dirty = true;
+        ls[1].dirty = true;
+        let mut calls = Vec::new();
+        let (saved, err) = save_dirty(&mut ls, |_, i| {
+            calls.push(i);
+            if i == 0 { Err("busy") } else { Ok(()) }
+        });
+        assert!(saved);
+        assert!(err.unwrap().contains("busy"));
+        assert!(ls[0].dirty && !ls[1].dirty);
+        let mut calls2 = Vec::new();
+        let (saved, err) = save_dirty(&mut ls, |_, i| {
+            calls2.push(i);
+            Ok::<(), String>(())
+        });
+        assert_eq!((saved, err), (true, None));
+        assert!(!ls[0].dirty && !ls[1].dirty);
+        assert_eq!(calls, [0, 1]);
+        assert_eq!(calls2, [0]);
+    }
+
+    #[test]
+    fn failure_toast_once_until_success() {
+        let mut failed = false;
+        let e = || Some("x".to_string());
+        assert!(failure_toast(&mut failed, e(), false).is_some());
+        assert!(failure_toast(&mut failed, e(), false).is_none());
+        assert!(failure_toast(&mut failed, None, false).is_none());
+        assert!(failed);
+        assert!(failure_toast(&mut failed, None, true).is_none());
+        assert!(!failed);
+        assert!(failure_toast(&mut failed, e(), false).is_some());
     }
 }

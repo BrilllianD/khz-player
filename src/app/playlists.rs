@@ -209,10 +209,12 @@ impl App {
             return;
         }
         let p = self.playlists.remove(idx);
-        if let (Some(db), Some(id)) = (&self.db, p.id)
-            && let Err(e) = db::delete_playlist(db, id)
-        {
-            tracing::warn!("delete playlist: {e}");
+        let failed = match (&self.db, p.id) {
+            (Some(db), Some(id)) => db::delete_playlist(db, id).err(),
+            _ => None,
+        };
+        if let Some(e) = failed {
+            self.toast(format!("Could not delete playlist {}: {e}", p.name));
         }
         if self.playlists.is_empty() {
             let mut d = Playlist::new("Default");
