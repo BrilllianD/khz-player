@@ -247,6 +247,7 @@ impl App {
 
     pub fn modal_open(&self) -> bool {
         self.prompt.is_some()
+            || self.confirm.is_some()
             || self.jump.is_some()
             || self.info.is_some()
             || self.settings_open

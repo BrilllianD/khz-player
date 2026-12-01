@@ -1,3 +1,4 @@
+pub mod confirm_dialog;
 pub mod cover;
 pub mod eq_panel;
 pub mod info_dialog;
@@ -122,6 +123,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     }
 
     prompt_modal(app, &ctx);
+    confirm_dialog::show(app, &ctx);
     jump_dialog::show(app, &ctx);
     info_dialog::show(app, &ctx);
     jobs_dialog::show(app, &ctx);

@@ -2,7 +2,8 @@
 
 use egui::{Align2, FontId, Rect, RichText, Sense, Ui, pos2, vec2};
 
-use crate::app::{App, Prompt, PromptKind};
+use super::confirm_dialog;
+use crate::app::{App, Confirm, Prompt, PromptKind};
 use crate::audio::PlayerState;
 use crate::dialog::Purpose;
 use crate::library::format_duration;
@@ -86,7 +87,7 @@ fn tabs(app: &mut App, ui: &mut Ui) {
         app.mark_cfg();
     }
     if let Some(i) = delete {
-        app.delete_playlist(i);
+        confirm_dialog::request(app, Confirm::DeletePlaylist(i));
     }
     if let Some(kind) = action {
         let text = match &kind {
@@ -415,6 +416,7 @@ fn footer(app: &mut App, ui: &mut Ui) {
             }
         });
         let mut remove_sel = false;
+        let mut clear = false;
         ui.menu_button("REM", |ui| {
             let pl = &mut app.playlists[app.active];
             if ui.button("Remove selected (Del)").clicked() {
@@ -446,8 +448,7 @@ fn footer(app: &mut App, ui: &mut Ui) {
             }
             ui.separator();
             if ui.button("Clear playlist").clicked() {
-                pl.clear();
-                edited = true;
+                clear = true;
                 ui.close();
             }
         });
@@ -522,7 +523,7 @@ fn footer(app: &mut App, ui: &mut Ui) {
             }
             ui.separator();
             if ui.button("Delete playlist").clicked() {
-                app.delete_playlist(app.active);
+                confirm_dialog::request(app, Confirm::DeletePlaylist(app.active));
                 ui.close();
             }
             if let Some(kind) = kind {
@@ -550,6 +551,9 @@ fn footer(app: &mut App, ui: &mut Ui) {
         });
         if remove_sel {
             app.remove_selected();
+        }
+        if clear {
+            confirm_dialog::request(app, Confirm::ClearPlaylist(app.active));
         }
         if edited {
             app.after_playlist_edit();

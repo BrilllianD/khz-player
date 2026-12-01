@@ -140,6 +140,7 @@ cursor or block moves; toggles and one-shot keys fire once per press.
 ## Mouse
 
 - Double-click a track to play it; right-click for its menu.
+- Double-click a library track (or right-click > Play now) to replace the active playlist with it and play it; right-click > Add to playlist appends it instead.
 - Drag tracks to reorder them; a selection moves as one block.
 - Shift-click and Ctrl-click select ranges and single tracks.
 - Click the time display to switch between elapsed and remaining.
@@ -154,6 +155,7 @@ The playlist footer shows the count and length of the selected tracks next to
 the totals. Its menus hold the rest: ADD, REM (remove missing files,
 duplicates by path or by tags), SEL, MISC (sort, reverse, randomize) and LIST
 (new, rename, delete, import and export M3U).
+Deleting a playlist (LIST or the tab's right-click menu) or clearing a non-empty one asks first.
 
 ## Download
 

@@ -61,6 +61,13 @@ pub struct Prompt {
     pub focus: bool,
 }
 
+/// A destructive playlist action waiting for the user's yes (D5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Confirm {
+    DeletePlaylist(usize),
+    ClearPlaylist(usize),
+}
+
 /// Where the tracks of an add request go.
 #[derive(Debug, Default)]
 pub struct JumpState {
@@ -148,6 +155,7 @@ pub struct App {
     pub user_presets: Vec<Preset>,
 
     pub prompt: Option<Prompt>,
+    pub confirm: Option<Confirm>,
     pub settings_open: bool,
     pub jump: Option<JumpState>,
     pub info: Option<Track>,
@@ -291,6 +299,7 @@ impl App {
             last_mpris_pos: Instant::now(),
             mpris_caps: None,
             prompt: None,
+            confirm: None,
             settings_open: false,
             jump: None,
             info: None,
