@@ -84,6 +84,14 @@ impl Playlist {
         self.current.and_then(|i| self.tracks.get(i))
     }
 
+    /// The row a keyboard command means: the cursor, else the first selected
+    /// row. Shared by Enter, Alt+3, Q (empty selection) and X from stopped.
+    pub fn target_row(&self) -> Option<usize> {
+        self.cursor
+            .filter(|&c| c < self.len())
+            .or_else(|| self.selected.first().copied().filter(|&i| i < self.len()))
+    }
+
     pub fn total_duration_ms(&self) -> u64 {
         self.tracks.iter().filter_map(|t| t.duration_ms).sum()
     }
@@ -613,6 +621,21 @@ mod tests {
         let mut p = Playlist::new("t");
         p.add((0..n).map(|i| Track::from_path(PathBuf::from(format!("/m/{i}.mp3")))));
         p
+    }
+
+    #[test]
+    fn target_row_rule() {
+        let mut p = pl(6);
+        p.selected = [2].into();
+        p.cursor = Some(5);
+        assert_eq!(p.target_row(), Some(5));
+        p.cursor = None;
+        assert_eq!(p.target_row(), Some(2));
+        p.cursor = Some(9);
+        assert_eq!(p.target_row(), Some(2));
+        p.selected.clear();
+        p.cursor = None;
+        assert_eq!(p.target_row(), None);
     }
 
     #[test]

@@ -10,7 +10,7 @@ use crate::audio::PlayerState;
 use crate::config::Visualization;
 use crate::dialog::Purpose;
 use crate::library::format_duration;
-use crate::shortcuts::Action;
+use crate::shortcuts::{Action, PAUSE_BUTTON};
 
 const PAD: f32 = 8.0;
 const TITLE_H: f32 = 20.0;
@@ -263,7 +263,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
             actions.push(Action::Play);
         }
         if widgets::button(ui, sz, icons.pause, app.state == PlayerState::Paused, &theme).on_hover_text("Pause (C)").clicked() {
-            actions.push(Action::TogglePlay);
+            actions.push(PAUSE_BUTTON);
         }
         if widgets::button(ui, sz, icons.stop, false, &theme).on_hover_text("Stop (V)").clicked() {
             actions.push(Action::Stop);

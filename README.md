@@ -114,16 +114,16 @@ newer glibc, and without the `video` feature.
 | `L` | Add files (opens the file dialog) |
 | `Ctrl+L` | Download a URL with yt-dlp |
 | `J` | Jump to a track by name |
-| `Q` | Queue / unqueue the selected tracks (played next, in order; Ctrl+Enter in the jump dialog) |
+| `Q` (playlist focused) | Queue / unqueue the selected tracks, or the cursor track when none is selected (played next, in order; Ctrl+Enter in the jump dialog) |
 | `↑` `↓` (playlist focused) | Move the cursor |
 | `Shift+↑` `Shift+↓` | Extend the selection |
 | `PgUp` `PgDn` `Home` `End` | Move the cursor by a page / to the ends; with `Shift`, extend the selection |
 | `Ctrl+↑` `Ctrl+↓` | Move the selected tracks up / down |
-| `Enter` | Play the track under the cursor (or the first selected) |
-| `Del` | Remove selected tracks |
-| `Ctrl+A` | Select all |
+| `Enter` (playlist focused) | Play the track under the cursor (or the first selected) |
+| `Del` (playlist focused) | Remove selected tracks |
+| `Ctrl+A` (playlist focused) | Select all |
 | `Ctrl+T` | Switch elapsed / remaining time |
-| `Ctrl+V` | Stop after the current track (toggle) |
+| `Ctrl+V` | Stop after the current track (toggle; Ctrl may be released first) |
 | `Ctrl+S` | Start / cancel the sleep timer (fades out over 10 s, then pauses) |
 | `Ctrl+D` | Double size (toggle) |
 | `Alt+G` / `Alt+E` / `Alt+L` | Show or hide equalizer / playlist / library |
@@ -131,7 +131,8 @@ newer glibc, and without the `video` feature.
 | `Alt+3` | File info of the cursor track (or the playing one) |
 
 Clicking the playlist gives it keyboard focus (its border turns the accent
-color); clicking anywhere else or hiding it returns the arrows to volume.
+color); clicking anywhere else or hiding it returns the arrows to volume. Holding a key repeats only seek, volume and
+cursor or block moves; toggles and one-shot keys fire once per press.
 
 ## Mouse
 

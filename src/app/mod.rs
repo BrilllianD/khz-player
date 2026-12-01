@@ -445,12 +445,7 @@ impl App {
             Action::StopAfterCurrent => self.toggle_stop_after(),
             Action::SleepTimer => self.toggle_sleep(),
             Action::PlaySelected => {
-                let pl = &self.playlists[self.active];
-                let row = pl
-                    .cursor
-                    .filter(|&c| c < pl.len())
-                    .or_else(|| pl.selected.first().copied());
-                if let Some(i) = row {
+                if let Some(i) = self.playlists[self.active].target_row() {
                     self.play_index(self.active, i);
                 }
             }
@@ -465,11 +460,8 @@ impl App {
             }
             Action::FileInfo => {
                 let pl = &self.playlists[self.active];
-                let row = pl
-                    .cursor
-                    .filter(|&c| c < pl.len())
-                    .or_else(|| pl.selected.first().copied());
-                let t = row
+                let t = pl
+                    .target_row()
                     .and_then(|i| pl.tracks.get(i).cloned())
                     .or_else(|| self.now_track.clone());
                 if let Some(t) = t {

@@ -276,9 +276,9 @@ impl App {
     pub fn enqueue_selected(&mut self) {
         let pl = &self.playlists[self.active];
         let targets = if pl.selected.is_empty() {
-            match pl.cursor {
-                Some(c) if c < pl.len() => std::collections::BTreeSet::from([c]),
-                _ => return,
+            match pl.target_row() {
+                Some(c) => std::collections::BTreeSet::from([c]),
+                None => return,
             }
         } else {
             pl.selected.clone()

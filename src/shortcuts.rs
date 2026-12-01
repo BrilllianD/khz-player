@@ -71,10 +71,6 @@ const BINDINGS: &[(Modifiers, Key, Action)] = &[
     (Modifiers::ALT, Key::Num3, Action::FileInfo),
     (Modifiers::NONE, Key::L, Action::AddFiles),
     (Modifiers::NONE, Key::J, Action::Jump),
-    (Modifiers::NONE, Key::Q, Action::EnqueueSelected),
-    (Modifiers::NONE, Key::Delete, Action::RemoveSelected),
-    (Modifiers::NONE, Key::Enter, Action::PlaySelected),
-    (Modifiers::CTRL, Key::A, Action::SelectAll),
     (Modifiers::CTRL, Key::L, Action::DownloadUrl),
     (Modifiers::CTRL, Key::P, Action::Settings),
     (Modifiers::CTRL, Key::T, Action::ToggleTimeDisplay),
@@ -82,15 +78,11 @@ const BINDINGS: &[(Modifiers, Key, Action)] = &[
     (Modifiers::CTRL, Key::D, Action::ToggleDoubleSize),
 ];
 
-/// Matched on key release. egui-winit turns a Ctrl+V press into `Event::Paste`
-/// (or into nothing when the clipboard is empty) and returns early, so only
-/// the release reaches egui as a Key event and a press binding never fires.
-const RELEASE_BINDINGS: &[(Modifiers, Key, Action)] =
-    &[(Modifiers::CTRL, Key::V, Action::StopAfterCurrent)];
-
-/// Consumed before BINDINGS while the playlist has focus. Ctrl and Shift
-/// rows first: an unset Shift is ignored when matching.
+/// Consumed before BINDINGS while the pointer is over the playlist: the cursor
+/// keys and the keys that act on its rows. Ctrl and Shift rows first: an unset
+/// Shift is ignored when matching.
 const PLAYLIST_BINDINGS: &[(Modifiers, Key, Action)] = &[
+    (Modifiers::CTRL, Key::A, Action::SelectAll),
     (Modifiers::CTRL, Key::ArrowUp, Action::MoveSelected(-1)),
     (Modifiers::CTRL, Key::ArrowDown, Action::MoveSelected(1)),
     (Modifiers::SHIFT, Key::ArrowUp, Action::Cursor(Move::By(-1), true)),
@@ -105,32 +97,86 @@ const PLAYLIST_BINDINGS: &[(Modifiers, Key, Action)] = &[
     (Modifiers::NONE, Key::PageDown, Action::Cursor(Move::Page(1), false)),
     (Modifiers::NONE, Key::Home, Action::Cursor(Move::First, false)),
     (Modifiers::NONE, Key::End, Action::Cursor(Move::Last, false)),
+    (Modifiers::NONE, Key::Q, Action::EnqueueSelected),
+    (Modifiers::NONE, Key::Delete, Action::RemoveSelected),
+    (Modifiers::NONE, Key::Enter, Action::PlaySelected),
 ];
 
+/// The Pause button in the main panel: the same action as the C key.
+pub const PAUSE_BUTTON: Action = Action::PauseToggle;
+
+impl Action {
+    /// Held keys repeat only these; toggles and one-shots fire once per press.
+    pub fn repeats(self) -> bool {
+        matches!(
+            self,
+            Action::SeekRel(_) | Action::VolumeDelta(_) | Action::Cursor(..) | Action::MoveSelected(_)
+        )
+    }
+}
+
+/// Removes every press of `k` matching `m` (as egui's `consume_key` does).
+/// `None`: no match. `Some(true)`: at least one fresh press; `Some(false)`:
+/// only key repeats.
+fn take(i: &mut egui::InputState, m: Modifiers, k: Key) -> Option<bool> {
+    let mut found = None;
+    i.events.retain(|e| match e {
+        egui::Event::Key { key, pressed: true, repeat, modifiers, .. }
+            if *key == k && modifiers.matches_logically(m) =>
+        {
+            found = Some(found.unwrap_or(false) || !*repeat);
+            false
+        }
+        _ => true,
+    });
+    found
+}
+
 /// Consumes matching key presses. Call only when no text field has focus.
-/// With `playlist_focus`, the cursor keys in PLAYLIST_BINDINGS win over BINDINGS.
+/// With `playlist_focus`, PLAYLIST_BINDINGS win over BINDINGS. A repeated
+/// press fires only the actions for which `Action::repeats` holds, but is
+/// consumed either way, so Alt+L held never falls through to plain L.
+///
+/// Ctrl+V: egui-winit turns a Ctrl+V press into `Event::Paste` (or nothing
+/// with an empty clipboard) and drops the Key event, so a V release with no
+/// plain V press before it is a Ctrl+V, even when Ctrl was released first.
+/// `v_down` (egui temp data) remembers a plain V press until its release.
 pub fn collect(ctx: &egui::Context, playlist_focus: bool) -> Vec<Action> {
-    ctx.input_mut(|i| {
-        let first: &[_] = if playlist_focus { PLAYLIST_BINDINGS } else { &[] };
-        let mut actions: Vec<Action> = first
-            .iter()
-            .chain(BINDINGS)
-            .filter(|(m, k, _)| i.consume_key(*m, *k))
-            .map(|(_, _, a)| *a)
-            .collect();
-        for (m, k, a) in RELEASE_BINDINGS {
-            i.events.retain(|e| match e {
-                egui::Event::Key { key, pressed: false, modifiers, .. }
-                    if key == k && modifiers.matches_logically(*m) =>
-                {
-                    actions.push(*a);
-                    false
+    let id = egui::Id::new("khz.shortcuts.v_down");
+    let mut v_down = ctx.data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
+    let mut stop_after = false;
+    let mut actions = ctx.input_mut(|i| {
+        i.events.retain(|e| match e {
+            egui::Event::Key { key: Key::V, pressed: true, modifiers, .. }
+                if !modifiers.ctrl && !modifiers.command =>
+            {
+                v_down = true;
+                true
+            }
+            egui::Event::Key { key: Key::V, pressed: false, .. } => {
+                if v_down {
+                    v_down = false;
+                } else {
+                    stop_after = true;
                 }
-                _ => true,
-            });
+                false
+            }
+            _ => true,
+        });
+        let first: &[_] = if playlist_focus { PLAYLIST_BINDINGS } else { &[] };
+        let mut actions = Vec::new();
+        for (m, k, a) in first.iter().chain(BINDINGS) {
+            if take(i, *m, *k).is_some_and(|fresh| fresh || a.repeats()) {
+                actions.push(*a);
+            }
         }
         actions
-    })
+    });
+    ctx.data_mut(|d| d.insert_temp(id, v_down));
+    if stop_after {
+        actions.push(Action::StopAfterCurrent);
+    }
+    actions
 }
 
 #[cfg(test)]
@@ -166,23 +212,22 @@ mod tests {
     }
 
     fn release(focus: bool, modifiers: Modifiers, key: Key) -> Vec<Action> {
+        frames(focus, &[vec![egui::Event::ModifiersChanged(modifiers), key_event(key, false, false, modifiers)]])
+    }
+
+    fn key_event(key: Key, pressed: bool, repeat: bool, modifiers: Modifiers) -> egui::Event {
+        egui::Event::Key { key, physical_key: Some(key), pressed, repeat, modifiers }
+    }
+
+    /// One context, one frame per entry; actions of all frames concatenated.
+    fn frames(focus: bool, frames: &[Vec<egui::Event>]) -> Vec<Action> {
         let ctx = egui::Context::default();
-        let input = egui::RawInput {
-            events: vec![
-                egui::Event::ModifiersChanged(modifiers),
-                egui::Event::Key {
-                    key,
-                    physical_key: Some(key),
-                    pressed: false,
-                    repeat: false,
-                    modifiers,
-                },
-            ],
-            ..Default::default()
-        };
         let mut actions = Vec::new();
-        ctx.run_ui(input, |ui| actions = collect(ui.ctx(), focus))
-            .drop_without_applying_deltas();
+        for events in frames {
+            let input = egui::RawInput { events: events.clone(), ..Default::default() };
+            ctx.run_ui(input, |ui| actions.extend(collect(ui.ctx(), focus)))
+                .drop_without_applying_deltas();
+        }
         actions
     }
 
@@ -193,7 +238,6 @@ mod tests {
         assert_eq!(release(true, c, Key::V), [Action::StopAfterCurrent]);
         assert!(press(false, c, Key::V).is_empty());
         assert_eq!(press(false, n, Key::V), [Action::Stop]);
-        assert!(release(false, n, Key::V).is_empty());
         assert_eq!(press(false, c, Key::S), [Action::SleepTimer]);
         assert_eq!(press(false, n, Key::S), [Action::ToggleShuffle]);
     }
@@ -222,7 +266,7 @@ mod tests {
 
     #[test]
     fn q_enqueues() {
-        assert_eq!(press(false, Modifiers::NONE, Key::Q), [Action::EnqueueSelected]);
+        assert!(press(false, Modifiers::NONE, Key::Q).is_empty());
         assert_eq!(press(true, Modifiers::NONE, Key::Q), [Action::EnqueueSelected]);
     }
 
@@ -264,5 +308,69 @@ mod tests {
         assert_eq!(press(true, n, Key::ArrowLeft), [Action::SeekRel(-5000)]);
         assert!(press(false, n, Key::Home).is_empty());
         assert!(press(false, Modifiers::CTRL, Key::ArrowUp).is_empty());
+    }
+
+    #[test]
+    fn ctrl_released_before_v() {
+        let (c, n) = (Modifiers::CTRL, Modifiers::NONE);
+        let up = vec![key_event(Key::V, false, false, n)];
+        let with_paste = [
+            vec![egui::Event::ModifiersChanged(c), egui::Event::Paste("x".into())],
+            vec![egui::Event::ModifiersChanged(n)],
+            up.clone(),
+        ];
+        assert_eq!(frames(false, &with_paste), [Action::StopAfterCurrent]);
+        let empty_clipboard = [vec![egui::Event::ModifiersChanged(c)], vec![egui::Event::ModifiersChanged(n)], up];
+        assert_eq!(frames(false, &empty_clipboard), [Action::StopAfterCurrent]);
+    }
+
+    #[test]
+    fn plain_v_stops_only() {
+        let (n, a) = (Modifiers::NONE, Modifiers::ALT);
+        let down = |m| vec![key_event(Key::V, true, false, m)];
+        let rep = vec![key_event(Key::V, true, true, n)];
+        let up = |m| vec![key_event(Key::V, false, false, m)];
+        assert_eq!(frames(false, &[down(n), up(n)]), [Action::Stop]);
+        assert_eq!(frames(false, &[down(n), rep, up(n)]), [Action::Stop]);
+        assert_eq!(frames(false, &[down(a), up(a)]), [Action::ShowVideo]);
+    }
+
+    #[test]
+    fn playlist_keys_need_focus() {
+        let (n, c) = (Modifiers::NONE, Modifiers::CTRL);
+        let cases = [
+            (n, Key::Delete, Action::RemoveSelected),
+            (n, Key::Enter, Action::PlaySelected),
+            (n, Key::Q, Action::EnqueueSelected),
+            (c, Key::A, Action::SelectAll),
+        ];
+        for (m, k, a) in cases {
+            assert!(press(false, m, k).is_empty(), "{k:?} without focus");
+            assert_eq!(press(true, m, k), [a], "{k:?} with focus");
+        }
+    }
+
+    #[test]
+    fn repeat_fires_only_repeating_actions() {
+        // egui marks a press as a repeat only when the key is already down, so
+        // send the fresh press first and keep the actions of the repeat frame.
+        let rep = |focus, m, k| {
+            let down = vec![egui::Event::ModifiersChanged(m), key_event(k, true, false, m)];
+            let held = vec![key_event(k, true, true, m)];
+            let fresh = frames(focus, std::slice::from_ref(&down)).len();
+            frames(focus, &[down, held]).split_off(fresh)
+        };
+        let (n, c) = (Modifiers::NONE, Modifiers::CTRL);
+        assert!(rep(false, c, Key::D).is_empty());
+        assert!(rep(true, n, Key::Delete).is_empty());
+        assert_eq!(rep(false, n, Key::ArrowUp), [Action::VolumeDelta(0.02)]);
+        assert_eq!(rep(true, n, Key::ArrowUp), [Action::Cursor(Move::By(-1), false)]);
+        assert_eq!(rep(true, c, Key::ArrowUp), [Action::MoveSelected(-1)]);
+        assert!(rep(false, Modifiers::ALT, Key::L).is_empty());
+    }
+
+    #[test]
+    fn pause_button_matches_c_key() {
+        assert_eq!(press(false, Modifiers::NONE, Key::C), [PAUSE_BUTTON]);
     }
 }

@@ -142,12 +142,12 @@ impl App {
 
     pub fn play(&mut self) {
         if self.state == PlayerState::Stopped && self.now.is_none() {
-            // Nothing loaded: start the selected or first track of the visible list.
+            // Nothing loaded: start the target row, else the current, else the first track.
             let pl = &self.playlists[self.active];
             if pl.is_empty() {
                 return;
             }
-            let idx = pl.selected.first().copied().or(pl.current).unwrap_or(0);
+            let idx = pl.target_row().or(pl.current).unwrap_or(0);
             self.play_index(self.active, idx);
         } else {
             self.t_play();
