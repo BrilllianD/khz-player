@@ -325,6 +325,8 @@ mod tests {
         assert_eq!(frame(&ctx, 1600.0, false), 700.0);
     }
 
+    // Control for egui 0.36: documents that an unpinned panel keeps the clamped width. Delete it
+    // when an egui upgrade stops keeping that width.
     #[test]
     fn unpinned_library_stays_squeezed() {
         let ctx = egui::Context::default();

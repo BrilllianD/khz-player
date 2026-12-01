@@ -104,9 +104,10 @@ fn arm(w: &mut RecommendedWatcher, dir: &Path, anchor: &mut Option<PathBuf>) {
 mod tests {
     use super::*;
 
+    /// Drains until a quiet window longer than `DEBOUNCE` passes, so no late debounced event
+    /// from earlier fs work can satisfy a later `recv_timeout`.
     fn settle(rx: &Receiver<()>) {
-        std::thread::sleep(Duration::from_secs(1));
-        while rx.try_recv().is_ok() {}
+        while rx.recv_timeout(DEBOUNCE * 3).is_ok() {}
     }
 
     #[test]
@@ -128,6 +129,26 @@ mod tests {
         settle(&w.changed);
         std::fs::write(dir.join("colors.toml"), "b").unwrap();
         assert!(w.changed.recv_timeout(wait).is_ok(), "no event after re-create");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ignores_files_outside_the_theme_dir() {
+        let root = std::env::temp_dir().join(format!("khz-theme-rel-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dir = root.join("state/current");
+        std::fs::create_dir_all(&dir).unwrap();
+        let w = start_at(dir.clone(), egui::Context::default()).expect("watcher starts");
+        settle(&w.changed);
+
+        // Sibling of the theme dir: seen by the anchor watch, must be filtered out.
+        std::fs::write(root.join("state/other.json"), "x").unwrap();
+        assert!(w.changed.recv_timeout(Duration::from_secs(2)).is_err(), "unrelated reload");
+
+        // Control: a write inside the theme dir still fires.
+        std::fs::write(dir.join("colors.toml"), "a").unwrap();
+        assert!(w.changed.recv_timeout(Duration::from_secs(5)).is_ok(), "no event inside");
 
         let _ = std::fs::remove_dir_all(&root);
     }
