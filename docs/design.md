@@ -194,7 +194,7 @@ CREATE TABLE playlist_items (playlist_id INTEGER NOT NULL REFERENCES playlists(i
   position INTEGER NOT NULL, path TEXT NOT NULL, PRIMARY KEY (playlist_id, position));
 CREATE TABLE eq_auto (path TEXT PRIMARY KEY, preset TEXT NOT NULL);
 ```
-Scanner: clear `seen`, set per visit, delete `seen=0`. Playlist item metadata resolved from `tracks` by path, else lofty on demand.
+Scanner: clear `seen`, set per visit, delete `seen=0`. A walk error with a path (dangling symlink, unreadable folder) keeps the rows at and under that path; one without a path keeps the whole root. A forced scan (Re-read all tags) ignores the stamps. Playlist item metadata resolved from `tracks` by path, else lofty on demand.
 Schema v6 adds ReplayGain columns (filled from the `REPLAYGAIN_*` tags, NULL when absent or unparsable) and sets `mtime = -1`. -1 matches no file stamp, so `App::new` (`needs_rescan`) runs one background rescan that re-reads every row. A build older than the DB schema refuses to open it.
 
 `~/.config/khz-player/config.toml`: version, library_roots, font_path, volume, balance, shuffle, repeat (off|all|one), last_playlist, last_track_index, show_eq/show_playlist/show_library, time_remaining, animation_fps (10-60, default 30), `[eq] enabled, auto, preamp, bands[10], preset`, `[window] x y w h`, `[download] folder, keep_video, max_height (144-4320, default 1080), playlist`, `[video] enabled`. Save debounced 1 s + on exit.

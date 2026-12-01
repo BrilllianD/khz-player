@@ -342,6 +342,15 @@ impl App {
     }
 
     pub fn rescan(&mut self) {
+        self.start_scan(false);
+    }
+
+    /// Scans the library and re-reads the tags of every file, changed or not.
+    pub fn reread_tags(&mut self) {
+        self.start_scan(true);
+    }
+
+    fn start_scan(&mut self, force: bool) {
         if self.scan.is_some() {
             return;
         }
@@ -356,7 +365,7 @@ impl App {
             return;
         }
         self.scan_progress = Some((0, 0));
-        self.scan = Some(scanner::start(roots, db::default_path(), self.ctx.clone()));
+        self.scan = Some(scanner::start(roots, db::default_path(), force, self.ctx.clone()));
     }
 }
 

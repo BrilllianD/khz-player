@@ -327,14 +327,14 @@ pub fn clear_seen(conn: &Connection, roots: &[PathBuf]) -> rusqlite::Result<()> 
     Ok(())
 }
 
-/// Marks every track under `roots` as seen, so this scan's prune keeps them (roots that did not
-/// walk cleanly).
-pub fn mark_seen_under(conn: &Connection, roots: &[PathBuf]) -> rusqlite::Result<()> {
-    for root in roots {
-        let (lo, hi) = subtree_range(root);
+/// Marks every track at or under `paths` as seen, so this scan's prune keeps them (roots that did
+/// not walk cleanly, walk-error paths).
+pub fn mark_seen_under(conn: &Connection, paths: &[PathBuf]) -> rusqlite::Result<()> {
+    for path in paths {
+        let (lo, hi) = subtree_range(path);
         conn.execute(
-            "UPDATE tracks SET seen = 1 WHERE path >= ?1 AND path < ?2",
-            params![lo, hi],
+            "UPDATE tracks SET seen = 1 WHERE path = ?3 OR (path >= ?1 AND path < ?2)",
+            params![lo, hi, path_bytes(path)],
         )?;
     }
     Ok(())
@@ -526,6 +526,20 @@ mod tests {
         assert!(left.contains(&PathBuf::from("/m/sub/b.mp3")));
         assert!(left.contains(&PathBuf::from("/other/c.mp3")));
         assert_eq!(left.len(), 2);
+    }
+
+    #[test]
+    fn mark_seen_under_covers_the_exact_path() {
+        let mut conn = open_memory().unwrap();
+        let tx = conn.transaction().unwrap();
+        upsert_track(&tx, &track("/m/l.mp3", "l")).unwrap();
+        upsert_track(&tx, &track("/m/b.mp3", "b")).unwrap();
+        tx.commit().unwrap();
+        clear_seen(&conn, &[PathBuf::from("/m")]).unwrap();
+        mark_seen_under(&conn, &[PathBuf::from("/m/l.mp3")]).unwrap();
+        assert_eq!(delete_unseen(&conn).unwrap(), 1);
+        let left: Vec<_> = load_tracks(&conn).unwrap().into_iter().map(|t| t.path).collect();
+        assert_eq!(left, vec![PathBuf::from("/m/l.mp3")]);
     }
 
     #[test]

@@ -93,6 +93,7 @@ fn library(app: &mut App, ui: &mut egui::Ui) {
     let mut remove: Option<usize> = None;
     let mut add_folder = false;
     let mut rescan = false;
+    let mut reread = false;
     let mut clear_covers = false;
 
     ui.label(RichText::new("Library folders").strong());
@@ -114,6 +115,15 @@ fn library(app: &mut App, ui: &mut egui::Ui) {
         {
             rescan = true;
         }
+        if ui
+            .add_enabled(!scanning, egui::Button::new("Re-read all tags"))
+            .on_hover_text(
+                "Read the tags of every file again, also files whose size and time did not change",
+            )
+            .clicked()
+        {
+            reread = true;
+        }
         if ui.button("Clear cover cache").clicked() {
             clear_covers = true;
         }
@@ -128,6 +138,9 @@ fn library(app: &mut App, ui: &mut egui::Ui) {
     }
     if rescan {
         app.rescan();
+    }
+    if reread {
+        app.reread_tags();
     }
     if clear_covers {
         match crate::library::art::clear_cache() {

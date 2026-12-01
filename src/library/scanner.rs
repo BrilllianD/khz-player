@@ -28,9 +28,14 @@ impl Terminal for ScanEvent {
     }
 }
 
-pub fn start(roots: Vec<PathBuf>, db_path: PathBuf, repaint: egui::Context) -> Job<ScanEvent> {
+pub fn start(
+    roots: Vec<PathBuf>,
+    db_path: PathBuf,
+    force: bool,
+    repaint: egui::Context,
+) -> Job<ScanEvent> {
     job::spawn("library-scan", repaint, move |sink, _cancel| {
-        match scan(&roots, &db_path, &|ev| sink.send(ev)) {
+        match scan(&roots, &db_path, force, &|ev| sink.send(ev)) {
             Ok(ev) => sink.send(ev),
             Err(e) => sink.send(ScanEvent::Error(format!("{e:#}"))),
         }
@@ -41,12 +46,14 @@ pub fn start(roots: Vec<PathBuf>, db_path: PathBuf, repaint: egui::Context) -> J
 struct RootWalk {
     files: Vec<PathBuf>,
     errors: Vec<String>,
+    /// Paths of the walk errors that carry one; rows at or under them are kept.
+    error_paths: Vec<PathBuf>,
 }
 
 impl RootWalk {
-    /// A root that failed or looks empty (e.g. an unmounted drive) keeps its tracks.
+    /// A root that looks empty, or has a walk error without a path, keeps its tracks.
     fn prunable(&self) -> bool {
-        self.errors.is_empty() && !self.files.is_empty()
+        !self.files.is_empty() && self.error_paths.len() == self.errors.len()
     }
 }
 
@@ -54,6 +61,7 @@ fn walk_root(root: &Path) -> RootWalk {
     let mut walk = RootWalk {
         files: Vec::new(),
         errors: Vec::new(),
+        error_paths: Vec::new(),
     };
     for entry in WalkDir::new(root).follow_links(true) {
         match entry {
@@ -63,6 +71,9 @@ fn walk_root(root: &Path) -> RootWalk {
             Ok(_) => {}
             Err(e) => {
                 tracing::warn!("scan walk: {e}");
+                if let Some(p) = e.path() {
+                    walk.error_paths.push(p.to_path_buf());
+                }
                 walk.errors.push(e.to_string());
             }
         }
@@ -73,6 +84,7 @@ fn walk_root(root: &Path) -> RootWalk {
 fn scan(
     roots: &[PathBuf],
     db_path: &std::path::Path,
+    force: bool,
     send: &dyn Fn(ScanEvent),
 ) -> anyhow::Result<ScanEvent> {
     let started = std::time::Instant::now();
@@ -85,6 +97,8 @@ fn scan(
         let walk = walk_root(root);
         if walk.prunable() {
             prune_roots.push(root.clone());
+            // Walk-error paths inside a pruned root are re-marked seen (G3.9).
+            keep_roots.extend(walk.error_paths);
         } else {
             keep_roots.push(root.clone());
             if walk.errors.is_empty() {
@@ -111,7 +125,7 @@ fn scan(
         let work: Vec<Option<Track>> = batch
             .iter()
             .map(|path| {
-                if known.get(path) == Some(&tags::file_stamp(path)) {
+                if !force && known.get(path) == Some(&tags::file_stamp(path)) {
                     None
                 } else {
                     Some(tags::read(path))
@@ -205,7 +219,7 @@ pub(crate) mod tests {
     }
 
     fn run(root: &std::path::Path, db: &std::path::Path) -> (usize, usize, usize) {
-        match scan(&[root.to_path_buf()], db, &|_| {}).unwrap() {
+        match scan(&[root.to_path_buf()], db, false, &|_| {}).unwrap() {
             ScanEvent::Done {
                 tracks,
                 updated,
@@ -260,9 +274,11 @@ pub(crate) mod tests {
     fn prunable_rules() {
         let f = || vec![PathBuf::from("a.wav")];
         let e = || vec!["boom".to_string()];
-        assert!(RootWalk { files: f(), errors: vec![] }.prunable());
-        assert!(!RootWalk { files: vec![], errors: vec![] }.prunable());
-        assert!(!RootWalk { files: f(), errors: e() }.prunable());
+        let walk = |files, errors, error_paths| RootWalk { files, errors, error_paths };
+        assert!(walk(f(), vec![], vec![]).prunable());
+        assert!(!walk(vec![], vec![], vec![]).prunable());
+        assert!(walk(f(), e(), vec!["x".into()]).prunable());
+        assert!(!walk(f(), e(), vec![]).prunable());
     }
 
     #[test]
@@ -275,7 +291,7 @@ pub(crate) mod tests {
     }
 
     fn run_roots(roots: &[PathBuf], db: &Path) -> (usize, usize, usize, usize) {
-        match scan(roots, db, &|_| {}).unwrap() {
+        match scan(roots, db, false, &|_| {}).unwrap() {
             ScanEvent::Done {
                 tracks,
                 updated,
@@ -284,6 +300,39 @@ pub(crate) mod tests {
             } => (tracks.len(), updated, removed, errors.len()),
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn dangling_symlink_does_not_block_pruning() {
+        let dir = crate::config::test_dir("scan-dangling");
+        let music = dir.join("music");
+        std::fs::create_dir_all(&music).unwrap();
+        let db = dir.join("lib.db");
+        write_wav(&music.join("a.wav"), 8000);
+        write_wav(&music.join("b.wav"), 8000);
+        write_wav(&dir.join("t.wav"), 8000);
+        std::os::unix::fs::symlink(dir.join("t.wav"), music.join("l.wav")).unwrap();
+        assert_eq!(run_roots(std::slice::from_ref(&music), &db), (3, 3, 0, 0));
+        std::fs::remove_file(dir.join("t.wav")).unwrap();
+        std::fs::remove_file(music.join("b.wav")).unwrap();
+        assert_eq!(run_roots(&[music], &db), (2, 0, 1, 1));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn forced_scan_rereads_unchanged_files() {
+        let dir = crate::config::test_dir("scan-forced");
+        let music = dir.join("music");
+        std::fs::create_dir_all(&music).unwrap();
+        let db = dir.join("lib.db");
+        write_wav(&music.join("a.wav"), 8000);
+        assert_eq!(run(&music, &db), (1, 1, 0));
+        assert_eq!(run(&music, &db), (1, 0, 0));
+        match scan(&[music], &db, true, &|_| {}).unwrap() {
+            ScanEvent::Done { updated, removed, .. } => assert_eq!((updated, removed), (1, 0)),
+            other => panic!("{other:?}"),
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

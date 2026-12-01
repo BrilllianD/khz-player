@@ -207,9 +207,12 @@ Useful keys in `config.toml`:
   player's own engine).
 
 `Ctrl+P` (or the gear in the title bar) opens the settings window. It has five
-sections: Library (library folders, rescan, clear cover cache), Playback (gapless, sleep timer, "Play video in a separate window"), Audio (ReplayGain, output device), Appearance (theme,
+sections: Library (library folders, rescan, re-read all tags, clear cover cache), Playback (gapless, sleep timer, "Play video in a separate window"), Audio (ReplayGain, output device), Appearance (theme,
 animation frame rate, remaining-time display, show cover, visualization, double size, font file)
 and Downloads (folder, keep video default, highest video height, whole playlists, tool versions).
+
+A rescan reads only files whose size or modification time (whole seconds) changed. After a tag
+editor that keeps the file time, use Settings > Library > Re-read all tags.
 
 ## Hyprland
 
