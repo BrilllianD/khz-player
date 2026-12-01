@@ -78,6 +78,9 @@ Arguments are added to the current playlist and the first one starts playing.
 Without arguments khz-player loads the last track; if you quit mid-track, it waits
 paused at the same spot.
 
+`khz-player --help` lists the options and `--version` prints the version. `--` makes every
+following argument a path, for files whose names start with `-`.
+
 To install for your user:
 
 ```sh
@@ -246,7 +249,8 @@ unfocused, each started track shows a desktop notification with title, artist, a
 It needs a notification daemon such as mako or swaync.
 
 Running `khz-player FILE…` while it is already open adds the files to the current
-playlist of the running window.
+playlist of the running window. If the running window does not answer within 5 seconds, the
+new launch prints an error and exits instead of waiting.
 
 ```sh
 playerctl -p khz-player play-pause

@@ -13,6 +13,10 @@ use crate::playlist::Repeat;
 
 /// Well-known bus name of the running player; also the single-instance lock.
 pub const BUS_NAME: &str = "org.mpris.MediaPlayer2.khz-player";
+
+/// Method-call timeout when handing arguments to a running instance: an owner that never
+/// replies must not hang the launch.
+pub const FORWARD_TIMEOUT: Duration = Duration::from_secs(5);
 /// Method-call timeout of the notification connection: a daemon that never replies must not stall `update_loop`.
 const NOTIFY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
@@ -187,6 +191,11 @@ pub fn path_from_file_url(url: &str) -> Option<PathBuf> {
     Some(PathBuf::from(OsString::from_vec(out)))
 }
 
+/// `arg` as a `file://` URL, relative paths resolved against `cwd`.
+fn forward_url(arg: &Path, cwd: &Path) -> String {
+    file_url(&cwd.join(arg).components().collect::<PathBuf>())
+}
+
 /// Outcome of handing the command line to an already running instance.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Forward {
@@ -197,9 +206,12 @@ pub enum Forward {
 
 /// If a player owns `BUS_NAME`, enqueue `args` there (or raise its window when empty).
 pub fn forward_to_running(args: &[PathBuf]) -> Forward {
-    use mpris_server::zbus::{Connection, fdo::DBusProxy};
+    use mpris_server::zbus::{connection::Builder, fdo::DBusProxy};
     futures_lite::future::block_on(async {
-        let Ok(conn) = Connection::session().await else {
+        let Ok(builder) = Builder::session() else {
+            return Forward::NotRunning;
+        };
+        let Ok(conn) = builder.method_timeout(FORWARD_TIMEOUT).build().await else {
             return Forward::NotRunning;
         };
         let Ok(name) = BUS_NAME.try_into() else {
@@ -211,6 +223,16 @@ pub fn forward_to_running(args: &[PathBuf]) -> Forward {
         if !bus.name_has_owner(name).await.unwrap_or(false) {
             return Forward::NotRunning;
         }
+        let cwd = if args.is_empty() {
+            PathBuf::new()
+        } else {
+            match std::env::current_dir() {
+                Ok(d) => d,
+                Err(e) => {
+                    return Forward::Failed(format!("cannot read the current directory: {e}"));
+                }
+            }
+        };
         let path = "/org/mpris/MediaPlayer2";
         let r: mpris_server::zbus::Result<()> = async {
             if args.is_empty() {
@@ -218,13 +240,12 @@ pub fn forward_to_running(args: &[PathBuf]) -> Forward {
                     .await?;
             }
             for a in args {
-                let abs = std::path::absolute(a).unwrap_or_else(|_| a.clone());
                 conn.call_method(
                     Some(BUS_NAME),
                     path,
                     Some("org.mpris.MediaPlayer2.Player"),
                     "OpenUri",
-                    &(file_url(&abs),),
+                    &(forward_url(a, &cwd),),
                 )
                 .await?;
             }
@@ -250,6 +271,27 @@ pub fn seek_past_end(pos: Duration, offset_us: i64, len: Option<Duration>) -> bo
 
 fn track_id(id: u64) -> TrackId {
     TrackId::try_from(format!("/org/khz_player/track/{id}")).unwrap_or(TrackId::NO_TRACK)
+}
+
+fn track_metadata(
+    id: u64,
+    title: String,
+    artist: Option<String>,
+    album: Option<String>,
+    length: Option<Duration>,
+    path: &Path,
+) -> Metadata {
+    let mut b = Metadata::builder().trackid(track_id(id)).title(title);
+    if let Some(a) = artist {
+        b = b.artist([a]);
+    }
+    if let Some(a) = album {
+        b = b.album(a);
+    }
+    if let Some(l) = length {
+        b = b.length(time(l));
+    }
+    b.url(file_url(path)).build()
 }
 
 pub fn start(repaint: egui::Context) -> Mpris {
@@ -369,19 +411,10 @@ async fn serve(
                     length,
                     path,
                 } => {
-                    let mut b = Metadata::builder().trackid(track_id(id)).title(title);
-                    if let Some(a) = artist {
-                        b = b.artist([a]);
-                    }
-                    if let Some(a) = album {
-                        b = b.album(a);
-                    }
-                    if let Some(l) = length {
-                        b = b.length(time(l));
-                    }
-                    b = b.url(file_url(&path));
                     player.set_position(Time::ZERO);
-                    player.set_metadata(b.build()).await
+                    player
+                        .set_metadata(track_metadata(id, title, artist, album, length, &path))
+                        .await
                 }
                 MprisUpdate::Art(art) => {
                     let mut m = player.metadata().clone(); // Ref dropped before the await
@@ -538,5 +571,43 @@ mod tests {
         assert!(!seek_past_end(s(8), 1_000_000, len));
         assert!(!seek_past_end(s(8), -5_000_000, len));
         assert!(!seek_past_end(s(8), 5_000_000, None));
+    }
+
+    #[test]
+    fn forward_url_maps_relative_to_cwd() {
+        let cwd = Path::new("/home/u");
+        assert_eq!(forward_url(Path::new("a b.mp3"), cwd), "file:///home/u/a%20b.mp3");
+        assert_eq!(forward_url(Path::new("./x/a.mp3"), cwd), "file:///home/u/x/a.mp3");
+    }
+
+    #[test]
+    fn forward_url_keeps_absolute() {
+        assert_eq!(forward_url(Path::new("/m/a.mp3"), Path::new("/home/u")), "file:///m/a.mp3");
+    }
+
+    #[test]
+    fn track_metadata_without_artist_and_length() {
+        let m = track_metadata(7, "t".into(), None, None, None, Path::new("/m/a.mp3"));
+        assert_eq!(m.title(), Some("t"));
+        assert_eq!(m.artist(), None);
+        assert_eq!(m.album(), None);
+        assert_eq!(m.length(), None);
+        assert_eq!(m.url(), Some("file:///m/a.mp3".to_string()));
+        assert_eq!(m.trackid(), Some(track_id(7)));
+    }
+
+    #[test]
+    fn track_metadata_with_all_fields() {
+        let m = track_metadata(
+            1,
+            "t".into(),
+            Some("A".into()),
+            Some("B".into()),
+            Some(Duration::from_secs(3)),
+            Path::new("/m/a.mp3"),
+        );
+        assert_eq!(m.artist(), Some(vec!["A".to_string()]));
+        assert_eq!(m.album(), Some("B"));
+        assert_eq!(m.length(), Some(time(Duration::from_secs(3))));
     }
 }
