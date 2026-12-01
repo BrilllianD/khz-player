@@ -387,6 +387,9 @@ impl App {
         let theme = if on { Theme::load() } else { Theme::winamp() };
         theme.apply(&self.ctx);
         self.theme = theme;
+        if on && self.theme_watch.is_none() {
+            self.theme_watch = theme_watch::start(self.ctx.clone());
+        }
         self.mark_cfg();
     }
 

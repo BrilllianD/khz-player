@@ -74,6 +74,11 @@ impl App {
             self.mark_cfg();
         }
     }
+
+    /// True while a zoom change is applied or the window is still growing to it.
+    pub fn window_settling(&self) -> bool {
+        self.zoom_pending || self.zoom_settle.is_some()
+    }
 }
 
 /// After a zoom change the window may still be mid-resize: settled once its

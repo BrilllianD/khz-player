@@ -73,18 +73,43 @@ fn section_frame(app: &App) -> Frame {
         .stroke(egui::Stroke::new(1.0, app.theme.frame))
 }
 
+/// Pin while settling and one frame after: App::logic clears the settle before ui runs,
+/// while egui still holds the panel rect of the previous (possibly squeezed) frame.
+fn library_pinned(settling: bool, was_settling: bool) -> bool {
+    settling || was_settling
+}
+
+/// Width to write to cfg.window.library_w, if any.
+fn library_w_to_save(w: f32, saved: Option<f32>, pinned: bool) -> Option<f32> {
+    (!pinned && w >= 260.0 && Some(w) != saved).then_some(w)
+}
+
+/// Applies the saved width: exact while pinned, default otherwise.
+fn library_size(panel: Panel, saved: f32, pinned: bool) -> Panel {
+    if pinned {
+        panel.exact_size(saved)
+    } else {
+        panel.default_size(saved)
+    }
+}
+
 pub fn show(app: &mut App, ui: &mut egui::Ui) {
     let ctx = ui.ctx().clone();
 
     if app.cfg.show_library {
-        let resp = Panel::right("library")
+        let settling_id = Id::new("khz.library.settling");
+        let was_settling = ctx.data(|d| d.get_temp::<bool>(settling_id)).unwrap_or(false);
+        let settling = app.window_settling();
+        ctx.data_mut(|d| d.insert_temp(settling_id, settling));
+        let pinned = library_pinned(settling, was_settling);
+        let saved = app.cfg.window.library_w.unwrap_or(LIBRARY_W);
+        let panel = Panel::right("library")
             .resizable(true)
-            .default_size(app.cfg.window.library_w.unwrap_or(LIBRARY_W))
             .min_size(260.0)
-            .frame(section_frame(app).inner_margin(Margin::same(4)))
-            .show(ui, |ui| library_panel::show(app, ui));
+            .frame(section_frame(app).inner_margin(Margin::same(4)));
+        let resp = library_size(panel, saved, pinned).show(ui, |ui| library_panel::show(app, ui));
         let w = resp.response.rect.width().round();
-        if w >= 260.0 && Some(w) != app.cfg.window.library_w {
+        if let Some(w) = library_w_to_save(w, app.cfg.window.library_w, pinned) {
             app.cfg.window.library_w = Some(w);
             app.mark_cfg();
         }
@@ -254,4 +279,57 @@ fn resize_grip(ctx: &egui::Context, theme: &crate::theme::Theme) {
                 ));
             }
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::{Pos2, Rect, vec2};
+
+    #[test]
+    fn library_width_not_saved_while_pinned() {
+        assert_eq!(library_w_to_save(350.0, Some(700.0), true), None);
+        assert_eq!(library_w_to_save(700.0, Some(700.0), false), None);
+        assert_eq!(library_w_to_save(520.0, Some(700.0), false), Some(520.0));
+        assert_eq!(library_w_to_save(200.0, Some(700.0), false), None);
+        assert!(library_pinned(false, true));
+        assert!(library_pinned(true, false));
+        assert!(!library_pinned(false, false));
+    }
+
+    fn frame(ctx: &egui::Context, screen_w: f32, pinned: bool) -> f32 {
+        let mut w = 0.0;
+        for _ in 0..2 {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(screen_w, 600.0))),
+                ..Default::default()
+            };
+            ctx.run_ui(input, |ui| {
+                let panel = Panel::right("lib").resizable(true).min_size(260.0);
+                let resp = library_size(panel, 700.0, pinned).show(ui, |ui| {
+                    ui.take_available_width();
+                });
+                w = resp.response.rect.width().round();
+            })
+            .drop_without_applying_deltas();
+        }
+        w
+    }
+
+    #[test]
+    fn pinned_library_keeps_saved_width_through_squeeze() {
+        let ctx = egui::Context::default();
+        assert_eq!(frame(&ctx, 1600.0, false), 700.0);
+        assert!(frame(&ctx, 500.0, true) <= 500.0);
+        assert_eq!(frame(&ctx, 1600.0, true), 700.0);
+        assert_eq!(frame(&ctx, 1600.0, false), 700.0);
+    }
+
+    #[test]
+    fn unpinned_library_stays_squeezed() {
+        let ctx = egui::Context::default();
+        frame(&ctx, 1600.0, false);
+        frame(&ctx, 500.0, false);
+        assert!(frame(&ctx, 1600.0, false) < 700.0);
+    }
 }
