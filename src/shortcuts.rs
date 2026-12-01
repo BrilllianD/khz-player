@@ -78,7 +78,7 @@ const BINDINGS: &[(Modifiers, Key, Action)] = &[
     (Modifiers::CTRL, Key::D, Action::ToggleDoubleSize),
 ];
 
-/// Consumed before BINDINGS while the pointer is over the playlist: the cursor
+/// Consumed before BINDINGS while the playlist has focus (set by a click in it): the cursor
 /// keys and the keys that act on its rows. Ctrl and Shift rows first: an unset
 /// Shift is ignored when matching.
 const PLAYLIST_BINDINGS: &[(Modifiers, Key, Action)] = &[
@@ -110,7 +110,10 @@ impl Action {
     pub fn repeats(self) -> bool {
         matches!(
             self,
-            Action::SeekRel(_) | Action::VolumeDelta(_) | Action::Cursor(..) | Action::MoveSelected(_)
+            Action::SeekRel(_)
+                | Action::VolumeDelta(_)
+                | Action::Cursor(..)
+                | Action::MoveSelected(_)
         )
     }
 }
@@ -160,6 +163,10 @@ pub fn collect(ctx: &egui::Context, playlist_focus: bool) -> Vec<Action> {
                     stop_after = true;
                 }
                 false
+            }
+            egui::Event::WindowFocused(false) => {
+                v_down = false;
+                true
             }
             _ => true,
         });
@@ -212,7 +219,11 @@ mod tests {
     }
 
     fn release(focus: bool, modifiers: Modifiers, key: Key) -> Vec<Action> {
-        frames(focus, &[vec![egui::Event::ModifiersChanged(modifiers), key_event(key, false, false, modifiers)]])
+        let events = vec![
+            egui::Event::ModifiersChanged(modifiers),
+            key_event(key, false, false, modifiers),
+        ];
+        frames(focus, &[events])
     }
 
     fn key_event(key: Key, pressed: bool, repeat: bool, modifiers: Modifiers) -> egui::Event {
@@ -320,8 +331,21 @@ mod tests {
             up.clone(),
         ];
         assert_eq!(frames(false, &with_paste), [Action::StopAfterCurrent]);
-        let empty_clipboard = [vec![egui::Event::ModifiersChanged(c)], vec![egui::Event::ModifiersChanged(n)], up];
+        let empty_clipboard = [
+            vec![egui::Event::ModifiersChanged(c)],
+            vec![egui::Event::ModifiersChanged(n)],
+            up,
+        ];
         assert_eq!(frames(false, &empty_clipboard), [Action::StopAfterCurrent]);
+    }
+
+    #[test]
+    fn focus_loss_forgets_held_v() {
+        let (n, c) = (Modifiers::NONE, Modifiers::CTRL);
+        let down = vec![key_event(Key::V, true, false, n)];
+        let lost = vec![egui::Event::WindowFocused(false)];
+        let up = vec![egui::Event::ModifiersChanged(c), key_event(Key::V, false, false, c)];
+        assert_eq!(frames(false, &[down, lost, up]), [Action::Stop, Action::StopAfterCurrent]);
     }
 
     #[test]
