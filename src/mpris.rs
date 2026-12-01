@@ -17,6 +17,7 @@ pub const BUS_NAME: &str = "org.mpris.MediaPlayer2.khz-player";
 /// Method-call timeout when handing arguments to a running instance: an owner that never
 /// replies must not hang the launch.
 pub const FORWARD_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// Method-call timeout of the notification connection: a daemon that never replies must not stall `update_loop`.
 const NOTIFY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 

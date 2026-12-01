@@ -48,7 +48,7 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Cli {
 }
 
 fn main() -> eframe::Result {
-    let args = match parse_args(std::env::args_os().skip(1)) {
+    let paths = match parse_args(std::env::args_os().skip(1)) {
         Cli::Run(paths) => paths,
         Cli::Version => {
             println!("khz-player {}", env!("CARGO_PKG_VERSION"));
@@ -70,7 +70,7 @@ fn main() -> eframe::Result {
         )
         .init();
 
-    match mpris::forward_to_running(&args) {
+    match mpris::forward_to_running(&paths) {
         mpris::Forward::Forwarded => return Ok(()),
         mpris::Forward::Failed(e) => {
             eprintln!("khz-player: cannot reach the running instance: {e}");
@@ -110,7 +110,7 @@ fn main() -> eframe::Result {
     eframe::run_native(
         "khz-player",
         options,
-        Box::new(move |cc| Ok(Box::new(app::App::new(cc, cfg, args, cfg_error)))),
+        Box::new(move |cc| Ok(Box::new(app::App::new(cc, cfg, paths, cfg_error)))),
     )
 }
 
