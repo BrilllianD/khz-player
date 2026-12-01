@@ -76,16 +76,18 @@ pub fn decode_cp1251(bytes: &[u8]) -> String {
     bytes.iter().map(|&b| cp1251_char(b)).collect()
 }
 
+/// Windows-1251 bytes `0x80..=0xBF` (0x98 is unassigned and stays U+0098).
+const CP1251_HIGH: [char; 64] = [
+    'Ђ', 'Ѓ', '‚', 'ѓ', '„', '…', '†', '‡', '€', '‰', 'Љ', '‹', 'Њ', 'Ќ', 'Ћ', 'Џ', //
+    'ђ', '‘', '’', '“', '”', '•', '–', '—', '\u{98}', '™', 'љ', '›', 'њ', 'ќ', 'ћ', 'џ', //
+    '\u{A0}', 'Ў', 'ў', 'Ј', '¤', 'Ґ', '¦', '§', 'Ё', '©', 'Є', '«', '¬', '\u{AD}', '®', 'Ї', //
+    '°', '±', 'І', 'і', 'ґ', 'µ', '¶', '·', 'ё', '№', 'є', '»', 'ј', 'Ѕ', 'ѕ', 'ї',
+];
+
 fn cp1251_char(b: u8) -> char {
     match b {
+        0x80..=0xBF => CP1251_HIGH[usize::from(b - 0x80)],
         0xC0..=0xFF => char::from_u32(0x0410 + (b as u32 - 0xC0)).unwrap_or(char::from(b)),
-        0xA8 => 'Ё',
-        0xB8 => 'ё',
-        0xB9 => '№',
-        0xAB => '«',
-        0xBB => '»',
-        0x96 => '–',
-        0x97 => '—',
         _ => char::from(b),
     }
 }
@@ -581,6 +583,8 @@ mod tests {
     #[test]
     fn decodes_cp1251_bytes() {
         assert_eq!(decode_cp1251(b"\xcf\xf0\xe8\xe2\xe5\xf2 1.mp3"), "Привет 1.mp3");
+        assert_eq!(decode_cp1251(b"\xb3\xbf\xba\x92"), "іїє’");
+        assert_eq!(decode_cp1251(b"\xa5\xb4\x85\x99"), "Ґґ…™");
     }
 
     #[test]

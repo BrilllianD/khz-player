@@ -1,5 +1,7 @@
 //! Minimal M3U / M3U8 reader and writer (#EXTM3U + #EXTINF).
 
+use std::ffi::{OsStr, OsString};
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Component, Path, PathBuf};
 
 use crate::library::Track;
@@ -14,17 +16,24 @@ pub struct Entry {
 /// Parses playlist text. Relative paths are resolved against `base_dir`.
 /// URLs are skipped.
 pub fn parse(text: &str, base_dir: &Path) -> Vec<Entry> {
+    parse_bytes(text.as_bytes(), base_dir)
+}
+
+/// Like `parse`, but path lines keep their raw bytes; `#EXTINF` text is read as UTF-8.
+pub fn parse_bytes(bytes: &[u8], base_dir: &Path) -> Vec<Entry> {
+    let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
     let mut out = Vec::new();
     let mut pending: Option<(Option<i64>, Option<String>)> = None;
-    for line in text.lines() {
-        let line = line.trim_start_matches('\u{feff}').trim();
+    for line in bytes.split(|&b| b == b'\n') {
+        let line = line.trim_ascii();
         if line.is_empty() {
             continue;
         }
-        if let Some(info) = line.strip_prefix("#EXTINF:") {
+        if let Some(info) = line.strip_prefix(b"#EXTINF:") {
+            let info = String::from_utf8_lossy(info);
             let (dur, title) = match info.split_once(',') {
                 Some((d, t)) => (d, Some(t.trim().to_string()).filter(|t| !t.is_empty())),
-                None => (info, None),
+                None => (&*info, None),
             };
             // Duration may be followed by attributes: `#EXTINF:123 tvg-id="x",Title`.
             let dur = dur
@@ -37,22 +46,22 @@ pub fn parse(text: &str, base_dir: &Path) -> Vec<Entry> {
             continue;
         }
         // A `#` line right after `#EXTINF` is a file name, not a comment (`#EXT*` stays a tag).
-        if line.starts_with('#') && (pending.is_none() || line.starts_with("#EXT")) {
+        if line.starts_with(b"#") && (pending.is_none() || line.starts_with(b"#EXT")) {
             continue;
         }
-        let is_file_url = line.starts_with("file://");
-        if line.contains("://") && !is_file_url {
+        let is_file_url = line.starts_with(b"file://");
+        if line.windows(3).any(|w| w == b"://") && !is_file_url {
             pending = None;
             continue;
         }
         let mut raw = line;
         if is_file_url {
-            raw = &line["file://".len()..];
-            if let Some(rest) = raw.strip_prefix("localhost")
-                && rest.starts_with('/')
+            raw = &line[b"file://".len()..];
+            if let Some(rest) = raw.strip_prefix(b"localhost")
+                && rest.starts_with(b"/")
             {
                 raw = rest;
-            } else if !raw.starts_with('/') {
+            } else if !raw.starts_with(b"/") {
                 // Other hosts are remote, like URLs.
                 pending = None;
                 continue;
@@ -61,12 +70,14 @@ pub fn parse(text: &str, base_dir: &Path) -> Vec<Entry> {
         let raw = percent_decode(raw, is_file_url);
         let p = if has_drive(&raw) {
             // A drive-letter path cannot resolve on Linux; assume the file sits next to the list.
-            let name = raw[2..].rsplit(['\\', '/']).next().unwrap_or("");
-            base_dir.join(name)
-        } else if raw.contains('\\') && !raw.contains('/') {
-            PathBuf::from(raw.replace('\\', "/"))
+            let name = raw[2..].rsplit(|&b| b == b'\\' || b == b'/').next().unwrap_or(b"");
+            base_dir.join(OsStr::from_bytes(name))
+        } else if raw.contains(&b'\\') && !raw.contains(&b'/') {
+            let fixed: Vec<u8> =
+                raw.iter().map(|&b| if b == b'\\' { b'/' } else { b }).collect();
+            PathBuf::from(OsString::from_vec(fixed))
         } else {
-            PathBuf::from(raw)
+            PathBuf::from(OsString::from_vec(raw))
         };
         let path = if p.is_absolute() {
             normalize(&p)
@@ -85,30 +96,35 @@ pub fn parse(text: &str, base_dir: &Path) -> Vec<Entry> {
 
 pub fn read(path: &Path) -> anyhow::Result<Vec<Entry>> {
     let bytes = std::fs::read(path)?;
-    // Plain .m3u from Windows tools is usually CP1251 when it is not UTF-8.
-    let text = match String::from_utf8(bytes) {
-        Ok(s) => s,
-        Err(e) => crate::library::tags::decode_cp1251(e.as_bytes()),
-    };
     let base = path.parent().unwrap_or(Path::new("/"));
-    Ok(parse(&text, base))
+    // UTF-8 (raw path bytes kept): valid UTF-8, `.m3u8`, or our `#EXTENC:UTF-8`; else CP1251.
+    let utf8 = std::str::from_utf8(&bytes).is_ok()
+        || path.extension().is_some_and(|e| e.eq_ignore_ascii_case("m3u8"))
+        || bytes
+            .split(|&b| b == b'\n')
+            .any(|l| l.trim_ascii().eq_ignore_ascii_case(b"#EXTENC:UTF-8"));
+    if utf8 {
+        Ok(parse_bytes(&bytes, base))
+    } else {
+        Ok(parse(&crate::library::tags::decode_cp1251(&bytes), base))
+    }
 }
 
 /// Writes extended M3U. Paths under `base_dir` are written relative to it.
-pub fn render(tracks: &[Track], base_dir: Option<&Path>) -> String {
-    let mut s = String::from("#EXTM3U\n");
+pub fn render(tracks: &[Track], base_dir: Option<&Path>) -> Vec<u8> {
+    let mut s = b"#EXTM3U\n#EXTENC:UTF-8\n".to_vec();
     for t in tracks {
         let secs = t.duration_ms.map(|ms| (ms / 1000) as i64).unwrap_or(-1);
         let name = t.display_name().replace(['\r', '\n'], " ");
-        s.push_str(&format!("#EXTINF:{secs},{name}\n"));
+        s.extend_from_slice(format!("#EXTINF:{secs},{name}\n").as_bytes());
         let p = base_dir
             .and_then(|b| t.path.strip_prefix(b).ok())
             .unwrap_or(&t.path);
-        if p.is_relative() && p.to_string_lossy().starts_with('#') {
-            s.push_str("./");
+        if p.is_relative() && p.as_os_str().as_bytes().first() == Some(&b'#') {
+            s.extend_from_slice(b"./");
         }
-        s.push_str(&p.to_string_lossy());
-        s.push('\n');
+        s.extend_from_slice(p.as_os_str().as_bytes());
+        s.push(b'\n');
     }
     s
 }
@@ -118,8 +134,7 @@ pub fn write(path: &Path, tracks: &[Track]) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn has_drive(s: &str) -> bool {
-    let b = s.as_bytes();
+fn has_drive(b: &[u8]) -> bool {
     b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b[2] == b'\\' || b[2] == b'/')
 }
 
@@ -137,28 +152,26 @@ fn normalize(p: &Path) -> PathBuf {
     out
 }
 
-fn percent_decode(s: &str, enabled: bool) -> String {
-    if !enabled || !s.contains('%') {
-        return s.to_string();
+fn percent_decode(b: &[u8], enabled: bool) -> Vec<u8> {
+    if !enabled || !b.contains(&b'%') {
+        return b.to_vec();
     }
-    let bytes = s.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
+    let hex = |c: u8| char::from(c).to_digit(16).map(|d| d as u8);
+    let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%'
-            && i + 2 < bytes.len()
-            && bytes[i + 1].is_ascii_hexdigit()
-            && bytes[i + 2].is_ascii_hexdigit()
-            && let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16)
+    while i < b.len() {
+        if b[i] == b'%'
+            && i + 2 < b.len()
+            && let (Some(h), Some(l)) = (hex(b[i + 1]), hex(b[i + 2]))
         {
-            out.push(v);
+            out.push(h << 4 | l);
             i += 3;
             continue;
         }
-        out.push(bytes[i]);
+        out.push(b[i]);
         i += 1;
     }
-    String::from_utf8_lossy(&out).into_owned()
+    out
 }
 
 #[cfg(test)]
@@ -192,7 +205,7 @@ mod tests {
         t.title = Some("B".into());
         t.duration_ms = Some(61_500);
         let t2 = Track::from_path(PathBuf::from("/other/x.flac"));
-        let text = render(&[t, t2], Some(Path::new("/music")));
+        let text = String::from_utf8(render(&[t, t2], Some(Path::new("/music")))).unwrap();
         assert!(text.contains("#EXTINF:61,A - B\nRock/a.mp3\n"));
         let e = parse(&text, Path::new("/music"));
         assert_eq!(e[0].path, PathBuf::from("/music/Rock/a.mp3"));
@@ -259,12 +272,31 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    fn raw_path() -> PathBuf {
+        PathBuf::from(OsStr::from_bytes(b"/m/bad\xff.mp3"))
+    }
+
+    #[test]
+    fn write_read_keeps_raw_path_bytes() {
+        let dir = crate::config::test_dir("m3u-raw");
+        let f = dir.join("l.m3u");
+        write(&f, &[Track::from_path(raw_path())]).unwrap();
+        assert_eq!(read(&f).unwrap()[0].path, raw_path());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn file_url_keeps_percent_byte() {
+        let e = parse_bytes(b"file:///m/bad%FF.mp3\n", Path::new("/x"));
+        assert_eq!(e[0].path, raw_path());
+    }
+
     #[test]
     fn render_newline_and_hash_name() {
         let mut t = Track::from_path(PathBuf::from("/music/a.mp3"));
         t.title = Some("a\nb".into());
         let t2 = Track::from_path(PathBuf::from("/music/#x.mp3"));
-        let text = render(&[t, t2], Some(Path::new("/music")));
+        let text = String::from_utf8(render(&[t, t2], Some(Path::new("/music")))).unwrap();
         assert!(text.contains("#EXTINF:-1,a b\n"));
         assert!(text.contains("\n./#x.mp3\n"));
         let e = parse(&text, Path::new("/music"));

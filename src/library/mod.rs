@@ -75,17 +75,24 @@ impl Track {
     pub fn group_artist(&self) -> &str {
         self.album_artist
             .as_deref()
-            .filter(|s| !s.trim().is_empty())
-            .or(self.artist.as_deref().filter(|s| !s.trim().is_empty()))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or(self.artist.as_deref().map(str::trim).filter(|s| !s.is_empty()))
             .unwrap_or("Unknown Artist")
     }
 
     pub fn group_album(&self) -> &str {
         self.album
             .as_deref()
-            .filter(|s| !s.trim().is_empty())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
             .unwrap_or("Unknown Album")
     }
+}
+
+/// Library grouping and sort key: trimmed, lowercase.
+pub fn group_key(s: &str) -> String {
+    s.trim().to_lowercase()
 }
 
 pub fn format_duration(d: Duration) -> String {

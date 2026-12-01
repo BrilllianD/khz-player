@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use egui::{Align2, FontId, Rect, RichText, Sense, Ui, pos2, vec2};
 
 use crate::app::App;
-use crate::library::{Track, format_duration};
+use crate::library::{Track, format_duration, group_key};
 use crate::theme::Theme;
 
 pub struct Album {
@@ -35,7 +35,7 @@ pub struct Cache {
     generation: Option<u64>,
     /// Every track index in tree order (artist, album, disc, track, path).
     order: Vec<usize>,
-    /// Lowercase (artist, album) per track index; sort and grouping key.
+    /// Group keys (`group_key`) of (artist, album) per track index.
     keys: Vec<(String, String)>,
     /// Lowercased search text per track index; built on the first search.
     hay: Vec<String>,
@@ -70,7 +70,7 @@ pub fn refresh(cache: &mut Cache, library: &[Track], generation: u64, query: &st
     if fresh_lib {
         let names: Vec<(String, String)> = library
             .iter()
-            .map(|t| (t.group_artist().to_lowercase(), t.group_album().to_lowercase()))
+            .map(|t| (group_key(t.group_artist()), group_key(t.group_album())))
             .collect();
         let key = |i: usize| {
             let t = &library[i];
@@ -537,5 +537,21 @@ mod tests {
         refresh(&mut c, &big, 2, "t");
         assert_eq!(c.matches, 201);
         assert_eq!(c.visible_rows(true), [Row::Artist(0)]);
+    }
+
+    #[test]
+    fn groups_ignore_surrounding_spaces() {
+        let lib = vec![
+            track("Кино", "Звезда", 1, "a"),
+            track("Кино ", "Звезда", 2, "b"),
+            track(" кино", "Звезда ", 3, "c"),
+        ];
+        let mut cache = Cache::default();
+        refresh(&mut cache, &lib, 1, "");
+        assert_eq!(cache.artists.len(), 1);
+        assert_eq!(cache.artists[0].count, 3);
+        assert_eq!(cache.artists[0].albums.len(), 1);
+        let name = &cache.artists[0].name;
+        assert_eq!(name, name.trim());
     }
 }
