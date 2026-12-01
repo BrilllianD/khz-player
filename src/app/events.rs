@@ -1,6 +1,7 @@
 use super::*;
 use crate::library::art;
 use crate::ui::playlist_panel::ScrollMode;
+use super::playlists::refresh_entries;
 use transport::Backend;
 
 /// Minimum time between attempts to reopen a lost audio output.
@@ -347,23 +348,9 @@ impl App {
 
     /// Replaces playlist entries' metadata with fresh library data after a scan.
     pub(super) fn refresh_playlist_metadata(&mut self) {
-        let by_path: std::collections::HashMap<&Path, &Track> =
-            self.library.iter().map(|t| (t.path.as_path(), t)).collect();
-        for pl in &mut self.playlists {
-            for t in &mut pl.tracks {
-                if let Some(fresh) = by_path.get(t.path.as_path())
-                    && *fresh != t
-                {
-                    *t = (*fresh).clone();
-                }
-            }
-        }
-        if let Some(now) = &self.now
-            && let Some(fresh) = by_path.get(now.path.as_path())
-        {
-            self.now_track = Some((*fresh).clone());
-            self.sync_title();
-        }
+        let now = self.now.as_ref().map(|n| n.path.clone());
+        let r = refresh_entries(&mut self.playlists, now.as_deref(), &self.library, |old, new| old != new);
+        self.after_entries_refreshed(r);
     }
 
     /// Window title follows the current track, like Winamp's "Artist - Title - Winamp".

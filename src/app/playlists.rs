@@ -118,23 +118,30 @@ impl App {
 
     /// Replaces playlist entries without cached metadata by freshly read tracks.
     pub(super) fn fill_metadata(&mut self, tracks: Vec<Track>) {
-        let by_path: std::collections::HashMap<&Path, &Track> =
-            tracks.iter().map(|t| (t.path.as_path(), t)).collect();
         // Not marked dirty: playlists store only paths.
-        for pl in &mut self.playlists {
-            for t in &mut pl.tracks {
-                if t.mtime == 0
-                    && let Some(fresh) = by_path.get(t.path.as_path())
-                {
-                    *t = (*fresh).clone();
-                }
+        let now = self.now.as_ref().map(|n| n.path.clone());
+        let r = refresh_entries(&mut self.playlists, now.as_deref(), &tracks, |old, _| old.mtime == 0);
+        self.after_entries_refreshed(r);
+    }
+
+    /// Follows entry changes: the playing track's title and MPRIS metadata, the prefetched next gain.
+    pub(super) fn after_entries_refreshed(&mut self, r: Refreshed) {
+        if let Some(fresh) = r.now {
+            if let Some(info) = &self.now {
+                self.mpris.send(MprisUpdate::Track {
+                    id: self.track_counter,
+                    title: fresh.display_title(),
+                    artist: fresh.artist.clone(),
+                    album: fresh.album.clone(),
+                    length: info.duration.or(fresh.duration()),
+                    path: info.path.clone(),
+                });
             }
-        }
-        if let Some(now) = &self.now
-            && let Some(fresh) = by_path.get(now.path.as_path())
-        {
-            self.now_track = Some((*fresh).clone());
+            self.now_track = Some(fresh);
             self.sync_title();
+        }
+        if r.changed {
+            self.refresh_prefetch();
         }
     }
 
@@ -346,6 +353,38 @@ impl App {
     }
 }
 
+/// Result of `refresh_entries`.
+pub(super) struct Refreshed {
+    /// Some playlist entry was replaced.
+    pub changed: bool,
+    /// Fresh data for the playing track, when it is in `fresh`.
+    pub now: Option<Track>,
+}
+
+/// Replaces playlist entries that `replace(old, fresh)` accepts by their `fresh` counterpart by path.
+pub(super) fn refresh_entries(
+    playlists: &mut [Playlist],
+    now: Option<&Path>,
+    fresh: &[Track],
+    replace: impl Fn(&Track, &Track) -> bool,
+) -> Refreshed {
+    let by_path: std::collections::HashMap<&Path, &Track> =
+        fresh.iter().map(|t| (t.path.as_path(), t)).collect();
+    let mut changed = false;
+    for pl in playlists {
+        for t in &mut pl.tracks {
+            if let Some(f) = by_path.get(t.path.as_path())
+                && replace(t, f)
+            {
+                *t = (*f).clone();
+                changed = true;
+            }
+        }
+    }
+    let now = now.and_then(|p| by_path.get(p)).map(|t| (*t).clone());
+    Refreshed { changed, now }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -356,5 +395,25 @@ mod tests {
         assert!(!queue_refused(0, 0, true, false));
         assert!(!queue_refused(1, 0, true, true));
         assert!(!queue_refused(1, 0, false, false));
+    }
+
+    #[test]
+    fn refresh_entries_applies_filter_and_reports_changes() {
+        let track = |p: &str, g: Option<f32>| Track {
+            path: p.into(),
+            replay_gain: crate::library::ReplayGain { track_gain_db: g, ..Default::default() },
+            ..Default::default()
+        };
+        let mut pls = vec![Playlist::default()];
+        pls[0].tracks = vec![track("/a", None), track("/b", Some(1.0))];
+        let fresh = [track("/a", Some(-3.0)), track("/b", Some(1.0))];
+        let r = refresh_entries(&mut pls, Some(Path::new("/a")), &fresh, |o, n| o != n);
+        assert!(r.changed);
+        assert_eq!(pls[0].tracks[0].replay_gain.track_gain_db, Some(-3.0));
+        assert_eq!(r.now.unwrap().path, PathBuf::from("/a"));
+        let r = refresh_entries(&mut pls, None, &fresh, |o, n| o != n);
+        assert!(!r.changed && r.now.is_none());
+        let r = refresh_entries(&mut pls, None, &[track("/a", Some(9.0))], |_, _| false);
+        assert!(!r.changed);
     }
 }

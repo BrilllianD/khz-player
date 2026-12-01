@@ -15,7 +15,7 @@ A Winamp-classic style music player for Linux, written in Rust.
   (Opus, AAC), or keep the video as `.mp4`; finished files join the library and the playlist.
 - Video files play in a separate mpv window (Alt+V raises it); their sound goes through mpv, so
   EQ, ReplayGain, balance, spectrum and gapless do not apply to them.
-- ReplayGain (track, album or auto) with preamp and a gain for untagged tracks; peaks are never clipped.
+- ReplayGain (track, album or auto) with preamp and a gain for untagged tracks; peaks are never clipped (a track without a peak tag is never boosted above unity).
 - Output device choice (Settings, Audio): any PulseAudio sink, or the system default.
 - MPRIS, so media keys and desktop widgets can control it, with cover art.
 - File info dialog (Alt+3 or right-click): tags, format, ReplayGain and cover.

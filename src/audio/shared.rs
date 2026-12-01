@@ -133,8 +133,13 @@ impl Shared {
     }
 }
 
+/// Bound on the summed gain in dB; keeps the linear factor finite.
+const MAX_RG_DB: f32 = 100.0;
+
 /// Linear factor for a track: the tagged gain for `mode` with fallbacks, else
 /// `untagged_db`, plus `preamp_db`, capped so the peak stays at or below 1.0.
+/// Without a usable peak tag the peak is unknown, so the factor never exceeds 1.0.
+/// The summed dB is clamped first so `powf` cannot overflow.
 pub fn replay_gain_factor(rg: &ReplayGain, mode: u8, preamp_db: f32, untagged_db: f32) -> f32 {
     if mode == RG_OFF {
         return 1.0;
@@ -144,11 +149,12 @@ pub fn replay_gain_factor(rg: &ReplayGain, mode: u8, preamp_db: f32, untagged_db
     let album = pair(rg.album_gain_db, rg.album_peak);
     let chosen = if mode == RG_ALBUM { album.or(track) } else { track.or(album) };
     let (db, peak) = chosen.unwrap_or((untagged_db, None));
-    let mut lin = 10f32.powf((db + preamp_db) / 20.0);
-    if let Some(p) = peak.filter(|p| p.is_finite() && *p > 0.0) {
-        lin = lin.min(1.0 / p);
+    let db = (db + preamp_db).clamp(-MAX_RG_DB, MAX_RG_DB);
+    let lin = 10f32.powf(db / 20.0);
+    match peak.filter(|p| p.is_finite() && *p > 0.0) {
+        Some(p) => lin.min(1.0 / p),
+        None => lin.min(1.0),
     }
-    lin
 }
 
 #[cfg(test)]
@@ -196,7 +202,25 @@ mod tests {
 
     #[test]
     fn preamp_is_added() {
-        near(replay_gain_factor(&tagged(Some(0.0), None), RG_TRACK, 6.0206, 0.0), 2.0);
+        near(replay_gain_factor(&tagged(Some(-6.0206), None), RG_TRACK, 3.0103, 0.0), std::f32::consts::FRAC_1_SQRT_2);
+        let rg = ReplayGain { track_gain_db: Some(0.0), track_peak: Some(0.25), ..Default::default() };
+        near(replay_gain_factor(&rg, RG_TRACK, 6.0206, 0.0), 2.0);
+    }
+
+    #[test]
+    fn no_peak_never_boosts_above_unity() {
+        assert!(replay_gain_factor(&ReplayGain::default(), RG_TRACK, 6.0, 6.0) <= 1.0);
+        assert!(replay_gain_factor(&tagged(Some(12.0), None), RG_TRACK, 6.0, 0.0) <= 1.0);
+    }
+
+    #[test]
+    fn huge_gain_stays_finite() {
+        for g in [800.0, -800.0, f32::MAX] {
+            let f = replay_gain_factor(&tagged(Some(g), None), RG_TRACK, 6.0, 0.0);
+            assert!(f.is_finite() && f <= 1.0, "{g}: {f}");
+        }
+        let rg = ReplayGain { track_gain_db: Some(800.0), track_peak: Some(0.5), ..Default::default() };
+        assert!(replay_gain_factor(&rg, RG_TRACK, 0.0, 0.0).is_finite());
     }
 
     #[test]
@@ -217,7 +241,7 @@ mod tests {
                 track_peak: peak,
                 ..Default::default()
             };
-            near(replay_gain_factor(&rg, RG_TRACK, 0.0, 0.0), 2.0);
+            near(replay_gain_factor(&rg, RG_TRACK, 0.0, 0.0), 1.0);
         }
     }
 
