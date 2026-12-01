@@ -264,14 +264,31 @@ impl Config {
     }
 
     pub fn load_from(path: &Path) -> (Self, Option<String>) {
-        let (mut cfg, err) = match std::fs::read_to_string(path) {
-            Ok(s) => match toml::from_str::<Config>(&s) {
-                Ok(c) => (c, None),
-                Err(e) => Self::load_partial(path, &s, e),
-            },
+        let mut unknown = Vec::new();
+        let (mut cfg, mut err) = match std::fs::read_to_string(path) {
+            Ok(s) => {
+                if let Ok(t) = s.parse::<toml::Table>() {
+                    unknown_keys(&t, &schema(), "", &mut unknown);
+                }
+                match toml::from_str::<Config>(&s) {
+                    Ok(c) => (c, None),
+                    Err(e) => Self::load_partial(path, &s, e),
+                }
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => (Self::default(), None),
             Err(e) => (Self::no_roots(), Some(set_aside(path, &e))),
         };
+        if !unknown.is_empty() {
+            let name = path.file_name().map_or_else(|| "config".into(), |n| n.to_string_lossy());
+            let msg = format!(
+                "{name}: unknown key(s) ignored and dropped on the next save: {}",
+                unknown.join(", ")
+            );
+            err = Some(match err {
+                Some(e) => format!("{e}; {msg}"),
+                None => msg,
+            });
+        }
         cfg.clamp();
         (cfg, err)
     }
@@ -329,6 +346,45 @@ impl Config {
             .folder
             .take()
             .filter(|p| !p.as_os_str().to_string_lossy().trim().is_empty());
+    }
+}
+
+/// Every key `Config` knows, as a table. Every `Option` field must be set
+/// here, or its key is reported as unknown.
+fn schema() -> toml::Table {
+    let c = Config {
+        font_path: Some(PathBuf::from("f")),
+        last_playlist: Some(String::new()),
+        last_track_index: Some(0),
+        last_position_ms: Some(0),
+        output_device: Some(String::new()),
+        window: WindowConfig {
+            x: Some(0.0),
+            y: Some(0.0),
+            w: Some(0.0),
+            h: Some(0.0),
+            library_w: Some(0.0),
+        },
+        download: DownloadConfig { folder: Some(PathBuf::from("d")), ..Default::default() },
+        ..Default::default()
+    };
+    toml::to_string(&c)
+        .expect("Config serializes")
+        .parse::<toml::Table>()
+        .expect("own output parses")
+}
+
+/// Dotted names of the keys in `file` that `schema` lacks. Descends only
+/// where both sides are tables; arrays are leaves.
+fn unknown_keys(file: &toml::Table, schema: &toml::Table, prefix: &str, out: &mut Vec<String>) {
+    for (k, v) in file {
+        match (v, schema.get(k)) {
+            (_, None) => out.push(format!("{prefix}{k}")),
+            (toml::Value::Table(a), Some(toml::Value::Table(b))) => {
+                unknown_keys(a, b, &format!("{prefix}{k}."), out);
+            }
+            _ => {}
+        }
     }
 }
 
@@ -413,6 +469,102 @@ pub fn test_dir(name: &str) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn dotted(t: &toml::Table, prefix: &str, out: &mut Vec<String>) {
+        for (k, v) in t {
+            match v {
+                toml::Value::Table(sub) => dotted(sub, &format!("{prefix}{k}."), out),
+                _ => out.push(format!("{prefix}{k}")),
+            }
+        }
+    }
+
+    /// G3.1: any key added or renamed updates this list in the same commit.
+    #[test]
+    fn config_keys_pinned() {
+        let mut v = Vec::new();
+        dotted(&schema(), "", &mut v);
+        v.sort();
+        let want = [
+            "animation_fps",
+            "balance",
+            "double_size",
+            "download.folder",
+            "download.keep_video",
+            "download.max_height",
+            "download.playlist",
+            "eq.auto",
+            "eq.bands",
+            "eq.enabled",
+            "eq.preamp",
+            "eq.preset",
+            "follow_omarchy_theme",
+            "font_path",
+            "gapless",
+            "last_playlist",
+            "last_position_ms",
+            "last_track_index",
+            "library_roots",
+            "notify_track_change",
+            "output_device",
+            "repeat",
+            "replaygain.mode",
+            "replaygain.preamp_db",
+            "replaygain.untagged_db",
+            "show_cover",
+            "show_eq",
+            "show_library",
+            "show_playlist",
+            "shuffle",
+            "sleep_minutes",
+            "time_remaining",
+            "version",
+            "video.enabled",
+            "visualization",
+            "volume",
+            "window.h",
+            "window.library_w",
+            "window.w",
+            "window.x",
+            "window.y",
+        ];
+        assert_eq!(v, want);
+    }
+
+    #[test]
+    fn unknown_key_named_and_values_kept() {
+        let dir = test_dir("unknown-key");
+        let p = dir.join("config.toml");
+        std::fs::write(&p, "volume = 0.5\nvolme = 0.5\n[eq]\nenabled = true\nbogus = 1\n").unwrap();
+        let (cfg, msg) = Config::load_from(&p);
+        assert_eq!(cfg.volume, 0.5);
+        assert!(cfg.eq.enabled);
+        assert_eq!(
+            msg.as_deref(),
+            Some("config.toml: unknown key(s) ignored and dropped on the next save: eq.bogus, volme")
+        );
+        assert!(!dir.join("config.toml.broken").exists());
+    }
+
+    #[test]
+    fn all_known_keys_load_silently() {
+        let dir = test_dir("all-known");
+        let p = dir.join("config.toml");
+        std::fs::write(&p, toml::to_string(&schema()).unwrap()).unwrap();
+        assert_eq!(Config::load_from(&p).1, None);
+    }
+
+    #[test]
+    fn unknown_and_bad_keys_joined() {
+        let dir = test_dir("unknown-and-bad");
+        let p = dir.join("config.toml");
+        std::fs::write(&p, "volume = \"loud\"\nvolme = 1\n").unwrap();
+        let msg = Config::load_from(&p).1.unwrap();
+        let (bad, unk) = msg.split_once("; ").unwrap();
+        assert!(bad.contains("invalid value for volume"));
+        assert!(bad.contains("config.toml.broken"));
+        assert!(unk.ends_with("unknown key(s) ignored and dropped on the next save: volme"));
+    }
 
     #[test]
     fn roundtrip() {

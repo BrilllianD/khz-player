@@ -179,6 +179,16 @@ unchecked, only the audio is downloaded, in the site's own codec (no transcode).
 A pre-rename `~/.config/rmp` or `~/.local/share/rmp` is moved to the new
 location automatically on first start.
 
+khz-player rewrites `config.toml` from its own settings on every save (about a second
+after a change, and on exit), so comments, unknown keys and edits made while it runs are
+lost. Edit the file only while the player is closed. An unknown key is named in a notice
+at start.
+
+Naming: a key whose value has a unit carries it as a suffix (`last_position_ms`,
+`sleep_minutes`, `[replaygain]` `preamp_db` and `untagged_db`). `[eq]` `preamp` and `bands`
+are in dB without a suffix, kept from 0.3. Sizes are pixels; `volume` and `balance` are
+fractions.
+
 Useful keys in `config.toml`:
 
 - `library_roots`: folders to scan (defaults to your music folder).
