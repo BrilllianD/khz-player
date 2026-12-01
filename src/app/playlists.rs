@@ -70,6 +70,11 @@ impl App {
         self.add_job.is_some() || !self.add_queue.is_empty()
     }
 
+    /// True when an earlier add request will start, or has just started, a track.
+    pub(super) fn play_add_pending(&self) -> bool {
+        self.add_job.as_ref().is_some_and(|j| j.play) || self.add_queue.iter().any(|r| r.play)
+    }
+
     pub(super) fn handle_add_events(&mut self) {
         let Some(add) = &mut self.add_job else { return };
         let polled = add.job.poll();

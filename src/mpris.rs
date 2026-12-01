@@ -3,7 +3,7 @@
 use std::ffi::OsString;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, Sender};
 use mpris_server::{LoopStatus, Metadata, PlaybackStatus, Player, Time, TrackId};
@@ -11,12 +11,19 @@ use mpris_server::{LoopStatus, Metadata, PlaybackStatus, Player, Time, TrackId};
 use crate::audio::PlayerState;
 use crate::playlist::Repeat;
 
-/// Well-known bus name of the running player; also the single-instance lock.
+/// Well-known bus name of the running player. The single-instance lock is a file lock in
+/// `main`; a second launch waits for this name to get an owner.
 pub const BUS_NAME: &str = "org.mpris.MediaPlayer2.khz-player";
 
 /// Method-call timeout when handing arguments to a running instance: an owner that never
 /// replies must not hang the launch.
 pub const FORWARD_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How long a second launch waits for the first one to claim `BUS_NAME`.
+pub const OWNER_WAIT: Duration = Duration::from_secs(10);
+
+/// Poll interval of that wait.
+const OWNER_POLL: Duration = Duration::from_millis(100);
 
 /// Method-call timeout of the notification connection: a daemon that never replies must not stall `update_loop`.
 const NOTIFY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
@@ -205,24 +212,45 @@ pub enum Forward {
     Failed(String),
 }
 
-/// If a player owns `BUS_NAME`, enqueue `args` there (or raise its window when empty).
-pub fn forward_to_running(args: &[PathBuf]) -> Forward {
+/// If a player owns `BUS_NAME`, enqueue `args` there and raise its window (also when `args`
+/// is empty). With a non-zero `wait` the name is polled until it has an owner, and every
+/// failure is `Failed`, so a launch that lost the instance lock never opens a second window.
+/// With a zero `wait` the name is checked once and a missing owner is `NotRunning`.
+pub fn forward_to_running(args: &[PathBuf], wait: Duration) -> Forward {
     use mpris_server::zbus::{connection::Builder, fdo::DBusProxy};
+    let unreachable = |why: &str| {
+        if wait.is_zero() { Forward::NotRunning } else { Forward::Failed(why.to_string()) }
+    };
     futures_lite::future::block_on(async {
         let Ok(builder) = Builder::session() else {
-            return Forward::NotRunning;
+            return unreachable("cannot build the session bus connection");
         };
         let Ok(conn) = builder.method_timeout(FORWARD_TIMEOUT).build().await else {
-            return Forward::NotRunning;
+            return unreachable("cannot connect to the session bus");
         };
-        let Ok(name) = BUS_NAME.try_into() else {
-            return Forward::NotRunning;
+        let Ok(name) = <&str as TryInto<mpris_server::zbus::names::BusName>>::try_into(BUS_NAME)
+        else {
+            return unreachable("invalid bus name");
         };
         let Ok(bus) = DBusProxy::new(&conn).await else {
-            return Forward::NotRunning;
+            return unreachable("cannot reach the bus daemon");
         };
-        if !bus.name_has_owner(name).await.unwrap_or(false) {
-            return Forward::NotRunning;
+        let deadline = Instant::now() + wait;
+        loop {
+            if bus.name_has_owner(name.clone()).await.unwrap_or(false) {
+                break;
+            }
+            if Instant::now() >= deadline {
+                return if wait.is_zero() {
+                    Forward::NotRunning
+                } else {
+                    Forward::Failed(format!(
+                        "no player owns {BUS_NAME} after {} s",
+                        OWNER_WAIT.as_secs()
+                    ))
+                };
+            }
+            std::thread::sleep(OWNER_POLL);
         }
         let cwd = if args.is_empty() {
             PathBuf::new()
@@ -236,10 +264,6 @@ pub fn forward_to_running(args: &[PathBuf]) -> Forward {
         };
         let path = "/org/mpris/MediaPlayer2";
         let r: mpris_server::zbus::Result<()> = async {
-            if args.is_empty() {
-                conn.call_method(Some(BUS_NAME), path, Some("org.mpris.MediaPlayer2"), "Raise", &())
-                    .await?;
-            }
             for a in args {
                 conn.call_method(
                     Some(BUS_NAME),
@@ -250,6 +274,8 @@ pub fn forward_to_running(args: &[PathBuf]) -> Forward {
                 )
                 .await?;
             }
+            conn.call_method(Some(BUS_NAME), path, Some("org.mpris.MediaPlayer2"), "Raise", &())
+                .await?;
             Ok(())
         }
         .await;

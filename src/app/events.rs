@@ -398,7 +398,10 @@ impl App {
                 MprisAction::Raise => ctx.send_viewport_cmd(egui::ViewportCommand::Focus),
                 MprisAction::Quit => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
                 MprisAction::OpenUri(uri) => match mpris::path_from_file_url(&uri) {
-                    Some(p) => self.add_paths(vec![p], false),
+                    Some(p) => {
+                        let play = open_uri_plays(self.state, self.play_add_pending());
+                        self.add_paths(vec![p], play);
+                    }
                     None => {
                         self.toast(format!("Cannot open {uri}: only local files are supported"))
                     }
@@ -536,9 +539,24 @@ fn add_library_roots(roots: &mut Vec<PathBuf>, picked: Vec<PathBuf>) -> (bool, V
     (added, refused)
 }
 
+/// MPRIS `OpenUri` starts the file "if the playback is stopped". `play_pending` covers an
+/// earlier add request that will start a track: the engine reports `Playing` only later, and
+/// a forward sends one `OpenUri` per file.
+fn open_uri_plays(state: PlayerState, play_pending: bool) -> bool {
+    state == PlayerState::Stopped && !play_pending
+}
+
 #[cfg(test)]
 mod routing_tests {
     use super::*;
+
+    #[test]
+    fn open_uri_play_rule() {
+        assert!(open_uri_plays(PlayerState::Stopped, false));
+        assert!(!open_uri_plays(PlayerState::Stopped, true));
+        assert!(!open_uri_plays(PlayerState::Playing, false));
+        assert!(!open_uri_plays(PlayerState::Paused, false));
+    }
 
     fn ev_all() -> Vec<Event> {
         vec![

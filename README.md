@@ -249,8 +249,11 @@ unfocused, each started track shows a desktop notification with title, artist, a
 It needs a notification daemon such as mako or swaync.
 
 Running `khz-player FILE…` while it is already open adds the files to the current
-playlist of the running window. If the running window does not answer within 5 seconds, the
-new launch prints an error and exits instead of waiting.
+playlist of the running window and raises it. When that player is stopped, the first file
+starts playing; otherwise playback is not interrupted. The same rule applies to MPRIS `OpenUri`
+(`playerctl open URI`). A launch that finds the player still starting waits up to 10 seconds
+for it. If the running window does not answer within 5 seconds, the new launch prints an error
+and exits instead of waiting.
 
 ```sh
 playerctl -p khz-player play-pause

@@ -1,6 +1,7 @@
 use std::ffi::OsString;
 use std::os::unix::ffi::OsStrExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 use std::sync::Arc;
 
 use khz_player::{app, config, mpris};
@@ -47,6 +48,30 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Cli {
     Cli::Run(paths)
 }
 
+/// Lock file of the single instance: the runtime dir, else the cache dir.
+fn lock_path() -> Option<PathBuf> {
+    let base = directories::BaseDirs::new();
+    if let Some(dir) = base.as_ref().and_then(|b| b.runtime_dir()) {
+        return Some(dir.join("khz-player.lock"));
+    }
+    let dirs = config::project_dirs()?;
+    let dir = dirs.cache_dir();
+    let _ = std::fs::create_dir_all(dir);
+    Some(dir.join("instance.lock"))
+}
+
+/// `Ok(Some(file))`: this process is the instance and keeps the lock while `file` lives.
+/// `Ok(None)`: another process holds it. The lock is `flock` based, so it is released when
+/// the process dies.
+fn try_instance_lock(path: &Path) -> std::io::Result<Option<std::fs::File>> {
+    let file = std::fs::OpenOptions::new().create(true).write(true).truncate(false).open(path)?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+        Err(std::fs::TryLockError::Error(e)) => Err(e),
+    }
+}
+
 fn main() -> eframe::Result {
     let paths = match parse_args(std::env::args_os().skip(1)) {
         Cli::Run(paths) => paths,
@@ -70,7 +95,21 @@ fn main() -> eframe::Result {
         )
         .init();
 
-    match mpris::forward_to_running(&paths) {
+    // Taken before the config, the database and the window; held until `main` returns.
+    let (_lock, wait) = match lock_path().map(|p| try_instance_lock(&p).map_err(|e| (p, e))) {
+        Some(Ok(Some(f))) => (Some(f), Duration::ZERO),
+        Some(Ok(None)) => (None, mpris::OWNER_WAIT),
+        Some(Err((p, e))) => {
+            tracing::warn!("cannot take the instance lock {}: {e}", p.display());
+            (None, Duration::ZERO)
+        }
+        None => {
+            tracing::warn!("no directory for the instance lock");
+            (None, Duration::ZERO)
+        }
+    };
+
+    match mpris::forward_to_running(&paths, wait) {
         mpris::Forward::Forwarded => return Ok(()),
         mpris::Forward::Failed(e) => {
             eprintln!("khz-player: cannot reach the running instance: {e}");
@@ -125,6 +164,26 @@ mod tests {
 
     fn run(v: &[&str]) -> Cli {
         Cli::Run(v.iter().map(PathBuf::from).collect())
+    }
+
+    #[test]
+    fn instance_lock_excludes_second_handle() {
+        let dir = std::env::temp_dir().join(format!("khz-lock-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("x.lock");
+        let first = try_instance_lock(&path).unwrap();
+        assert!(first.is_some());
+        assert!(try_instance_lock(&path).unwrap().is_none());
+        drop(first);
+        assert!(try_instance_lock(&path).unwrap().is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn instance_lock_missing_parent_is_error() {
+        let dir = std::env::temp_dir().join(format!("khz-nodir-{}", std::process::id()));
+        let path = dir.join("x.lock");
+        assert!(try_instance_lock(&path).is_err());
     }
 
     #[test]
