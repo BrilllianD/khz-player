@@ -219,7 +219,11 @@ pub enum Forward {
 pub fn forward_to_running(args: &[PathBuf], wait: Duration) -> Forward {
     use mpris_server::zbus::{connection::Builder, fdo::DBusProxy};
     let unreachable = |why: &str| {
-        if wait.is_zero() { Forward::NotRunning } else { Forward::Failed(why.to_string()) }
+        if wait.is_zero() {
+            Forward::NotRunning
+        } else {
+            Forward::Failed(why.to_string())
+        }
     };
     futures_lite::future::block_on(async {
         let Ok(builder) = Builder::session() else {

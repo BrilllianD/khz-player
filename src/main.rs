@@ -1,8 +1,8 @@
 use std::ffi::OsString;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 use std::sync::Arc;
+use std::time::Duration;
 
 use khz_player::{app, config, mpris};
 use tracing_subscriber::EnvFilter;
