@@ -272,6 +272,24 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn read_unmarked_utf8_m3u() {
+        let dir = crate::config::test_dir("m3u-utf8");
+        let f = dir.join("l.m3u");
+        std::fs::write(&f, "#EXTM3U\nКино.mp3\n").unwrap();
+        assert_eq!(read(&f).unwrap()[0].path, dir.join("Кино.mp3"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_unmarked_m3u8_keeps_raw_bytes() {
+        let dir = crate::config::test_dir("m3u8-raw");
+        let f = dir.join("l.m3u8");
+        std::fs::write(&f, b"#EXTM3U\n/m/bad\xff.mp3\n").unwrap();
+        assert_eq!(read(&f).unwrap()[0].path, raw_path());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     fn raw_path() -> PathBuf {
         PathBuf::from(OsStr::from_bytes(b"/m/bad\xff.mp3"))
     }
