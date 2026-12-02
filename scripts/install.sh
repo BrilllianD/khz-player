@@ -8,7 +8,7 @@ set -euo pipefail
 
 cd "$(dirname "$0")"
 prefix="${PREFIX:-$HOME/.local}"
-files=(bin/khz-player share/applications/khz-player.desktop)
+files=(bin/khz-player share/applications/khz-player.desktop share/man/man1/khz-player.1)
 while IFS= read -r f; do files+=("$f"); done < <(find share/icons -type f | sort)
 
 if [[ "${1:-}" == "--uninstall" ]]; then

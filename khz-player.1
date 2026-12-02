@@ -1,0 +1,200 @@
+.TH KHZ-PLAYER 1 2026-12-02 khz-player "User Commands"
+.SH NAME
+khz-player \- Winamp-classic style music player
+.SH SYNOPSIS
+.B khz-player
+.RB [ OPTIONS ]
+.RI [ FILE " | " FOLDER " | " PLAYLIST.m3u ]...
+.SH DESCRIPTION
+.B khz-player
+adds the arguments to the current playlist and plays the first one.
+Without arguments it loads the last track and waits paused at the saved position.
+.PP
+Only one window runs at a time.
+A second start sends its files to the running window over MPRIS on the D-Bus session bus
+and exits.
+.SH OPTIONS
+The first option from the left decides.
+Any other argument that starts with
+.B \-
+is an error.
+.TP
+.BR \-h ", " \-\-help
+Print the usage and exit.
+.TP
+.BR \-V ", " \-\-version
+Print
+.RI \(lq "khz-player version" \(rq
+and exit.
+.TP
+.B \-\-
+Treat every following argument as a path, for files whose names start with
+.BR \- .
+.SH KEYS
+The mouse is described in the README; see SEE ALSO.
+.SS Player
+.TP
+.BR Z " " X " " C " " V " " B
+Previous, play (restarts when playing), pause or resume, stop, next.
+.TP
+.B Space
+Play or pause.
+.TP
+.BR Left ", " Right
+Seek 5 s back or forward.
+.TP
+.BR Up ", " Down ", " + ", " = ", " \-
+Volume up or down in steps of 2 percent.
+.B Up
+and
+.B Down
+move the cursor instead while the playlist has focus.
+.TP
+.B R
+Cycle repeat (off, all, one).
+.TP
+.B S
+Toggle shuffle.
+.TP
+.B L
+Add files (opens the file dialog).
+.TP
+.B J
+Jump to a track by name.
+.TP
+.B Ctrl+L
+Download a URL with yt-dlp.
+.TP
+.B Ctrl+P
+Open the settings.
+.TP
+.B Ctrl+T
+Switch elapsed and remaining time.
+.TP
+.B Ctrl+V
+Stop after the current track (toggle).
+It acts when
+.B V
+is released, and
+.B Ctrl
+may be released first.
+.TP
+.B Ctrl+S
+Start or cancel the sleep timer: the volume fades out over 10 s, then playback pauses.
+.TP
+.B Ctrl+D
+Toggle double size.
+.TP
+.BR Alt+G ", " Alt+E ", " Alt+L
+Show or hide the equalizer, the playlist, the library.
+.TP
+.B Alt+V
+Raise the video window.
+.TP
+.B Alt+3
+File info of the cursor track, or of the playing one.
+.SS Playlist focused
+A click in the playlist gives it keyboard focus.
+A click anywhere else, or hiding the playlist, returns the arrow keys to the volume.
+.TP
+.BR Up ", " Down
+Move the cursor.
+.TP
+.BR Shift+Up ", " Shift+Down
+Extend the selection.
+.TP
+.BR PgUp ", " PgDn ", " Home ", " End
+Move the cursor by a page, or to the ends.
+With
+.BR Shift ,
+extend the selection.
+.TP
+.BR Ctrl+Up ", " Ctrl+Down
+Move the selected tracks up or down.
+.TP
+.B Ctrl+A
+Select all.
+.TP
+.B Q
+Queue or unqueue the selected tracks, or the cursor track when none is selected.
+.TP
+.B Del
+Remove the selected tracks.
+.TP
+.B Enter
+Play the track under the cursor, or the first selected one.
+.PP
+A held key repeats only seek, volume, and cursor or block moves.
+Toggles and one-shot keys fire once per press.
+.SH ENVIRONMENT
+.TP
+.B RUST_LOG
+Log filter.
+The default is
+.BR khz_player=info .
+For example,
+.B RUST_LOG=khz_player=debug khz-player
+logs in detail.
+.TP
+.BR XDG_CONFIG_HOME ", " XDG_DATA_HOME ", " XDG_CACHE_HOME ", " XDG_RUNTIME_DIR
+Base directories, as read by the
+.I directories
+crate.
+They move the paths under FILES.
+.TP
+.B PATH
+.BR yt-dlp (1)
+and
+.BR ffmpeg (1)
+are looked up here for downloads.
+.SH FILES
+Paths are written for the default base directories; the XDG variables above move them.
+.TP
+.I ~/.config/khz-player/config.toml
+Settings, window state, last track and position.
+khz-player rewrites it on every save, so comments and edits made while it runs are lost.
+Edit it only while the player is closed.
+.TP
+.I ~/.config/khz-player/eq_presets.toml
+Your equalizer presets.
+.TP
+.I ~/.local/share/khz-player/library.db
+Library, playlists, per-track AUTO presets.
+.TP
+.I ~/.cache/khz-player/art/
+Cover art cache.
+.TP
+.I $XDG_RUNTIME_DIR/khz-player.lock
+Lock of the single running instance.
+Without
+.BR XDG_RUNTIME_DIR ,
+.I ~/.cache/khz-player/instance.lock
+is used.
+.TP
+.IR /etc/yt-dlp.conf ", " ~/.config/yt-dlp/config
+The yt-dlp configuration applies to downloads.
+.PP
+A pre-rename
+.I ~/.config/rmp
+or
+.I ~/.local/share/rmp
+is moved to the new location on the first start.
+.SH EXIT STATUS
+.TP
+.B 0
+Success, including
+.BR \-\-help ,
+.BR \-\-version ,
+and files forwarded to a running window.
+.TP
+.B 1
+The running instance could not be reached, or the window failed to start.
+.TP
+.B 2
+Unknown option.
+.SH SEE ALSO
+.BR mpv (1),
+.BR yt-dlp (1),
+.BR ffmpeg (1)
+.PP
+.I https://github.com/BrilllianD/khz-player

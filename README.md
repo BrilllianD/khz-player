@@ -53,8 +53,8 @@ tar xzf khz-player-$v-x86_64-linux.tar.gz
 ./khz-player-$v-x86_64-linux/install.sh
 ```
 
-`install.sh` puts the binary in `~/.local/bin`, plus the desktop entry and icons
-under `~/.local/share`, so khz-player shows up in app launchers. For a
+`install.sh` puts the binary in `~/.local/bin`, plus the desktop entry, icons and
+man page under `~/.local/share`, so khz-player shows up in app launchers. For a
 system-wide install use `PREFIX=/usr/local sudo -E ./install.sh`. To remove it,
 run `./install.sh --uninstall` with the same `PREFIX`. Settings and the library
 in `~/.config/khz-player` and `~/.local/share/khz-player` are kept.
@@ -78,7 +78,8 @@ Arguments are added to the current playlist and the first one starts playing.
 Without arguments khz-player loads the last track; if you quit mid-track, it waits
 paused at the same spot.
 
-`khz-player --help` lists the options and `--version` prints the version. `--` makes every
+`khz-player --help` lists the options and `--version` prints the version; `man khz-player`
+has the options, keys and file locations. `--` makes every
 following argument a path, for files whose names start with `-`.
 
 To install for your user:
@@ -93,6 +94,7 @@ for s in 48 64 128 256 512; do
   install -Dm644 assets/icons/dark/png/khz-icon-dark-$s.png ~/.local/share/icons/hicolor/${s}x${s}/apps/khz-player.png
 done
 install -Dm644 assets/icons/dark-small/khz-icon-dark-small.svg ~/.local/share/icons/hicolor/scalable/apps/khz-player.svg
+install -Dm644 khz-player.1 ~/.local/share/man/man1/khz-player.1
 update-desktop-database ~/.local/share/applications
 ```
 
@@ -116,6 +118,7 @@ newer glibc, and without the `video` feature.
 | `S` | Toggle shuffle |
 | `L` | Add files (opens the file dialog) |
 | `Ctrl+L` | Download a URL with yt-dlp |
+| `Ctrl+P` | Open the settings |
 | `J` | Jump to a track by name |
 | `Q` (playlist focused) | Queue / unqueue the selected tracks, or the cursor track when none is selected (played next, in order; Ctrl+Enter in the jump dialog) |
 | `↑` `↓` (playlist focused) | Move the cursor |
