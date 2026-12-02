@@ -6,3 +6,7 @@ From the 0.4.0 outline (2026-11-15): 0.4.0 enables the cpal pulseaudio feature f
 
 on it
 
+## 2026-12-02T09:30:27Z — Bronnikov Aleksandr
+
+c6c7fd5: packaging/arch/PKGBUILD, README Arch section, CHANGELOG
+
