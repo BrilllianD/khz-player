@@ -151,34 +151,34 @@ are looked up here for downloads.
 .SH FILES
 Paths are written for the default base directories; the XDG variables above move them.
 .TP
-.I ~/.config/khz\-player/config.toml
+.I \%~/.config/khz\-player/config.toml
 Settings, window state, last track and position.
 khz\-player rewrites it on every save, so comments and edits made while it runs are lost.
 Edit it only while the player is closed.
 .TP
-.I ~/.config/khz\-player/eq_presets.toml
+.I \%~/.config/khz\-player/eq_presets.toml
 Your equalizer presets.
 .TP
-.I ~/.local/share/khz\-player/library.db
+.I \%~/.local/share/khz\-player/library.db
 Library, playlists, per-track AUTO presets.
 .TP
-.I ~/.cache/khz\-player/art/
+.I \%~/.cache/khz\-player/art/
 Cover art cache.
 .TP
-.I $XDG_RUNTIME_DIR/khz\-player.lock
+.I \%$XDG_RUNTIME_DIR/khz\-player.lock
 Lock of the single running instance.
 Without
 .BR XDG_RUNTIME_DIR ,
-.I ~/.cache/khz\-player/instance.lock
+.I \%~/.cache/khz\-player/instance.lock
 is used.
 .TP
 .IR /etc/yt\-dlp.conf ", " ~/.config/yt\-dlp/config
 The yt\-dlp configuration applies to downloads.
 .PP
 A pre-rename
-.I ~/.config/rmp
+.I \%~/.config/rmp
 or
-.I ~/.local/share/rmp
+.I \%~/.local/share/rmp
 is moved to the new location on the first start.
 .SH EXIT STATUS
 .TP
