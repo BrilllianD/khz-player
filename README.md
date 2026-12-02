@@ -59,6 +59,17 @@ system-wide install use `PREFIX=/usr/local sudo -E ./install.sh`. To remove it,
 run `./install.sh --uninstall` with the same `PREFIX`. Settings and the library
 in `~/.config/khz-player` and `~/.local/share/khz-player` are kept.
 
+## Arch Linux
+
+```sh
+git clone https://github.com/BrilllianD/khz-player.git
+cd khz-player/packaging/arch
+makepkg -si
+```
+
+This builds a `khz-player-git` package from the latest `main`, with the video
+window. `pipewire-pulse` or `pulseaudio` is optional, for named output devices.
+
 ## Build and run
 
 Needs Rust 1.98 or newer, plus ALSA development headers (`alsa-lib`), `cmake` and a C

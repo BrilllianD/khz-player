@@ -6,6 +6,8 @@ Native Opus playback, downloads with yt-dlp, and video in a separate mpv window.
 
 - `man khz-player`: a man page with the options, keys and file locations; the release tarball
   installs it.
+- Arch Linux: `packaging/arch/PKGBUILD` builds a `khz-player-git` package with video
+  support and the man page.
 - Opus plays natively: `.opus` files and Opus in `.webm`.
 - `Ctrl+L` downloads a URL with yt-dlp: audio in its original codec, or `.mp4`
   video. Downloads queue, the footer shows progress, and a Downloads window
