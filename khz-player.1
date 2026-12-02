@@ -1,12 +1,12 @@
 .TH KHZ-PLAYER 1 2026-12-02 khz-player "User Commands"
 .SH NAME
-khz-player \- Winamp-classic style music player
+khz\-player \- Winamp-classic style music player
 .SH SYNOPSIS
-.B khz-player
+.B khz\-player
 .RB [ OPTIONS ]
 .RI [ FILE " | " FOLDER " | " PLAYLIST.m3u ]...
 .SH DESCRIPTION
-.B khz-player
+.B khz\-player
 adds the arguments to the current playlist and plays the first one.
 Without arguments it loads the last track and waits paused at the saved position.
 .PP
@@ -24,7 +24,8 @@ Print the usage and exit.
 .TP
 .BR \-V ", " \-\-version
 Print
-.RI \(lq "khz-player version" \(rq
+.B khz\-player
+.I version
 and exit.
 .TP
 .B \-\-
@@ -63,7 +64,7 @@ Add files (opens the file dialog).
 Jump to a track by name.
 .TP
 .B Ctrl+L
-Download a URL with yt-dlp.
+Download a URL with yt\-dlp.
 .TP
 .B Ctrl+P
 Open the settings.
@@ -133,7 +134,7 @@ Log filter.
 The default is
 .BR khz_player=info .
 For example,
-.B RUST_LOG=khz_player=debug khz-player
+.B RUST_LOG=khz_player=debug khz\-player
 logs in detail.
 .TP
 .BR XDG_CONFIG_HOME ", " XDG_DATA_HOME ", " XDG_CACHE_HOME ", " XDG_RUNTIME_DIR
@@ -143,36 +144,36 @@ crate.
 They move the paths under FILES.
 .TP
 .B PATH
-.BR yt-dlp (1)
+.BR yt\-dlp (1)
 and
 .BR ffmpeg (1)
 are looked up here for downloads.
 .SH FILES
 Paths are written for the default base directories; the XDG variables above move them.
 .TP
-.I ~/.config/khz-player/config.toml
+.I ~/.config/khz\-player/config.toml
 Settings, window state, last track and position.
-khz-player rewrites it on every save, so comments and edits made while it runs are lost.
+khz\-player rewrites it on every save, so comments and edits made while it runs are lost.
 Edit it only while the player is closed.
 .TP
-.I ~/.config/khz-player/eq_presets.toml
+.I ~/.config/khz\-player/eq_presets.toml
 Your equalizer presets.
 .TP
-.I ~/.local/share/khz-player/library.db
+.I ~/.local/share/khz\-player/library.db
 Library, playlists, per-track AUTO presets.
 .TP
-.I ~/.cache/khz-player/art/
+.I ~/.cache/khz\-player/art/
 Cover art cache.
 .TP
-.I $XDG_RUNTIME_DIR/khz-player.lock
+.I $XDG_RUNTIME_DIR/khz\-player.lock
 Lock of the single running instance.
 Without
 .BR XDG_RUNTIME_DIR ,
-.I ~/.cache/khz-player/instance.lock
+.I ~/.cache/khz\-player/instance.lock
 is used.
 .TP
-.IR /etc/yt-dlp.conf ", " ~/.config/yt-dlp/config
-The yt-dlp configuration applies to downloads.
+.IR /etc/yt\-dlp.conf ", " ~/.config/yt\-dlp/config
+The yt\-dlp configuration applies to downloads.
 .PP
 A pre-rename
 .I ~/.config/rmp
@@ -194,7 +195,7 @@ The running instance could not be reached, or the window failed to start.
 Unknown option.
 .SH SEE ALSO
 .BR mpv (1),
-.BR yt-dlp (1),
+.BR yt\-dlp (1),
 .BR ffmpeg (1)
 .PP
-.I https://github.com/BrilllianD/khz-player
+.I https://github.com/BrilllianD/khz\-player
