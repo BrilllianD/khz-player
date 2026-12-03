@@ -6,3 +6,7 @@ linked plan file; priority 3 like 117
 
 Epic 148 (Part C: native Opus, yt-dlp downloads, mpv video window) landed on main after 0.3.1 (c2a5fe8..cd30a20, 343 tests), so 0.4.0 will ship it too unless split out. Before the release: add milestone 2 entries to CHANGELOG Unreleased (only Part C is there), and add Part C hand checks to the manual list (Ctrl+L download end to end, cancel, .opus playback, video + Alt+V, Hyprland float/focus/q; see ~/.claude/plans/khz-partc/slice-12.md and slice-11-task-1-report.md). Decide 133 (config keys, now incl. [download]/[video]) before the tag.
 
+## 2026-12-03T16:19:12Z — Bronnikov Aleksandr
+
+State 2026-12-03: 133 (config contract) and 128 (ReplayGain cap) are done; man page (67) and Arch PKGBUILD landed. Remaining 0.4.0 blockers: the manual checks (14 from the outline, Part C end to end, Hyprland checks for slices 10/11) and CHANGELOG Unreleased entries for milestone 2 and the audit user-visible changes. Loose ends 127, 161-163, 144 and rustfmt of src/app/mod.rs are being fixed first (run dir ~/.claude/plans/khz-tails-2026-12/). New feature filed: 164 playback speed.
+
