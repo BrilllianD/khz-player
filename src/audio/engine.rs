@@ -286,6 +286,7 @@ impl Engine {
                 }
                 PlayerState::Playing => {
                     // Winamp restarts the track on Play while playing.
+                    self.restore_predecessor();
                     self.seek(Duration::ZERO);
                 }
             },
@@ -295,8 +296,12 @@ impl Engine {
                 }
             }
             Command::Stop => self.stop(),
-            Command::Seek(pos) => self.seek(pos),
+            Command::Seek(pos) => {
+                self.restore_predecessor();
+                self.seek(pos);
+            }
             Command::SeekRel(ms) => {
+                self.restore_predecessor();
                 if self.cur.is_some() {
                     let pos = self.position().as_millis() as i64 + ms;
                     let mut pos = Duration::from_millis(pos.max(0) as u64);
@@ -377,6 +382,31 @@ impl Engine {
             .track_start
             .store(self.consumed(), Ordering::Release);
         self.set_state(PlayerState::Stopped);
+    }
+
+    /// Inside the gapless window the decoder is already the successor while
+    /// the predecessor is still audible. Reopens the predecessor as current
+    /// and announces the first successor again, so a seek lands in the track
+    /// the user hears. Nothing changes when the reopen fails.
+    fn restore_predecessor(&mut self) {
+        let Some(path) = self.last_path.clone().filter(|_| !self.transitions.is_empty()) else {
+            return;
+        };
+        let decoder = match Decoder::open(&path) {
+            Ok(d) => d,
+            Err(e) => {
+                tracing::warn!("reopen {}: {e:#}", path.display());
+                return;
+            }
+        };
+        let (_, info, gain, token) = self.transitions.pop_front().expect("front");
+        self.transitions.clear();
+        if let Err(e) = self.open_current(decoder, self.last_gain) {
+            tracing::warn!("reopen {}: {e:#}", path.display());
+            return;
+        }
+        self.cancel_prefetch();
+        self.prefetch(Some((info.path, gain, token)));
     }
 
     fn seek(&mut self, pos: Duration) {
@@ -466,9 +496,23 @@ impl Engine {
     /// `prefetch_rx` and lands in `prefetched`.
     fn prefetch(&mut self, next: Option<(PathBuf, ReplayGain, LoadToken)>) {
         let Some((path, gain, token)) = next else {
+            if let Some(&(mark, ..)) = self.transitions.front() {
+                // The successor is already decoding: revoke it. The predecessor
+                // ends at its last frame, through the EOF branch of `check_progress`.
+                self.transitions.clear();
+                self.cur = None;
+                self.eof = true;
+                self.buf.clear();
+                self.buf_pos = 0;
+                self.pushed_total = mark;
+            }
             self.cancel_prefetch();
             return;
         };
+        if self.cur.is_none() && self.eof {
+            // Revoked successor: the predecessor is draining to its end.
+            return;
+        }
         if let Some(n) = self.next.as_mut().filter(|(p, ..)| *p == path) {
             n.2 = gain;
             n.3 = token;
@@ -1190,6 +1234,131 @@ mod tests {
         assert!(switched);
         assert_eq!(e.last_gain, gain_db(-9.0));
         assert_eq!(e.last_path.as_ref(), Some(&b));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A (2 s) is playing and B is prefetched under token 2; runs until the
+    /// engine has switched to B's decoder but A is still audible.
+    fn into_gapless_window(
+        e: &mut Engine,
+        events: &crossbeam_channel::Receiver<Event>,
+        ring: &mut rtrb::Consumer<f32>,
+        dir: &std::path::Path,
+    ) -> [PathBuf; 2] {
+        let [a, b] = ["a.wav", "b.wav"].map(|n| dir.join(n));
+        crate::library::scanner::tests::write_wav_rate(&a, 16000, 8000);
+        crate::library::scanner::tests::write_wav_rate(&b, 8000, 8000);
+        e.load(a.clone(), true, ReplayGain::default(), 1);
+        consume(e, ring, 0);
+        prefetch_now(e, b.clone());
+        for _ in 0..1000 {
+            e.fill();
+            if !e.transitions.is_empty() {
+                break;
+            }
+            e.check_progress();
+            consume(e, ring, 777);
+        }
+        assert!(!e.transitions.is_empty(), "no gapless switch");
+        events.try_iter().for_each(drop);
+        [a, b]
+    }
+
+    #[test]
+    fn seek_rel_in_gapless_window_seeks_predecessor() {
+        let dir = crate::config::test_dir("engine-window-seek");
+        let (mut e, events, mut ring) = test_engine();
+        let [a, b] = into_gapless_window(&mut e, &events, &mut ring, &dir);
+        e.handle(Command::SeekRel(-1000));
+        let evs: Vec<Event> = events.try_iter().collect();
+        assert!(!evs.iter().any(|ev| matches!(ev, Event::Advanced { .. })), "{evs:?}");
+        let seeked: Vec<_> = evs
+            .iter()
+            .filter_map(|ev| match ev {
+                Event::Seeked { pos, token } => Some((*pos, *token)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(seeked.len(), 1, "{evs:?}");
+        let (pos, token) = seeked[0];
+        assert_eq!(token, 1);
+        assert!(
+            pos >= Duration::from_millis(600) && pos <= Duration::from_millis(1000),
+            "{pos:?}"
+        );
+        assert_eq!(e.last_path.as_ref(), Some(&a));
+        assert_eq!(e.cur.as_ref().map(|c| &c.decoder.info.path), Some(&a));
+        assert!(e.transitions.is_empty());
+        assert_eq!(e.pending.as_ref(), Some(&b));
+        assert_eq!(e.pending_token, 2);
+
+        let mut advanced = None;
+        for _ in 0..2000 {
+            let r = recv_prefetch_if_pending(&e);
+            if let Some(r) = r {
+                e.prefetched(r);
+            }
+            e.fill();
+            e.check_progress();
+            for ev in events.try_iter() {
+                if let Event::Advanced { info, token } = ev {
+                    advanced = Some((info.path, token));
+                }
+            }
+            if advanced.is_some() {
+                break;
+            }
+            consume(&e, &mut ring, 777);
+        }
+        assert_eq!(advanced, Some((b, 2)));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The result of the open in flight, if any, without blocking when none is.
+    fn recv_prefetch_if_pending(e: &Engine) -> Option<Prefetched> {
+        e.prefetch_rx.try_recv().ok().or_else(|| {
+            e.pending.as_ref().and_then(|_| {
+                e.prefetch_rx.recv_timeout(Duration::from_secs(5)).ok()
+            })
+        })
+    }
+
+    #[test]
+    fn prefetch_none_in_gapless_window_ends_predecessor() {
+        let dir = crate::config::test_dir("engine-window-revoke");
+        let (mut e, events, mut ring) = test_engine();
+        let [a, b] = into_gapless_window(&mut e, &events, &mut ring, &dir);
+        let mark = e.transitions.front().map(|&(m, ..)| m).expect("mark");
+        e.handle(Command::PrefetchNext(None));
+        // A new announcement during the drain is ignored.
+        e.prefetch(Some((b, ReplayGain::default(), 3)));
+        assert!(e.pending.is_none() && e.next.is_none());
+
+        let mut ended = 0;
+        for _ in 0..2000 {
+            e.fill();
+            let consumed = e.consumed();
+            e.check_progress();
+            for ev in events.try_iter() {
+                match ev {
+                    Event::TrackEnded { token } => {
+                        assert_eq!(token, 1);
+                        assert!(consumed >= mark, "ended at {consumed}, mark {mark}");
+                        ended += 1;
+                    }
+                    Event::Advanced { .. } => panic!("Advanced after revoke"),
+                    _ => {}
+                }
+            }
+            if ended > 0 {
+                break;
+            }
+            assert!(consumed < mark || ended > 0, "consumed {consumed} past mark {mark}");
+            consume(&e, &mut ring, 777);
+        }
+        assert_eq!(ended, 1);
+        assert_eq!(e.state, PlayerState::Stopped);
+        assert_eq!(e.last_path.as_ref(), Some(&a));
         std::fs::remove_dir_all(dir).unwrap();
     }
 
