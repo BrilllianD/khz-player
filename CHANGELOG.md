@@ -27,7 +27,7 @@ Native Opus playback, downloads with yt-dlp, and video in a separate mpv window.
   inside the window.
 - Picking a track just as the previous one ends no longer skips past the pick, and a
   file that fails to load is no longer what Play retries while another title is shown.
-- Seeking or pressing Play in the last third of a second of a track now acts on the track you
+  Seeking or pressing Play in the last third of a second of a track acts on the track you
   hear, not the next one, and "stop after current" with gapless off no longer plays one more
   track.
 

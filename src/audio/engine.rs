@@ -399,17 +399,19 @@ impl Engine {
                 return;
             }
         };
-        let (_, info, gain, token) = self.transitions.pop_front().expect("front");
-        self.transitions.clear();
         if let Err(e) = self.open_current(decoder, self.last_gain) {
             tracing::warn!("reopen {}: {e:#}", path.display());
             return;
         }
+        let (_, info, gain, token) = self.transitions.pop_front().expect("front");
+        self.transitions.clear();
         self.cancel_prefetch();
         self.prefetch(Some((info.path, gain, token)));
     }
 
     fn seek(&mut self, pos: Duration) {
+        // Also the drain after a revoked successor (< 0.3 s): Seek, SeekRel and
+        // Play are silent no-ops there.
         if self.cur.is_none() {
             return;
         }
@@ -1311,6 +1313,53 @@ mod tests {
             consume(&e, &mut ring, 777);
         }
         assert_eq!(advanced, Some((b, 2)));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn seek_in_gapless_window_seeks_predecessor() {
+        let dir = crate::config::test_dir("engine-window-seek-abs");
+        let (mut e, events, mut ring) = test_engine();
+        let [a, _b] = into_gapless_window(&mut e, &events, &mut ring, &dir);
+        e.handle(Command::Seek(Duration::from_millis(500)));
+        let evs: Vec<Event> = events.try_iter().collect();
+        assert!(!evs.iter().any(|ev| matches!(ev, Event::Advanced { .. })), "{evs:?}");
+        let seeked: Vec<_> = evs
+            .iter()
+            .filter_map(|ev| match ev {
+                Event::Seeked { pos, token } => Some((*pos, *token)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(seeked.len(), 1, "{evs:?}");
+        assert_eq!(seeked[0].1, 1);
+        assert!(seeked[0].0 <= Duration::from_millis(500), "{:?}", seeked[0].0);
+        assert_eq!(e.last_path.as_ref(), Some(&a));
+        assert!(e.transitions.is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn play_in_gapless_window_restarts_predecessor() {
+        let dir = crate::config::test_dir("engine-window-play");
+        let (mut e, events, mut ring) = test_engine();
+        let [a, _b] = into_gapless_window(&mut e, &events, &mut ring, &dir);
+        assert_eq!(e.state, PlayerState::Playing);
+        e.handle(Command::Play);
+        let evs: Vec<Event> = events.try_iter().collect();
+        assert!(!evs.iter().any(|ev| matches!(ev, Event::Advanced { .. })), "{evs:?}");
+        let seeked: Vec<_> = evs
+            .iter()
+            .filter_map(|ev| match ev {
+                Event::Seeked { pos, token } => Some((*pos, *token)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(seeked.len(), 1, "{evs:?}");
+        assert_eq!(seeked[0], (Duration::ZERO, 1));
+        assert_eq!(e.last_path.as_ref(), Some(&a));
+        assert_eq!(e.cur.as_ref().map(|c| &c.decoder.info.path), Some(&a));
+        assert!(e.transitions.is_empty());
         std::fs::remove_dir_all(dir).unwrap();
     }
 
