@@ -23,7 +23,8 @@ pub struct VideoPlayer {
     /// Path of the newest accepted `loadfile replace`. mpv's `path` property is not synchronous
     /// with `StartFile` (a missing file may have cleared it already), so this is the fallback.
     /// mpv may skip or coalesce older loads but always ends on the newest one, which is also the
-    /// only path the app accepts events for.
+    /// only path the app accepts events for. Matching by path can mislabel a fast-failing older
+    /// load; see `start_path`.
     last_load: Arc<Mutex<Option<PathBuf>>>,
     pos_ms: Arc<AtomicU64>,
     alive: Arc<AtomicBool>,
@@ -294,10 +295,16 @@ fn event_loop(
     }
 }
 
-/// The path of the file a `StartFile` event is for. Prefers mpv's live `path`; when mpv already
-/// cleared it (a missing file fails fast), the newest accepted load. With `loadfile replace` mpv
-/// always ends on the newest load (it may skip or coalesce older ones), and the app only accepts
-/// events for the newest path, so an older path would only get the error dropped.
+/// The path of the file a `StartFile` event is for: mpv's live `path`, else the newest accepted
+/// load (mpv may already have cleared `path` for a missing file that fails fast).
+///
+/// Known limit (yman 161): a `StartFile` cannot be tied to its load, because libmpv2 7.0.1's
+/// `Event::StartFile` has no payload and `Event::EndFile` drops `playlist_entry_id`. Residual
+/// mislabel: when a missing file A is loaded and then B, A's `StartFile` (and so A's error) can
+/// be labelled B. The app then reports B as failed and `skip_failed` skips it. This also happens
+/// when the live `path` is already B. It is rare, as it needs a fast double load of a missing
+/// file. Revisit when libmpv2 exposes `playlist_entry_id` on `StartFile`/`EndFile`, or when CI's
+/// mpv reaches 0.38 or later (`loadfile` returns the entry id there).
 fn start_path(mpv: &Mpv, last_load: &Mutex<Option<PathBuf>>) -> Option<PathBuf> {
     let last = last_load.lock().unwrap();
     pick_start(mpv.get_property::<String>("path").ok().map(PathBuf::from), last.as_ref())
