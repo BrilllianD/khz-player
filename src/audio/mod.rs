@@ -26,11 +26,14 @@ pub enum PlayerState {
     Paused,
 }
 
+/// App-assigned identity of a load; the engine only stores and echoes it.
+pub type LoadToken = u64;
+
 #[derive(Debug)]
 pub enum Command {
-    Load { path: PathBuf, play: bool, gain: ReplayGain },
+    Load { path: PathBuf, play: bool, gain: ReplayGain, token: LoadToken },
     /// Loads `path` paused at `at`; restores the previous session.
-    Resume { path: PathBuf, at: Duration, gain: ReplayGain },
+    Resume { path: PathBuf, at: Duration, gain: ReplayGain, token: LoadToken },
     Play,
     Pause,
     Stop,
@@ -38,7 +41,7 @@ pub enum Command {
     /// Relative seek in milliseconds.
     SeekRel(i64),
     /// Opens the next track ahead of time for gapless playback.
-    PrefetchNext(Option<(PathBuf, ReplayGain)>),
+    PrefetchNext(Option<(PathBuf, ReplayGain, LoadToken)>),
     /// The output was reopened: feed `ring` at `rate` from now on.
     SetOutput {
         ring: rtrb::Producer<f32>,
@@ -51,16 +54,19 @@ pub enum Command {
 #[derive(Debug, Clone)]
 pub enum Event {
     /// A track was loaded explicitly and is now current.
-    Loaded(TrackInfo),
-    /// Gapless transition: the prefetched track became audible.
-    Advanced(TrackInfo),
+    Loaded { info: TrackInfo, token: LoadToken },
+    /// Gapless transition: the prefetched track became audible. `token` is
+    /// the one its `PrefetchNext` carried.
+    Advanced { info: TrackInfo, token: LoadToken },
     StateChanged(PlayerState),
-    /// Current track finished and nothing was prefetched.
-    TrackEnded,
-    Seeked(Duration),
+    /// Current track finished and nothing was prefetched. `token` belongs to
+    /// the track whose last frame was heard, never to a successor.
+    TrackEnded { token: LoadToken },
+    /// `token` belongs to the track the seek landed in.
+    Seeked { pos: Duration, token: LoadToken },
     /// `Load`/`Resume` could not open the file; `play` is whether playback
     /// was requested.
-    LoadFailed { path: PathBuf, msg: String, play: bool },
+    LoadFailed { path: PathBuf, msg: String, play: bool, token: LoadToken },
     Error { path: Option<PathBuf>, msg: String },
 }
 

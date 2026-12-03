@@ -95,6 +95,8 @@ pub struct App {
     /// Which backend owns the current track.
     backend: transport::Backend,
     video_cur: Option<transport::VideoCur>,
+    /// Load tokens issued to the engine, to drop its stale events.
+    tokens: transport::LoadTokens,
     /// Why video playback is unavailable; set once per session.
     video_error: Option<String>,
     /// Last attempt to reopen the audio output.
@@ -276,6 +278,7 @@ impl App {
             video: None,
             backend: transport::Backend::Engine,
             video_cur: None,
+            tokens: transport::LoadTokens::new(),
             video_error: None,
             last_reopen: None,
             reopen_failing: false,

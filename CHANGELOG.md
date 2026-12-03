@@ -25,6 +25,8 @@ Native Opus playback, downloads with yt-dlp, and video in a separate mpv window.
 - In the Downloads window, long titles and failure messages get a fixed-width column and
   are elided with "…", so they no longer collapse to a few characters, and Cancel stays
   inside the window.
+- Picking a track just as the previous one ends no longer skips past the pick, and a
+  file that fails to load is no longer what Play retries while another title is shown.
 
 ## 0.3.1 — 2026-11-15
 

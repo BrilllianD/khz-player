@@ -11,19 +11,23 @@ pub(super) const DEVICE_FALLBACK_MSG: &str = "Output device not found, using the
 impl App {
     pub(super) fn handle_audio_events(&mut self) {
         while let Ok(ev) = self.audio.events.try_recv() {
-            if !engine_event_applies(self.backend, &ev) {
+            if !engine_event_applies(self.backend, &ev) || !self.tokens.accept(&ev) {
                 continue;
             }
             match ev {
-                Event::Loaded(info) => self.on_track_started(info, false),
-                Event::Advanced(info) => self.on_track_started(info, true),
+                Event::Loaded { info, .. } => self.on_track_started(info, false),
+                Event::Advanced { info, .. } => self.on_track_started(info, true),
                 Event::StateChanged(s) => self.set_state(s),
-                Event::TrackEnded => self.on_track_end(),
-                Event::Seeked(pos) => self.mpris.send(MprisUpdate::Seeked(pos)),
-                Event::LoadFailed { path, msg, play } => {
+                Event::TrackEnded { .. } => self.on_track_end(),
+                Event::Seeked { pos, .. } => self.mpris.send(MprisUpdate::Seeked(pos)),
+                Event::LoadFailed { path, msg, play, .. } => {
                     let name = path.file_name().unwrap_or_default().to_string_lossy();
                     self.toast(format!("{name}: {msg}"));
                     self.failed.insert(path.clone());
+                    // The engine forgot the failed file; Play reloads the shown row.
+                    self.now = None;
+                    self.now_track = None;
+                    self.sync_title();
                     if play {
                         self.skip_failed(&path);
                     }
@@ -560,13 +564,13 @@ mod routing_tests {
 
     fn ev_all() -> Vec<Event> {
         vec![
-            Event::Loaded(info("/a")),
-            Event::Advanced(info("/a")),
+            Event::Loaded { info: info("/a"), token: 1 },
+            Event::Advanced { info: info("/a"), token: 1 },
             Event::StateChanged(PlayerState::Stopped),
-            Event::TrackEnded,
-            Event::Seeked(Duration::ZERO),
+            Event::TrackEnded { token: 1 },
+            Event::Seeked { pos: Duration::ZERO, token: 1 },
             Event::Error { path: None, msg: "x".into() },
-            Event::LoadFailed { path: "/a".into(), msg: "x".into(), play: true },
+            Event::LoadFailed { path: "/a".into(), msg: "x".into(), play: true, token: 1 },
         ]
     }
 

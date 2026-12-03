@@ -1,5 +1,5 @@
 use super::*;
-use crate::audio::Command;
+use crate::audio::{Command, LoadToken};
 use crate::library::ReplayGain;
 
 /// Which backend plays the current track.
@@ -30,6 +30,68 @@ pub(super) struct VideoCur {
     pub(super) play: bool,
     /// State to enter on `Started`: Playing, Stopped (load paused) or Paused (resume).
     pub(super) initial: PlayerState,
+}
+
+/// App side of the engine's load tokens (contract C1). A token is issued per
+/// `t_load`/`t_resume` and per announced successor; the engine echoes it in its
+/// events, and an event whose token is no longer current is stale.
+pub(super) struct LoadTokens {
+    next_token: LoadToken,
+    cur_token: LoadToken,
+    /// Successors announced since the current track became current. The engine
+    /// can advance to one while the app announces the next, so any listed
+    /// token is a genuine `Advanced`.
+    announced: Vec<(PathBuf, LoadToken)>,
+}
+
+impl LoadTokens {
+    pub(super) fn new() -> Self {
+        Self { next_token: 1, cur_token: 0, announced: Vec::new() }
+    }
+
+    fn fresh(&mut self) -> LoadToken {
+        let t = self.next_token;
+        self.next_token += 1;
+        t
+    }
+
+    /// A new explicit load: fresh current token, announcements retired.
+    pub(super) fn begin(&mut self) -> LoadToken {
+        self.cur_token = self.fresh();
+        self.announced.clear();
+        self.cur_token
+    }
+
+    /// Token for a successor announced to the engine; the same path keeps its token.
+    pub(super) fn announce(&mut self, path: &Path) -> LoadToken {
+        if let Some((_, t)) = self.announced.iter().find(|(p, _)| p == path) {
+            return *t;
+        }
+        let t = self.fresh();
+        self.announced.push((path.to_path_buf(), t));
+        t
+    }
+
+    /// Whether an engine event concerns the current track. An accepted
+    /// `Advanced` makes its token current.
+    pub(super) fn accept(&mut self, ev: &Event) -> bool {
+        match ev {
+            Event::Loaded { token, .. }
+            | Event::TrackEnded { token }
+            | Event::Seeked { token, .. }
+            | Event::LoadFailed { token, .. } => *token == self.cur_token,
+            Event::Advanced { token, .. } => {
+                if self.announced.iter().any(|(_, t)| t == token) {
+                    self.cur_token = *token;
+                    self.announced.clear();
+                    true
+                } else {
+                    false
+                }
+            }
+            Event::StateChanged(_) | Event::Error { .. } => true,
+        }
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -253,12 +315,13 @@ impl App {
 
     /// Load a track, playing it at once when `play` is set.
     pub fn t_load(&mut self, path: PathBuf, play: bool, gain: ReplayGain) {
+        let token = self.tokens.begin();
         match self.route(&path) {
             Backend::Engine => {
                 if self.backend == Backend::Video {
                     self.leave_video();
                 }
-                self.audio.send(Command::Load { path, play, gain });
+                self.audio.send(Command::Load { path, play, gain, token });
             }
             Backend::Video => {
                 let initial = if play { PlayerState::Playing } else { PlayerState::Stopped };
@@ -269,12 +332,13 @@ impl App {
 
     /// Load a track paused at position `at`.
     pub fn t_resume(&mut self, path: PathBuf, at: Duration, gain: ReplayGain) {
+        let token = self.tokens.begin();
         match self.route(&path) {
             Backend::Engine => {
                 if self.backend == Backend::Video {
                     self.leave_video();
                 }
-                self.audio.send(Command::Resume { path, at, gain });
+                self.audio.send(Command::Resume { path, at, gain, token });
             }
             Backend::Video => self.load_video(path, false, at, gain, PlayerState::Paused),
         }
@@ -282,6 +346,10 @@ impl App {
 
     /// Tell the engine which track to prefetch for gapless playback (engine only).
     pub fn t_prefetch(&mut self, next: Option<(PathBuf, ReplayGain)>) {
+        let next = next.map(|(p, g)| {
+            let token = self.tokens.announce(&p);
+            (p, g, token)
+        });
         self.audio.send(Command::PrefetchNext(next));
     }
 
@@ -307,6 +375,98 @@ mod tests {
         assert_eq!(handover(Playing, false), Handover::Load);
         assert_eq!(handover(Paused, false), Handover::Load);
         assert_eq!(handover(Stopped, false), Handover::Load);
+    }
+
+    fn row_list(paths: &[&str], current: usize) -> crate::playlist::Playlist {
+        let mut pl = crate::playlist::Playlist::new("t");
+        pl.add(paths.iter().map(|p| crate::library::Track::from_path(PathBuf::from(p))));
+        pl.set_current(current);
+        pl
+    }
+
+    fn ended(token: LoadToken) -> Event {
+        Event::TrackEnded { token }
+    }
+
+    fn adv(p: &str, token: LoadToken) -> Event {
+        let info = crate::audio::decoder::TrackInfo {
+            path: p.into(),
+            sample_rate: 0,
+            channels: 2,
+            duration: None,
+            kbps: None,
+            codec: String::new(),
+        };
+        Event::Advanced { info, token }
+    }
+
+    /// The `on_track_end` path: a stale event must not advance or eat `stop_after`.
+    fn feed_end(
+        tokens: &mut LoadTokens,
+        ev: &Event,
+        stop_after: &mut bool,
+        pl: &mut crate::playlist::Playlist,
+    ) {
+        if tokens.accept(ev) {
+            super::super::playback::advance_after_end(stop_after, pl, crate::playlist::Repeat::Off, false);
+        }
+    }
+
+    #[test]
+    fn stale_track_end_keeps_picked_row() {
+        let rows = ["/m/0", "/m/1", "/m/2", "/m/3", "/m/4", "/m/5", "/m/6"];
+        // Second round: row 5 holds row 2's path.
+        let dup = ["/m/0", "/m/1", "/m/2", "/m/3", "/m/4", "/m/2", "/m/6"];
+        for list in [rows, dup] {
+            let mut tokens = LoadTokens::new();
+            let mut pl = row_list(&list, 2);
+            let t1 = tokens.begin();
+            pl.set_current(5);
+            tokens.begin();
+            let mut stop_after = true;
+            feed_end(&mut tokens, &ended(t1), &mut stop_after, &mut pl);
+            assert_eq!(pl.current, Some(5));
+            assert!(stop_after);
+        }
+    }
+
+    #[test]
+    fn stale_advanced_and_load_failed_dropped() {
+        let mut tokens = LoadTokens::new();
+        let t1 = tokens.begin();
+        let t2 = tokens.announce(Path::new("/m/b"));
+        let t3 = tokens.begin();
+        let failed = Event::LoadFailed { path: "/m/x".into(), msg: String::new(), play: true, token: t1 };
+        let seeked = Event::Seeked { pos: Duration::ZERO, token: t1 };
+        assert!(!tokens.accept(&adv("/m/b", t2)));
+        assert!(!tokens.accept(&failed));
+        assert!(!tokens.accept(&seeked));
+        assert!(!tokens.accept(&Event::Loaded { info: loaded_info(), token: t1 }));
+        assert!(tokens.accept(&Event::Loaded { info: loaded_info(), token: t3 }));
+    }
+
+    fn loaded_info() -> crate::audio::decoder::TrackInfo {
+        match adv("/m/a", 0) {
+            Event::Advanced { info, .. } => info,
+            _ => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn advanced_follows_announced_successor() {
+        let mut tokens = LoadTokens::new();
+        let cur = tokens.begin();
+        let (b, c) = (Path::new("/m/b"), Path::new("/m/c"));
+        let tb = tokens.announce(b);
+        assert_eq!(tokens.announce(b), tb);
+        let tc = tokens.announce(c);
+        assert_ne!(tb, tc);
+        assert_eq!(tokens.announce(b), tb);
+        assert!(tokens.accept(&adv("/m/b", tb)));
+        assert!(tokens.accept(&ended(tb)));
+        assert!(!tokens.accept(&ended(cur)));
+        assert!(!tokens.accept(&adv("/m/c", tc)));
+        assert!(tokens.announced.is_empty());
     }
 
     #[test]
