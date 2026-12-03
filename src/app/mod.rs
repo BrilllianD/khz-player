@@ -24,10 +24,9 @@ use crate::ui::playlist_panel::ScrollMode;
 use crate::video::{VideoEvent, VideoPlayer};
 use crate::{fonts, m3u};
 
-
-mod events;
 mod downloads;
 mod eq;
+mod events;
 mod persist;
 mod playback;
 mod playlists;
@@ -173,7 +172,12 @@ pub struct App {
 
 pub fn window_size(cfg: &Config) -> egui::Vec2 {
     let main_w = cfg.window.w.map_or(ui::MAIN_W, |w| w.max(ui::MAIN_W));
-    let w = main_w + if cfg.show_library { cfg.window.library_w.unwrap_or(ui::LIBRARY_W).max(260.0) } else { 0.0 };
+    let w = main_w
+        + if cfg.show_library {
+            cfg.window.library_w.unwrap_or(ui::LIBRARY_W).max(260.0)
+        } else {
+            0.0
+        };
     let mut h = ui::MAIN_H;
     if cfg.show_eq {
         h += ui::EQ_H;
@@ -207,11 +211,20 @@ impl App {
         ctx.options_mut(|o| o.zoom_with_keyboard = false);
         ctx.set_zoom_factor(zoom(&cfg));
         let nerd_font = fonts::install(&ctx, cfg.font_path.as_deref());
-        let theme = if cfg.follow_omarchy_theme { Theme::load() } else { Theme::winamp() };
+        let theme = if cfg.follow_omarchy_theme {
+            Theme::load()
+        } else {
+            Theme::winamp()
+        };
         theme.apply(&ctx);
         let theme_watch = theme_watch::start(ctx.clone());
 
-        let audio = AudioHandle::start(cfg.volume, cfg.balance, cfg.output_device.as_deref(), ctx.clone());
+        let audio = AudioHandle::start(
+            cfg.volume,
+            cfg.balance,
+            cfg.output_device.as_deref(),
+            ctx.clone(),
+        );
         let spectrum = Spectrum::new(audio.shared.out_rate());
 
         let mut db_error = None;
@@ -236,8 +249,11 @@ impl App {
             p.dirty = true;
             playlists.push(p);
         }
-        let (active, current) =
-            persist::restore_point(&playlists, cfg.last_playlist.as_deref(), cfg.last_track_index);
+        let (active, current) = persist::restore_point(
+            &playlists,
+            cfg.last_playlist.as_deref(),
+            cfg.last_track_index,
+        );
         playlists[active].current = current;
 
         let mpris = mpris::start(ctx.clone());
@@ -322,7 +338,9 @@ impl App {
             app.mark_cfg();
         }
         if let Some(e) = db_error {
-            app.toast(format!("Library database unavailable, playlists and session are not saved: {e}"));
+            app.toast(format!(
+                "Library database unavailable, playlists and session are not saved: {e}"
+            ));
         }
         for e in cfg_error.into_iter().chain(presets_error) {
             app.toast(e);
@@ -541,7 +559,8 @@ impl eframe::App for App {
             self.spectrum.feed(tap);
         }
         let playing = self.state == PlayerState::Playing;
-        self.spectrum.update(dt, playing && self.cfg.visualization == Visualization::Bars);
+        self.spectrum
+            .update(dt, playing && self.cfg.visualization == Visualization::Bars);
 
         self.toasts.retain(|(_, t)| t.elapsed() < TOAST_TIME);
         let want = zoom(&self.cfg);
@@ -550,7 +569,10 @@ impl eframe::App for App {
             self.zoom_pending = true;
         } else if self.zoom_pending {
             self.zoom_pending = false;
-            ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(egui::vec2(ui::MAIN_W, ui::MAIN_H)));
+            ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(egui::vec2(
+                ui::MAIN_W,
+                ui::MAIN_H,
+            )));
             self.resize_window(ctx);
             self.zoom_settle = Some(now + ZOOM_SETTLE);
         }
@@ -615,7 +637,10 @@ mod tests {
 
     #[test]
     fn needs_rescan_on_empty_or_stale() {
-        let t = |m| Track { mtime: m, ..Default::default() };
+        let t = |m| Track {
+            mtime: m,
+            ..Default::default()
+        };
         assert!(needs_rescan(&[]));
         assert!(!needs_rescan(&[t(5), t(6)]));
         assert!(needs_rescan(&[t(5), t(6), t(-1)]));
@@ -634,7 +659,10 @@ mod tests {
 
     #[test]
     fn window_size_uses_saved_widths() {
-        let mut cfg = Config { show_library: true, ..Config::default() };
+        let mut cfg = Config {
+            show_library: true,
+            ..Config::default()
+        };
         assert_eq!(window_size(&cfg).x, ui::MAIN_W + ui::LIBRARY_W);
         cfg.window.w = Some(700.0);
         cfg.window.library_w = Some(300.0);
