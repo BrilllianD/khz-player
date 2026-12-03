@@ -6,3 +6,7 @@ README install pin now v=0.3.1, the latest tag (cd30a20, slice 12 of epic 148); 
 
 on it
 
+## 2026-12-03T16:58:32Z — Bronnikov Aleksandr
+
+4fccc0b: design.md, README Files/settings, CHANGELOG 0.1.4 note, release pin check, two doc comments moved
+
