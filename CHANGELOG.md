@@ -22,8 +22,9 @@ Native Opus playback, downloads with yt-dlp, and video in a separate mpv window.
 - Building needs `cmake` and libmpv (mpv 0.35+), or `--no-default-features`.
 - A downloaded file that cannot be written to the library database no longer keeps the
   other finished downloads out of the library; each such file gets its own message.
-- The Downloads window keeps Cancel visible for long titles and error messages; the text is
-  shortened with "…" and shown in full on hover.
+- In the Downloads window, long titles and failure messages get a fixed-width column and
+  are elided with "…", so they no longer collapse to a few characters, and Cancel stays
+  inside the window.
 
 ## 0.3.1 — 2026-11-15
 

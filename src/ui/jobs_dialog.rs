@@ -34,13 +34,11 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                         for r in &rows {
                             capped(ui, TITLE_W, egui::Label::new(row_label(r)).truncate())
                                 .on_hover_text(&r.url);
-                            let text = RichText::new(state_text(&r.state));
+                            let mut text = RichText::new(state_text(&r.state));
                             if matches!(r.state, DownloadState::Failed(_)) {
-                                let text = text.color(theme.warn);
-                                capped(ui, STATE_W, egui::Label::new(text).truncate());
-                            } else {
-                                capped(ui, STATE_W, egui::Label::new(text).truncate());
+                                text = text.color(theme.warn);
                             }
+                            capped(ui, STATE_W, egui::Label::new(text).truncate());
                             if cancellable(&r.state) {
                                 if ui.small_button("Cancel").clicked() {
                                     cancel = Some(r.id);
@@ -206,7 +204,7 @@ mod tests {
     }
 
     #[test]
-    fn capped_label_stays_within_width() {
+    fn long_row_fits_modal_width() {
         let ctx = egui::Context::default();
         let input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
@@ -215,19 +213,27 @@ mod tests {
             )),
             ..Default::default()
         };
-        let mut w = 0.0;
-        // Two frames: a Grid sizes its columns from the previous frame.
-        for _ in 0..2 {
+        let (mut container_right, mut cancel_right, mut title_w) = (0.0, f32::MAX, 0.0);
+        // Three frames: a Grid sizes its columns from the previous frame.
+        for _ in 0..3 {
             ctx.run_ui(input.clone(), |ui| {
-                egui::Grid::new("t").num_columns(2).show(ui, |ui| {
-                    let label = egui::Label::new("x".repeat(500)).truncate();
-                    w = capped(ui, TITLE_W, label).rect.width();
-                    ui.label("state");
-                    ui.end_row();
+                ui.set_width(520.0);
+                container_right = ui.max_rect().right();
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    egui::Grid::new("t").num_columns(3).show(ui, |ui| {
+                        // A plain truncating label here gets only ~40 px (min cell width).
+                        let title = egui::Label::new("t".repeat(500)).truncate();
+                        title_w = capped(ui, TITLE_W, title).rect.width();
+                        let state = egui::Label::new(format!("failed: {}", "e".repeat(500)));
+                        capped(ui, STATE_W, state.truncate());
+                        cancel_right = ui.small_button("Cancel").rect.right();
+                        ui.end_row();
+                    });
                 });
             })
             .drop_without_applying_deltas();
         }
-        assert!(w > 0.0 && w <= TITLE_W + 0.5, "{w}");
+        assert!(cancel_right <= container_right + 0.5, "{cancel_right} > {container_right}");
+        assert!(title_w > TITLE_W - 10.0, "{title_w}");
     }
 }
