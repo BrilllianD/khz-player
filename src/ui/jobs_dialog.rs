@@ -6,6 +6,8 @@ use crate::app::{App, DownloadRow, DownloadState};
 use crate::download::ToolStatus;
 
 const PENDING: &str = "Checking yt-dlp and ffmpeg…";
+const TITLE_W: f32 = 280.0;
+const STATE_W: f32 = 130.0;
 
 pub fn show(app: &mut App, ctx: &egui::Context) {
     if !app.jobs_open {
@@ -30,13 +32,14 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 .show(ui, |ui| {
                     egui::Grid::new("jobs-grid").num_columns(3).show(ui, |ui| {
                         for r in &rows {
-                            ui.add(egui::Label::new(row_label(r)).truncate())
+                            capped(ui, TITLE_W, egui::Label::new(row_label(r)).truncate())
                                 .on_hover_text(&r.url);
                             let text = RichText::new(state_text(&r.state));
                             if matches!(r.state, DownloadState::Failed(_)) {
-                                ui.label(text.color(theme.warn));
+                                let text = text.color(theme.warn);
+                                capped(ui, STATE_W, egui::Label::new(text).truncate());
                             } else {
-                                ui.label(text);
+                                capped(ui, STATE_W, egui::Label::new(text).truncate());
                             }
                             if cancellable(&r.state) {
                                 if ui.small_button("Cancel").clicked() {
@@ -60,6 +63,16 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     if close || resp.should_close() {
         app.jobs_open = false;
     }
+}
+
+/// Adds `widget` in a child ui at most `max_w` wide, so a truncating label elides there
+/// instead of taking the whole Grid row.
+fn capped(ui: &mut egui::Ui, max_w: f32, widget: impl egui::Widget) -> egui::Response {
+    ui.scope(|ui| {
+        ui.set_max_width(max_w);
+        ui.add(widget)
+    })
+    .inner
 }
 
 /// The two tool lines as a grid, or the pending text while the probe runs.
@@ -190,5 +203,31 @@ mod tests {
             l[1],
             ("ffmpeg", "unavailable: not found".to_string(), false)
         );
+    }
+
+    #[test]
+    fn capped_label_stays_within_width() {
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1200.0, 800.0),
+            )),
+            ..Default::default()
+        };
+        let mut w = 0.0;
+        // Two frames: a Grid sizes its columns from the previous frame.
+        for _ in 0..2 {
+            ctx.run_ui(input.clone(), |ui| {
+                egui::Grid::new("t").num_columns(2).show(ui, |ui| {
+                    let label = egui::Label::new("x".repeat(500)).truncate();
+                    w = capped(ui, TITLE_W, label).rect.width();
+                    ui.label("state");
+                    ui.end_row();
+                });
+            })
+            .drop_without_applying_deltas();
+        }
+        assert!(w > 0.0 && w <= TITLE_W + 0.5, "{w}");
     }
 }
