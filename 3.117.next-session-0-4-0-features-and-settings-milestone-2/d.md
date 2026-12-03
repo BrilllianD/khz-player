@@ -14,3 +14,7 @@ Blue minors fixed 04cbc8e..3fbc5d4 (241 tests). Release steps and 0.5.0 plan: ym
 
 Still doing: features landed, release 0.4.0 waits for the manual checks (owned by 119). Note: CHANGELOG.md has only an Unreleased section for Part C; the milestone 2 features (ReplayGain, output device, volume taper, sleep timer, cover, notifications, settings) have no changelog entries yet.
 
+## 2026-12-03T16:19:12Z — Bronnikov Aleksandr
+
+2026-12-03: still doing; features on main, the release waits on 119 (manual checks + CHANGELOG).
+
