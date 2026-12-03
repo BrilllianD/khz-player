@@ -360,23 +360,90 @@ impl App {
         }
         let pending = std::mem::take(&mut self.dl.pending);
         let Some(db) = &self.db else { return };
-        let result = pending
-            .iter()
-            .try_for_each(|t| db::upsert_one(db, t))
-            .and_then(|()| db::load_tracks(db));
-        match result {
-            Ok(tracks) => {
+        let (ok, failed) = upsert_each(db, &pending);
+        let reload = (ok > 0).then(|| db::load_tracks(db));
+        for (path, e) in failed {
+            self.toast(format!("Library update failed for {}: {e}", path.display()));
+        }
+        match reload {
+            Some(Ok(tracks)) => {
                 self.library = tracks;
                 self.library_gen += 1;
             }
-            Err(e) => self.toast(format!("Library update failed: {e}")),
+            Some(Err(e)) => self.toast(format!("Library update failed: {e}")),
+            None => {}
         }
     }
+}
+
+/// Upserts every track; a failure does not stop the rest.
+/// Returns the number of successful upserts and each failure with its path.
+fn upsert_each(db: &Connection, tracks: &[Track]) -> (usize, Vec<(PathBuf, rusqlite::Error)>) {
+    let mut ok = 0;
+    let mut failed = Vec::new();
+    for t in tracks {
+        match db::upsert_one(db, t) {
+            Ok(()) => ok += 1,
+            Err(e) => failed.push((t.path.clone(), e)),
+        }
+    }
+    (ok, failed)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn track(p: &str, title: &str) -> Track {
+        Track {
+            path: PathBuf::from(p),
+            title: Some(title.into()),
+            ..Default::default()
+        }
+    }
+
+    fn failing_db() -> Connection {
+        let conn = db::open_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TEMP TRIGGER fail_bad BEFORE INSERT ON tracks \
+             WHEN NEW.title = 'bad' BEGIN SELECT RAISE(ABORT, 'boom'); END;",
+        )
+        .unwrap();
+        conn
+    }
+
+    #[test]
+    fn upsert_each_continues_past_a_failure() {
+        let conn = failing_db();
+        let tracks = [
+            track("/m/a.opus", "a"),
+            track("/m/b.opus", "bad"),
+            track("/m/c.opus", "c"),
+        ];
+        let (ok, failed) = upsert_each(&conn, &tracks);
+        assert_eq!(ok, 2);
+        assert_eq!(failed.len(), 1);
+        assert_eq!(failed[0].0, PathBuf::from("/m/b.opus"));
+        let mut paths: Vec<PathBuf> = db::load_tracks(&conn)
+            .unwrap()
+            .into_iter()
+            .map(|t| t.path)
+            .collect();
+        paths.sort();
+        assert_eq!(
+            paths,
+            [PathBuf::from("/m/a.opus"), PathBuf::from("/m/c.opus")]
+        );
+    }
+
+    #[test]
+    fn upsert_each_all_fail() {
+        let conn = failing_db();
+        let (ok, failed) = upsert_each(&conn, &[track("/m/b.opus", "bad")]);
+        assert_eq!(ok, 0);
+        assert_eq!(failed.len(), 1);
+        assert!(db::load_tracks(&conn).unwrap().is_empty());
+    }
 
     fn req(url: &str) -> Request {
         Request {

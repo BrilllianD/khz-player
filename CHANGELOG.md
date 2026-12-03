@@ -20,6 +20,8 @@ Native Opus playback, downloads with yt-dlp, and video in a separate mpv window.
   balance, spectrum and gapless do not apply; closing the window stops the track.
 - The release tarball is built without video support: video files play as audio.
 - Building needs `cmake` and libmpv (mpv 0.35+), or `--no-default-features`.
+- A downloaded file that cannot be written to the library database no longer keeps the
+  other finished downloads out of the library; each such file gets its own message.
 
 ## 0.3.1 — 2026-11-15
 
