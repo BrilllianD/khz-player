@@ -100,14 +100,14 @@ impl Spectrum {
         }
     }
 
-    /// Advances the animation by `dt` seconds. `active` is false when nothing plays,
-    /// in which case bars just decay.
     /// Last `n` (at most N) mono samples, oldest first.
     pub fn recent(&self, n: usize) -> impl Iterator<Item = f32> + '_ {
         let n = n.min(N);
         (0..n).map(move |i| self.history[(self.write + N - n + i) % N])
     }
 
+    /// Advances the animation by `dt` seconds. `active` is false when nothing plays,
+    /// in which case bars just decay.
     pub fn update(&mut self, dt: f32, active: bool) {
         let mut target = [0.0f32; BARS];
         if active && self.fresh {

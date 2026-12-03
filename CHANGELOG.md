@@ -126,6 +126,8 @@ Library, playlist and MPRIS fixes.
 
 ## 0.1.4 — 2026-10-05
 
+No git tag was made for this release (commit `4d0f6ac`); v0.2.0 contains it.
+
 - Renamed to khz-player. The binary, desktop file, Wayland app id and MPRIS
   name (`org.mpris.MediaPlayer2.khz-player`) follow the new name; update any
   Hyprland float rule from `^(rmp)$` to `^(khz-player)$`.

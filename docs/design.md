@@ -2,7 +2,7 @@
 
 ## Context
 
-User wants a desktop music player with playlists, a 10-band equalizer, and a compact Winamp classic / qmmp look with a dark theme that follows the Omarchy desktop theme. Target dir `/home/bronnikov/Projects/khz-player` is empty (greenfield, not a git repo). Environment: Arch/Omarchy, Hyprland (Wayland), PipeWire 1.6.8 (pipewire-alsa + pipewire-pulse), Rust 1.98.1, ~1218 mp3/flac in `~/Music`, Nerd Fonts installed at `/usr/share/fonts/TTF/{JetBrainsMono,CaskaydiaMono}NerdFont-Regular.ttf`. Current Omarchy theme: osaka-jade, colors at `~/.local/state/omarchy/current/theme/colors.toml` (symlinked dir swapped on theme change).
+This was the v1 plan. The sections below that name code (Module layout, Threading, Audio engine, UI layout, config in Persistence) are kept in sync with it; Phases and Verification are the v1 history.
 
 Decisions made with user:
 - Stack: Rust + egui/eframe (glow renderer).
@@ -13,53 +13,27 @@ Decisions made with user:
 
 ## Dependencies (`Cargo.toml`)
 
-```toml
-[package]
-name = "khz-player"
-edition = "2024"
-rust-version = "1.98"
+Crates and versions are in `Cargo.toml`. Video support is the default feature `video` (`libmpv2`).
 
-[dependencies]
-eframe = { version = "0.36.2", default-features = false, features = ["glow", "wayland", "x11", "default_fonts"] }
-egui   = "0.36.2"
-cpal      = { version = "0.18.2", features = ["pulseaudio"] }
-symphonia = { version = "0.6.1", default-features = false, features = ["mp3", "flac", "vorbis", "ogg", "aac", "isomp4", "wav", "pcm"] }
-rubato    = "5.0.1"
-realfft   = "3.5.0"
-rtrb      = "0.4"
-lofty     = "0.25.4"
-rusqlite  = { version = "0.40.2", features = ["bundled"] }
-walkdir   = "2.5"
-toml      = "1.1"
-serde     = { version = "1", features = ["derive"] }
-directories = "6.0"
-notify    = "8.2"
-crossbeam-channel = "0.5"
-mpris-server = "0.10"      # pin "0.9" if 0.10 fails to build
-futures-lite = "2"
-async-channel = "2"
-rand = "0.9"
-anyhow = "1"
-thiserror = "2"
-tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-
-[profile.dev.package."*"]
-opt-level = 2   # symphonia/rustfft/sqlite too slow at O0, keeps dev audio glitch-free
-```
-
-Key choices: glow over wgpu (compile time, binary size); own audio engine (symphonia + cpal + rtrb ring) instead of rodio (need accurate seek, post-EQ spectrum tap, gapless prefetch); `mpris-server` over souvlaki (full spec: Position, Seeked, LoopStatus, Shuffle); playlists stored in SQLite, M3U only import/export; hand-rolled M3U parser (~40 lines); library search in memory (1200 tracks). No `rfd` in v1 (optional in P8).
+Key choices: glow over wgpu (compile time, binary size); own audio engine (symphonia + cpal + rtrb ring) instead of rodio (need accurate seek, post-EQ spectrum tap, gapless prefetch); `mpris-server` over souvlaki (full spec: Position, Seeked, LoopStatus, Shuffle); playlists stored in SQLite, M3U only import/export; hand-rolled M3U parser (~40 lines); library search in memory (1200 tracks). `rfd` (xdg-portal) backs the file dialog (`src/dialog.rs`), `image` decodes covers (`src/ui/cover.rs`), and Opus goes through `symphonia-adapter-libopus`.
 
 ## Module layout
 
 ```
 src/
   main.rs            tracing init, load config, spawn engine/mpris/theme-watcher, eframe::run_native
-  app.rs             App (eframe::App): owns state, drains event channels, dispatches to ui/*
+  lib.rs             library crate: every module except the entry point, so benches can reach it
+  app/mod.rs         App (eframe::App): owns state, frame loop, dispatches to ui/*
+  app/downloads.rs   FIFO queue, one running job, library upsert or playlist-only, flush after scan
+  app/eq.rs          per-track AUTO preset memory
+  app/events.rs      drains engine, video, scan and cover events; output loss and reopen
+  app/persist.rs     debounced config save, window size, session restore
+  app/playback.rs    sleep timer, stop-after, ReplayGain publish, volume and balance inputs
+  app/playlists.rs   add jobs, scan start, play queue, entry refresh
+  app/transport.rs   `Backend` Engine/Video, `LoadTokens`, `t_*` transport calls, only place that sends engine commands
   job.rs             shared background job: named thread, event channel, cancel, `Poll::Lost`
   download.rs        yt-dlp argv, `KHZ|` line parser, process-group cancel, per-job temp dir, tool probe
-  app/downloads.rs   FIFO queue, one running job, library upsert or playlist-only, flush after scan
-  app/transport.rs   `Backend` Engine/Video, `t_*` transport calls, only place that sends engine commands
+  dialog.rs          portal file and folder dialogs on their own thread
   video/mod.rs       VideoPlayer API, VideoEvent
   video/events.rs    pure mpv event mapping, volume and device mapping
   video/player.rs    libmpv core with its own window, app-id `khz-player-video`; stub without feature `video`
@@ -67,7 +41,7 @@ src/
   theme.rs           Theme struct, lenient Omarchy colors.toml parser, Winamp fallback, apply to egui Style
   theme_watch.rs     notify watcher on ~/.local/state/omarchy/current/ (parent dir, not symlink target), 250ms debounce
   fonts.rs           system Nerd Font path probe -> FontDefinitions; fallback egui bundled Hack
-  audio/mod.rs       Command/Event enums, PlayerState, AudioHandle
+  audio/mod.rs       Command/Event enums, LoadToken, PlayerState, AudioHandle
   audio/shared.rs    Arc<Shared>: atomics (position_frames, flush, DspParams, generation)
   audio/engine.rs    decode thread: state machine, decoder lifecycle, prefetch next, seek, feed ring
   audio/decoder.rs   symphonia 0.6 wrapper: open (own CodecRegistry with libopus adapter), next_frames (interleaved f32), seek
@@ -76,21 +50,23 @@ src/
   audio/dsp.rs       Biquad (RBJ peaking), Equalizer (10 bands x 2 ch, preamp, smoothing), volume/balance
   audio/spectrum.rs  UI-side FFT: Hann, realfft 2048, 20 log bands, dB, fall-off + peak hold; FFT only in Bars mode; recent(n) for the scope
   eq_presets.rs      Winamp preset table, user presets TOML load/save
-  library/mod.rs     Track struct, LibraryHandle
+  library/mod.rs     Track, ReplayGain, grouping and duration helpers
   library/db.rs      rusqlite open/migrate, tracks + playlists CRUD, + `upsert_one`
   library/scanner.rs on `job::Job`: walkdir, mtime/size compare, lofty, batched inserts, progress
+  library/adder.rs   on `job::Job`: expands files, folders and M3U lists into tracks for a playlist
   library/tags.rs    lofty -> Track (title fallback = file stem), + `source_url`, `has_video`
   library/art.rs     cover lookup: embedded front/first picture (cached by hash) or cover/folder/front.jpg|png; cache ~/.cache/khz-player/art
   ui/cover.rs        image decode (jpeg/png, <=256 px) off the UI thread, CoverTexture
   playlist.rs        in-memory Playlist (Vec<Track>, cursor, shuffle order, repeat, play queue (session only)), next/prev
   m3u.rs             parse/write M3U/M3U8 (#EXTM3U/#EXTINF, relative paths)
-  mpris.rs           thread: mpris-server Player, zbus::block_on, Command sender + async_channel updates, desktop notification on track change (org.freedesktop.Notifications)
+  mpris.rs           thread: mpris-server Player, zbus::block_on, `MprisAction` sender + async_channel updates, desktop notification on track change (org.freedesktop.Notifications)
   shortcuts.rs       key map -> Action
   ui/mod.rs          layout root: main / eq / playlist stack, library SidePanel::right
   ui/main_panel.rs   title strip, digits, marquee, spectrum, kbps/kHz, seek, vol/bal, transport, toggles
-  ui/widgets.rs      custom painters: digits (seven-segment LCD), marquee, spectrum, scope, led_toggle, winamp_button
+  ui/widgets.rs      custom painters: lcd, digits (seven-segment LCD), marquee, spectrum, scope, led_toggle, button, bar, small_label
   ui/eq_panel.rs     ON/AUTO, preamp + 10 vertical sliders, presets ComboBox, save/delete preset
   ui/playlist_panel.rs tabs, list, ADD/REM/SEL/MISC/LIST menus, drag-drop, dbl-click
+  ui/confirm_dialog.rs confirm modal for deleting a playlist and clearing a non-empty one
   ui/info_dialog.rs  File info modal (Alt+3, row menus, Source row) over a cloned Track; second CoverTexture
   ui/library_panel.rs search, rescan + progress, Artist > Album > Track tree, add to playlist
   ui/jobs_dialog.rs  Downloads modal: rows, Cancel, tool versions
@@ -102,31 +78,42 @@ src/
 
 | Thread | Role | Communication |
 |---|---|---|
-| UI (eframe) | drains `Receiver<Event>`, `ScanEvent`, `ThemeEvent`; sends `Command`, `MprisUpdate` | crossbeam-channel |
-| audio-engine | `recv_timeout(2-5ms)` loop, decode + resample, push to `rtrb::Producer<f32>` | sends `Event` + `ctx.request_repaint()` |
+| UI (eframe) | drains engine `Event`, `VideoEvent`, job `Poll`s (`ScanEvent`, `AddEvent`, `DownloadEvent`, `ToolStatus`), `MprisAction`, the theme-watch signal, dialog `Picked`, cover results; sends `Command`, `MprisUpdate` | crossbeam-channel, `async_channel` for mpris |
+| `audio-engine` | `recv_timeout(2-5ms)` loop, decode + resample, push to `rtrb::Producer<f32>` | sends `Event` + `ctx.request_repaint()` |
+| `prefetch` | one per `PrefetchNext`: opens the decoder | returns it with its generation |
 | cpal callback | `rtrb::Consumer` -> DSP -> out; spectrum tap `rtrb::Producer` (cap 8192, drop if full) | reads `Arc<Shared>` atomics only; no locks/alloc/log |
-| scanner (and adder) | on `job::Job`; own rusqlite Connection, WAL, 200-row transactions | `ScanEvent::{Progress, Done(Vec<Track>, walk errors), Error}` |
-| download | job; yt-dlp child in its own process group, two pipe readers | `DownloadEvent` via `job::Sink` |
-| tool-probe | job; runs `yt-dlp`/`ffmpeg` version probes | `ToolStatus` |
-| mpv-events | long-lived, not a job; mpv event loop | `VideoEvent` over crossbeam + repaint |
-| mpris | `zbus::block_on(zip(player.run(), update_loop))` | pushes `Command`; `async_channel::Receiver<MprisUpdate>` |
-| theme-watch | notify callback, debounce | `ThemeEvent::Changed` + repaint |
+| `audio-close` | drops an old stream, bounded wait | none |
+| `library-scan` | job; own rusqlite Connection, WAL, 200-row transactions | `ScanEvent::{Progress, Done(Vec<Track>, walk errors), Error}` |
+| `playlist-add` | job; expands files, folders and M3U lists | `AddEvent` |
+| `download` | job; yt-dlp child in its own process group, two pipe reader threads | `DownloadEvent` via `job::Sink` |
+| `tool-probe` | job; runs `yt-dlp`/`ffmpeg` version probes | `ToolStatus` |
+| `cover` | cover lookup for the started track | result channel + repaint |
+| `cover-decode` | decodes the cover image | result channel + repaint |
+| `file-dialog` | portal file and folder pickers (`rfd`) | `Picked` |
+| `mpv-events` | long-lived, not a job; mpv event loop | `VideoEvent` over crossbeam + repaint |
+| `mpris` | `zbus::block_on(zip(player.run(), update_loop))` | sends `MprisAction`; receives `async_channel::Receiver<MprisUpdate>` |
+| `theme-watch` | notify callback, debounce | `crossbeam_channel::bounded::<()>(1)` + repaint |
 
 Ring buffer: stereo interleaved f32 at output rate, ~300 ms capacity. Engine upmixes mono / downmixes >2ch before push.
 
 ## Audio engine
 
 ```rust
-pub enum Command { Load{path, play}, Play, Pause, TogglePlay, Stop, Seek(Duration), SeekRel(i64),
-                   PrefetchNext(Option<PathBuf>), Shutdown }
-pub enum Event { Loaded(TrackInfo), StateChanged(PlayerState), TrackEnded, Error(String) }
+pub type LoadToken = u64;
+pub enum Command { Load { path, play, gain, token }, Resume { path, at, gain, token }, Play, Pause, Stop,
+                   Seek(Duration), SeekRel(i64), PrefetchNext(Option<(PathBuf, ReplayGain, LoadToken)>),
+                   SetOutput { ring, rate, generation }, Shutdown }
+pub enum Event { Loaded { info, token }, Advanced { info, token }, StateChanged(PlayerState),
+                 TrackEnded { token }, Seeked { pos, token },
+                 LoadFailed { path, msg, play, token }, Error { path, msg } }
 ```
+- Tokens: the app assigns them in `src/app/transport.rs` (`LoadTokens`); the engine only stores and echoes them. The app drops `Loaded`, `LoadFailed`, `TrackEnded` and `Seeked` whose token is not current, and `Advanced` whose token is not the announced successor's.
 - Position read by UI from `position_frames / out_rate` each frame (no events).
 - States: Stopped / Playing / Paused. Pause = stop pushing; callback outputs silence when ring empty, stream never paused.
 - Seek: `reader.seek(SeekMode::Accurate, SeekTo::Time{..})`, `decoder.reset()`, resampler reset, set `flush` flag, wait (<=120 ms) for callback to drain ring, set `position_frames`, discard frames until `required_ts`.
 - Gapless gate: `App::refresh_prefetch` sends `PrefetchNext(None)` when `gapless` is off or stop-after-current is armed. Sleep timer: `Shared::sleep_gain` is multiplied into the volume target in the callback; 10 s fade, then Pause, then 1.0.
 - ReplayGain: each `Current` keeps its track's raw `ReplayGain` (sent with `Load`, `Resume`, `PrefetchNext`). `fill` computes `Shared::rg_factor` (mode, preamp, untagged gain from atomics) per iteration and scales only the frames the resampler just appended, so a gapless successor changes gain at the exact sample and a settings change is heard once the buffer drains (~0.3 s). Auto resolves to album/track in the App from the shuffle flag.
-- Gapless: `PrefetchNext` opens next decoder in advance; on EOF swap decoders without flush; send `TrackEnded` + `Loaded(next)`.
+- Gapless: `PrefetchNext` opens the successor on a `prefetch` thread. At EOF the engine swaps decoders without a flush and queues a transition. `Advanced { info, token }` is sent when the successor's first frame is heard (the callback's consumed mark). `TrackEnded` is sent only when nothing follows. Inside the window before the swap is heard, `Seek`, `SeekRel` and `Play` (while playing) reopen the predecessor as current and announce the successor again, so the seek lands in the audible track (`Seeked` carries the predecessor's token); `PrefetchNext(None)` revokes the successor, so the predecessor ends with `TrackEnded` and no `Advanced`.
 - symphonia 0.6 API: `probe(&hint, mss, fmt_opts, meta_opts)`, `default_track(TrackType::Audio)`, `codec_params.audio()`, `make_audio_decoder`, `next_packet -> Result<Option<Packet>>`, `decode -> GenericAudioBufferRef`, `copy_to_vec_interleaved`. `enable_gapless: true`.
 - cpal 0.18 API: `default_output_config()` (expect 48000), force 2 ch, `BufferSize::Fixed(1024)` with Default fallback, request f32 else iterate `supported_output_configs`; `build_output_stream(config, cb, err, None)`, `stream.start()`.
 - cpal host: `cpal::default_host()` (PulseAudio via the pure-Rust `pulseaudio` crate, ALSA fallback; init timeout 2 s, so `reopen` can block the UI for up to 2 s while the server is gone). The host is logged on every open. `output_device` (`DeviceId` string) is resolved against `output_devices()` of the current host on every open; an unknown id or one of another host opens the default with a warning and a toast. A settings change reopens through `App::switch_output`, which uses the loss loop's `reopen_output`.
@@ -161,10 +148,10 @@ Playlist 560×fill min 200 (toggle Alt+E / PL): tabs [Default][Rock][+]; ScrollA
   "1. Artist - Title   3:45"; [ADD v][REM v][SEL v][MISC v][LIST v]  total
 Library SidePanel::right 420 (Alt+L): search, rescan + ProgressBar, Artist > Album > Track tree
 ```
-Viewport: `with_inner_size([560,760]).with_min_inner_size([560,206]).with_decorations(false).with_app_id("khz-player")`. Resize on panel toggle via `ViewportCommand::InnerSize` (floating only). Layout fluid so tiled also works. Document Hyprland float rule for user.
+Viewport: `with_inner_size(size).with_min_inner_size(min)` (both from `app::initial_viewport`: saved `[window]` sizes, else the `ui/mod.rs` constants).with_decorations(false).with_app_id("khz-player")`. Resize on panel toggle via `ViewportCommand::InnerSize` (floating only). Layout fluid so tiled also works. Document Hyprland float rule for user.
 Double size (Ctrl+D): `set_zoom_factor(2.0)`; sizes saved in 1x points; `main.rs` multiplies the creation sizes; keyboard zoom off.
 
-Stock egui: Slider (seek/vol/bal/`Slider::vertical()` EQ), Button, SelectableLabel, ComboBox, ScrollArea, CollapsingHeader, TextEdit, menu_button, ProgressBar. Custom paint via `allocate_painter`: digits (seven-segment, dim unlit segments), marquee (clipped galley, 40 px/s), spectrum bars (gradient lo→hi, 2px peak line), LED toggles. Style: `Visuals::dark()` + overrides, `CornerRadius::ZERO`, tight spacing → flat Winamp look.
+Stock egui: Slider (seek/vol/bal/`Slider::vertical()` EQ), Button, SelectableLabel, ComboBox, ScrollArea, CollapsingHeader, TextEdit, menu_button, ProgressBar. Custom paint via `allocate_painter`: `lcd`, `digits` (seven-segment, dim unlit segments), `marquee` (clipped galley, 40 px/s), `spectrum` bars (gradient lo→hi, 2px peak line), `scope`, `led_toggle`, `button`, `bar`, `small_label`. Style: `Visuals::dark()` + overrides, `CornerRadius::ZERO`, tight spacing → flat Winamp look.
 
 Fonts: try `config.font_path`, JetBrainsMono NF, CaskaydiaMono NF, then `fc-match -f '%{file}' monospace`; insert as first in Monospace and Proportional families; `set_fonts` once at startup.
 
@@ -197,7 +184,7 @@ CREATE TABLE eq_auto (path TEXT PRIMARY KEY, preset TEXT NOT NULL);
 Scanner: clear `seen`, set per visit, delete `seen=0`. A walk error with a path (dangling symlink, unreadable folder) keeps the rows at and under that path; one without a path keeps the whole root. A forced scan (Re-read all tags) ignores the stamps. Playlist item metadata resolved from `tracks` by path, else lofty on demand.
 Schema v6 adds ReplayGain columns (filled from the `REPLAYGAIN_*` tags, NULL when absent or unparsable) and sets `mtime = -1`. -1 matches no file stamp, so `App::new` (`needs_rescan`) runs one background rescan that re-reads every row. A build older than the DB schema refuses to open it.
 
-`~/.config/khz-player/config.toml`: version, library_roots, font_path, volume, balance, shuffle, repeat (off|all|one), last_playlist, last_track_index, show_eq/show_playlist/show_library, time_remaining, animation_fps (10-60, default 30), `[eq] enabled, auto, preamp, bands[10], preset`, `[window] x y w h`, `[download] folder, keep_video, max_height (144-4320, default 1080), playlist`, `[video] enabled`. Save debounced 1 s + on exit.
+`~/.config/khz-player/config.toml`, in struct order: `version`, `library_roots`, `font_path`, `volume` (0-1, default 0.8), `balance` (-1..1, default 0), `shuffle`, `repeat` (off|all|one), `last_playlist`, `last_track_index`, `last_position_ms`, `show_eq` and `show_playlist` (default true), `show_library`, `time_remaining`, `follow_omarchy_theme` (default true), `animation_fps` (10-60, default 30), `gapless` (default true), `sleep_minutes` (1-480, default 30), `notify_track_change`, `show_cover`, `visualization` (bars|scope|off, default bars), `double_size`, `output_device` (default: system default), `[eq] enabled, auto, preamp, bands[10], preset` (gains within ±12 dB), `[replaygain] mode (off|track|album|auto, default off), preamp_db (±15), untagged_db (±15)`, `[window] w h library_w` (`x y` are still read and written but unused), `[download] folder, keep_video, max_height (144-4320, default 1080), playlist`, `[video] enabled` (default true). Save debounced 1 s + on exit.
 
 ## Phases (each ends runnable)
 

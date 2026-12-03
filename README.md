@@ -195,6 +195,9 @@ unchecked, only the audio is downloaded, in the site's own codec (no transcode).
 | `~/.config/khz-player/config.toml` | Settings, window state, last track and position |
 | `~/.config/khz-player/eq_presets.toml` | Your equalizer presets |
 | `~/.local/share/khz-player/library.db` | Library, playlists, per-track AUTO presets |
+| `~/.cache/khz-player/art` | Embedded cover cache (Settings > Library > Clear cover cache) |
+
+The three directories follow `XDG_CONFIG_HOME`, `XDG_DATA_HOME` and `XDG_CACHE_HOME` when set.
 
 A pre-rename `~/.config/rmp` or `~/.local/share/rmp` is moved to the new
 location automatically on first start.
@@ -223,7 +226,7 @@ Useful keys in `config.toml`:
   player's own engine).
 
 `Ctrl+P` (or the gear in the title bar) opens the settings window. It has five
-sections: Library (library folders, rescan, re-read all tags, clear cover cache), Playback (gapless, sleep timer, "Play video in a separate window"), Audio (ReplayGain, output device), Appearance (theme,
+sections: Library (library folders, rescan, re-read all tags, clear cover cache), Playback (gapless, sleep timer, "Play video in a separate window", "Notify on track change"), Audio (ReplayGain, output device), Appearance (theme,
 animation frame rate, remaining-time display, show cover, visualization, double size, font file)
 and Downloads (folder, keep video default, highest video height, whole playlists, tool versions).
 

@@ -116,7 +116,6 @@ fn repeat_from(l: LoopStatus) -> Repeat {
     }
 }
 
-/// Percent-encoded `file://` URL; every byte outside the unreserved set and `/` is escaped.
 /// Notify only when enabled and the window is known to be unfocused.
 pub fn should_notify(enabled: bool, focused: Option<bool>) -> bool {
     enabled && focused == Some(false)
@@ -164,6 +163,7 @@ async fn notify(
     reply.body().deserialize::<u32>()
 }
 
+/// Percent-encoded `file://` URL; every byte outside the unreserved set and `/` is escaped.
 fn file_url(path: &Path) -> String {
     let mut url = String::from("file://");
     for &b in path.as_os_str().as_bytes() {
