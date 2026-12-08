@@ -6,3 +6,11 @@ why: Constraints forbid wall-clock bounds below 1 s; the property is a decision,
 evidence: inferred: src/audio/engine.rs:1129-1148
 result: open
 
+## 2026-12-08T21:40:52Z — Bronnikov Aleksandr
+
+phase: -
+decision: flush_skips_ack test replaces two fast-return tests; no time bound
+why: plan step 3; wall-clock bound below 1 s banned
+evidence: inferred: constraints file
+result: open
+
