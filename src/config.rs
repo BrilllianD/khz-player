@@ -595,6 +595,101 @@ mod tests {
     }
 
     #[test]
+    fn upgraded_file_loads_silently_and_keeps_values() {
+        let mut bands = [0.0; BANDS];
+        bands[2] = 3.5;
+        let orig = Config {
+            library_roots: vec![PathBuf::from("/m/a")],
+            font_path: Some(PathBuf::from("/f.ttf")),
+            volume: 0.5,
+            balance: -0.25,
+            shuffle: true,
+            repeat: Repeat::One,
+            last_playlist: Some("p".into()),
+            last_track_index: Some(3),
+            last_position_ms: Some(1234),
+            show_eq: false,
+            show_playlist: false,
+            show_library: true,
+            time_remaining: true,
+            follow_omarchy_theme: false,
+            animation_fps: 45,
+            gapless: false,
+            sleep_minutes: 90,
+            notify_track_change: true,
+            show_cover: false,
+            visualization: Visualization::Off,
+            double_size: true,
+            output_device: Some("pulseaudio:x".into()),
+            eq: EqConfig {
+                enabled: true,
+                auto: true,
+                preamp: 1.5,
+                bands,
+                preset: "Rock".into(),
+            },
+            replaygain: ReplayGainConfig {
+                mode: ReplayGainMode::Track,
+                preamp_db: 2.5,
+                untagged_db: -3.5,
+            },
+            window: WindowConfig {
+                w: Some(700.0),
+                h: Some(500.0),
+                library_w: Some(300.0),
+            },
+            download: DownloadConfig {
+                folder: Some(PathBuf::from("/m/dl")),
+                keep_video: true,
+                max_height: 720,
+                playlist: true,
+            },
+            video: VideoConfig { enabled: false },
+        };
+        let mut table = toml::to_string(&orig).unwrap().parse::<toml::Table>().unwrap();
+        let (mut have, mut want) = (Vec::new(), Vec::new());
+        dotted(&table, "", &mut have);
+        dotted(&schema(), "", &mut want);
+        assert_eq!(have, want);
+
+        table.insert("version".into(), toml::Value::Integer(1));
+        let window = table.get_mut("window").and_then(|w| w.as_table_mut()).unwrap();
+        window.insert("x".into(), toml::Value::Float(10.0));
+        window.insert("y".into(), toml::Value::Float(20.0));
+        let dir = test_dir("config-legacy");
+        let path = dir.join("config.toml");
+        std::fs::write(&path, toml::to_string(&table).unwrap()).unwrap();
+
+        let (loaded, msg) = Config::load_from(&path);
+        assert_eq!(msg, None);
+        assert!(!dir.join("config.toml.broken").exists());
+        assert_eq!(toml::to_string(&loaded).unwrap(), toml::to_string(&orig).unwrap());
+
+        loaded.save_to(&path).unwrap();
+        let saved = std::fs::read_to_string(&path).unwrap().parse::<toml::Table>().unwrap();
+        assert!(!saved.contains_key("version"));
+        let window = saved["window"].as_table().unwrap();
+        assert!(!window.contains_key("x"));
+        assert!(!window.contains_key("y"));
+        assert!(window.contains_key("w"));
+    }
+
+    #[test]
+    fn bad_window_sizes_load_as_none() {
+        let dir = test_dir("config-window-sizes");
+        let path = dir.join("config.toml");
+        std::fs::write(&path, "[window]\nw = 0.0\nh = -1.0\nlibrary_w = inf\n").unwrap();
+        let (c, msg) = Config::load_from(&path);
+        assert_eq!(msg, None);
+        assert_eq!((c.window.w, c.window.h, c.window.library_w), (None, None, None));
+
+        std::fs::write(&path, "[window]\nw = 0.5\nh = 400.0\n").unwrap();
+        let (c, msg) = Config::load_from(&path);
+        assert_eq!(msg, None);
+        assert_eq!((c.window.w, c.window.h), (Some(0.5), Some(400.0)));
+    }
+
+    #[test]
     fn unknown_key_named_and_values_kept() {
         let dir = test_dir("unknown-key");
         let p = dir.join("config.toml");

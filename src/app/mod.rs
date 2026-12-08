@@ -675,4 +675,22 @@ mod tests {
         cfg.show_library = false;
         assert_eq!(window_size(&cfg).x, ui::MAIN_W);
     }
+
+    #[test]
+    fn window_size_uses_saved_height() {
+        let mut cfg = Config::default();
+        assert_eq!(window_size(&cfg).y, ui::MAIN_H + ui::EQ_H + ui::PLAYLIST_H);
+        cfg.window.h = Some(ui::MAIN_H + ui::EQ_H + 300.0);
+        assert_eq!(window_size(&cfg).y, ui::MAIN_H + ui::EQ_H + 300.0);
+        cfg.window.h = Some(ui::MAIN_H);
+        assert_eq!(window_size(&cfg).y, ui::MAIN_H + ui::EQ_H + ui::PLAYLIST_MIN_H);
+        cfg.show_eq = false;
+        cfg.window.h = Some(ui::MAIN_H + 300.0);
+        assert_eq!(window_size(&cfg).y, ui::MAIN_H + 300.0);
+        cfg.show_playlist = false;
+        assert_eq!(window_size(&cfg).y, ui::MAIN_H);
+        cfg.show_library = true;
+        cfg.window.library_w = Some(100.0);
+        assert_eq!(window_size(&cfg).x, ui::MAIN_W + 260.0);
+    }
 }
