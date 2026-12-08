@@ -10,6 +10,7 @@ use crate::config::Visualization;
 use crate::dialog::Purpose;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(test, derive(Debug))]
 enum Section {
     Library,
     Playback,
@@ -48,12 +49,44 @@ fn split_row(ui: &mut egui::Ui, left: impl FnOnce(&mut egui::Ui), right: impl Fn
     let row = ui.horizontal_top(|ui| {
         ui.vertical(left);
         let x = ui.cursor().left() + SPLIT_SPACING / 2.0;
-        ui.add_space(SPLIT_SPACING);
+        // Like a widget, so the item spacing follows the slot as it did after `ui.separator()`.
+        ui.allocate_space(egui::vec2(SPLIT_SPACING, 0.0));
         ui.vertical(right);
         x
     });
     let stroke = ui.visuals().widgets.noninteractive.bg_stroke;
     ui.painter().vline(row.inner, row.response.rect.y_range(), stroke);
+}
+
+/// The section list on the left, the chosen section on the right. A click in the list shows
+/// its section in the same frame.
+fn section_split(ui: &mut egui::Ui, section: &mut Section, content: impl FnOnce(&mut egui::Ui, Section)) {
+    let sel = std::cell::Cell::new(*section);
+    split_row(
+        ui,
+        |ui| {
+            // `selectable_label` is frameless at rest and framed when hovered; egui sizes the framed
+            // button 2 * stroke width wider. Reserve the framed width so hover moves nothing.
+            let font = egui::TextStyle::Button.resolve(ui.style());
+            let widest = SECTIONS
+                .iter()
+                .map(|(_, label)| {
+                    ui.painter()
+                        .layout_no_wrap((*label).to_owned(), font.clone(), egui::Color32::PLACEHOLDER)
+                        .size()
+                        .x
+                })
+                .fold(0.0, f32::max);
+            ui.set_min_width(widest + 2.0 * ui.spacing().button_padding.x);
+            for (s, label) in SECTIONS {
+                if ui.selectable_label(sel.get() == s, label).clicked() {
+                    sel.set(s);
+                }
+            }
+        },
+        |ui| content(ui, sel.get()),
+    );
+    *section = sel.get();
 }
 
 pub fn show(app: &mut App, ctx: &egui::Context) {
@@ -71,25 +104,13 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         ui.label(RichText::new("Settings").strong());
         ui.separator();
 
-        let sel = std::cell::Cell::new(section);
-        split_row(
-            ui,
-            |ui| {
-                for (s, label) in SECTIONS {
-                    if ui.selectable_label(sel.get() == s, label).clicked() {
-                        sel.set(s);
-                    }
-                }
-            },
-            |ui| match sel.get() {
-                Section::Library => library(app, ui),
-                Section::Playback => playback(app, ui),
-                Section::Audio => audio(app, ui),
-                Section::Appearance => appearance(app, ui),
-                Section::Downloads => downloads(app, ui),
-            },
-        );
-        section = sel.get();
+        section_split(ui, &mut section, |ui, s| match s {
+            Section::Library => library(app, ui),
+            Section::Playback => playback(app, ui),
+            Section::Audio => audio(app, ui),
+            Section::Appearance => appearance(app, ui),
+            Section::Downloads => downloads(app, ui),
+        });
 
         ui.separator();
         if ui.button("Close").clicked() {
@@ -447,40 +468,131 @@ fn downloads(app: &mut App, ui: &mut egui::Ui) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use egui::{Event, PointerButton, Pos2, Rect};
+
+    /// Index of "Appearance", the widest label: only hovering it can widen the list.
+    const WIDEST: usize = 3;
+    const SCREEN: egui::Vec2 = egui::vec2(798.0, 1048.0);
+
+    /// A context styled like the app: its visuals (stroke widths decide how egui sizes a framed
+    /// button) and spacing.
+    fn ctx() -> egui::Context {
+        let ctx = egui::Context::default();
+        crate::theme::Theme::winamp().apply(&ctx);
+        ctx
+    }
+
+    fn frame(ctx: &egui::Context, events: Vec<Event>, ui_fn: impl FnMut(&mut egui::Ui)) {
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, SCREEN)),
+            events,
+            ..Default::default()
+        };
+        let mut ui_fn = ui_fn;
+        ctx.run_ui(input, |ui| ui_fn(ui)).drop_without_applying_deltas();
+    }
+
+    /// Rects of the interesting widgets of one modal frame.
+    #[derive(PartialEq, Debug)]
+    struct Rects {
+        modal: Rect,
+        right: Rect,
+        close: Rect,
+        shown: Section,
+    }
+
+    fn modal_frame(ctx: &egui::Context, events: Vec<Event>, section: &mut Section) -> Rects {
+        let mut out = None;
+        frame(ctx, events, |ui| {
+            let r = Modal::new(Id::new("t")).show(ui.ctx(), |ui| {
+                ui.set_width(560.0);
+                ui.label("Settings");
+                ui.separator();
+                let mut right = Rect::NOTHING;
+                let mut shown = Section::Library;
+                section_split(ui, section, |ui, s| {
+                    shown = s;
+                    right = ui.label("right column").rect;
+                });
+                ui.separator();
+                let close = ui.button("Close").rect;
+                (right, close, shown)
+            });
+            let (right, close, shown) = r.inner;
+            out = Some(Rects { modal: r.response.rect, right, close, shown });
+        });
+        out.unwrap()
+    }
+
+    fn settle(ctx: &egui::Context, events: Vec<Event>, section: &mut Section) -> Rects {
+        let mut r = modal_frame(ctx, events, section);
+        for _ in 0..4 {
+            r = modal_frame(ctx, Vec::new(), section);
+        }
+        r
+    }
+
+    /// Center of the section list item `i`: the list starts at the row top, left-aligned with Close.
+    fn item(r: &Rects, i: usize) -> Pos2 {
+        Pos2::new(r.close.left() + 5.0, r.right.top() + i as f32 * 21.0 + 9.0)
+    }
 
     #[test]
     fn split_row_modal_fits_screen() {
-        let ctx = egui::Context::default();
-        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(798.0, 1048.0));
-        let input = egui::RawInput {
-            screen_rect: Some(screen),
-            ..Default::default()
+        let ctx = ctx();
+        let mut section = Section::Library;
+        let rest = settle(&ctx, Vec::new(), &mut section);
+        // With `ui.separator()` the modal grows once a list item is hovered.
+        let r = settle(&ctx, vec![Event::PointerMoved(item(&rest, WIDEST))], &mut section);
+        assert!(r.modal.height() < 300.0, "modal too tall: {:?}", r.modal);
+        assert!(
+            Rect::from_min_size(Pos2::ZERO, SCREEN).contains_rect(r.modal),
+            "modal off screen: {:?}",
+            r.modal
+        );
+    }
+
+    #[test]
+    fn right_column_keeps_its_gap_to_the_line() {
+        let ctx = ctx();
+        let mut section = Section::Library;
+        let r = settle(&ctx, Vec::new(), &mut section);
+        // Left column (its framed width), item spacing, the 6 px slot, item spacing: what
+        // `ui.separator()` took.
+        let font = egui::TextStyle::Button.resolve(&ctx.global_style());
+        let widest = SECTIONS
+            .iter()
+            .map(|(_, l)| ctx.fonts_mut(|f| f.layout_no_wrap((*l).to_owned(), font.clone(), egui::Color32::WHITE)).size().x)
+            .fold(0.0, f32::max);
+        let want = r.close.left() + widest + 2.0 * 5.0 + 4.0 + 6.0 + 4.0;
+        assert!((r.right.left() - want).abs() < 1.0, "right column at {}, want {want}", r.right.left());
+    }
+
+    #[test]
+    fn hover_moves_nothing() {
+        let ctx = ctx();
+        let mut section = Section::Library;
+        let rest = settle(&ctx, Vec::new(), &mut section);
+        let hovered = settle(&ctx, vec![Event::PointerMoved(item(&rest, WIDEST))], &mut section);
+        assert_eq!(hovered, rest, "hover changed the layout");
+    }
+
+    #[test]
+    fn click_shows_the_section_in_the_same_frame() {
+        let ctx = ctx();
+        let mut section = Section::Library;
+        let rest = settle(&ctx, Vec::new(), &mut section);
+        let target = item(&rest, 2);
+        let button = |pressed| Event::PointerButton {
+            pos: target,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
         };
-        let mut rect = egui::Rect::NOTHING;
-        // Three frames: the first is the Area's sizing pass, where a separator is zero-high.
-        for _ in 0..3 {
-            ctx.run_ui(input.clone(), |ui| {
-                let r = Modal::new(Id::new("t")).show(ui.ctx(), |ui| {
-                    ui.set_width(560.0);
-                    split_row(
-                        ui,
-                        |ui| {
-                            for _ in 0..5 {
-                                ui.label("section");
-                            }
-                        },
-                        |ui| {
-                            for _ in 0..3 {
-                                ui.label("row");
-                            }
-                        },
-                    );
-                });
-                rect = r.response.rect;
-            })
-            .drop_without_applying_deltas();
-        }
-        assert!(rect.height() < 400.0, "modal too tall: {rect:?}");
-        assert!(screen.contains_rect(rect), "modal off screen: {rect:?}");
+        modal_frame(&ctx, vec![Event::PointerMoved(target)], &mut section);
+        modal_frame(&ctx, vec![button(true)], &mut section);
+        let r = modal_frame(&ctx, vec![button(false)], &mut section);
+        assert_eq!(r.shown, SECTIONS[2].0, "right column lagged the click");
+        assert_eq!(section, SECTIONS[2].0);
     }
 }
