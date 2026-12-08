@@ -12,7 +12,7 @@ use symphonia::core::codecs::registry::CodecRegistry;
 use symphonia::core::errors::Error;
 use symphonia::core::formats::probe::Hint;
 use symphonia::core::formats::{FormatOptions, FormatReader, SeekMode, SeekTo, TrackType};
-use symphonia::core::io::MediaSourceStream;
+use symphonia::core::io::{MediaSource, MediaSourceStream};
 use symphonia::core::meta::MetadataOptions;
 use symphonia::core::units::{Time, TimeBase, Timestamp};
 
@@ -53,7 +53,18 @@ impl Decoder {
     pub fn open(path: &Path) -> anyhow::Result<Self> {
         let file = File::open(path).with_context(|| format!("open {}", path.display()))?;
         let size = file.metadata().map(|m| m.len()).unwrap_or(0);
-        let mss = MediaSourceStream::new(Box::new(file), Default::default());
+        Self::from_source(path, Box::new(file), size)
+    }
+
+    /// Test seam: opens an in-memory or failing source as if it were `path`.
+    #[cfg(test)]
+    pub(crate) fn open_source(path: &Path, source: Box<dyn MediaSource>) -> anyhow::Result<Self> {
+        let size = source.byte_len().unwrap_or(0);
+        Self::from_source(path, source, size)
+    }
+
+    fn from_source(path: &Path, source: Box<dyn MediaSource>, size: u64) -> anyhow::Result<Self> {
+        let mss = MediaSourceStream::new(source, Default::default());
         let mut hint = Hint::new();
         if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
             hint.with_extension(ext);
@@ -266,8 +277,69 @@ fn ticks_to_frames(ticks: i64, tb: Option<TimeBase>, rate: u32) -> i64 {
 
 #[cfg(test)]
 pub(crate) mod fixtures {
-    use std::path::PathBuf;
+    use std::io::{Cursor, Read, Seek, SeekFrom};
+    use std::path::{Path, PathBuf};
     use std::process::{Command, Stdio};
+
+    use symphonia::core::io::MediaSource;
+
+    /// In-memory media source whose reads fail once the position reaches `fail_at`.
+    pub(crate) struct TestSource {
+        cur: Cursor<Vec<u8>>,
+        fail_at: Option<u64>,
+        seekable: bool,
+    }
+
+    impl TestSource {
+        pub(crate) fn new(bytes: Vec<u8>, fail_at: Option<u64>, seekable: bool) -> TestSource {
+            TestSource { cur: Cursor::new(bytes), fail_at, seekable }
+        }
+    }
+
+    impl Read for TestSource {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.fail_at.is_some_and(|f| self.cur.position() >= f) {
+                return Err(std::io::Error::other("injected read error"));
+            }
+            self.cur.read(buf)
+        }
+    }
+
+    impl Seek for TestSource {
+        fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+            self.cur.seek(pos)
+        }
+    }
+
+    impl MediaSource for TestSource {
+        fn is_seekable(&self) -> bool {
+            self.seekable
+        }
+        fn byte_len(&self) -> Option<u64> {
+            Some(self.cur.get_ref().len() as u64)
+        }
+    }
+
+    /// Silent 16-bit PCM WAV with `channels` channels at `rate` Hz.
+    pub(crate) fn write_wav_ch(path: &Path, frames: u32, rate: u32, channels: u16) {
+        let align = 2 * channels;
+        let data_len = frames * align as u32;
+        let mut b = Vec::new();
+        b.extend_from_slice(b"RIFF");
+        b.extend_from_slice(&(36 + data_len).to_le_bytes());
+        b.extend_from_slice(b"WAVEfmt ");
+        b.extend_from_slice(&16u32.to_le_bytes());
+        b.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        b.extend_from_slice(&channels.to_le_bytes());
+        b.extend_from_slice(&rate.to_le_bytes());
+        b.extend_from_slice(&(rate * align as u32).to_le_bytes()); // byte rate
+        b.extend_from_slice(&align.to_le_bytes());
+        b.extend_from_slice(&16u16.to_le_bytes());
+        b.extend_from_slice(b"data");
+        b.extend_from_slice(&data_len.to_le_bytes());
+        b.resize(b.len() + data_len as usize, 0);
+        std::fs::write(path, b).unwrap();
+    }
 
     /// Runs ffmpeg with `args` writing `name` in a per-process temp dir.
     /// `None` (skip) only when the ffmpeg binary is missing; a failing ffmpeg panics.

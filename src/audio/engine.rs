@@ -1690,4 +1690,143 @@ mod tests {
         stop.store(true, Ordering::Relaxed);
         cb.join().unwrap();
     }
+
+    /// Runs the fill / progress / consume loop until `TrackEnded`; returns all events seen.
+    fn run_to_end(e: &mut Engine, events: &Receiver<Event>, ring: &mut rtrb::Consumer<f32>) -> Vec<Event> {
+        let mut seen = Vec::new();
+        for _ in 0..5000 {
+            e.fill();
+            e.check_progress();
+            seen.extend(events.try_iter());
+            if seen.iter().any(|ev| matches!(ev, Event::TrackEnded { .. })) {
+                return seen;
+            }
+            consume(e, ring, 777);
+        }
+        panic!("no TrackEnded within the loop bound: {seen:?}");
+    }
+
+    fn count_ended(evs: &[Event]) -> usize {
+        evs.iter().filter(|ev| matches!(ev, Event::TrackEnded { .. })).count()
+    }
+
+    #[test]
+    fn truncated_wav_ends_once() {
+        let dir = crate::config::test_dir("engine-truncated");
+        let p = dir.join("t.wav");
+        crate::library::scanner::tests::write_wav(&p, 8000);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&p)
+            .unwrap()
+            .set_len(44 + 5001)
+            .unwrap();
+        let (mut e, events, mut ring) = test_engine();
+        e.load(p, true, ReplayGain::default(), 1);
+        consume(&e, &mut ring, 0);
+        events.try_iter().for_each(drop);
+        let evs = run_to_end(&mut e, &events, &mut ring);
+        assert_eq!(
+            evs.iter().filter(|ev| matches!(ev, Event::TrackEnded { token: 1 })).count(),
+            1,
+            "{evs:?}"
+        );
+        assert_eq!(count_ended(&evs), 1);
+        assert_eq!(e.state, PlayerState::Stopped);
+        assert_eq!(e.pushed_total, e.consumed());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn empty_and_garbage_files_fail_to_load() {
+        let dir = crate::config::test_dir("engine-bad-files");
+        let a = dir.join("a.wav");
+        let b = dir.join("b.wav");
+        std::fs::write(&a, []).unwrap();
+        std::fs::write(&b, vec![0xA5u8; 4096]).unwrap();
+        let (mut e, events, _ring) = test_engine();
+        for p in [a, b] {
+            e.load(p.clone(), true, ReplayGain::default(), 1);
+            let evs: Vec<Event> = events.try_iter().collect();
+            let failed: Vec<_> = evs
+                .iter()
+                .filter(|ev| matches!(ev, Event::LoadFailed { path, play: true, .. } if *path == p))
+                .collect();
+            assert_eq!(failed.len(), 1, "{evs:?}");
+            assert_eq!(e.state, PlayerState::Stopped);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn read_error_emits_error_then_ends_once() {
+        use crate::audio::decoder::fixtures::TestSource;
+        let dir = crate::config::test_dir("engine-read-error");
+        let p = dir.join("r.wav");
+        crate::library::scanner::tests::write_wav(&p, 8000 * 8);
+        let bytes = std::fs::read(&p).unwrap();
+        let (mut e, events, mut ring) = test_engine();
+        e.load(p.clone(), true, ReplayGain::default(), 1);
+        e.cur.as_mut().unwrap().decoder =
+            Decoder::open_source(&p, Box::new(TestSource::new(bytes, Some(65536), false))).unwrap();
+        consume(&e, &mut ring, 0);
+        events.try_iter().for_each(drop);
+        let evs = run_to_end(&mut e, &events, &mut ring);
+        let err = evs
+            .iter()
+            .position(|ev| matches!(ev, Event::Error { path: Some(q), .. } if *q == p));
+        let end = evs.iter().position(|ev| matches!(ev, Event::TrackEnded { .. }));
+        assert!(err.is_some() && err < end, "{evs:?}");
+        assert_eq!(evs.iter().filter(|ev| matches!(ev, Event::Error { .. })).count(), 1);
+        assert_eq!(count_ended(&evs), 1);
+        assert_eq!(e.pushed_total, e.consumed());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn gapless_mono_to_stereo_with_rate_change_pushes_every_frame() {
+        use crate::audio::decoder::fixtures::write_wav_ch;
+        let dir = crate::config::test_dir("engine-gapless-channels");
+        let [a, b] = ["a.wav", "b.wav"].map(|n| dir.join(n));
+        crate::library::scanner::tests::write_wav_rate(&a, 8000, 8000);
+        write_wav_ch(&b, 8000, 16000, 2);
+        let (mut e, events, mut ring) = test_engine();
+        e.load(a, true, ReplayGain::default(), 1);
+        consume(&e, &mut ring, 0);
+        e.fill();
+        consume(&e, &mut ring, 777);
+        // Mid-track rate change: the next packet is at 8000 Hz, the resampler still at 16000.
+        let out_rate = e.out_rate;
+        let cur = e.cur.as_mut().unwrap();
+        cur.resampler.finish(&mut e.buf).unwrap();
+        cur.resampler = Resampler::new(16000, out_rate).unwrap();
+        assert_eq!(cur.resampler.in_rate(), 16000);
+        prefetch_now(&mut e, b.clone());
+        events.try_iter().for_each(drop);
+        // A full ring stops `fill` before it decodes: drain until the next packet is read.
+        for _ in 0..1000 {
+            e.fill();
+            if e.cur.as_ref().unwrap().resampler.in_rate() == 8000 {
+                break;
+            }
+            consume(&e, &mut ring, 777);
+        }
+        assert_eq!(e.cur.as_ref().unwrap().resampler.in_rate(), 8000);
+        assert_eq!(e.cur.as_ref().unwrap().decoder.info.path.file_name().unwrap(), "a.wav");
+        let mut evs: Vec<Event> = events.try_iter().collect();
+        consume(&e, &mut ring, 777);
+        evs.extend(run_to_end(&mut e, &events, &mut ring));
+        let adv: Vec<_> = evs
+            .iter()
+            .filter_map(|ev| match ev {
+                Event::Advanced { info, token } => Some((info.channels, *token)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(adv, [(2, 2)], "{evs:?}");
+        assert_eq!(count_ended(&evs), 1);
+        assert!((e.pushed_total - 72000).abs() <= 4, "pushed {}", e.pushed_total);
+        assert_eq!(e.consumed(), e.pushed_total);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }

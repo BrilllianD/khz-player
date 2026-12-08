@@ -601,6 +601,16 @@ mod tests {
         ring_len: usize,
         tap_len: usize,
     ) -> (rtrb::Producer<f32>, rtrb::Consumer<f32>, CallbackState) {
+        callback_ch(shared, ring_len, tap_len, 2)
+    }
+
+    /// Like `callback` with `channels` output channels.
+    fn callback_ch(
+        shared: &Arc<Shared>,
+        ring_len: usize,
+        tap_len: usize,
+        channels: usize,
+    ) -> (rtrb::Producer<f32>, rtrb::Consumer<f32>, CallbackState) {
         let (ring_tx, ring_rx) = rtrb::RingBuffer::<f32>::new(ring_len);
         let (tap_tx, tap_rx) = rtrb::RingBuffer::<f32>::new(tap_len);
         let st = CallbackState::new(
@@ -608,7 +618,7 @@ mod tests {
             ring_rx,
             tap_tx,
             RATE,
-            2,
+            channels,
             Arc::new(AtomicBool::new(false)),
         );
         (ring_tx, tap_rx, st)
@@ -623,7 +633,7 @@ mod tests {
 
     /// Runs the callback over an empty ring long enough for the fade-in to finish.
     fn warm_up(st: &mut CallbackState) {
-        st.fill(&mut [0.0f32; 2048 * 2]);
+        st.fill(&mut vec![0.0f32; 2048 * st.channels]);
         assert_eq!(st.fade, 1.0);
     }
 
@@ -742,6 +752,87 @@ mod tests {
         assert!(shared.flush.load(Ordering::Acquire));
         assert_eq!(shared.consumed.load(Ordering::Acquire), 0);
         assert_eq!(ring.slots(), slots);
+    }
+
+    #[test]
+    fn fill_mono_output_averages_and_six_channels_zero_fill() {
+        let shared = Arc::new(Shared::new(1.0, 0.0));
+        let frames = [(0.6f32, 0.2f32); 32];
+
+        let (mut ring, _tap, mut st) = callback_ch(&shared, 1024, 64, 1);
+        warm_up(&mut st);
+        push(&mut ring, &frames);
+        let mut out = [9.0f32; 32];
+        st.fill(&mut out);
+        let g = st.gain.0;
+        let want = (soft_clip(0.6 * g) + soft_clip(0.2 * g)) * 0.5;
+        assert!(out.iter().all(|&s| (s - want).abs() < 1e-6), "{out:?} vs {want}");
+
+        let (mut ring, _tap, mut st) = callback_ch(&shared, 1024, 64, 6);
+        warm_up(&mut st);
+        push(&mut ring, &frames);
+        let mut f = [9.0f32; 32 * 6];
+        st.fill(&mut f);
+        let g = st.gain.0;
+        for frame in f.as_chunks::<6>().0 {
+            assert!((frame[0] - soft_clip(0.6 * g)).abs() < 1e-6, "{frame:?}");
+            assert!((frame[1] - soft_clip(0.2 * g)).abs() < 1e-6, "{frame:?}");
+            assert!(frame[2..].iter().all(|&s| s == f32::EQUILIBRIUM), "{frame:?}");
+        }
+
+        let (mut ring, _tap, mut st) = callback_ch(&shared, 1024, 64, 6);
+        warm_up(&mut st);
+        push(&mut ring, &frames);
+        let mut u = [9u16; 32 * 6];
+        st.fill(&mut u);
+        for frame in u.as_chunks::<6>().0 {
+            assert!(frame[2..].iter().all(|&s| s == u16::EQUILIBRIUM), "{frame:?}");
+            assert!(frame[0] != u16::EQUILIBRIUM && frame[1] != u16::EQUILIBRIUM);
+        }
+    }
+
+    #[test]
+    fn fill_fades_in_after_flush_ack() {
+        let shared = Arc::new(Shared::new(1.0, 0.0));
+        let (mut ring, mut st) = playing_tone(&shared);
+        shared.flush.store(true, Ordering::Release);
+        st.fill(&mut vec![0.0f32; (FADE_FRAMES + 224) * 2]);
+        assert!(!shared.flush.load(Ordering::Acquire));
+
+        push(&mut ring, &[(0.5, 0.5); 600]);
+        let mut out = vec![0.0f32; 600 * 2];
+        st.fill(&mut out);
+        let g = st.gain.0;
+        assert!(out[0] < 0.01, "first sample {}", out[0]);
+        for i in 0..600 {
+            let ramp = ((i + 1) as f32 / FADE_FRAMES as f32).min(1.0);
+            let want = soft_clip(0.5 * g * ramp);
+            assert!((out[i * 2] - want).abs() < 1e-3, "frame {i}: {} vs {want}", out[i * 2]);
+            if i > 0 {
+                assert!(out[i * 2] >= out[(i - 1) * 2], "frame {i} decreased");
+            }
+        }
+    }
+
+    #[test]
+    fn fill_pause_ramps_down_then_consumes_nothing() {
+        let shared = Arc::new(Shared::new(1.0, 0.0));
+        let (_ring, mut st) = playing_tone(&shared);
+        shared.paused.store(true, Ordering::Relaxed);
+
+        let frames = FADE_FRAMES + 64;
+        let mut out = vec![1.0f32; frames * 2];
+        st.fill(&mut out);
+        for i in 0..frames {
+            let want = tone(256 + i) * (1.0 - (i + 1) as f32 / FADE_FRAMES as f32).max(0.0);
+            assert!((out[i * 2] - want).abs() < 1e-3, "frame {i}: {} vs {want}", out[i * 2]);
+        }
+
+        let consumed = shared.consumed.load(Ordering::Acquire);
+        let mut again = vec![1.0f32; 128 * 2];
+        st.fill(&mut again);
+        assert!(again.iter().all(|&s| s == 0.0));
+        assert_eq!(shared.consumed.load(Ordering::Acquire), consumed);
     }
 
     #[test]
