@@ -341,7 +341,7 @@ impl Engine {
             Command::SeekRel(ms) => {
                 self.restore_predecessor();
                 if self.cur.is_some() {
-                    let pos = self.position().as_millis() as i64 + ms;
+                    let pos = self.heard_position().as_millis() as i64 + ms;
                     self.seek(Duration::from_millis(pos.max(0) as u64));
                 }
             }
@@ -355,6 +355,16 @@ impl Engine {
     fn position(&self) -> Duration {
         let rate = self.out_rate.max(1) as f64;
         Duration::from_secs_f64(self.shared.position_frames() as f64 / rate)
+    }
+
+    /// Like `position`, but while a flush waits for its ack the clock is the
+    /// last seek target: old audio still playing is not part of the new track.
+    fn heard_position(&mut self) -> Duration {
+        if self.flush_done() {
+            return self.position();
+        }
+        let frames = (self.pushed_total - self.shared.track_start.load(Ordering::Acquire)).max(0);
+        Duration::from_secs_f64(frames as f64 / self.out_rate.max(1) as f64)
     }
 
     fn open_current(&mut self, decoder: Decoder, gain: ReplayGain) -> anyhow::Result<()> {
@@ -504,6 +514,15 @@ impl Engine {
         } else {
             Duration::ZERO
         };
+        // Where the decoder stands in the current track: ahead of `pos` by what
+        // sat in the old ring and in `buf`, which a failed seek loses.
+        let decoded_end = self.pushed_total + ((self.buf.len() - self.buf_pos) / 2) as i64;
+        let cur_start = match self.transitions.back() {
+            Some(&(mark, ..)) => mark,
+            None => self.shared.track_start.load(Ordering::Acquire),
+        };
+        let decoded =
+            Duration::from_secs_f64((decoded_end - cur_start).max(0) as f64 / self.out_rate.max(1) as f64);
         self.ring = ring;
         self.out_rate = rate;
         self.shared.out_rate.store(rate, Ordering::Relaxed);
@@ -526,8 +545,13 @@ impl Engine {
             return;
         }
         if !self.seek(pos) {
-            // Nothing was flushed or reset: keep the heard position at the new rate.
-            let frames = (pos.as_secs_f64() * rate as f64) as i64;
+            // Nothing was flushed or reset. The decoder goes on where it stopped,
+            // so the clock is the decoder position at the new rate. A pending
+            // successor is current and was never announced: announce it now.
+            while let Some((_, info, gain, token)) = self.transitions.pop_front() {
+                self.advanced(info, gain, token);
+            }
+            let frames = (decoded.as_secs_f64() * rate as f64) as i64;
             self.shared
                 .track_start
                 .store(self.pushed_total - frames, Ordering::Release);
@@ -724,10 +748,13 @@ impl Engine {
     /// Sets `device_lost` when the callback has stopped consuming while frames
     /// wait in the ring; the app then reopens the output.
     fn check_stall(&mut self, now: Instant) {
+        // A flush waiting for its ack holds every push: a callback that died
+        // before acking must still be noticed.
+        let flushing = !self.flush_done();
         let armed = self.state == PlayerState::Playing
             && !self.shared.device_lost.load(Ordering::Acquire)
             && !self.shared.reopening.load(Ordering::Acquire)
-            && self.pushed_total > self.consumed();
+            && (flushing || self.pushed_total > self.consumed());
         if self.stall.check(armed, self.consumed(), now)
             && !self.shared.device_lost.swap(true, Ordering::AcqRel)
         {
@@ -1740,17 +1767,56 @@ mod tests {
 
     /// Runs the fill / progress / consume loop until `TrackEnded`; returns all events seen.
     fn run_to_end(e: &mut Engine, events: &Receiver<Event>, ring: &mut rtrb::Consumer<f32>) -> Vec<Event> {
+        let _guard = Watchdog::new(events.clone());
         let mut seen = Vec::new();
         for _ in 0..5000 {
             e.fill();
             e.check_progress();
             seen.extend(events.try_iter());
             if seen.iter().any(|ev| matches!(ev, Event::TrackEnded { .. })) {
+                // A duplicate TrackEnded would come a pass or two later.
+                for _ in 0..20 {
+                    consume(e, ring, 777);
+                    e.fill();
+                    e.check_progress();
+                    seen.extend(events.try_iter());
+                }
                 return seen;
             }
             consume(e, ring, 777);
         }
         panic!("no TrackEnded within the loop bound: {seen:?}");
+    }
+
+    /// `fill` can spin forever on a broken engine (an error that never sets
+    /// eof, one event per round). Aborts the run with a message instead of
+    /// hanging or eating memory; dropped when the test code returns.
+    struct Watchdog(Arc<AtomicBool>);
+
+    impl Watchdog {
+        fn new(events: Receiver<Event>) -> Watchdog {
+            let done = Arc::new(AtomicBool::new(false));
+            let flag = done.clone();
+            std::thread::spawn(move || {
+                let deadline = Instant::now() + Duration::from_secs(30);
+                while !flag.load(Ordering::Acquire) {
+                    if events.len() > 10_000 || Instant::now() > deadline {
+                        // Raw stderr: the test harness would swallow `eprintln!` on abort.
+                        let msg = format!("watchdog: engine loop does not return ({} events queued)\n", events.len());
+                        let _ = std::io::Write::write_all(&mut std::io::stderr(), msg.as_bytes());
+                        std::process::abort();
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            });
+            Watchdog(done)
+        }
+    }
+
+    impl Drop for Watchdog {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
     }
 
     fn count_ended(evs: &[Event]) -> usize {
@@ -1908,6 +1974,7 @@ mod tests {
         play_unacked(&e, &mut ring, 960);
         let t0 = Instant::now();
         e.check_stall(ms(t0, 0));
+        play_unacked(&e, &mut ring, 960);
         e.check_stall(ms(t0, 2000));
         assert!(!e.shared.device_lost.load(Ordering::Acquire));
 
@@ -1942,10 +2009,14 @@ mod tests {
         e.cur.as_mut().unwrap().decoder =
             Decoder::open_source(&p, Box::new(TestSource::new(bytes, None, false))).unwrap();
         consume(&e, &mut ring, 0);
-        while e.consumed() < played {
+        for _ in 0..5000 {
+            if e.consumed() >= played {
+                break;
+            }
             e.fill();
             consume(&e, &mut ring, 777);
         }
+        assert!(e.consumed() >= played, "consumed {} of {played}", e.consumed());
         events.try_iter().for_each(drop);
         (e, events, ring, dir)
     }
@@ -2017,6 +2088,9 @@ mod tests {
         let (mut e, events, mut ring, dir) = unseekable_engine("engine-output-failed-seek", 0);
         e.fill();
         consume(&e, &mut ring, 4800);
+        // The decoder stands at everything it produced, heard or lost with the old ring.
+        let decoded = (e.pushed_total + ((e.buf.len() - e.buf_pos) / 2) as i64) as f64 / 48000.0;
+        assert!(decoded > 0.1);
         let (new_ring, _new_rx) = rtrb::RingBuffer::new(44100 * 2 * 3 / 10);
         e.handle(Command::SetOutput { ring: new_ring, rate: 44100, generation: 0 });
         let evs: Vec<Event> = events.try_iter().collect();
@@ -2026,7 +2100,83 @@ mod tests {
             "{evs:?}"
         );
         let pos = e.position().as_secs_f64();
-        assert!((pos - 0.1).abs() <= 0.001, "position {pos}");
+        assert!((pos - decoded).abs() <= 0.001, "position {pos}, decoder {decoded}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn set_output_after_failed_seek_announces_pending_successor() {
+        let (mut e, events, mut ring, dir) = unseekable_engine("engine-output-failed-seek-gapless", 0);
+        e.fill();
+        consume(&e, &mut ring, 4800);
+        // The unseekable decoder is a gapless successor, 2400 frames in.
+        let info = e.cur.as_ref().unwrap().decoder.info.clone();
+        let mark = e.pushed_total - 2400;
+        e.transitions.push_back((mark, info.clone(), ReplayGain::default(), 2));
+        let decoded = (2400 + (e.buf.len() - e.buf_pos) / 2) as f64 / 48000.0;
+        let (new_ring, _new_rx) = rtrb::RingBuffer::new(44100 * 2 * 3 / 10);
+        e.handle(Command::SetOutput { ring: new_ring, rate: 44100, generation: 0 });
+        let evs: Vec<Event> = events.try_iter().collect();
+        assert_eq!(
+            evs.iter().filter(|ev| matches!(ev, Event::Advanced { token: 2, .. })).count(),
+            1,
+            "{evs:?}"
+        );
+        assert!(e.transitions.is_empty());
+        let pos = e.position().as_secs_f64();
+        assert!((pos - decoded).abs() <= 0.001, "position {pos}");
+        // No stale mark fires later.
+        e.shared.consumed.fetch_add(10_000, Ordering::AcqRel);
+        e.check_progress();
+        assert!(!events.try_iter().any(|ev| matches!(ev, Event::Advanced { .. })));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn unacked_flush_still_arms_the_stall_detector() {
+        let (mut e, _events, mut ring, dir) = unseekable_engine("engine-stall-flush", 4800);
+        // The seek succeeds on a seekable decoder: reload one.
+        let p = dir.join("t.wav");
+        e.load(p, true, ReplayGain::default(), 1);
+        consume(&e, &mut ring, 0);
+        e.fill();
+        e.handle(Command::Seek(Duration::from_millis(500)));
+        assert!(e.flush_pending && e.shared.flush.load(Ordering::Acquire));
+        assert!(e.pushed_total <= e.consumed());
+        let t0 = Instant::now();
+        e.check_stall(ms(t0, 0));
+        assert!(!e.shared.device_lost.load(Ordering::Acquire));
+        e.check_stall(ms(t0, 2000));
+        assert!(e.shared.device_lost.load(Ordering::Acquire));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn seek_rel_during_pending_flush_counts_from_the_last_target() {
+        let dir = crate::config::test_dir("engine-seekrel-pending");
+        let p = dir.join("t.wav");
+        crate::library::scanner::tests::write_wav(&p, 8000 * 4);
+        let (mut e, events, mut ring) = test_engine();
+        e.load(p, true, ReplayGain::default(), 1);
+        consume(&e, &mut ring, 0);
+        e.fill();
+        consume(&e, &mut ring, 4800);
+        // No callback acks the flush; old audio keeps playing.
+        e.handle(Command::Seek(Duration::from_secs(1)));
+        assert!(e.shared.flush.load(Ordering::Acquire));
+        play_unacked(&e, &mut ring, 4800);
+        events.try_iter().for_each(drop);
+        e.handle(Command::SeekRel(500));
+        let seeked: Vec<Duration> = events
+            .try_iter()
+            .filter_map(|ev| match ev {
+                Event::Seeked { pos, .. } => Some(pos),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(seeked.len(), 1);
+        let got = seeked[0].as_secs_f64();
+        assert!((got - 1.5).abs() <= 0.005, "relative seek reached {got}");
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

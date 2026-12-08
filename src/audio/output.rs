@@ -785,9 +785,13 @@ mod tests {
         push(&mut ring, &frames);
         let mut u = [9u16; 32 * 6];
         st.fill(&mut u);
+        let g = st.gain.0;
+        let want = [0.6f32, 0.2].map(|v| u16::from_sample(soft_clip(v * g)));
         for frame in u.as_chunks::<6>().0 {
             assert!(frame[2..].iter().all(|&s| s == u16::EQUILIBRIUM), "{frame:?}");
-            assert!(frame[0] != u16::EQUILIBRIUM && frame[1] != u16::EQUILIBRIUM);
+            for (got, want) in frame[..2].iter().zip(want) {
+                assert!(got.abs_diff(want) <= 1, "{frame:?} want {want}");
+            }
         }
     }
 
