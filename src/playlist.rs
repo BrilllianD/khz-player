@@ -299,13 +299,18 @@ impl Playlist {
     where
         F: FnMut(&Track, &Track) -> std::cmp::Ordering,
     {
+        self.reorder_by_path(|tracks| tracks.sort_by(|a, b| cmp(a, b)));
+    }
+
+    /// Reorders the tracks with `reorder`, keeping current, cursor and queue on their tracks.
+    fn reorder_by_path(&mut self, reorder: impl FnOnce(&mut Vec<Track>)) {
         let cur_path = self.current_track().map(|t| t.path.clone());
         let cursor_path = self
             .cursor
             .and_then(|c| self.tracks.get(c))
             .map(|t| t.path.clone());
         let queued = self.queued_paths();
-        self.tracks.sort_by(|a, b| cmp(a, b));
+        reorder(&mut self.tracks);
         self.requeue_by_paths(queued);
         self.current = cur_path.and_then(|p| self.tracks.iter().position(|t| t.path == p));
         self.cursor = cursor_path.and_then(|p| self.tracks.iter().position(|t| t.path == p));
@@ -415,22 +420,9 @@ impl Playlist {
         self.dirty = true;
     }
 
+    /// Shuffles the track order, keeping current, cursor and queue on their tracks.
     pub fn randomize(&mut self) {
-        let cur_path = self.current_track().map(|t| t.path.clone());
-        let cursor_path = self
-            .cursor
-            .and_then(|c| self.tracks.get(c))
-            .map(|t| t.path.clone());
-        let queued = self.queued_paths();
-        self.tracks.shuffle(&mut rand::rng());
-        self.requeue_by_paths(queued);
-        self.current = cur_path.and_then(|p| self.tracks.iter().position(|t| t.path == p));
-        self.cursor = cursor_path.and_then(|p| self.tracks.iter().position(|t| t.path == p));
-        self.resume_at = None;
-        self.selected.clear();
-        self.anchor = None;
-        self.invalidate_shuffle();
-        self.dirty = true;
+        self.reorder_by_path(|tracks| tracks.shuffle(&mut rand::rng()));
     }
 
     pub fn select_all(&mut self) {
