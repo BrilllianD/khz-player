@@ -63,19 +63,13 @@ pub fn show(app: &mut App, ui: &mut Ui) {
     let digits_r = Rect::from_min_size(pos2(x0, top), vec2(180.0, 60.0));
     let pos = app.position();
     let dur = app.duration();
-    let shown = match app.seek_drag {
-        Some(f) => dur.map(|d| d.mul_f32(f)).unwrap_or(pos),
-        None => pos,
-    };
-    let time_text = if app.now.is_none() || app.state == PlayerState::Stopped {
-        "  :  ".to_string()
-    } else if app.cfg.time_remaining
-        && let Some(d) = dur
-    {
-        format!("-{}", format_duration(d.saturating_sub(shown)))
-    } else {
-        format_duration(shown)
-    };
+    let time_text = time_text(
+        app.now.is_none() || app.state == PlayerState::Stopped,
+        app.cfg.time_remaining,
+        pos,
+        dur,
+        app.seek_drag,
+    );
     if widgets::digits(ui, digits_r, &time_text, &theme).clicked() {
         app.dispatch(&ctx, Action::ToggleTimeDisplay);
     }
@@ -365,6 +359,31 @@ fn seek_time_at(x: f32, bar: Rect, dur: Duration) -> Duration {
     dur.mul_f32(((x - bar.left()) / bar.width()).clamp(0.0, 1.0))
 }
 
+/// Time readout: blank when stopped, else elapsed or (with `remaining` and a
+/// known duration) `-remaining`. A seek drag shows its target time instead of
+/// `pos`.
+pub(crate) fn time_text(
+    stopped: bool,
+    remaining: bool,
+    pos: Duration,
+    dur: Option<Duration>,
+    drag: Option<f32>,
+) -> String {
+    let shown = match drag {
+        Some(f) => dur.map(|d| d.mul_f32(f)).unwrap_or(pos),
+        None => pos,
+    };
+    if stopped {
+        "  :  ".to_string()
+    } else if remaining
+        && let Some(d) = dur
+    {
+        format!("-{}", format_duration(d.saturating_sub(shown)))
+    } else {
+        format_duration(shown)
+    }
+}
+
 /// Vertical wheel movement this frame in notches; touchpad pixels count
 /// 50 to a notch.
 fn wheel_notches(i: &egui::InputState) -> f32 {
@@ -409,5 +428,40 @@ mod tests {
         assert!((at(500.0, bar) - 200.0).abs() < 1e-3);
         let flat = Rect::from_min_max(pos2(10.0, 0.0), pos2(10.0, 14.0));
         assert!(at(50.0, flat).abs() < 1e-3);
+    }
+
+    fn secs(n: u64) -> Duration {
+        Duration::from_secs(n)
+    }
+
+    #[test]
+    fn time_text_stopped_is_blank() {
+        for remaining in [true, false] {
+            assert_eq!(
+                time_text(true, remaining, secs(30), Some(secs(100)), None),
+                "  :  "
+            );
+        }
+    }
+
+    #[test]
+    fn time_text_remaining_past_one_hour() {
+        let two_h = Some(secs(7200));
+        assert_eq!(time_text(false, true, secs(600), two_h, None), "-1:50:00");
+        assert_eq!(time_text(false, true, secs(7300), two_h, None), "-0:00");
+        assert_eq!(time_text(false, false, secs(3665), two_h, None), "1:01:05");
+    }
+
+    #[test]
+    fn time_text_unknown_duration() {
+        assert_eq!(time_text(false, true, secs(75), None, None), "1:15");
+        assert_eq!(time_text(false, true, secs(75), None, Some(0.5)), "1:15");
+    }
+
+    #[test]
+    fn time_text_follows_seek_drag() {
+        let d = Some(secs(200));
+        assert_eq!(time_text(false, false, secs(10), d, Some(0.25)), "0:50");
+        assert_eq!(time_text(false, true, secs(10), d, Some(0.25)), "-2:30");
     }
 }
