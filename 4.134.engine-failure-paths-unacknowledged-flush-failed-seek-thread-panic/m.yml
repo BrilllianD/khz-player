@@ -1,11 +1,12 @@
-status: todo
+status: done
 tags:
 - audit
 assignee: null
 created: 2026-11-23T19:26:23Z
-updated: 2026-12-08T22:04:50Z
+updated: 2026-12-08T22:14:13Z
 attachments: []
 links: []
 related:
 - '120'
 type: feature
+closed: 2026-12-08T22:14:13Z
