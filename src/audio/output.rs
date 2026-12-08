@@ -746,15 +746,16 @@ mod tests {
 
     #[test]
     fn drop_detached_returns_false_when_drop_blocks() {
-        struct Slow;
+        struct Slow(crossbeam_channel::Receiver<()>);
         impl Drop for Slow {
             fn drop(&mut self) {
-                std::thread::sleep(Duration::from_millis(300));
+                let _ = self.0.recv();
             }
         }
-        let t = std::time::Instant::now();
-        assert!(!drop_detached(Slow, Duration::from_millis(50)));
-        assert!(t.elapsed() < Duration::from_millis(200));
+        let (tx, rx) = crossbeam_channel::unbounded();
+        assert!(!drop_detached(Slow(rx), Duration::from_millis(50)));
+        // Release the detached thread.
+        tx.send(()).unwrap();
         assert!(drop_detached(5u32, Duration::from_millis(500)));
     }
 

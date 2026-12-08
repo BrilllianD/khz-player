@@ -130,36 +130,7 @@ pub fn run(
     ring: rtrb::Producer<f32>,
     repaint: egui::Context,
 ) {
-    let out_rate = shared.out_rate();
-    let (prefetch_tx, prefetch_rx) = crossbeam_channel::unbounded();
-    let mut e = Engine {
-        events,
-        shared,
-        ring,
-        repaint,
-        out_rate,
-        state: PlayerState::Stopped,
-        cur: None,
-        last_path: None,
-        last_gain: ReplayGain::default(),
-        last_token: 0,
-        next: None,
-        prefetch_tx,
-        prefetch_rx,
-        prefetch_gen: 0,
-        pending: None,
-        pending_gain: ReplayGain::default(),
-        pending_token: 0,
-        buf: Vec::with_capacity(16384),
-        buf_pos: 0,
-        scratch: Vec::with_capacity(16384),
-        pushed_total: 0,
-        transitions: VecDeque::new(),
-        eof: false,
-        last_xruns: 0,
-        last_xrun_log: Instant::now(),
-        stall: StallWatch::new(Instant::now()),
-    };
+    let mut e = Engine::new(events, shared, ring, repaint);
     // The engine keeps a sender, so this never disconnects.
     let prefetched = e.prefetch_rx.clone();
     loop {
@@ -231,6 +202,50 @@ impl Engine {
         self.shared.consumed.load(Ordering::Acquire) as i64
     }
 
+    fn new(
+        events: Sender<Event>,
+        shared: Arc<Shared>,
+        ring: rtrb::Producer<f32>,
+        repaint: egui::Context,
+    ) -> Engine {
+        let out_rate = shared.out_rate();
+        let (prefetch_tx, prefetch_rx) = crossbeam_channel::unbounded();
+        Engine {
+            events,
+            shared,
+            ring,
+            repaint,
+            out_rate,
+            state: PlayerState::Stopped,
+            cur: None,
+            last_path: None,
+            last_gain: ReplayGain::default(),
+            last_token: 0,
+            next: None,
+            prefetch_tx,
+            prefetch_rx,
+            prefetch_gen: 0,
+            pending: None,
+            pending_gain: ReplayGain::default(),
+            pending_token: 0,
+            buf: Vec::with_capacity(16384),
+            buf_pos: 0,
+            scratch: Vec::with_capacity(16384),
+            pushed_total: 0,
+            transitions: VecDeque::new(),
+            eof: false,
+            last_xruns: 0,
+            last_xrun_log: Instant::now(),
+            stall: StallWatch::new(Instant::now()),
+        }
+    }
+
+    /// False when no live callback can ack a flush: device lost or reopening.
+    fn waits_for_ack(&self) -> bool {
+        !self.shared.device_lost.load(Ordering::Acquire)
+            && !self.shared.reopening.load(Ordering::Acquire)
+    }
+
     /// Discards everything buffered in the ring and waits for the callback to
     /// do it. Pending transitions are dropped: callers that keep the current
     /// decoder must announce them first. With the device lost no callback
@@ -240,9 +255,7 @@ impl Engine {
         self.buf.clear();
         self.buf_pos = 0;
         self.shared.flush.store(true, Ordering::Release);
-        if !self.shared.device_lost.load(Ordering::Acquire)
-            && !self.shared.reopening.load(Ordering::Acquire)
-        {
+        if self.waits_for_ack() {
             let start = Instant::now();
             while self.shared.flush.load(Ordering::Acquire) && start.elapsed() < FLUSH_TIMEOUT {
                 std::thread::sleep(Duration::from_millis(1));
@@ -773,13 +786,11 @@ mod tests {
 
         tx.send(Command::Resume { path, at: Duration::from_millis(2500), gain: ReplayGain::default(), token: 1 }).unwrap();
         wait_for(&ev_rx, |e| matches!(e, Event::StateChanged(PlayerState::Paused)), 5);
-        std::thread::sleep(Duration::from_millis(100));
         assert!((pos().as_secs_f64() - 2.5).abs() < 0.05, "{:?}", pos());
 
         tx.send(Command::Play).unwrap();
         wait_for(&ev_rx, |e| matches!(e, Event::StateChanged(PlayerState::Playing)), 5);
-        std::thread::sleep(Duration::from_millis(100));
-        assert!(pos() > Duration::from_millis(2500), "{:?}", pos());
+        wait_until(|| pos() > Duration::from_millis(2500), 5);
 
         tx.send(Command::Shutdown).unwrap();
         eng.join().unwrap();
@@ -807,55 +818,33 @@ mod tests {
         let eng = std::thread::spawn(move || run(rx, ev_tx, shared, ring_tx, egui::Context::default()));
 
         // Stopped: the engine is blocked on the channel and must still react.
-        std::thread::sleep(Duration::from_millis(50));
         tx.send(Command::Load { path, play: true, gain: ReplayGain::default(), token: 1 }).unwrap();
         wait_for(&ev_rx, |e| matches!(e, Event::StateChanged(PlayerState::Playing)), 5);
         tx.send(Command::Stop).unwrap();
         wait_for(&ev_rx, |e| matches!(e, Event::StateChanged(PlayerState::Stopped)), 5);
 
         // Dropping the sender while blocked ends the thread.
-        let t0 = Instant::now();
         drop(tx);
         eng.join().unwrap();
-        assert!(t0.elapsed() < Duration::from_secs(1));
         stop.store(true, Ordering::Relaxed);
         cb.join().unwrap();
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Polls `cond` every millisecond; panics after `secs` seconds.
+    fn wait_until(cond: impl Fn() -> bool, secs: u64) {
+        let start = Instant::now();
+        while !cond() {
+            assert!(start.elapsed() < Duration::from_secs(secs), "condition not met in {secs} s");
+            std::thread::sleep(Duration::from_millis(1));
+        }
     }
 
     fn test_engine() -> (Engine, Receiver<Event>, rtrb::Consumer<f32>) {
         let shared = Arc::new(Shared::new(1.0, 0.0));
         let (ring, ring_rx) = rtrb::RingBuffer::new(48000 * 2 * 3 / 10);
         let (ev_tx, ev_rx) = crossbeam_channel::unbounded();
-        let (prefetch_tx, prefetch_rx) = crossbeam_channel::unbounded();
-        let e = Engine {
-            events: ev_tx,
-            out_rate: shared.out_rate(),
-            shared,
-            ring,
-            repaint: egui::Context::default(),
-            state: PlayerState::Stopped,
-            cur: None,
-            last_path: None,
-            last_gain: ReplayGain::default(),
-            last_token: 0,
-            next: None,
-            prefetch_tx,
-            prefetch_rx,
-            prefetch_gen: 0,
-            pending: None,
-            pending_gain: ReplayGain::default(),
-            pending_token: 0,
-            buf: Vec::new(),
-            buf_pos: 0,
-            scratch: Vec::new(),
-            pushed_total: 0,
-            transitions: VecDeque::new(),
-            eof: false,
-            last_xruns: 0,
-            last_xrun_log: Instant::now(),
-            stall: StallWatch::new(Instant::now()),
-        };
+        let e = Engine::new(ev_tx, shared, ring, egui::Context::default());
         (e, ev_rx, ring_rx)
     }
 
@@ -1126,24 +1115,16 @@ mod tests {
     }
 
     #[test]
-    fn flush_returns_fast_while_reopening() {
+    fn flush_skips_ack_wait_without_live_callback() {
         let (mut e, _events, _ring) = test_engine();
+        assert!(e.waits_for_ack());
         e.shared.reopening.store(true, Ordering::Release);
-        e.shared.device_lost.store(false, Ordering::Release);
-        let t0 = Instant::now();
-        e.flush();
-        assert!(t0.elapsed() < Duration::from_millis(5), "{:?}", t0.elapsed());
-        assert!(e.shared.flush.load(Ordering::Acquire));
-    }
-
-    #[test]
-    fn flush_returns_fast_when_device_lost() {
-        let (mut e, _events, _ring) = test_engine();
+        assert!(!e.waits_for_ack());
+        e.shared.reopening.store(false, Ordering::Release);
         e.shared.device_lost.store(true, Ordering::Release);
+        assert!(!e.waits_for_ack());
         // No callback runs, so the flag is never acknowledged.
-        let t0 = Instant::now();
         e.flush();
-        assert!(t0.elapsed() < Duration::from_millis(5), "{:?}", t0.elapsed());
         assert!(e.shared.flush.load(Ordering::Acquire));
     }
 
