@@ -112,6 +112,9 @@ struct Engine {
     scratch: Vec<f32>,
     /// Frames pushed to the ring, in the callback's `consumed` domain.
     pushed_total: i64,
+    /// A flush was sent and the callback has not acked it yet: nothing may be
+    /// pushed until it does, the ack discards whatever sits in the ring.
+    flush_pending: bool,
     /// Gapless transitions waiting to become audible: (consumed mark, info, gain, token).
     transitions: VecDeque<(i64, TrackInfo, ReplayGain, LoadToken)>,
     /// Current decoder hit end of stream and nothing follows.
@@ -232,6 +235,7 @@ impl Engine {
             buf_pos: 0,
             scratch: Vec::with_capacity(16384),
             pushed_total: 0,
+            flush_pending: false,
             transitions: VecDeque::new(),
             eof: false,
             last_xruns: 0,
@@ -264,8 +268,29 @@ impl Engine {
                 tracing::debug!("flush not acknowledged by audio callback");
             }
         }
+        self.flush_pending = self.shared.flush.load(Ordering::Acquire);
         self.pushed_total = self.consumed();
         self.transitions.clear();
+    }
+
+    /// True when no flush is waiting for its ack. On a late ack the callback
+    /// may have played old audio since `flush`: resync `pushed_total` and shift
+    /// `track_start` by the same amount so the position stays at the seek target.
+    fn flush_done(&mut self) -> bool {
+        if !self.flush_pending {
+            return true;
+        }
+        if self.shared.flush.load(Ordering::Acquire) {
+            return false;
+        }
+        let now = self.consumed();
+        let delta = now - self.pushed_total;
+        if delta > 0 {
+            self.shared.track_start.fetch_add(delta, Ordering::AcqRel);
+        }
+        self.pushed_total = now;
+        self.flush_pending = false;
+        true
     }
 
     fn advanced(&mut self, info: TrackInfo, gain: ReplayGain, token: LoadToken) {
@@ -357,7 +382,7 @@ impl Engine {
             Ok(info) => {
                 self.shared
                     .track_start
-                    .store(self.consumed(), Ordering::Release);
+                    .store(self.pushed_total, Ordering::Release);
                 self.last_path = Some(info.path.clone());
                 self.last_gain = gain;
                 self.last_token = token;
@@ -393,7 +418,7 @@ impl Engine {
         self.eof = false;
         self.shared
             .track_start
-            .store(self.consumed(), Ordering::Release);
+            .store(self.pushed_total, Ordering::Release);
         self.set_state(PlayerState::Stopped);
     }
 
@@ -442,7 +467,7 @@ impl Engine {
                 let frames = (reached.as_secs_f64() * self.out_rate as f64) as i64;
                 self.shared
                     .track_start
-                    .store(self.consumed() - frames, Ordering::Release);
+                    .store(self.pushed_total - frames, Ordering::Release);
                 self.emit(Event::Seeked {
                     pos: reached,
                     token: self.last_token,
@@ -592,6 +617,9 @@ impl Engine {
     }
 
     fn fill(&mut self) {
+        if !self.flush_done() {
+            return;
+        }
         loop {
             if !self.push_buf() {
                 return;
@@ -927,6 +955,7 @@ mod tests {
         }
         let (mut e, events, mut ring) = test_engine();
         e.load(a, true, ReplayGain::default(), 1);
+        consume(&e, &mut ring, 0);
         prefetch_now(&mut e, b.clone());
         // A is shorter than the ring: decoding runs into B without any of A
         // being played, so the switch to B is pending.
@@ -935,6 +964,7 @@ mod tests {
         assert_eq!(e.last_path.as_deref(), Some(dir.join("a.wav").as_path()));
 
         e.load(c.clone(), true, ReplayGain::default(), 1);
+        consume(&e, &mut ring, 0);
         let evs: Vec<Event> = events.try_iter().collect();
         assert!(!evs.iter().any(|ev| matches!(ev, Event::Advanced { .. })), "{evs:?}");
         assert!(matches!(evs.last(), Some(Event::Loaded { info: i, .. }) if i.path == c), "{evs:?}");
@@ -989,8 +1019,9 @@ mod tests {
         let dir = crate::config::test_dir("engine-stall");
         let path = dir.join("t.wav");
         crate::library::scanner::tests::write_wav(&path, 8000 * 2);
-        let (mut e, _events, _ring_rx) = test_engine();
+        let (mut e, _events, mut ring_rx) = test_engine();
         e.load(path, true, ReplayGain::default(), 1);
+        consume(&e, &mut ring_rx, 0);
         e.fill();
         let t0 = Instant::now();
         let lost = |e: &Engine| e.shared.device_lost.load(Ordering::Acquire);
@@ -1021,6 +1052,7 @@ mod tests {
         crate::library::scanner::tests::write_wav(&path, 8000 * 2);
         let (mut e, events, mut old_rx) = test_engine();
         e.load(path, true, ReplayGain::default(), 1);
+        consume(&e, &mut old_rx, 0);
         e.fill();
         // The callback played 100 ms of it.
         let heard = 4800;
@@ -1032,7 +1064,7 @@ mod tests {
         let old_left = old_rx.slots();
         events.try_iter().for_each(drop);
 
-        let (ring, new_rx) = rtrb::RingBuffer::new(44100 * 2 * 3 / 10);
+        let (ring, mut new_rx) = rtrb::RingBuffer::new(44100 * 2 * 3 / 10);
         assert!(e.handle(Command::SetOutput { ring, rate: 44100, generation: 0 }));
         assert_eq!(e.out_rate, 44100);
         assert_eq!(e.shared.out_rate(), 44100);
@@ -1041,6 +1073,7 @@ mod tests {
         assert!((pos - 0.1).abs() < 0.010, "position {pos}");
         assert!(events.try_iter().any(|ev| matches!(ev, Event::Seeked { .. })));
 
+        consume(&e, &mut new_rx, 0);
         e.fill();
         assert!(old_rx.is_abandoned());
         assert_eq!(old_rx.slots(), old_left, "frames went to the old ring");
@@ -1059,15 +1092,17 @@ mod tests {
         for p in [&a, &b] {
             crate::library::scanner::tests::write_wav(p, 800);
         }
-        let (mut e, events, _old_rx) = test_engine();
+        let (mut e, events, mut old_rx) = test_engine();
         e.load(a, true, ReplayGain::default(), 1);
+        consume(&e, &mut old_rx, 0);
         prefetch_now(&mut e, b.clone());
         e.fill();
         assert_eq!(e.transitions.len(), 1);
         events.try_iter().for_each(drop);
 
-        let (ring, _new_rx) = rtrb::RingBuffer::new(1024);
+        let (ring, mut new_rx) = rtrb::RingBuffer::new(1024);
         e.handle(Command::SetOutput { ring, rate: 44100, generation: 0 });
+        consume(&e, &mut new_rx, 0);
         let evs: Vec<Event> = events.try_iter().collect();
         assert!(matches!(evs.first(), Some(Event::Advanced { info: i, .. }) if i.path == b), "{evs:?}");
         assert!(e.transitions.is_empty());
@@ -1094,8 +1129,9 @@ mod tests {
         let dir = crate::config::test_dir("engine-stall-reopen");
         let path = dir.join("t.wav");
         crate::library::scanner::tests::write_wav(&path, 8000 * 2);
-        let (mut e, _events, _ring_rx) = test_engine();
+        let (mut e, _events, mut ring_rx) = test_engine();
         e.load(path, true, ReplayGain::default(), 1);
+        consume(&e, &mut ring_rx, 0);
         e.fill();
         let t0 = Instant::now();
         e.shared.reopening.store(true, Ordering::Release);
@@ -1608,6 +1644,7 @@ mod tests {
         // The engine resamples each run to the output rate without losing frames.
         let (mut e, _events, mut ring) = test_engine();
         e.load(path, true, ReplayGain::default(), 1);
+        consume(&e, &mut ring, 0);
         loop {
             e.fill();
             while ring.pop().is_ok() {}
@@ -1827,6 +1864,58 @@ mod tests {
         assert_eq!(count_ended(&evs), 1);
         assert!((e.pushed_total - 72000).abs() <= 4, "pushed {}", e.pushed_total);
         assert_eq!(e.consumed(), e.pushed_total);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Plays like the callback but never touches `flush`: a callback that has not acked yet.
+    fn play_unacked(e: &Engine, ring: &mut rtrb::Consumer<f32>, frames: usize) {
+        let n = ring.slots().min(frames * 2) & !1;
+        ring.read_chunk(n).unwrap().commit_all();
+        e.shared.consumed.fetch_add(n as u64 / 2, Ordering::AcqRel);
+    }
+
+    #[test]
+    fn late_flush_ack_ends_once_without_device_lost() {
+        let dir = crate::config::test_dir("engine-late-ack");
+        let p = dir.join("t.wav");
+        crate::library::scanner::tests::write_wav(&p, 8000);
+        let (mut e, events, mut ring) = test_engine();
+        e.load(p, true, ReplayGain::default(), 1);
+        consume(&e, &mut ring, 0);
+        e.fill();
+        consume(&e, &mut ring, 4800);
+        events.try_iter().for_each(drop);
+
+        // The flush times out: no callback acks it.
+        e.handle(Command::Seek(Duration::from_millis(500)));
+        assert!(e.shared.flush.load(Ordering::Acquire));
+        let slots = ring.slots();
+        e.fill();
+        assert_eq!(ring.slots(), slots, "pushed before the ack");
+        assert!(e.pushed_total <= e.consumed());
+
+        // Old audio keeps playing until the ack.
+        play_unacked(&e, &mut ring, 960);
+        let t0 = Instant::now();
+        e.check_stall(ms(t0, 0));
+        e.check_stall(ms(t0, 2000));
+        assert!(!e.shared.device_lost.load(Ordering::Acquire));
+
+        consume(&e, &mut ring, 0);
+        e.fill();
+        let pos = e.position().as_secs_f64();
+        assert!((pos - 0.5).abs() <= 1.0 / e.out_rate as f64, "position {pos}");
+        events.try_iter().for_each(drop);
+
+        let evs = run_to_end(&mut e, &events, &mut ring);
+        assert_eq!(
+            evs.iter().filter(|ev| matches!(ev, Event::TrackEnded { token: 1 })).count(),
+            1,
+            "{evs:?}"
+        );
+        assert_eq!(count_ended(&evs), 1);
+        assert_eq!(e.pushed_total, e.consumed());
+        assert!(!e.shared.device_lost.load(Ordering::Acquire));
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
