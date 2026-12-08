@@ -502,6 +502,19 @@ mod tests {
     }
 
     #[test]
+    fn migrate_dirs_keeps_source_when_target_is_empty_dir() {
+        let d = test_dir("migrate-empty-target");
+        let from = d.join("old");
+        let to = d.join("new");
+        std::fs::create_dir_all(&from).unwrap();
+        std::fs::create_dir_all(&to).unwrap();
+        std::fs::write(from.join("a"), "old").unwrap();
+        migrate_dirs(&[(from.clone(), to.clone())]);
+        assert_eq!(std::fs::read_to_string(from.join("a")).unwrap(), "old");
+        assert!(!to.join("a").exists());
+    }
+
+    #[test]
     fn migrate_dirs_skips_missing_source() {
         let d = test_dir("migrate-missing");
         let from = d.join("old");
