@@ -3,9 +3,22 @@
 use egui::{Id, Key, Modal, RichText};
 
 use crate::app::App;
+use crate::library::Track;
 use crate::ui::playlist_panel::ScrollMode;
+use crate::ui::search;
 
 const MAX_SHOWN: usize = 200;
+
+fn hits(tracks: &[Track], query: &str) -> Vec<usize> {
+    let terms = search::terms(query);
+    tracks
+        .iter()
+        .enumerate()
+        .filter(|(_, t)| search::matches(&terms, &t.display_name().to_lowercase()))
+        .map(|(i, _)| i)
+        .take(MAX_SHOWN)
+        .collect()
+}
 
 pub fn show(app: &mut App, ctx: &egui::Context) {
     let Some(jump) = &mut app.jump else {
@@ -13,23 +26,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     };
     let theme = app.theme.clone();
     let pl = &app.playlists[app.active];
-    let terms: Vec<String> = jump
-        .query
-        .to_lowercase()
-        .split_whitespace()
-        .map(str::to_string)
-        .collect();
-    let hits: Vec<usize> = pl
-        .tracks
-        .iter()
-        .enumerate()
-        .filter(|(_, t)| {
-            let name = t.display_name().to_lowercase();
-            terms.iter().all(|w| name.contains(w.as_str()))
-        })
-        .map(|(i, _)| i)
-        .take(MAX_SHOWN)
-        .collect();
+    let hits = hits(&pl.tracks, &jump.query);
 
     let (up, down, ctrl_enter, enter) = ctx.input_mut(|i| {
         (
@@ -109,5 +106,40 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         app.scroll_to = Some((i, ScrollMode::Third));
     } else if close {
         app.jump = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn track(n: usize, artist: &str, title: &str) -> Track {
+        Track {
+            path: format!("/m/{n}.mp3").into(),
+            artist: Some(artist.into()),
+            title: Some(title.into()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn hits_match_cyrillic_terms() {
+        let tracks = vec![
+            track(0, "Кино", "Звезда по имени Солнце"),
+            track(1, "КИНО", "Группа крови"),
+            track(2, "Аквариум", "Город золотой"),
+        ];
+        assert_eq!(hits(&tracks, "КИНО звез"), [0]);
+        assert_eq!(hits(&tracks, "кино"), [0, 1]);
+        assert_eq!(hits(&tracks, ""), [0, 1, 2]);
+    }
+
+    #[test]
+    fn hits_cap_at_max_shown() {
+        let tracks: Vec<Track> = (0..201).map(|n| track(n, "a", "t")).collect();
+        let h = hits(&tracks, "t");
+        assert_eq!(h.len(), MAX_SHOWN);
+        assert_eq!(h.last(), Some(&199));
+        assert_eq!(hits(&tracks, "").len(), MAX_SHOWN);
     }
 }

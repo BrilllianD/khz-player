@@ -7,6 +7,7 @@ use egui::{Align2, FontId, Rect, RichText, Sense, Ui, pos2, vec2};
 use crate::app::App;
 use crate::library::{Track, format_duration, group_key};
 use crate::theme::Theme;
+use crate::ui::search;
 
 pub struct Album {
     pub name: String,
@@ -84,11 +85,7 @@ pub fn refresh(cache: &mut Cache, library: &[Track], generation: u64, query: &st
         cache.generation = Some(generation);
     }
     cache.query = query.to_string();
-    let terms: Vec<String> = query
-        .to_lowercase()
-        .split_whitespace()
-        .map(str::to_string)
-        .collect();
+    let terms = search::terms(query);
     if !terms.is_empty() && cache.hay.is_empty() {
         cache.hay = library.iter().map(haystack).collect();
     }
@@ -96,7 +93,7 @@ pub fn refresh(cache: &mut Cache, library: &[Track], generation: u64, query: &st
     let mut matches = 0;
     let mut prev: Option<usize> = None;
     for i in cache.order.iter().copied() {
-        if !terms.iter().all(|w| cache.hay[i].contains(w.as_str())) {
+        if !search::matches(&terms, cache.hay.get(i).map_or("", String::as_str)) {
             continue;
         }
         matches += 1;
@@ -516,6 +513,19 @@ mod tests {
         assert_eq!(c.artists[0].albums.len(), 2);
         let star = c.artists[0].albums.iter().find(|al| al.name.to_lowercase() == "звезда");
         assert_eq!(star.expect("album").tracks, [0, 1]);
+    }
+
+    #[test]
+    fn search_folds_cyrillic_and_requires_all_terms() {
+        let lib = vec![
+            track("Кино", "Звезда по имени Солнце", 1, "Звезда"),
+            track("КИНО", "Группа крови", 1, "Спокойная ночь"),
+            track("Аквариум", "Равноденствие", 1, "Звезда"),
+        ];
+        let mut c = Cache::default();
+        refresh(&mut c, &lib, 1, "КИНО звез");
+        assert_eq!(c.matches, 1);
+        assert_eq!(c.artists[0].tracks(), [0]);
     }
 
     #[test]

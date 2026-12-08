@@ -7,6 +7,7 @@ pub mod jump_dialog;
 pub mod library_panel;
 pub mod main_panel;
 pub mod playlist_panel;
+pub mod search;
 pub mod settings;
 pub mod widgets;
 
