@@ -14,3 +14,11 @@ why: library hay is cached lowercased; lowercasing inside matches would redo it 
 evidence: inferred: src/ui/library_panel.rs:51-61 haystack lowercases, refresh caches it in Cache.hay
 result: open
 
+## 2026-12-08T21:45:11Z — Bronnikov Aleksandr
+
+phase: -
+decision: time_text takes plain values (stopped, remaining, pos, dur, drag), not &App
+why: testable without an App, same pattern as seek_time_at
+evidence: measured: src/ui/main_panel.rs:361 seek_time_at is pure and tested at :400
+result: open
+
