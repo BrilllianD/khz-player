@@ -21,9 +21,12 @@ impl App {
 
     /// With AUTO on, stores (or with `None` drops) the playing track's preset mapping.
     pub(super) fn remember_auto(&self, preset: Option<&str>) {
-        if self.cfg.eq.auto
-            && let (Some(db), Some(now)) = (&self.db, &self.now)
-            && let Err(e) = db::eq_auto_set(db, &now.path, preset)
+        if let Some(path) = auto_target(
+            self.cfg.eq.auto,
+            self.db.is_some(),
+            self.now.as_ref().map(|n| n.path.as_path()),
+        ) && let Some(db) = &self.db
+            && let Err(e) = db::eq_auto_set(db, path, preset)
         {
             tracing::warn!("eq auto: {e}");
         }
@@ -105,5 +108,24 @@ impl App {
             self.cfg.eq.preset = p.name;
             self.push_eq();
         }
+    }
+}
+
+/// The track whose preset mapping to write: only with AUTO on and a database.
+fn auto_target(auto: bool, db_open: bool, now: Option<&Path>) -> Option<&Path> {
+    if auto && db_open { now } else { None }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn auto_target_rules() {
+        let p = Path::new("/m/a.mp3");
+        assert_eq!(auto_target(false, true, Some(p)), None);
+        assert_eq!(auto_target(true, false, Some(p)), None);
+        assert_eq!(auto_target(true, true, None), None);
+        assert_eq!(auto_target(true, true, Some(p)), Some(p));
     }
 }

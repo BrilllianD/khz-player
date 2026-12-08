@@ -2,6 +2,7 @@ use super::*;
 use crate::library::art;
 use crate::ui::playlist_panel::ScrollMode;
 use super::playlists::refresh_entries;
+use crate::playlist::Repeat;
 use transport::Backend;
 
 /// Minimum time between attempts to reopen a lost audio output.
@@ -235,15 +236,10 @@ impl App {
     /// the list has failed in a row.
     pub(super) fn skip_failed(&mut self, path: &Path) {
         let pl = self.playing();
-        if pl.current_track().is_none_or(|t| t.path != path) {
-            return;
-        }
+        let current = pl.current_track().map(|t| t.path.clone());
         let len = pl.len();
-        self.load_failures += 1;
-        if self.load_failures < len {
+        if skip_after_failure(current.as_deref(), path, len, &mut self.load_failures) {
             self.next();
-        } else {
-            self.load_failures = 0;
         }
     }
 
@@ -294,15 +290,8 @@ impl App {
         self.load_failures = 0;
         self.failed.remove(&info.path);
         if gapless && self.playing_list < self.playlists.len() {
-            // The engine moved on by itself; advance the playlist pointer to match.
             let (repeat, shuffle) = (self.cfg.repeat, self.cfg.shuffle);
-            let pl = self.playing();
-            let expected = pl.peek_next(repeat, shuffle, true);
-            if expected.and_then(|i| pl.tracks.get(i)).map(|t| &t.path) == Some(&info.path) {
-                pl.next(repeat, shuffle, true);
-            } else if let Some(i) = pl.tracks.iter().position(|t| t.path == info.path) {
-                pl.set_current(i);
-            }
+            sync_gapless(&mut self.playlists[self.playing_list], repeat, shuffle, &info.path);
         }
         let track = self
             .playlists
@@ -583,6 +572,36 @@ fn open_uri_plays(state: PlayerState, play_pending: bool) -> bool {
     state == PlayerState::Stopped && !play_pending
 }
 
+/// The engine moved on by itself; advance the playlist pointer to match.
+fn sync_gapless(pl: &mut Playlist, repeat: Repeat, shuffle: bool, path: &Path) {
+    let expected = pl.peek_next(repeat, shuffle, true);
+    if expected.and_then(|i| pl.tracks.get(i)).map(|t| t.path.as_path()) == Some(path) {
+        pl.next(repeat, shuffle, true);
+    } else if let Some(i) = pl.tracks.iter().position(|t| t.path == path) {
+        pl.set_current(i);
+    }
+}
+
+/// Whether to move on after a failed load: only for the current track, and
+/// not once every track of the list has failed in a row.
+fn skip_after_failure(
+    current: Option<&Path>,
+    failed: &Path,
+    len: usize,
+    failures: &mut usize,
+) -> bool {
+    if current != Some(failed) {
+        return false;
+    }
+    *failures += 1;
+    if *failures < len {
+        true
+    } else {
+        *failures = 0;
+        false
+    }
+}
+
 #[cfg(test)]
 mod routing_tests {
     use super::*;
@@ -664,6 +683,69 @@ mod routing_tests {
             assert!(!video_event_applies(&ev, None));
         }
         assert!(video_event_applies(&VideoEvent::WindowClosed, None));
+    }
+
+    fn rows(paths: &[&str]) -> Playlist {
+        let mut p = Playlist::new("t");
+        p.add(paths.iter().map(|s| Track::from_path(PathBuf::from(s))));
+        p
+    }
+
+    fn three(current: usize) -> Playlist {
+        let mut p = rows(&["/m/0.mp3", "/m/1.mp3", "/m/2.mp3"]);
+        p.set_current(current);
+        p
+    }
+
+    #[test]
+    fn gapless_sync_follows_engine() {
+        let mut p = three(0);
+        sync_gapless(&mut p, Repeat::Off, false, Path::new("/m/1.mp3"));
+        assert_eq!(p.current, Some(1));
+
+        let mut p = rows(&["/m/a", "/m/b", "/m/a"]);
+        p.set_current(1);
+        sync_gapless(&mut p, Repeat::Off, false, Path::new("/m/a"));
+        assert_eq!(p.current, Some(2));
+
+        let mut p = three(0);
+        p.enqueue(2);
+        sync_gapless(&mut p, Repeat::Off, false, Path::new("/m/2.mp3"));
+        assert_eq!(p.current, Some(2));
+        assert_eq!(p.queue_pos(2), None);
+
+        let mut p = three(0);
+        sync_gapless(&mut p, Repeat::Off, false, Path::new("/m/2.mp3"));
+        assert_eq!(p.current, Some(2));
+
+        let mut p = three(2);
+        sync_gapless(&mut p, Repeat::One, false, Path::new("/m/2.mp3"));
+        assert_eq!(p.current, Some(2));
+
+        let mut p = three(0);
+        sync_gapless(&mut p, Repeat::Off, false, Path::new("/x"));
+        assert_eq!(p.current, Some(0));
+
+        let mut p = three(2);
+        sync_gapless(&mut p, Repeat::All, false, Path::new("/m/0.mp3"));
+        assert_eq!(p.current, Some(0));
+        let mut p = three(2);
+        sync_gapless(&mut p, Repeat::Off, false, Path::new("/m/0.mp3"));
+        assert_eq!(p.current, Some(0));
+    }
+
+    #[test]
+    fn skip_after_failure_counts_streak() {
+        let cur = Path::new("/m/1.mp3");
+        let mut n = 0;
+        assert!(!skip_after_failure(Some(Path::new("/other")), cur, 3, &mut n));
+        assert_eq!(n, 0);
+        assert!(!skip_after_failure(None, cur, 3, &mut n));
+        assert_eq!(n, 0);
+        assert!(skip_after_failure(Some(cur), cur, 3, &mut n));
+        assert!(skip_after_failure(Some(cur), cur, 3, &mut n));
+        assert!(!skip_after_failure(Some(cur), cur, 3, &mut n));
+        assert_eq!(n, 0);
     }
 }
 

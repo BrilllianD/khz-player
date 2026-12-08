@@ -14,12 +14,8 @@ impl App {
             self.toast(m);
         }
         // Remember the list that is playing, so the next start resumes it.
-        let list = if self.now.is_some() {
-            self.playing_list
-        } else {
-            self.active
-        };
-        let playing = self.now.is_some() && self.state != PlayerState::Stopped;
+        let (list, playing) =
+            resume_source(self.now.is_some(), self.state, self.playing_list, self.active);
         if let Some(s) = session_keys(
             self.db.is_some(),
             self.playlists.get(list),
@@ -184,6 +180,17 @@ pub(super) fn failure_toast(failed: &mut bool, error: Option<String>, succeeded:
     }
 }
 
+/// The list to remember for the next start, and whether a position is saved.
+fn resume_source(
+    loaded: bool,
+    state: PlayerState,
+    playing_list: usize,
+    active: usize,
+) -> (usize, bool) {
+    let list = if loaded { playing_list } else { active };
+    (list, loaded && state != PlayerState::Stopped)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -282,5 +289,12 @@ mod tests {
         assert!(failure_toast(&mut failed, None, true).is_none());
         assert!(!failed);
         assert!(failure_toast(&mut failed, e(), false).is_some());
+    }
+
+    #[test]
+    fn resume_source_rules() {
+        assert_eq!(resume_source(true, PlayerState::Paused, 2, 0), (2, true));
+        assert_eq!(resume_source(true, PlayerState::Stopped, 2, 0), (2, false));
+        assert_eq!(resume_source(false, PlayerState::Playing, 2, 0), (0, false));
     }
 }

@@ -97,7 +97,7 @@ impl App {
                         self.playlists[i].add(tracks);
                         self.after_playlist_edit();
                         let played = self.add_job.as_ref().is_some_and(|j| j.played);
-                        if play && !played {
+                        if add_plays(play, played) {
                             self.play_index(i, start);
                             if let Some(j) = &mut self.add_job {
                                 j.played = true;
@@ -226,32 +226,22 @@ impl App {
             d.dirty = true;
             self.playlists.push(d);
         }
-        let fix = |i: usize| if i > idx { i - 1 } else { i };
-        let retarget = |t: &mut AddTarget| {
-            if let AddTarget::List(i) = *t {
-                *t = if i == idx {
-                    AddTarget::Dropped
-                } else {
-                    AddTarget::List(fix(i))
-                };
-            }
-        };
         if let Some(j) = &mut self.add_job {
-            retarget(&mut j.target);
+            j.target = retarget(j.target, idx);
             if j.target == AddTarget::Dropped {
                 j.job.cancel();
             }
         }
         for r in &mut self.add_queue {
-            retarget(&mut r.target);
+            r.target = retarget(r.target, idx);
         }
-        self.active = fix(self.active).min(self.playlists.len() - 1);
-        if self.playing_list == idx {
+        let (active, playing_list, was_playing) =
+            lists_after_delete(self.active, self.playing_list, idx, self.playlists.len());
+        self.active = active;
+        self.playing_list = playing_list;
+        if was_playing {
             // The track keeps playing; next/prev continue in the visible list.
-            self.playing_list = self.active;
             self.t_prefetch(None);
-        } else {
-            self.playing_list = fix(self.playing_list);
         }
         // Positions of the remaining lists changed.
         for p in &mut self.playlists {
@@ -401,6 +391,39 @@ pub(super) fn refresh_entries(
     Refreshed { changed, now }
 }
 
+/// Only the first batch of an add request that asked to play starts playback.
+fn add_plays(play: bool, played: bool) -> bool {
+    play && !played
+}
+
+/// The add target after list `removed` was deleted.
+fn retarget(t: AddTarget, removed: usize) -> AddTarget {
+    match t {
+        AddTarget::List(i) if i == removed => AddTarget::Dropped,
+        AddTarget::List(i) if i > removed => AddTarget::List(i - 1),
+        other => other,
+    }
+}
+
+/// New active list, new playing list and whether the playing list was the
+/// removed one, after list `removed` was deleted. `len_after` counts the
+/// lists left (at least 1).
+fn lists_after_delete(
+    active: usize,
+    playing_list: usize,
+    removed: usize,
+    len_after: usize,
+) -> (usize, usize, bool) {
+    debug_assert!(len_after > 0);
+    let fix = |i: usize| if i > removed { i - 1 } else { i };
+    let active = fix(active).min(len_after - 1);
+    if playing_list == removed {
+        (active, active, true)
+    } else {
+        (active, fix(playing_list), false)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -431,5 +454,30 @@ mod tests {
         assert!(!r.changed && r.now.is_none());
         let r = refresh_entries(&mut pls, None, &[track("/a", Some(9.0))], |_, _| false);
         assert!(!r.changed);
+    }
+
+    #[test]
+    fn add_plays_first_batch_only() {
+        assert!(add_plays(true, false));
+        assert!(!add_plays(true, true));
+        assert!(!add_plays(false, false));
+    }
+
+    #[test]
+    fn retarget_after_delete() {
+        assert_eq!(retarget(AddTarget::List(0), 1), AddTarget::List(0));
+        assert_eq!(retarget(AddTarget::List(1), 1), AddTarget::Dropped);
+        assert_eq!(retarget(AddTarget::List(2), 1), AddTarget::List(1));
+        assert_eq!(retarget(AddTarget::Fill, 1), AddTarget::Fill);
+        assert_eq!(retarget(AddTarget::Dropped, 1), AddTarget::Dropped);
+    }
+
+    #[test]
+    fn lists_after_delete_rules() {
+        assert_eq!(lists_after_delete(2, 0, 1, 3), (1, 0, false));
+        assert_eq!(lists_after_delete(1, 1, 1, 2), (1, 1, true));
+        assert_eq!(lists_after_delete(2, 2, 2, 2), (1, 1, true));
+        assert_eq!(lists_after_delete(0, 2, 0, 2), (0, 1, false));
+        assert_eq!(lists_after_delete(0, 0, 0, 1), (0, 0, true));
     }
 }
