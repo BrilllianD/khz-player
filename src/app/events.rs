@@ -722,6 +722,12 @@ mod routing_tests {
         sync_gapless(&mut p, Repeat::One, false, Path::new("/m/2.mp3"));
         assert_eq!(p.current, Some(2));
 
+        // Repeat::One on the second of two equal paths keeps that row.
+        let mut p = rows(&["/m/a", "/m/b", "/m/a"]);
+        p.set_current(2);
+        sync_gapless(&mut p, Repeat::One, false, Path::new("/m/a"));
+        assert_eq!(p.current, Some(2));
+
         let mut p = three(0);
         sync_gapless(&mut p, Repeat::Off, false, Path::new("/x"));
         assert_eq!(p.current, Some(0));

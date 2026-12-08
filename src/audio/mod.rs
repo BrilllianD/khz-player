@@ -8,7 +8,7 @@ pub mod spectrum;
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use crossbeam_channel::{Receiver, Sender};
@@ -81,6 +81,9 @@ pub struct AudioHandle {
     _output: Option<output::Output>,
     repaint: egui::Context,
     thread: Option<std::thread::JoinHandle<()>>,
+    /// Set by `RepaintOnExit` before its repaint, or when a send finds the
+    /// command channel closed; `JoinHandle::is_finished()` can lag behind both.
+    exited: Arc<AtomicBool>,
 }
 
 impl AudioHandle {
@@ -122,11 +125,13 @@ impl AudioHandle {
         let (tx, rx) = crossbeam_channel::unbounded();
         let (ev_tx, ev_rx) = crossbeam_channel::unbounded();
         let (eng_shared, eng_repaint) = (shared.clone(), repaint.clone());
+        let exited = Arc::new(AtomicBool::new(false));
+        let eng_exited = exited.clone();
         let thread = std::thread::Builder::new()
             .name("audio-engine".into())
             .spawn(move || {
                 // Wakes the UI when the thread ends, normally or by unwinding.
-                let _repaint = RepaintOnExit(eng_repaint.clone());
+                let _repaint = RepaintOnExit { ctx: eng_repaint.clone(), exited: eng_exited };
                 engine::run(rx, ev_tx, eng_shared, ring, eng_repaint)
             })
             .expect("spawn audio engine");
@@ -140,6 +145,7 @@ impl AudioHandle {
             _output: output,
             repaint,
             thread: Some(thread),
+            exited,
         }
     }
 
@@ -154,7 +160,8 @@ impl AudioHandle {
 
     /// True once the engine thread has ended (shutdown or panic); commands sent after that are lost.
     pub fn engine_stopped(&self) -> bool {
-        self.thread.as_ref().is_none_or(|t| t.is_finished())
+        self.exited.load(Ordering::Acquire)
+            || self.thread.as_ref().is_none_or(|t| t.is_finished())
     }
 
     /// Opens `device`, or the default, again after a device loss or a failed start
@@ -192,7 +199,9 @@ impl AudioHandle {
             generation,
         });
         if sent.is_err() {
-            // The engine thread is gone: nobody will take the ring.
+            // The engine thread is gone (its receiver dropped while `run`
+            // unwinds, before `RepaintOnExit`): nobody will take the ring.
+            self.exited.store(true, Ordering::Release);
             self.shared.reopening.store(false, Ordering::Release);
             self.shared.device_lost.store(true, Ordering::Release);
             anyhow::bail!("audio engine stopped");
@@ -210,15 +219,19 @@ impl AudioHandle {
     }
 }
 
-struct RepaintOnExit(egui::Context);
+struct RepaintOnExit {
+    ctx: egui::Context,
+    exited: Arc<AtomicBool>,
+}
 
 impl Drop for RepaintOnExit {
     fn drop(&mut self) {
-        self.0.request_repaint();
+        self.exited.store(true, Ordering::Release);
+        self.ctx.request_repaint();
         // The repaint runs during the unwind, before `JoinHandle::is_finished()`
         // turns true: a frame that sees a live thread would then idle. A later
         // frame sees the finished thread.
-        self.0.request_repaint_after(std::time::Duration::from_millis(100));
+        self.ctx.request_repaint_after(std::time::Duration::from_millis(100));
     }
 }
 
@@ -248,6 +261,23 @@ mod tests {
             assert!(start.elapsed() < Duration::from_secs(5), "engine thread did not end");
             std::thread::sleep(Duration::from_millis(1));
         }
+        assert!(h.engine_stopped());
+    }
+
+    #[test]
+    fn dropping_repaint_on_exit_sets_the_flag() {
+        let exited = Arc::new(AtomicBool::new(false));
+        let guard = RepaintOnExit { ctx: egui::Context::default(), exited: exited.clone() };
+        assert!(!exited.load(Ordering::Acquire));
+        drop(guard);
+        assert!(exited.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn engine_stopped_follows_the_flag_while_the_thread_lives() {
+        let h = AudioHandle::without_output(egui::Context::default());
+        assert!(!h.engine_stopped());
+        h.exited.store(true, Ordering::Release);
         assert!(h.engine_stopped());
     }
 }
