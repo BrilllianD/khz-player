@@ -350,7 +350,7 @@ impl App {
             && !r.warned_outside
         {
             r.warned_outside = true;
-            self.toast("Downloaded outside the library folders: added to the playlist only");
+            self.notice("Downloaded outside the library folders: added to the playlist only");
         }
     }
 

@@ -356,7 +356,7 @@ impl App {
             app.reopen_failing = true;
         }
         if app.audio.device_fallback {
-            app.toast(events::DEVICE_FALLBACK_MSG);
+            app.notice(events::DEVICE_FALLBACK_MSG);
         }
 
         if !args.is_empty() {
@@ -394,9 +394,17 @@ impl App {
         app
     }
 
+    /// A failure: shown and logged at warn.
     pub fn toast(&mut self, msg: impl Into<String>) {
         let msg = msg.into();
         tracing::warn!("{msg}");
+        self.toasts.push((msg, Instant::now()));
+    }
+
+    /// A non-failure message: shown like a toast, logged at info.
+    pub fn notice(&mut self, msg: impl Into<String>) {
+        let msg = msg.into();
+        tracing::info!("{msg}");
         self.toasts.push((msg, Instant::now()));
     }
 

@@ -169,7 +169,7 @@ impl App {
         let path = expand_tilde(path);
         let pl = &self.playlists[self.active];
         match m3u::write(&path, &pl.tracks) {
-            Ok(()) => self.toast(format!("Saved {}", path.display())),
+            Ok(()) => self.notice(format!("Saved {}", path.display())),
             Err(e) => self.toast(format!("Cannot write {}: {e}", path.display())),
         }
     }

@@ -180,7 +180,7 @@ impl App {
     pub fn toggle_stop_after(&mut self) {
         self.stop_after = !self.stop_after;
         let on = if self.stop_after { "on" } else { "off" };
-        self.toast(format!("Stop after current: {on}"));
+        self.notice(format!("Stop after current: {on}"));
         self.refresh_prefetch();
     }
 
@@ -189,11 +189,11 @@ impl App {
             let mins = self.cfg.sleep_minutes;
             let deadline = Instant::now() + Duration::from_secs(u64::from(mins) * 60);
             self.sleep = Sleep::Armed { deadline };
-            self.toast(format!("Sleep timer: {mins} min"));
+            self.notice(format!("Sleep timer: {mins} min"));
         } else {
             self.sleep = Sleep::Off;
             self.audio.shared.sleep_gain.store(1.0);
-            self.toast("Sleep timer off");
+            self.notice("Sleep timer off");
         }
     }
 
@@ -214,7 +214,7 @@ impl App {
             SleepStep::Pause => {
                 self.audio.shared.sleep_gain.store(0.0);
                 self.t_pause();
-                self.toast("Sleep timer: paused");
+                self.notice("Sleep timer: paused");
             }
             SleepStep::Restore => self.audio.shared.sleep_gain.store(1.0),
         }

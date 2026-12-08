@@ -207,9 +207,9 @@ impl App {
                     v.set_device(self.cfg.output_device.as_deref());
                 }
                 if self.audio.device_fallback {
-                    self.toast(DEVICE_FALLBACK_MSG);
+                    self.notice(DEVICE_FALLBACK_MSG);
                 } else if !manual || was_failing {
-                    self.toast("Audio output restored");
+                    self.notice("Audio output restored");
                 }
             }
             Err(e) => {
