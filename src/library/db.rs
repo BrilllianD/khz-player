@@ -64,14 +64,45 @@ pub fn open_memory() -> rusqlite::Result<Connection> {
 }
 
 fn setup(conn: &Connection) -> rusqlite::Result<()> {
-    conn.pragma_update(None, "journal_mode", "WAL")?;
+    // First, so a second opener waits instead of failing while the first switches a
+    // fresh file to WAL.
+    conn.busy_timeout(std::time::Duration::from_secs(5))?;
+    enable_wal(conn)?;
     conn.pragma_update(None, "synchronous", "NORMAL")?;
     conn.pragma_update(None, "foreign_keys", "ON")?;
-    conn.busy_timeout(std::time::Duration::from_secs(5))?;
     migrate(conn)
 }
 
+/// Switching a fresh file to WAL needs an exclusive lock, and SQLite does not run the busy
+/// handler for it when another opener is switching at the same time, so retry here.
+fn enable_wal(conn: &Connection) -> rusqlite::Result<()> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        match conn.pragma_update(None, "journal_mode", "WAL") {
+            Err(rusqlite::Error::SqliteFailure(e, _))
+                if e.code == rusqlite::ErrorCode::DatabaseBusy
+                    && std::time::Instant::now() < deadline =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            r => return r,
+        }
+    }
+}
+
 const SCHEMA_VERSION: i64 = 6;
+
+type StepBody = fn(&Connection) -> rusqlite::Result<()>;
+
+// Every step runs through `locked_step`. The v6 comment: ReplayGain columns. Unlike v4 the
+// rows stay: mtime = -1 never matches a file stamp, so the next scan re-reads every file,
+// and App::new starts that scan (`needs_rescan`).
+const STEPS: [(i64, StepBody); 4] = [
+    (1, migrate_v1),
+    (4, migrate_v4),
+    (5, migrate_v5),
+    (6, migrate_v6),
+];
 
 fn migrate(conn: &Connection) -> rusqlite::Result<()> {
     let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
@@ -84,57 +115,66 @@ fn migrate(conn: &Connection) -> rusqlite::Result<()> {
             )),
         ));
     }
-    if version < 1 {
-        conn.execute_batch(&format!("BEGIN; {SCHEMA_V1} PRAGMA user_version = 1; COMMIT;"))?;
-    }
-    if version < 4 {
-        // Tag reading changed (relaxed parsing, CP1251 repair, '?'-only tags);
-        // drop cached metadata so the next scan re-reads every file. Playlists
-        // keep their paths.
-        conn.execute_batch("BEGIN; DELETE FROM tracks; PRAGMA user_version = 4; COMMIT;")?;
-    }
-    if version < 5 {
-        // Paths become raw bytes. A TEXT-affinity column stores BLOBs unchanged, so no
-        // table rebuild is needed. Old lossy rows stop matching and are pruned by the
-        // next scan.
-        conn.execute_batch(
-            "BEGIN; \
-             UPDATE tracks SET path = CAST(path AS BLOB) WHERE typeof(path) = 'text'; \
-             UPDATE playlist_items SET path = CAST(path AS BLOB) WHERE typeof(path) = 'text'; \
-             UPDATE eq_auto SET path = CAST(path AS BLOB) WHERE typeof(path) = 'text'; \
-             DROP INDEX IF EXISTS idx_tracks_artist_album; \
-             PRAGMA user_version = 5; COMMIT;",
-        )?;
-    }
-    if version < 6 {
-        // ReplayGain columns. Unlike v4 the rows stay: mtime = -1 never matches a file
-        // stamp, so the next scan re-reads every file, and App::new starts that scan
-        // (`needs_rescan`).
-        // Another instance may be migrating at the same time: take the write lock first,
-        // then re-check the version and the columns under it.
-        conn.execute_batch("BEGIN IMMEDIATE;")?;
-        if let Err(e) = migrate_v6(conn) {
-            // Keep the migration error; a failed rollback ends with the connection anyway.
-            let _ = conn.execute_batch("ROLLBACK;");
-            return Err(e);
+    for (target, body) in STEPS {
+        if version < target {
+            locked_step(conn, target, body)?;
         }
-        conn.execute_batch("COMMIT;")?;
     }
     Ok(())
 }
 
-/// Runs inside a write transaction. No-op when another instance already migrated.
-fn migrate_v6(conn: &Connection) -> rusqlite::Result<()> {
-    let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
-    if version >= 6 {
-        return Ok(());
+/// Runs one migration step. Another instance may be migrating at the same time: take the
+/// write lock first, then re-read the version under it and skip when the step is done.
+fn locked_step(conn: &Connection, target: i64, body: StepBody) -> rusqlite::Result<()> {
+    conn.execute_batch("BEGIN IMMEDIATE;")?;
+    let run = || -> rusqlite::Result<bool> {
+        let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
+        if version >= target {
+            return Ok(false);
+        }
+        body(conn)?;
+        conn.execute_batch(&format!("PRAGMA user_version = {target};"))?;
+        Ok(true)
+    };
+    if let Err(e) = run() {
+        // Keep the migration error; a failed rollback ends with the connection anyway.
+        let _ = conn.execute_batch("ROLLBACK;");
+        return Err(e);
     }
+    conn.execute_batch("COMMIT;")
+}
+
+fn migrate_v1(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(SCHEMA_V1)
+}
+
+fn migrate_v4(conn: &Connection) -> rusqlite::Result<()> {
+    // Tag reading changed (relaxed parsing, CP1251 repair, '?'-only tags);
+    // drop cached metadata so the next scan re-reads every file. Playlists
+    // keep their paths.
+    conn.execute_batch("DELETE FROM tracks;")
+}
+
+fn migrate_v5(conn: &Connection) -> rusqlite::Result<()> {
+    // Paths become raw bytes. A TEXT-affinity column stores BLOBs unchanged, so no
+    // table rebuild is needed. Old lossy rows stop matching and are pruned by the
+    // next scan.
+    conn.execute_batch(
+        "UPDATE tracks SET path = CAST(path AS BLOB) WHERE typeof(path) = 'text'; \
+         UPDATE playlist_items SET path = CAST(path AS BLOB) WHERE typeof(path) = 'text'; \
+         UPDATE eq_auto SET path = CAST(path AS BLOB) WHERE typeof(path) = 'text'; \
+         DROP INDEX IF EXISTS idx_tracks_artist_album;",
+    )
+}
+
+/// Body of the v6 step; runs inside `locked_step`.
+fn migrate_v6(conn: &Connection) -> rusqlite::Result<()> {
     for col in ["rg_track_gain", "rg_track_peak", "rg_album_gain", "rg_album_peak"] {
         if !has_column(conn, "tracks", col)? {
             conn.execute_batch(&format!("ALTER TABLE tracks ADD COLUMN {col} REAL;"))?;
         }
     }
-    conn.execute_batch("UPDATE tracks SET mtime = -1; PRAGMA user_version = 6;")
+    conn.execute_batch("UPDATE tracks SET mtime = -1;")
 }
 
 fn has_column(conn: &Connection, table: &str, col: &str) -> rusqlite::Result<bool> {
@@ -496,9 +536,87 @@ mod tests {
             [],
         )
         .unwrap();
-        migrate_v6(&conn).unwrap();
+        locked_step(&conn, 6, migrate_v6).unwrap();
         let mtime: i64 = conn.query_row("SELECT mtime FROM tracks", [], |r| r.get(0)).unwrap();
         assert_eq!(mtime, 7, "a finished migration must not be redone");
+    }
+
+    #[test]
+    fn every_step_is_a_noop_on_a_migrated_db() {
+        let conn = open_memory().unwrap();
+        conn.execute(
+            "INSERT INTO tracks (path, mtime, size) VALUES (CAST('/m/a.mp3' AS BLOB), 7, 2)",
+            [],
+        )
+        .unwrap();
+        conn.execute("INSERT INTO playlists (id, name, position) VALUES (1, 'P', 0)", [])
+            .unwrap();
+        conn.execute(
+            "INSERT INTO playlist_items (playlist_id, position, path) \
+             VALUES (1, 0, CAST('/m/a.mp3' AS BLOB))",
+            [],
+        )
+        .unwrap();
+        for (target, body) in STEPS {
+            locked_step(&conn, target, body).unwrap();
+        }
+        let v: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
+        assert_eq!(v, 6);
+        let mtime: i64 = conn.query_row("SELECT mtime FROM tracks", [], |r| r.get(0)).unwrap();
+        assert_eq!(mtime, 7);
+        let items: i64 =
+            conn.query_row("SELECT COUNT(*) FROM playlist_items", [], |r| r.get(0)).unwrap();
+        assert_eq!(items, 1);
+        assert!(conn.is_autocommit());
+    }
+
+    #[test]
+    fn concurrent_first_open_succeeds() {
+        use std::sync::{Arc, Barrier};
+        for case in ["fresh", "v3"] {
+            for i in 0..10 {
+                let dir = crate::config::test_dir(&format!("db-race-{case}-{i}"));
+                let path = dir.join("library.db");
+                if case == "v3" {
+                    let conn = Connection::open(&path).unwrap();
+                    conn.execute_batch(SCHEMA_V1).unwrap();
+                    conn.execute_batch(
+                        "INSERT INTO tracks (path, mtime, size) VALUES ('/m/a.mp3', 1, 2); \
+                         INSERT INTO playlists (id, name, position) VALUES (1, 'P', 0); \
+                         INSERT INTO playlist_items (playlist_id, position, path) \
+                         VALUES (1, 0, '/m/a.mp3'); \
+                         PRAGMA user_version = 3;",
+                    )
+                    .unwrap();
+                }
+                let barrier = Arc::new(Barrier::new(2));
+                let handles: Vec<_> = (0..2)
+                    .map(|_| {
+                        let (b, p) = (barrier.clone(), path.clone());
+                        std::thread::spawn(move || {
+                            b.wait();
+                            open(&p).map(|_| ())
+                        })
+                    })
+                    .collect();
+                for h in handles {
+                    h.join().unwrap().unwrap();
+                }
+                let conn = open(&path).unwrap();
+                let v: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
+                assert_eq!(v, 6, "{case} round {i}");
+                if case == "v3" {
+                    let items: i64 = conn
+                        .query_row("SELECT COUNT(*) FROM playlist_items", [], |r| r.get(0))
+                        .unwrap();
+                    let tracks: i64 =
+                        conn.query_row("SELECT COUNT(*) FROM tracks", [], |r| r.get(0)).unwrap();
+                    assert_eq!((items, tracks), (1, 0), "{case} round {i}");
+                }
+                drop(conn);
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+        }
     }
 
     #[test]
