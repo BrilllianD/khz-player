@@ -486,6 +486,19 @@ pub fn eq_auto_set(conn: &Connection, path: &Path, preset: Option<&str>) -> rusq
     Ok(())
 }
 
+/// Test helper: a v5 database holding one track row with the given stamp.
+#[cfg(test)]
+pub(crate) fn write_v5_db(path: &Path, track: &Path, stamp: (i64, i64)) {
+    let conn = Connection::open(path).unwrap();
+    conn.execute_batch(SCHEMA_V1).unwrap();
+    conn.execute(
+        "INSERT INTO tracks (path, mtime, size, title) VALUES (?1, ?2, ?3, 'Old')",
+        params![path_bytes(track), stamp.0, stamp.1],
+    )
+    .unwrap();
+    conn.execute_batch("PRAGMA user_version = 5;").unwrap();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -948,5 +961,56 @@ mod tests {
         assert_eq!(delete_unseen(&conn).unwrap(), 1);
         assert_eq!(eq_auto_get(&conn, Path::new("/m/a.mp3")).unwrap(), None);
         assert_eq!(eq_auto_get(&conn, Path::new("/m/b.mp3")).unwrap().as_deref(), Some("Pop"));
+    }
+
+    #[test]
+    fn failed_v6_rolls_back_with_its_error() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(SCHEMA_V1).unwrap();
+        conn.execute(
+            "INSERT INTO tracks (path, mtime, size) VALUES (CAST('/m/a.mp3' AS BLOB), 7, 2)",
+            [],
+        )
+        .unwrap();
+        conn.execute_batch(
+            "PRAGMA user_version = 5; \
+             CREATE TRIGGER fail_v6 BEFORE UPDATE ON tracks \
+             BEGIN SELECT RAISE(ABORT, 'forced v6 failure'); END;",
+        )
+        .unwrap();
+        let err = migrate(&conn).unwrap_err();
+        assert!(err.to_string().contains("forced v6 failure"), "{err}");
+        let v: i64 = conn
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(v, 5);
+        assert!(!has_column(&conn, "tracks", "rg_track_gain").unwrap());
+        assert!(conn.is_autocommit());
+    }
+
+    #[test]
+    fn pre_v4_playlists_survive() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(SCHEMA_V1).unwrap();
+        conn.execute_batch(
+            "INSERT INTO tracks (path, mtime, size, title) VALUES ('/m/a.mp3', 1, 2, 'Known'); \
+             INSERT INTO playlists (id, name, position) VALUES (1, 'Rock', 0); \
+             INSERT INTO playlist_items (playlist_id, position, path) VALUES (1, 0, '/m/a.mp3'); \
+             INSERT INTO playlist_items (playlist_id, position, path) VALUES (1, 1, '/m/b.mp3'); \
+             PRAGMA user_version = 3;",
+        )
+        .unwrap();
+        migrate(&conn).unwrap();
+        let v: i64 = conn
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(v, 6);
+        let n: i64 = conn.query_row("SELECT COUNT(*) FROM tracks", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 0);
+        let lists = load_playlists(&conn).unwrap();
+        assert_eq!(lists.len(), 1);
+        assert_eq!(lists[0].name, "Rock");
+        let paths: Vec<&Path> = lists[0].tracks.iter().map(|t| t.path.as_path()).collect();
+        assert_eq!(paths, [Path::new("/m/a.mp3"), Path::new("/m/b.mp3")]);
     }
 }

@@ -271,6 +271,23 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn v6_migration_forces_rescan() {
+        let dir = crate::config::test_dir("scan-v6");
+        let music = dir.join("music");
+        std::fs::create_dir_all(&music).unwrap();
+        let db = dir.join("lib.db");
+        let wav = music.join("a.wav");
+        write_wav(&wav, 8000);
+        db::write_v5_db(&db, &wav, tags::file_stamp(&wav));
+        assert_eq!(run(&music, &db), (1, 1, 0));
+        let conn = db::open(&db).unwrap();
+        assert_eq!(db::load_tracks(&conn).unwrap()[0].display_title(), "a");
+        drop(conn);
+        assert_eq!(run(&music, &db), (1, 0, 0));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn prunable_rules() {
         let f = || vec![PathBuf::from("a.wav")];
         let e = || vec!["boom".to_string()];
