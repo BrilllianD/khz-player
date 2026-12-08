@@ -14,3 +14,11 @@ why: plan step 3; wall-clock bound below 1 s banned
 evidence: inferred: constraints file
 result: open
 
+## 2026-12-08T21:47:54Z — Bronnikov Aleksandr
+
+phase: -
+decision: read_error test uses a non-seekable TestSource
+why: probe seeks to end for trailing tags, so position-based fail_at tripped inside open
+evidence: measured: seekable=true failed with 'unsupported format: injected read error'
+result: open
+
