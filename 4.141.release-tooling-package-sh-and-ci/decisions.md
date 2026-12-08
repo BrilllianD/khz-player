@@ -6,3 +6,11 @@ why: package.sh would fail its own tag guard on untagged main commits
 evidence: inferred: scripts/package.sh:12, .github/workflows/ci.yml:26
 result: open
 
+## 2026-12-08T21:45:45Z — Bronnikov Aleksandr
+
+phase: -
+decision: package.sh guard compares git rev-parse refs/tags/v<version>^{commit} with HEAD; no fetch-tags on checkout
+why: peeling covers lightweight and annotated tags and the tag-push checkout fetches the pushed tag ref; avoids unanchored tag-list matching
+evidence: inferred: actions/checkout@v4 tag-push refspec, git rev-parse docs
+result: open
+
