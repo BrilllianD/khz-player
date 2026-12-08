@@ -498,8 +498,9 @@ impl Engine {
     }
 
     /// Switches to a reopened output. Whatever sat in the old ring is gone, so
-    /// the current track restarts from the position last heard, resampled to
-    /// the new rate. The state is kept: paused stays paused. The prefetched
+    /// the current track restarts from the position last heard (during a pending
+    /// flush: the last seek target), resampled to the new rate. When that seek
+    /// fails, it resumes at the decoder position instead. The state is kept: paused stays paused. The prefetched
     /// decoder is dropped; the app announces the next track again.
     fn set_output(&mut self, ring: rtrb::Producer<f32>, rate: u32, generation: u64) {
         // First: the seek below flushes and must wait for the new callback.
@@ -510,7 +511,7 @@ impl Engine {
         // A pending gapless successor is already the current decoder and none
         // of it was heard yet: it starts from zero (`seek` announces it).
         let pos = if self.transitions.is_empty() {
-            self.position()
+            self.heard_position()
         } else {
             Duration::ZERO
         };
@@ -793,6 +794,7 @@ impl Engine {
 /// Runs a decoder call and turns a panic into an error, so one bad file cannot end the engine thread.
 fn guard<T>(f: impl FnOnce() -> anyhow::Result<T>) -> anyhow::Result<T> {
     // AssertUnwindSafe is sound: after a panic the caller's `Err` arm drops the decoder or ends the track.
+    // `seek` is the exception: its `Err` arm keeps the possibly broken decoder current, and the next guarded `fill` ends the track.
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
         Ok(r) => r,
         Err(p) => {
@@ -1135,6 +1137,36 @@ mod tests {
         assert_eq!(e.pushed_total - e.consumed(), queued as i64 / 2);
         // 1.9 s left at 44.1 kHz is far more than the ring holds.
         assert_eq!(queued, 44100 * 2 * 3 / 10);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn set_output_during_pending_flush_restarts_at_the_seek_target() {
+        let dir = crate::config::test_dir("engine-set-output-flush");
+        let path = dir.join("t.wav");
+        crate::library::scanner::tests::write_wav(&path, 8000 * 4);
+        let (mut e, events, mut old_rx) = test_engine();
+        e.load(path, true, ReplayGain::default(), 1);
+        consume(&e, &mut old_rx, 0);
+        e.fill();
+        consume(&e, &mut old_rx, 4800);
+        // No callback acks the flush; old frames keep playing.
+        e.handle(Command::Seek(Duration::from_secs(2)));
+        assert!(e.shared.flush.load(Ordering::Acquire));
+        play_unacked(&e, &mut old_rx, 4800);
+        events.try_iter().for_each(drop);
+        let (ring, _new_rx) = rtrb::RingBuffer::new(44100 * 2 * 3 / 10);
+        e.handle(Command::SetOutput { ring, rate: 44100, generation: 0 });
+        let seeked: Vec<Duration> = events
+            .try_iter()
+            .filter_map(|ev| match ev {
+                Event::Seeked { pos, .. } => Some(pos),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(seeked.len(), 1);
+        let got = seeked[0].as_secs_f64();
+        assert!((got - 2.0).abs() <= 0.001, "seeked to {got}");
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -2133,6 +2165,13 @@ mod tests {
             seen.extend(events.try_iter());
             if count_ended(&seen) > 0 {
                 last = Some(before);
+                // A duplicate TrackEnded would come a pass or two later.
+                for _ in 0..20 {
+                    consume(&e, &mut ring, 777);
+                    e.fill();
+                    e.check_progress();
+                    seen.extend(events.try_iter());
+                }
                 break;
             }
             consume(&e, &mut ring, 777);
@@ -2175,7 +2214,7 @@ mod tests {
     }
 
     #[test]
-    fn set_output_after_failed_seek_keeps_heard_position() {
+    fn set_output_after_failed_seek_resumes_at_decoder_position() {
         let (mut e, events, mut ring, dir) = unseekable_engine("engine-output-failed-seek", 0);
         e.fill();
         consume(&e, &mut ring, 4800);

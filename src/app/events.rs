@@ -178,6 +178,9 @@ impl App {
         if !lost && self.audio.init_error.is_none() {
             return;
         }
+        if self.audio.engine_stopped() {
+            return;
+        }
         // Nothing else may repaint while paused or stopped.
         self.ctx.request_repaint_after(REOPEN_INTERVAL);
         if self
@@ -211,6 +214,10 @@ impl App {
             }
             Err(e) => {
                 tracing::debug!("reopen audio output: {e:#}");
+                // The engine died during the call: `check_engine` reports it.
+                if self.audio.engine_stopped() {
+                    return;
+                }
                 if !self.reopen_failing {
                     self.reopen_failing = true;
                     self.toast("Audio device lost, retrying");

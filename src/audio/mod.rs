@@ -215,6 +215,10 @@ struct RepaintOnExit(egui::Context);
 impl Drop for RepaintOnExit {
     fn drop(&mut self) {
         self.0.request_repaint();
+        // The repaint runs during the unwind, before `JoinHandle::is_finished()`
+        // turns true: a frame that sees a live thread would then idle. A later
+        // frame sees the finished thread.
+        self.0.request_repaint_after(std::time::Duration::from_millis(100));
     }
 }
 
