@@ -115,7 +115,8 @@ there.
 
 `scripts/package.sh` builds the release tarball into `dist/`. It needs Docker
 and compiles inside Ubuntu 22.04, so the binary does not depend on the host's
-newer glibc, and without the `video` feature.
+newer glibc, and without the `video` feature. The script refuses to run unless the
+working tree is clean and `HEAD` carries the tag `v<version>` from `Cargo.toml`.
 
 ## Keyboard
 

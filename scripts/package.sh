@@ -6,11 +6,19 @@
 # The tarball is built without the `video` feature: Ubuntu 22.04 has only libmpv 1.x
 # and libmpv2 needs client API 2, so the tarball plays video files as audio. If another
 # default feature is added later, list it with --features on the build line below.
+# The script refuses a dirty tree or a HEAD without tag v<version>.
 # Output: dist/khz-player-<version>-x86_64-linux.tar.gz and its .sha256.
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
 version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
+if [ -n "$(git status --porcelain)" ]; then
+    echo "package.sh: working tree is not clean" >&2; exit 1
+fi
+tagged=$(git rev-parse -q --verify "refs/tags/v$version^{commit}" || true)
+if [ -z "$version" ] || [ "$tagged" != "$(git rev-parse HEAD)" ]; then
+    echo "package.sh: tag v$version does not point at HEAD" >&2; exit 1
+fi
 rust=$(sed -n 's/^rust-version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
 name="khz-player-$version-x86_64-linux"
 image="khz-player-build:$rust"
