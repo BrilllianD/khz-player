@@ -6,3 +6,11 @@ why: Random comparator is not a uniform shuffle and may panic on inconsistent or
 evidence: inferred: src/playlist.rs:298-317 and :418-434 differ only at :308 vs :425
 result: open
 
+## 2026-12-08T21:45:11Z — Bronnikov Aleksandr
+
+phase: -
+decision: search::matches expects an already-lowercased hay; callers lowercase (jump: display_name().to_lowercase(), library: cached haystack)
+why: library hay is cached lowercased; lowercasing inside matches would redo it per keystroke
+evidence: inferred: src/ui/library_panel.rs:51-61 haystack lowercases, refresh caches it in Cache.hay
+result: open
+
