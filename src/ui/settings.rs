@@ -38,6 +38,24 @@ fn devices_id() -> Id {
     Id::new("settings-devices")
 }
 
+/// egui's `SeparatorStyle` default spacing (`widget_style.rs`).
+const SPLIT_SPACING: f32 = 6.0;
+
+/// Two columns with a vertical line between them. The line is painted over the row's own
+/// height: `ui.separator()` in a horizontal layout asks for the whole available height and
+/// stretches a modal past the window.
+fn split_row(ui: &mut egui::Ui, left: impl FnOnce(&mut egui::Ui), right: impl FnOnce(&mut egui::Ui)) {
+    let row = ui.horizontal_top(|ui| {
+        ui.vertical(left);
+        let x = ui.cursor().left() + SPLIT_SPACING / 2.0;
+        ui.add_space(SPLIT_SPACING);
+        ui.vertical(right);
+        x
+    });
+    let stroke = ui.visuals().widgets.noninteractive.bg_stroke;
+    ui.painter().vline(row.inner, row.response.rect.y_range(), stroke);
+}
+
 pub fn show(app: &mut App, ctx: &egui::Context) {
     if !app.settings_open {
         return;
@@ -53,23 +71,25 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         ui.label(RichText::new("Settings").strong());
         ui.separator();
 
-        ui.horizontal_top(|ui| {
-            ui.vertical(|ui| {
+        let sel = std::cell::Cell::new(section);
+        split_row(
+            ui,
+            |ui| {
                 for (s, label) in SECTIONS {
-                    if ui.selectable_label(section == s, label).clicked() {
-                        section = s;
+                    if ui.selectable_label(sel.get() == s, label).clicked() {
+                        sel.set(s);
                     }
                 }
-            });
-            ui.separator();
-            ui.vertical(|ui| match section {
+            },
+            |ui| match sel.get() {
                 Section::Library => library(app, ui),
                 Section::Playback => playback(app, ui),
                 Section::Audio => audio(app, ui),
                 Section::Appearance => appearance(app, ui),
                 Section::Downloads => downloads(app, ui),
-            });
-        });
+            },
+        );
+        section = sel.get();
 
         ui.separator();
         if ui.button("Close").clicked() {
@@ -422,4 +442,45 @@ fn downloads(app: &mut App, ui: &mut egui::Ui) {
     let theme = app.theme.clone();
     super::jobs_dialog::tools_ui(ui, tools, &theme);
     ui.label(RichText::new("Your yt-dlp config file applies.").color(dim));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn split_row_modal_fits_screen() {
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(798.0, 1048.0));
+        let input = egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        };
+        let mut rect = egui::Rect::NOTHING;
+        // Three frames: the first is the Area's sizing pass, where a separator is zero-high.
+        for _ in 0..3 {
+            ctx.run_ui(input.clone(), |ui| {
+                let r = Modal::new(Id::new("t")).show(ui.ctx(), |ui| {
+                    ui.set_width(560.0);
+                    split_row(
+                        ui,
+                        |ui| {
+                            for _ in 0..5 {
+                                ui.label("section");
+                            }
+                        },
+                        |ui| {
+                            for _ in 0..3 {
+                                ui.label("row");
+                            }
+                        },
+                    );
+                });
+                rect = r.response.rect;
+            })
+            .drop_without_applying_deltas();
+        }
+        assert!(rect.height() < 400.0, "modal too tall: {rect:?}");
+        assert!(screen.contains_rect(rect), "modal off screen: {rect:?}");
+    }
 }
