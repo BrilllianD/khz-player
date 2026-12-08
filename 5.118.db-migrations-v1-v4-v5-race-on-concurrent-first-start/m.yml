@@ -1,10 +1,11 @@
-status: todo
+status: done
 tags: []
 assignee: claude-code
 created: 2026-11-15T08:25:05Z
-updated: 2026-12-08T21:30:36Z
+updated: 2026-12-08T21:30:50Z
 attachments: []
 links: []
 related:
 - '117'
 type: feature
+closed: 2026-12-08T21:30:50Z
