@@ -18,3 +18,7 @@ Still doing: features landed, release 0.4.0 waits for the manual checks (owned b
 
 2026-12-03: still doing; features on main, the release waits on 119 (manual checks + CHANGELOG).
 
+## 2026-12-08T18:08:28Z — Bronnikov Aleksandr
+
+Manual walkthrough paused 2026-12-08: A1-A3, B2, B3 (partly) pass; bugs 165 (fixed), 166, 167, 168 filed. Remaining checks and resume point: ~/mem/projects/khz-player/notes/manual-checks.md, section 'Walkthrough before 0.4.0'.
+
