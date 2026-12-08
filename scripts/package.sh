@@ -12,12 +12,17 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
-if [ -n "$(git status --porcelain)" ]; then
-    echo "package.sh: working tree is not clean" >&2; exit 1
+# Separate assignments: a failing git inside $(...) in an `if` or `[ ]` would not abort.
+fail() { echo "package.sh: $1" >&2; exit 1; }
+status=$(git status --porcelain --untracked-files=all) || fail "git status failed"
+head=$(git rev-parse HEAD) || fail "git rev-parse HEAD failed"
+[ -n "$head" ] || fail "HEAD is empty"
+if [ -n "$status" ]; then
+    fail "working tree is not clean"
 fi
 tagged=$(git rev-parse -q --verify "refs/tags/v$version^{commit}" || true)
-if [ -z "$version" ] || [ "$tagged" != "$(git rev-parse HEAD)" ]; then
-    echo "package.sh: tag v$version does not point at HEAD" >&2; exit 1
+if [ -z "$version" ] || [ "$tagged" != "$head" ]; then
+    fail "tag v$version does not point at HEAD"
 fi
 rust=$(sed -n 's/^rust-version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
 name="khz-player-$version-x86_64-linux"

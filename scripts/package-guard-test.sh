@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Tests the release guard of package.sh in scratch repos with a stub docker.
 set -euo pipefail
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY
 
 root=$(mktemp -d)
 trap 'rm -rf "$root"' EXIT
@@ -13,7 +14,7 @@ exit 97
 EOF
 chmod +x "$root/bin/docker"
 
-g() { git -c user.name=t -c user.email=t@t -c commit.gpgsign=false -c tag.gpgsign=false "$@"; }
+g() { git -c user.name=t -c user.email=t@t -c commit.gpgsign=false -c tag.gpgsign=false -c core.hooksPath=/dev/null "$@"; }
 
 make_repo() {
     mkdir -p "$1/scripts"
@@ -55,6 +56,12 @@ run_case dirty-modified "$d" 1 no "$dirty"
 
 d="$root/dirty-untracked"; make_repo "$d"; (cd "$d" && g tag v0.1.1 && : > stray.txt)
 run_case dirty-untracked "$d" 1 no "$dirty"
+
+d="$root/dirty-untracked-hidden"; make_repo "$d"; (cd "$d" && g tag v0.1.1 && git config status.showUntrackedFiles no && : > stray.txt)
+run_case dirty-untracked-hidden "$d" 1 no "$dirty"
+
+d="$root/no-git"; mkdir -p "$d/scripts"; printf 'version = "0.1.1"\nrust-version = "1.0"\n' > "$d/Cargo.toml"; cp "$src" "$d/scripts/package.sh"
+run_case no-git "$d" 1 no "git"
 
 d="$root/no-tag"; make_repo "$d"
 run_case no-tag "$d" 1 no "$notag"
