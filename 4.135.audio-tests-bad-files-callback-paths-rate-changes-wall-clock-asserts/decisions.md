@@ -1,0 +1,8 @@
+## 2026-12-08T21:33:37Z — Bronnikov Aleksandr
+
+phase: design
+decision: flush_returns_fast_* 5 ms asserts replaced by a test of a pure predicate Engine::waits_for_ack (not device_lost and not reopening) used by flush
+why: Constraints forbid wall-clock bounds below 1 s; the property is a decision, not a duration
+evidence: inferred: src/audio/engine.rs:1129-1148
+result: open
+
