@@ -71,8 +71,6 @@ pub struct ReplayGainConfig {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct WindowConfig {
-    pub x: Option<f32>,
-    pub y: Option<f32>,
     /// Width of the main column (player, EQ, playlist), without the library panel.
     pub w: Option<f32>,
     pub h: Option<f32>,
@@ -123,7 +121,6 @@ impl Default for VideoConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
-    pub version: u32,
     pub library_roots: Vec<PathBuf>,
     pub font_path: Option<PathBuf>,
     pub volume: f32,
@@ -172,7 +169,6 @@ impl Default for Config {
             .and_then(|u| u.audio_dir().map(|p| p.to_path_buf()))
             .or_else(|| directories::BaseDirs::new().map(|b| b.home_dir().join("Music")));
         Self {
-            version: 1,
             library_roots: music.into_iter().collect(),
             font_path: None,
             volume: 0.8,
@@ -274,6 +270,7 @@ impl Config {
             Ok(s) => {
                 if let Ok(t) = s.parse::<toml::Table>() {
                     unknown_keys(&t, &schema(), "", &mut unknown);
+                    unknown.retain(|k| !LEGACY_KEYS.contains(&k.as_str()));
                 }
                 match toml::from_str::<Config>(&s) {
                     Ok(c) => (c, None),
@@ -354,6 +351,10 @@ impl Config {
     }
 }
 
+/// Keys of removed settings; old files load without an unknown-key message and
+/// the next save drops them.
+const LEGACY_KEYS: [&str; 3] = ["version", "window.x", "window.y"];
+
 /// Every key `Config` knows, as a table. Every `Option` field must be set
 /// here, or its key is reported as unknown.
 fn schema() -> toml::Table {
@@ -364,8 +365,6 @@ fn schema() -> toml::Table {
         last_position_ms: Some(0),
         output_device: Some(String::new()),
         window: WindowConfig {
-            x: Some(0.0),
-            y: Some(0.0),
             w: Some(0.0),
             h: Some(0.0),
             library_w: Some(0.0),
@@ -571,17 +570,28 @@ mod tests {
             "shuffle",
             "sleep_minutes",
             "time_remaining",
-            "version",
             "video.enabled",
             "visualization",
             "volume",
             "window.h",
             "window.library_w",
             "window.w",
-            "window.x",
-            "window.y",
         ];
         assert_eq!(v, want);
+    }
+
+    #[test]
+    fn legacy_keys_not_reported() {
+        let dir = test_dir("legacy-keys");
+        let path = dir.join("config.toml");
+        std::fs::write(&path, "version = 1\nx = 1\n[window]\nx = 10.0\ny = 20.0\nw = 700.0\n").unwrap();
+        let (cfg, msg) = Config::load_from(&path);
+        assert_eq!(
+            msg.as_deref(),
+            Some("config.toml: unknown key(s) ignored and dropped on the next save: x")
+        );
+        assert_eq!(cfg.window.w, Some(700.0));
+        assert!(!dir.join("config.toml.broken").exists());
     }
 
     #[test]
