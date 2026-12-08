@@ -208,19 +208,11 @@ pub fn project_dirs() -> Option<directories::ProjectDirs> {
     directories::ProjectDirs::from("", "", "khz-player")
 }
 
-/// One-time move of the pre-rename `rmp` config and data directories to
-/// their `khz-player` locations. A directory is only moved when the new one
-/// does not exist yet, so a fresh install or an already migrated setup is
-/// untouched.
-pub fn migrate_legacy_dirs() {
-    let Some(new) = project_dirs() else { return };
-    let Some(old) = directories::ProjectDirs::from("", "", "rmp") else {
-        return;
-    };
-    for (from, to) in [
-        (old.config_dir(), new.config_dir()),
-        (old.data_dir(), new.data_dir()),
-    ] {
+/// Moves each `(from, to)` directory pair. A directory is only moved when
+/// the new one does not exist yet, so a fresh install or an already migrated
+/// setup is untouched.
+pub fn migrate_dirs(pairs: &[(PathBuf, PathBuf)]) {
+    for (from, to) in pairs {
         if !from.is_dir() || to.exists() {
             continue;
         }
@@ -232,6 +224,19 @@ pub fn migrate_legacy_dirs() {
             Err(e) => tracing::warn!("could not move {} to {}: {e}", from.display(), to.display()),
         }
     }
+}
+
+/// One-time move of the pre-rename `rmp` config and data directories to their `khz-player` locations.
+pub fn migrate_legacy_dirs() {
+    let Some(new) = project_dirs() else { return };
+    let Some(old) = directories::ProjectDirs::from("", "", "rmp") else {
+        return;
+    };
+    let pairs = [
+        (old.config_dir().to_path_buf(), new.config_dir().to_path_buf()),
+        (old.data_dir().to_path_buf(), new.data_dir().to_path_buf()),
+    ];
+    migrate_dirs(&pairs);
 }
 
 pub fn config_dir() -> PathBuf {
@@ -469,6 +474,41 @@ pub fn test_dir(name: &str) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn migrate_dirs_moves_into_missing_parent() {
+        let d = test_dir("migrate-move");
+        let from = d.join("old/cfg");
+        let to = d.join("new/deep/cfg");
+        std::fs::create_dir_all(&from).unwrap();
+        std::fs::write(from.join("a"), "x").unwrap();
+        migrate_dirs(&[(from.clone(), to.clone())]);
+        assert_eq!(std::fs::read_to_string(to.join("a")).unwrap(), "x");
+        assert!(!from.exists());
+    }
+
+    #[test]
+    fn migrate_dirs_keeps_both_when_target_exists() {
+        let d = test_dir("migrate-both");
+        let from = d.join("old");
+        let to = d.join("new");
+        std::fs::create_dir_all(&from).unwrap();
+        std::fs::create_dir_all(&to).unwrap();
+        std::fs::write(from.join("a"), "old").unwrap();
+        std::fs::write(to.join("a"), "new").unwrap();
+        migrate_dirs(&[(from.clone(), to.clone())]);
+        assert_eq!(std::fs::read_to_string(from.join("a")).unwrap(), "old");
+        assert_eq!(std::fs::read_to_string(to.join("a")).unwrap(), "new");
+    }
+
+    #[test]
+    fn migrate_dirs_skips_missing_source() {
+        let d = test_dir("migrate-missing");
+        let from = d.join("old");
+        let to = d.join("new");
+        migrate_dirs(&[(from, to.clone())]);
+        assert!(!to.exists());
+    }
 
     fn dotted(t: &toml::Table, prefix: &str, out: &mut Vec<String>) {
         for (k, v) in t {
