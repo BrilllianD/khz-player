@@ -1170,4 +1170,150 @@ mod tests {
         p.next(Repeat::Off, false, false);
         assert!(!p.dirty);
     }
+
+    #[test]
+    fn shuffle_wrap_never_repeats_last() {
+        for n in [2usize, 5] {
+            let mut p = pl(n);
+            let mut got = Vec::new();
+            for _ in 0..40 * n {
+                got.push(p.next(Repeat::All, true, true).expect("some"));
+            }
+            for w in got.windows(2) {
+                assert_ne!(w[0], w[1], "n={n}: repeat across {got:?}");
+            }
+            for block in got.chunks(n) {
+                let mut b = block.to_vec();
+                b.sort();
+                assert_eq!(b, (0..n).collect::<Vec<_>>(), "n={n}: block {block:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn prev_wraps_with_repeat_one() {
+        let mut p = pl(4);
+        p.set_current(0);
+        assert_eq!(p.prev(Repeat::One, false), Some(3));
+        let mut p = pl(4);
+        p.set_current(0);
+        p.remove(&[0].into());
+        assert_eq!(p.prev(Repeat::One, false), Some(2));
+        assert_eq!(path_of(&p), "/m/3.mp3");
+    }
+
+    #[test]
+    fn add_invalidates_shuffle() {
+        let mut p = pl(3);
+        p.next(Repeat::Off, true, true);
+        p.next(Repeat::Off, true, true);
+        assert_eq!(p.shuffle_order.len(), 3);
+        let before = path_of(&p);
+        p.add((0..2).map(|i| Track::from_path(PathBuf::from(format!("/m/new{i}.mp3")))));
+        assert!(p.shuffle_order.is_empty());
+        assert_eq!(p.shuffle_pos, 0);
+        assert_eq!(path_of(&p), before);
+        assert!(p.next(Repeat::Off, true, true).is_some());
+        assert_eq!(p.shuffle_order.len(), 5);
+    }
+
+    /// Starts shuffle on `p`, then makes `row` current again.
+    fn shuffled_at(p: &mut Playlist, row: usize) {
+        p.set_current(row);
+        p.next(Repeat::Off, true, true);
+        p.set_current(row);
+        assert!(!p.shuffle_order.is_empty());
+        p.dirty = false;
+    }
+
+    #[test]
+    fn edits_invalidate_shuffle_and_keep_current() {
+        // crop
+        let mut p = pl(5);
+        shuffled_at(&mut p, 3);
+        p.selected = [1, 3].into();
+        p.crop_selected();
+        assert_eq!(names(&p), ["1", "3"]);
+        assert_eq!(p.current, Some(1));
+        assert!(p.shuffle_order.is_empty() && p.dirty);
+
+        // remove_dead
+        let dir = crate::config::test_dir("playlist-dead");
+        let live = dir.join("live.mp3");
+        std::fs::write(&live, b"").unwrap();
+        let mut p = Playlist::new("t");
+        p.add([
+            Track::from_path(PathBuf::from("/m/dead0.mp3")),
+            Track::from_path(live.clone()),
+            Track::from_path(PathBuf::from("/m/dead2.mp3")),
+        ]);
+        shuffled_at(&mut p, 1);
+        p.remove_dead();
+        assert_eq!(p.tracks.len(), 1);
+        assert_eq!(p.current, Some(0));
+        assert_eq!(p.tracks[0].path, live);
+        assert!(p.shuffle_order.is_empty() && p.dirty);
+
+        // remove_duplicates
+        let mut p = Playlist::new("t");
+        p.add(["a", "b", "a", "c"].map(|n| Track::from_path(PathBuf::from(format!("/m/{n}.mp3")))));
+        shuffled_at(&mut p, 3);
+        p.remove_duplicates();
+        let paths: Vec<_> = p.tracks.iter().map(|t| t.path.display().to_string()).collect();
+        assert_eq!(paths, ["/m/a.mp3", "/m/b.mp3", "/m/c.mp3"]);
+        assert_eq!(p.current, Some(2));
+        assert_eq!(path_of(&p), "/m/c.mp3");
+        assert!(p.shuffle_order.is_empty() && p.dirty);
+
+        // remove_duplicate_songs
+        let mut p = Playlist::new("t");
+        let mk = |f: &str, title: &str, ms: u64| {
+            let mut t = Track::from_path(PathBuf::from(format!("/m/{f}.mp3")));
+            t.artist = Some("Artist".into());
+            t.title = Some(title.into());
+            t.duration_ms = Some(ms);
+            t
+        };
+        let tracks = [mk("x1", "Song", 100_000), mk("x2", "Song", 101_000), mk("y", "Other", 90_000)];
+        p.add(tracks);
+        shuffled_at(&mut p, 2);
+        p.remove_duplicate_songs();
+        assert_eq!(p.tracks.len(), 2);
+        assert_eq!(path_of(&p), "/m/y.mp3");
+        assert!(p.shuffle_order.is_empty() && p.dirty);
+    }
+
+    #[test]
+    fn invert_selection_flips() {
+        let mut p = pl(5);
+        p.selected = [1, 3].into();
+        p.cursor = Some(1);
+        p.current = Some(2);
+        p.invert_selection();
+        assert_eq!(p.selected, [0, 2, 4].into());
+        p.invert_selection();
+        assert_eq!(p.selected, [1, 3].into());
+        p.select_none();
+        p.invert_selection();
+        assert_eq!(p.selected, [0, 1, 2, 3, 4].into());
+        assert_eq!((p.cursor, p.current), (Some(1), Some(2)));
+    }
+
+    #[test]
+    fn sort_and_randomize_keep_current_and_cursor() {
+        let check = |p: &Playlist| {
+            assert_eq!(path_of(p), "/m/7.mp3");
+            let c = p.cursor.expect("cursor");
+            assert_eq!(p.tracks[c].path, PathBuf::from("/m/12.mp3"));
+        };
+        let mut p = pl(20);
+        p.set_current(7);
+        p.cursor = Some(12);
+        p.sort_by(|a, b| b.path.cmp(&a.path));
+        check(&p);
+        for _ in 0..20 {
+            p.randomize();
+            check(&p);
+        }
+    }
 }
