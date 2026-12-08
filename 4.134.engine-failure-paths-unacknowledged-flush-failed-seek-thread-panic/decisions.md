@@ -14,3 +14,11 @@ why: Frames pushed before the ack are discarded by finish_flush; holding them is
 evidence: inferred: src/audio/engine.rs:239-256 and src/audio/output.rs:495-503 read; rejected callback-side partial discard (new Shared field, frames under fade still lost)
 result: open
 
+## 2026-12-08T21:33:37Z — Bronnikov Aleksandr
+
+phase: design
+decision: Seek calls decoder.seek before flush; on Err nothing is flushed. Clamp to duration - 500 ms moves into Engine::seek, covering Seek, Resume, MPRIS SetPosition and set_output; no app or mpris.rs change
+why: One fix point; mpris.rs already rejects pos > length (set_position_ok), so only engine-side clamping covers unknown-length and Resume paths
+evidence: inferred: src/mpris.rs:293-295, src/audio/engine.rs:269-311,412-446 read; symphonia riff seek returns OutOfRange past num_frames
+result: open
+
