@@ -66,37 +66,43 @@ pub fn open_memory() -> rusqlite::Result<Connection> {
 fn setup(conn: &Connection) -> rusqlite::Result<()> {
     // First, so a second opener waits instead of failing while the first switches a
     // fresh file to WAL.
-    conn.busy_timeout(std::time::Duration::from_secs(5))?;
+    conn.busy_timeout(BUSY_TIMEOUT)?;
     enable_wal(conn)?;
     conn.pragma_update(None, "synchronous", "NORMAL")?;
     conn.pragma_update(None, "foreign_keys", "ON")?;
     migrate(conn)
 }
 
+const BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// Switching a fresh file to WAL needs an exclusive lock, and SQLite does not run the busy
-/// handler for it when another opener is switching at the same time, so retry here.
+/// handler for it when another opener is switching at the same time, so retry here. The
+/// whole retry is bounded by one `BUSY_TIMEOUT`: each attempt waits at most the budget left.
 fn enable_wal(conn: &Connection) -> rusqlite::Result<()> {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    loop {
+    let deadline = std::time::Instant::now() + BUSY_TIMEOUT;
+    let result = loop {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        if let Err(e) = conn.busy_timeout(left) {
+            break Err(e);
+        }
         match conn.pragma_update(None, "journal_mode", "WAL") {
             Err(rusqlite::Error::SqliteFailure(e, _))
-                if e.code == rusqlite::ErrorCode::DatabaseBusy
-                    && std::time::Instant::now() < deadline =>
+                if e.code == rusqlite::ErrorCode::DatabaseBusy && !left.is_zero() =>
             {
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }
-            r => return r,
+            r => break r,
         }
-    }
+    };
+    conn.busy_timeout(BUSY_TIMEOUT)?;
+    result
 }
 
 const SCHEMA_VERSION: i64 = 6;
 
 type StepBody = fn(&Connection) -> rusqlite::Result<()>;
 
-// Every step runs through `locked_step`. The v6 comment: ReplayGain columns. Unlike v4 the
-// rows stay: mtime = -1 never matches a file stamp, so the next scan re-reads every file,
-// and App::new starts that scan (`needs_rescan`).
+// Every step runs through `locked_step`.
 const STEPS: [(i64, StepBody); 4] = [
     (1, migrate_v1),
     (4, migrate_v4),
@@ -167,7 +173,9 @@ fn migrate_v5(conn: &Connection) -> rusqlite::Result<()> {
     )
 }
 
-/// Body of the v6 step; runs inside `locked_step`.
+/// Body of the v6 step; runs inside `locked_step`. Adds the ReplayGain columns. Unlike v4 the
+/// rows stay: mtime = -1 never matches a file stamp, so the next scan re-reads every file,
+/// and App::new starts that scan (`needs_rescan`).
 fn migrate_v6(conn: &Connection) -> rusqlite::Result<()> {
     for col in ["rg_track_gain", "rg_track_peak", "rg_album_gain", "rg_album_peak"] {
         if !has_column(conn, "tracks", col)? {
@@ -608,12 +616,13 @@ mod tests {
                         let (b, p) = (barrier.clone(), path.clone());
                         std::thread::spawn(move || {
                             b.wait();
-                            open(&p).map(|_| ())
+                            let conn = open(&p)?;
+                            conn.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
                         })
                     })
                     .collect();
                 for h in handles {
-                    h.join().unwrap().unwrap();
+                    assert_eq!(h.join().unwrap().unwrap(), 6, "{case} round {i}");
                 }
                 let conn = open(&path).unwrap();
                 let v: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
@@ -986,6 +995,20 @@ mod tests {
         assert_eq!(v, 5);
         assert!(!has_column(&conn, "tracks", "rg_track_gain").unwrap());
         assert!(conn.is_autocommit());
+    }
+
+    #[test]
+    fn step_sets_version_after_its_body() {
+        fn body_sees_old_version(conn: &Connection) -> rusqlite::Result<()> {
+            let v: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
+            assert_eq!(v, 5, "user_version written before the step body");
+            Ok(())
+        }
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("PRAGMA user_version = 5;").unwrap();
+        locked_step(&conn, 6, body_sees_old_version).unwrap();
+        let v: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
+        assert_eq!(v, 6);
     }
 
     #[test]
