@@ -1,11 +1,12 @@
-status: doing
+status: done
 tags:
 - refactor
 assignee: claude
 created: 2026-10-03T18:31:34Z
-updated: 2026-12-08T21:39:44Z
+updated: 2026-12-08T22:14:13Z
 attachments: []
 links: []
 related:
 - '21'
 type: feature
+closed: 2026-12-08T22:14:13Z
