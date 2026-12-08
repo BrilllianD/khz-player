@@ -91,8 +91,6 @@ impl AudioHandle {
         repaint: egui::Context,
     ) -> Self {
         let shared = Arc::new(Shared::new(volume, balance));
-        let (tx, rx) = crossbeam_channel::unbounded();
-        let (ev_tx, ev_rx) = crossbeam_channel::unbounded();
         let opened = output::open(shared.clone(), repaint.clone(), device);
         let (ring, tap, out, init_error, device_fallback) = match opened {
             Ok(p) => {
@@ -108,10 +106,29 @@ impl AudioHandle {
                 (ring, None, None, Some(format!("{e:#}")), false)
             }
         };
+        Self::assemble(shared, ring, tap, out, init_error, device_fallback, repaint)
+    }
+
+    /// Starts the one engine thread and builds the handle around it.
+    fn assemble(
+        shared: Arc<Shared>,
+        ring: rtrb::Producer<f32>,
+        tap: Option<rtrb::Consumer<f32>>,
+        output: Option<output::Output>,
+        init_error: Option<String>,
+        device_fallback: bool,
+        repaint: egui::Context,
+    ) -> Self {
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let (ev_tx, ev_rx) = crossbeam_channel::unbounded();
         let (eng_shared, eng_repaint) = (shared.clone(), repaint.clone());
         let thread = std::thread::Builder::new()
             .name("audio-engine".into())
-            .spawn(move || engine::run(rx, ev_tx, eng_shared, ring, eng_repaint))
+            .spawn(move || {
+                // Wakes the UI when the thread ends, normally or by unwinding.
+                let _repaint = RepaintOnExit(eng_repaint.clone());
+                engine::run(rx, ev_tx, eng_shared, ring, eng_repaint)
+            })
             .expect("spawn audio engine");
         Self {
             tx,
@@ -120,10 +137,24 @@ impl AudioHandle {
             tap,
             init_error,
             device_fallback,
-            _output: out,
+            _output: output,
             repaint,
             thread: Some(thread),
         }
+    }
+
+    /// A handle with no output device, as after a failed `output::open`.
+    #[cfg(test)]
+    pub(crate) fn without_output(repaint: egui::Context) -> Self {
+        let shared = Arc::new(Shared::new(1.0, 0.0));
+        shared.device_lost.store(true, Ordering::Release);
+        let (ring, _) = rtrb::RingBuffer::new(2);
+        Self::assemble(shared, ring, None, None, None, false, repaint)
+    }
+
+    /// True once the engine thread has ended (shutdown or panic); commands sent after that are lost.
+    pub fn engine_stopped(&self) -> bool {
+        self.thread.as_ref().is_none_or(|t| t.is_finished())
     }
 
     /// Opens `device`, or the default, again after a device loss or a failed start
@@ -179,6 +210,14 @@ impl AudioHandle {
     }
 }
 
+struct RepaintOnExit(egui::Context);
+
+impl Drop for RepaintOnExit {
+    fn drop(&mut self) {
+        self.0.request_repaint();
+    }
+}
+
 impl Drop for AudioHandle {
     fn drop(&mut self) {
         let _ = self.tx.send(Command::Shutdown);
@@ -188,5 +227,23 @@ impl Drop for AudioHandle {
         if let Some(old) = self._output.take() {
             output::retire(old);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn engine_stopped_after_the_thread_ends() {
+        let h = AudioHandle::without_output(egui::Context::default());
+        assert!(!h.engine_stopped());
+        h.tx.send(Command::Shutdown).unwrap();
+        let start = std::time::Instant::now();
+        while !h.engine_stopped() {
+            assert!(start.elapsed() < Duration::from_secs(5), "engine thread did not end");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(h.engine_stopped());
     }
 }

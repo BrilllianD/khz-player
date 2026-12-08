@@ -7,6 +7,16 @@ use transport::Backend;
 /// Minimum time between attempts to reopen a lost audio output.
 const REOPEN_INTERVAL: Duration = Duration::from_secs(2);
 pub(super) const DEVICE_FALLBACK_MSG: &str = "Output device not found, using the system default";
+pub(super) const ENGINE_STOPPED_MSG: &str = "Audio engine stopped";
+
+/// True exactly once, on the first call with `stopped`.
+fn engine_stop_due(stopped: bool, reported: &mut bool) -> bool {
+    if !stopped || *reported {
+        return false;
+    }
+    *reported = true;
+    true
+}
 
 impl App {
     pub(super) fn handle_audio_events(&mut self) {
@@ -44,6 +54,19 @@ impl App {
                 }
             }
         }
+    }
+
+    /// Reports a dead engine thread once: stopped player, one toast.
+    pub(super) fn check_engine(&mut self) {
+        if !engine_stop_due(self.audio.engine_stopped(), &mut self.engine_stop_reported) {
+            return;
+        }
+        // Events sent just before the thread died would otherwise apply next frame and override Stopped.
+        self.handle_audio_events();
+        if self.backend == Backend::Engine {
+            self.set_state(PlayerState::Stopped);
+        }
+        self.toast(ENGINE_STOPPED_MSG);
     }
 
     /// Applies a player state: marquee restart, MPRIS status and position.
@@ -168,6 +191,9 @@ impl App {
 
     /// Reopens the output on `cfg.output_device`. `manual`: asked for in the settings, not a loss.
     fn reopen_output(&mut self, now: Instant, manual: bool) {
+        if self.audio.engine_stopped() {
+            return;
+        }
         self.last_reopen = Some(now);
         match self.audio.reopen(self.cfg.output_device.as_deref()) {
             Ok(rate) => {
@@ -553,6 +579,24 @@ fn open_uri_plays(state: PlayerState, play_pending: bool) -> bool {
 #[cfg(test)]
 mod routing_tests {
     use super::*;
+
+    #[test]
+    fn dead_engine_reported_once() {
+        let h = crate::audio::AudioHandle::without_output(egui::Context::default());
+        let mut reported = false;
+        assert!(!engine_stop_due(h.engine_stopped(), &mut reported));
+        assert!(!reported);
+        h.tx.send(crate::audio::Command::Shutdown).unwrap();
+        let start = Instant::now();
+        while !h.engine_stopped() {
+            assert!(start.elapsed() < Duration::from_secs(5), "engine thread did not end");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(engine_stop_due(h.engine_stopped(), &mut reported));
+        assert!(!engine_stop_due(h.engine_stopped(), &mut reported));
+        assert!(!engine_stop_due(h.engine_stopped(), &mut reported));
+        assert_eq!(ENGINE_STOPPED_MSG, "Audio engine stopped");
+    }
 
     #[test]
     fn open_uri_play_rule() {

@@ -103,6 +103,8 @@ pub struct App {
     last_reopen: Option<Instant>,
     /// The user was told the output is gone; cleared when it is back.
     reopen_failing: bool,
+    /// The dead audio engine was reported; never reported twice.
+    engine_stop_reported: bool,
     pub spectrum: Spectrum,
     pub state: PlayerState,
     /// Decoder info of the loaded track.
@@ -282,6 +284,7 @@ impl App {
             video_error: None,
             last_reopen: None,
             reopen_failing: false,
+            engine_stop_reported: false,
             spectrum,
             state: PlayerState::Stopped,
             now: None,
@@ -538,6 +541,7 @@ impl eframe::App for App {
         self.last_frame = now;
 
         self.handle_audio_events();
+        self.check_engine();
         self.handle_video_events();
         self.handle_cover_events();
         let want = self.cover.as_deref().filter(|_| self.cfg.show_cover);

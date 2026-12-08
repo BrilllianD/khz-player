@@ -379,7 +379,7 @@ impl Engine {
         self.cur = None;
         self.cancel_prefetch();
         self.eof = false;
-        let opened = Decoder::open(&path).and_then(|d| {
+        let opened = guard(|| Decoder::open(&path)).and_then(|d| {
             let info = d.info.clone();
             self.open_current(d, gain)?;
             Ok(info)
@@ -436,7 +436,7 @@ impl Engine {
         let Some(path) = self.last_path.clone().filter(|_| !self.transitions.is_empty()) else {
             return;
         };
-        let decoder = match Decoder::open(&path) {
+        let decoder = match guard(|| Decoder::open(&path)) {
             Ok(d) => d,
             Err(e) => {
                 tracing::warn!("reopen {}: {e:#}", path.display());
@@ -467,7 +467,7 @@ impl Engine {
             pos = pos.min(d.saturating_sub(Duration::from_millis(500)));
         }
         // Before any flush: a failed seek must leave the ring playing.
-        let reached = match cur.decoder.seek(pos) {
+        let reached = match guard(|| cur.decoder.seek(pos)) {
             Ok(reached) => reached,
             Err(e) => {
                 tracing::warn!("seek: {e:#}");
@@ -606,7 +606,7 @@ impl Engine {
         let spawned = std::thread::Builder::new()
             .name("prefetch".into())
             .spawn(move || {
-                let r = Decoder::open(&p);
+                let r = guard(|| Decoder::open(&p));
                 let _ = tx.send((generation, p, r));
             });
         match spawned {
@@ -671,7 +671,7 @@ impl Engine {
             let g = self.shared.rg_factor(&cur.gain);
             let start = self.buf.len();
             self.scratch.clear();
-            match cur.decoder.next_frames(&mut self.scratch) {
+            match guard(|| cur.decoder.next_frames(&mut self.scratch)) {
                 Ok(true) => {
                     // Chained streams may change rate mid-track: flush the
                     // old rate's tail, then resample the rest at the new rate.
@@ -786,6 +786,22 @@ impl Engine {
             self.emit(Event::TrackEnded {
                 token: self.last_token,
             });
+        }
+    }
+}
+
+/// Runs a decoder call and turns a panic into an error, so one bad file cannot end the engine thread.
+fn guard<T>(f: impl FnOnce() -> anyhow::Result<T>) -> anyhow::Result<T> {
+    // AssertUnwindSafe is sound: after a panic the caller's `Err` arm drops the decoder or ends the track.
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+        Ok(r) => r,
+        Err(p) => {
+            let msg = p
+                .downcast_ref::<&str>()
+                .map(|s| s.to_string())
+                .or_else(|| p.downcast_ref::<String>().cloned())
+                .unwrap_or_else(|| "unknown panic".into());
+            Err(anyhow::anyhow!("decoder panicked: {msg}"))
         }
     }
 }
@@ -1893,6 +1909,81 @@ mod tests {
         assert_eq!(evs.iter().filter(|ev| matches!(ev, Event::Error { .. })).count(), 1);
         assert_eq!(count_ended(&evs), 1);
         assert_eq!(e.pushed_total, e.consumed());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn guard_turns_panic_into_error() {
+        let e = guard(|| -> anyhow::Result<()> { panic!("boom") }).unwrap_err();
+        assert!(format!("{e:#}").contains("decoder panicked: boom"), "{e:#}");
+        let e = guard(|| -> anyhow::Result<()> { panic!("{}", String::from("x1")) }).unwrap_err();
+        assert!(format!("{e:#}").contains("decoder panicked: x1"), "{e:#}");
+        assert_eq!(guard(|| Ok(7)).unwrap(), 7);
+    }
+
+    struct PanicSource {
+        cur: std::io::Cursor<Vec<u8>>,
+        panic_at: u64,
+    }
+
+    impl std::io::Read for PanicSource {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.cur.position() >= self.panic_at {
+                panic!("injected decoder panic");
+            }
+            self.cur.read(buf)
+        }
+    }
+
+    impl std::io::Seek for PanicSource {
+        fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+            self.cur.seek(pos)
+        }
+    }
+
+    impl symphonia::core::io::MediaSource for PanicSource {
+        // Not seekable: probing a seekable source jumps to the end for trailing tags and would panic in open.
+        fn is_seekable(&self) -> bool {
+            false
+        }
+        fn byte_len(&self) -> Option<u64> {
+            Some(self.cur.get_ref().len() as u64)
+        }
+    }
+
+    #[test]
+    fn decoder_panic_becomes_error_and_engine_lives() {
+        let dir = crate::config::test_dir("engine-decoder-panic");
+        let p = dir.join("p.wav");
+        crate::library::scanner::tests::write_wav(&p, 8000 * 30);
+        let bytes = std::fs::read(&p).unwrap();
+        let (mut e, events, mut ring) = test_engine();
+        e.load(p.clone(), true, ReplayGain::default(), 1);
+        e.cur.as_mut().unwrap().decoder = Decoder::open_source(
+            &p,
+            Box::new(PanicSource { cur: std::io::Cursor::new(bytes), panic_at: 200_000 }),
+        )
+        .unwrap();
+        consume(&e, &mut ring, 0);
+        events.try_iter().for_each(drop);
+        let evs = run_to_end(&mut e, &events, &mut ring);
+        let errs: Vec<usize> = evs
+            .iter()
+            .enumerate()
+            .filter(|(_, ev)| {
+                matches!(ev, Event::Error { path: Some(q), msg } if *q == p && msg.contains("decoder panicked"))
+            })
+            .map(|(i, _)| i)
+            .collect();
+        let end = evs.iter().position(|ev| matches!(ev, Event::TrackEnded { .. }));
+        assert_eq!(errs.len(), 1, "{evs:?}");
+        assert!(Some(errs[0]) < end, "{evs:?}");
+        assert_eq!(count_ended(&evs), 1);
+        assert_eq!(e.pushed_total, e.consumed());
+        let more = e.handle(Command::Load { path: p, play: false, gain: ReplayGain::default(), token: 2 });
+        assert!(more);
+        let evs: Vec<Event> = events.try_iter().collect();
+        assert!(evs.iter().any(|ev| matches!(ev, Event::Loaded { token: 2, .. })), "{evs:?}");
         std::fs::remove_dir_all(dir).unwrap();
     }
 
