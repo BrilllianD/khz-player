@@ -22,3 +22,11 @@ why: One fix point; mpris.rs already rejects pos > length (set_position_ok), so 
 evidence: inferred: src/mpris.rs:293-295, src/audio/engine.rs:269-311,412-446 read; symphonia riff seek returns OutOfRange past num_frames
 result: open
 
+## 2026-12-08T21:49:48Z — Bronnikov Aleksandr
+
+phase: -
+decision: Planted defect 1 (no flush_done gate) goes red on the ring-slots assert, not the loop panic
+why: the slots assert fires earlier, check kept as strict
+evidence: measured: pushed before the ack left 28800 right 19200
+result: open
+
