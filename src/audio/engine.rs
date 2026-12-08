@@ -342,11 +342,7 @@ impl Engine {
                 self.restore_predecessor();
                 if self.cur.is_some() {
                     let pos = self.position().as_millis() as i64 + ms;
-                    let mut pos = Duration::from_millis(pos.max(0) as u64);
-                    if let Some(d) = self.cur.as_ref().and_then(|c| c.decoder.info.duration) {
-                        pos = pos.min(d.saturating_sub(Duration::from_millis(500)));
-                    }
-                    self.seek(pos);
+                    self.seek(Duration::from_millis(pos.max(0) as u64));
                 }
             }
             Command::PrefetchNext(next) => self.prefetch(next),
@@ -447,40 +443,48 @@ impl Engine {
         self.prefetch(Some((info.path, gain, token)));
     }
 
-    fn seek(&mut self, pos: Duration) {
+    /// Seeks the current track; every target is clamped to 0.5 s before the
+    /// known end. A failed seek changes nothing but the error event: the ring,
+    /// the clock and pending transitions stay as they were. Returns success.
+    fn seek(&mut self, pos: Duration) -> bool {
         // Also the drain after a revoked successor (< 0.3 s): Seek, SeekRel and
         // Play are silent no-ops there.
-        if self.cur.is_none() {
-            return;
+        let Some(cur) = self.cur.as_mut() else {
+            return false;
+        };
+        let mut pos = pos;
+        if let Some(d) = cur.decoder.info.duration {
+            pos = pos.min(d.saturating_sub(Duration::from_millis(500)));
         }
-        // The current decoder may already be a gapless successor whose first
-        // frames are about to be discarded: it becomes current right now.
-        while let Some((_, info, gain, token)) = self.transitions.pop_front() {
-            self.advanced(info, gain, token);
-        }
-        self.flush();
-        let cur = self.cur.as_mut().expect("current");
-        match cur.decoder.seek(pos) {
-            Ok(reached) => {
-                cur.resampler.reset();
-                self.eof = false;
-                let frames = (reached.as_secs_f64() * self.out_rate as f64) as i64;
-                self.shared
-                    .track_start
-                    .store(self.pushed_total - frames, Ordering::Release);
-                self.emit(Event::Seeked {
-                    pos: reached,
-                    token: self.last_token,
-                });
-            }
+        // Before any flush: a failed seek must leave the ring playing.
+        let reached = match cur.decoder.seek(pos) {
+            Ok(reached) => reached,
             Err(e) => {
                 tracing::warn!("seek: {e:#}");
                 self.emit(Event::Error {
                     path: None,
                     msg: format!("{e:#}"),
                 });
+                return false;
             }
+        };
+        // The current decoder may already be a gapless successor whose first
+        // frames are about to be discarded: it becomes current right now.
+        while let Some((_, info, gain, token)) = self.transitions.pop_front() {
+            self.advanced(info, gain, token);
         }
+        self.flush();
+        self.cur.as_mut().expect("current").resampler.reset();
+        self.eof = false;
+        let frames = (reached.as_secs_f64() * self.out_rate as f64) as i64;
+        self.shared
+            .track_start
+            .store(self.pushed_total - frames, Ordering::Release);
+        self.emit(Event::Seeked {
+            pos: reached,
+            token: self.last_token,
+        });
+        true
     }
 
     /// Switches to a reopened output. Whatever sat in the old ring is gone, so
@@ -521,7 +525,13 @@ impl Engine {
             });
             return;
         }
-        self.seek(pos);
+        if !self.seek(pos) {
+            // Nothing was flushed or reset: keep the heard position at the new rate.
+            let frames = (pos.as_secs_f64() * rate as f64) as i64;
+            self.shared
+                .track_start
+                .store(self.pushed_total - frames, Ordering::Release);
+        }
     }
 
     /// Drops the prefetched decoder and makes any open in flight stale.
@@ -1916,6 +1926,107 @@ mod tests {
         assert_eq!(count_ended(&evs), 1);
         assert_eq!(e.pushed_total, e.consumed());
         assert!(!e.shared.device_lost.load(Ordering::Acquire));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// 4 s WAV with an unseekable decoder (a backward seek fails), acked and
+    /// played for 1 s.
+    fn unseekable_engine(name: &str, played: i64) -> (Engine, Receiver<Event>, rtrb::Consumer<f32>, PathBuf) {
+        use crate::audio::decoder::fixtures::TestSource;
+        let dir = crate::config::test_dir(name);
+        let p = dir.join("t.wav");
+        crate::library::scanner::tests::write_wav(&p, 8000 * 4);
+        let bytes = std::fs::read(&p).unwrap();
+        let (mut e, events, mut ring) = test_engine();
+        e.load(p.clone(), true, ReplayGain::default(), 1);
+        e.cur.as_mut().unwrap().decoder =
+            Decoder::open_source(&p, Box::new(TestSource::new(bytes, None, false))).unwrap();
+        consume(&e, &mut ring, 0);
+        while e.consumed() < played {
+            e.fill();
+            consume(&e, &mut ring, 777);
+        }
+        events.try_iter().for_each(drop);
+        (e, events, ring, dir)
+    }
+
+    #[test]
+    fn failed_seek_flushes_nothing_and_keeps_the_clock() {
+        let (mut e, events, mut ring, dir) = unseekable_engine("engine-failed-seek", 48000);
+        let (slots, pushed, pos) = (ring.slots(), e.pushed_total, e.position());
+        e.handle(Command::Seek(Duration::ZERO));
+        let evs: Vec<Event> = events.try_iter().collect();
+        assert!(matches!(evs.as_slice(), [Event::Error { path: None, .. }]), "{evs:?}");
+        assert!(!e.shared.flush.load(Ordering::Acquire));
+        assert_eq!(ring.slots(), slots);
+        assert_eq!(e.pushed_total, pushed);
+        assert_eq!(e.position(), pos);
+
+        let mut seen = Vec::new();
+        let mut last = None;
+        for _ in 0..5000 {
+            e.fill();
+            let before = e.consumed() - e.shared.track_start.load(Ordering::Acquire);
+            e.check_progress();
+            seen.extend(events.try_iter());
+            if count_ended(&seen) > 0 {
+                last = Some(before);
+                break;
+            }
+            consume(&e, &mut ring, 777);
+        }
+        assert_eq!(count_ended(&seen), 1, "{seen:?}");
+        let before = last.expect("track ended");
+        assert!((before - 192_000).abs() <= 4, "position before the end: {before}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn seek_targets_past_the_end_are_clamped() {
+        let dir = crate::config::test_dir("engine-seek-clamp");
+        let path = dir.join("t.wav");
+        crate::library::scanner::tests::write_wav(&path, 8000 * 4);
+        let (mut e, events, _ring) = test_engine();
+        let seeked = |events: &Receiver<Event>| -> Vec<Duration> {
+            events
+                .try_iter()
+                .filter_map(|ev| match ev {
+                    Event::Seeked { pos, .. } => Some(pos),
+                    Event::Error { .. } => panic!("unexpected error: {ev:?}"),
+                    _ => None,
+                })
+                .collect()
+        };
+        e.handle(Command::Resume {
+            path: path.clone(),
+            at: Duration::from_secs(3600),
+            gain: ReplayGain::default(),
+            token: 1,
+        });
+        assert_eq!(seeked(&events), [Duration::from_millis(3500)]);
+        assert_eq!(e.state, PlayerState::Paused);
+
+        e.handle(Command::Play);
+        e.handle(Command::Seek(Duration::from_secs(3600)));
+        assert_eq!(seeked(&events), [Duration::from_millis(3500)]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn set_output_after_failed_seek_keeps_heard_position() {
+        let (mut e, events, mut ring, dir) = unseekable_engine("engine-output-failed-seek", 0);
+        e.fill();
+        consume(&e, &mut ring, 4800);
+        let (new_ring, _new_rx) = rtrb::RingBuffer::new(44100 * 2 * 3 / 10);
+        e.handle(Command::SetOutput { ring: new_ring, rate: 44100, generation: 0 });
+        let evs: Vec<Event> = events.try_iter().collect();
+        assert_eq!(
+            evs.iter().filter(|ev| matches!(ev, Event::Error { path: None, .. })).count(),
+            1,
+            "{evs:?}"
+        );
+        let pos = e.position().as_secs_f64();
+        assert!((pos - 0.1).abs() <= 0.001, "position {pos}");
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
