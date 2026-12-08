@@ -1243,9 +1243,9 @@ mod tests {
         std::fs::write(&live, b"").unwrap();
         let mut p = Playlist::new("t");
         p.add([
-            Track::from_path(PathBuf::from("/m/dead0.mp3")),
+            Track::from_path(dir.join("dead0.mp3")),
             Track::from_path(live.clone()),
-            Track::from_path(PathBuf::from("/m/dead2.mp3")),
+            Track::from_path(dir.join("dead2.mp3")),
         ]);
         shuffled_at(&mut p, 1);
         p.remove_dead();
@@ -1291,9 +1291,12 @@ mod tests {
         p.current = Some(2);
         p.invert_selection();
         assert_eq!(p.selected, [0, 2, 4].into());
+        assert_eq!((p.cursor, p.current), (Some(1), Some(2)));
         p.invert_selection();
         assert_eq!(p.selected, [1, 3].into());
+        assert_eq!((p.cursor, p.current), (Some(1), Some(2)));
         p.select_none();
+        assert_eq!((p.cursor, p.current), (Some(1), Some(2)));
         p.invert_selection();
         assert_eq!(p.selected, [0, 1, 2, 3, 4].into());
         assert_eq!((p.cursor, p.current), (Some(1), Some(2)));
