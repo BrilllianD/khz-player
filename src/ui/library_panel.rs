@@ -93,7 +93,7 @@ pub fn refresh(cache: &mut Cache, library: &[Track], generation: u64, query: &st
     let mut matches = 0;
     let mut prev: Option<usize> = None;
     for i in cache.order.iter().copied() {
-        if !search::matches(&terms, cache.hay.get(i).map_or("", String::as_str)) {
+        if !terms.is_empty() && !search::matches(&terms, &cache.hay[i]) {
             continue;
         }
         matches += 1;

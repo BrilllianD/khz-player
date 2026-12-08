@@ -81,8 +81,9 @@ pub struct AudioHandle {
     _output: Option<output::Output>,
     repaint: egui::Context,
     thread: Option<std::thread::JoinHandle<()>>,
-    /// Set by `RepaintOnExit` before its repaint, or when a send finds the
-    /// command channel closed; `JoinHandle::is_finished()` can lag behind both.
+    /// Set by `RepaintOnExit` before its repaint, or when `reopen`'s send finds
+    /// the command channel closed (`send()` ignores that error);
+    /// `JoinHandle::is_finished()` can lag behind both.
     exited: Arc<AtomicBool>,
 }
 
@@ -228,10 +229,9 @@ impl Drop for RepaintOnExit {
     fn drop(&mut self) {
         self.exited.store(true, Ordering::Release);
         self.ctx.request_repaint();
-        // The repaint runs during the unwind, before `JoinHandle::is_finished()`
-        // turns true: a frame that sees a live thread would then idle. A later
-        // frame sees the finished thread.
-        self.ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        // `exited` is stored before the repaint, so the next frame sees it even
+        // while `JoinHandle::is_finished()` still reads false. No timed repaint
+        // fallback is needed.
     }
 }
 
