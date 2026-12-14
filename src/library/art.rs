@@ -153,10 +153,15 @@ fn clear_dir(dir: &Path, keep: Option<&Path>) -> std::io::Result<()> {
         if Some(path.as_path()) == keep {
             continue;
         }
-        if entry.file_type()?.is_dir() {
-            fs::remove_dir_all(&path)?;
+        // A cover worker may remove or rename an entry between read_dir and here.
+        let removed = if entry.file_type()?.is_dir() {
+            fs::remove_dir_all(&path)
         } else {
-            fs::remove_file(&path)?;
+            fs::remove_file(&path)
+        };
+        match removed {
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            r => r?,
         }
     }
     Ok(())
