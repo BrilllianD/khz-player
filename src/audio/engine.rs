@@ -904,6 +904,68 @@ mod tests {
     }
 
     #[test]
+    fn reopen_while_paused_keeps_position_and_plays_at_the_new_rate() {
+        let dir = crate::config::test_dir("engine-reopen-paused");
+        let path = dir.join("t.wav");
+        crate::library::scanner::tests::write_wav(&path, 8000 * 4);
+
+        let shared = Arc::new(Shared::new(1.0, 0.0));
+        let (ring_a, _ring_a_rx) = rtrb::RingBuffer::new(48000 * 2 * 3 / 10);
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let (ev_tx, ev_rx) = crossbeam_channel::unbounded();
+        let eng = {
+            let s = shared.clone();
+            std::thread::spawn(move || run(rx, ev_tx, s, ring_a, egui::Context::default()))
+        };
+        let pos = || shared.position_frames() as f64 / shared.out_rate().max(1) as f64;
+
+        // Resume paused at 1 s; the test plays the callback and acks the flush.
+        tx.send(Command::Resume { path, at: Duration::from_secs(1), gain: ReplayGain::default(), token: 1 }).unwrap();
+        wait_for(&ev_rx, |e| matches!(e, Event::StateChanged(PlayerState::Paused)), 5);
+        shared.flush.store(false, Ordering::Release);
+        let p0 = pos();
+        assert!((p0 - 1.0).abs() < 0.05, "p0 {p0}");
+
+        // Reopen while paused: the seek waits for an ack that does not come.
+        let (ring_b, ring_b_rx) = rtrb::RingBuffer::new(44100 * 2 * 3 / 10);
+        tx.send(Command::SetOutput { ring: ring_b, rate: 44100, generation: 0 }).unwrap();
+        wait_until(|| shared.flush.load(Ordering::Acquire), 2);
+        let t0 = Instant::now();
+        while t0.elapsed() < Duration::from_millis(60) {
+            let p = pos();
+            assert!(
+                (p - p0).abs() < 0.005,
+                "position jumped to {p} (was {p0}) at out_rate {}",
+                shared.out_rate()
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+
+        wait_for(&ev_rx, |e| matches!(e, Event::Seeked { .. }), 5);
+        wait_until(|| shared.out_rate() == 44100, 2);
+        assert!((pos() - p0).abs() < 0.005, "position after reopen {} (was {p0})", pos());
+        assert!(
+            !ev_rx.try_iter().any(|e| matches!(e, Event::StateChanged(PlayerState::Playing))),
+            "paused engine started playing across a reopen"
+        );
+
+        // Play at the new rate: 4410 frames are 0.1 s at 44.1 kHz.
+        shared.flush.store(false, Ordering::Release);
+        tx.send(Command::Play).unwrap();
+        wait_for(&ev_rx, |e| matches!(e, Event::StateChanged(PlayerState::Playing)), 5);
+        wait_until(|| ring_b_rx.slots() > 0, 2);
+        shared.consumed.fetch_add(4410, Ordering::AcqRel);
+        let p1 = pos();
+        assert!((p1 - (p0 + 0.1)).abs() < 0.002, "position {p1}, want {}", p0 + 0.1);
+
+        tx.send(Command::Pause).unwrap();
+        wait_for(&ev_rx, |e| matches!(e, Event::StateChanged(PlayerState::Paused)), 5);
+        tx.send(Command::Shutdown).unwrap();
+        eng.join().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn idle_engine_wakes_on_commands_and_exits_on_disconnect() {
         let dir = std::env::temp_dir().join(format!("khz-idle-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
