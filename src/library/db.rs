@@ -1082,4 +1082,41 @@ mod tests {
         let paths: Vec<&Path> = lists[0].tracks.iter().map(|t| t.path.as_path()).collect();
         assert_eq!(paths, [Path::new("/m/a.mp3"), Path::new("/m/b.mp3")]);
     }
+
+    #[test]
+    fn meta_round_trips_through_every_reader() {
+        let mut conn = open_memory().unwrap();
+        let with = |p: &str, meta| Track { meta, ..track(p, p) };
+        let a = with("/m/a.wav", Meta::Read { mtime: 1_700_000_000 });
+        let b = with("/m/b.wav", Meta::Stale);
+        let c = with("/m/c.wav", Meta::Unread);
+        let d = with("/m/d.wav", Meta::Missing);
+        let tx = conn.transaction().unwrap();
+        for t in [&a, &b, &c, &d] {
+            upsert_track(&tx, t).unwrap();
+        }
+        tx.commit().unwrap();
+        assert_eq!(load_tracks(&conn).unwrap(), [a.clone(), b.clone()]);
+        assert_eq!(get_track(&conn, &a.path).unwrap(), Some(a.clone()));
+        assert_eq!(get_track(&conn, &b.path).unwrap(), Some(b.clone()));
+        assert_eq!(get_track(&conn, &c.path).unwrap(), None);
+        assert_eq!(get_track(&conn, &d.path).unwrap(), None);
+        let raw = |t: &Track| -> i64 {
+            conn.query_row(
+                "SELECT mtime FROM tracks WHERE path = ?",
+                [path_bytes(&t.path)],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(raw(&a), 1_700_000_000);
+        assert_eq!(raw(&b), -1);
+        let mut p = Playlist::new("L");
+        p.tracks = vec![a.clone(), b.clone(), c.clone()];
+        save_playlist(&mut conn, &mut p, 0).unwrap();
+        let lists = load_playlists(&conn).unwrap();
+        let metas: Vec<Meta> = lists[0].tracks.iter().map(|t| t.meta).collect();
+        assert_eq!(metas, [Meta::Read { mtime: 1_700_000_000 }, Meta::Stale, Meta::Unread]);
+        assert_eq!(lists[0].tracks[0].title, a.title);
+    }
 }

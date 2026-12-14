@@ -722,6 +722,35 @@ mod tests {
     }
 
     #[test]
+    fn startup_rescan_follows_stored_meta() {
+        use crate::library::db::{load_tracks, mark_seen_stale, open_memory, upsert_track};
+        let d = crate::config::test_dir("rescan-meta");
+        let root = d.join("music");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("x.wav"), b"x").unwrap();
+        let mut conn = open_memory().unwrap();
+        let tx = conn.transaction().unwrap();
+        for (n, m) in [("a.wav", 5), ("b.wav", 6)] {
+            let t = Track {
+                path: root.join(n),
+                meta: Meta::Read { mtime: m },
+                ..Default::default()
+            };
+            upsert_track(&tx, &t).unwrap();
+        }
+        tx.commit().unwrap();
+        let roots = [root.clone()];
+        assert!(!needs_rescan(&load_tracks(&conn).unwrap(), &live_roots(&roots)));
+        let tx = conn.transaction().unwrap();
+        mark_seen_stale(&tx, &root.join("b.wav")).unwrap();
+        tx.commit().unwrap();
+        assert!(needs_rescan(&load_tracks(&conn).unwrap(), &live_roots(&roots)));
+        std::fs::remove_file(root.join("x.wav")).unwrap();
+        assert!(!needs_rescan(&load_tracks(&conn).unwrap(), &live_roots(&roots)));
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
     fn initial_viewport_scales_only_when_double() {
         let mut cfg = Config::default();
         let base = (window_size(&cfg), egui::vec2(ui::MAIN_W, ui::MAIN_H));
