@@ -17,8 +17,9 @@ use crate::library::ReplayGain;
 const IDLE_WAIT: Duration = Duration::from_millis(5);
 /// The ack comes after up to one device period plus the 20 ms flush fade-out.
 const FLUSH_TIMEOUT: Duration = Duration::from_millis(120);
-/// How long a paused engine keeps ticking while a gapless mark is pending: the 20 ms
-/// callback fade-out plus one device period (up to 8192 frames) can still cross it.
+/// How long a paused engine keeps ticking while a gapless mark is pending. Best effort:
+/// it covers the 20 ms callback fade-out plus a typical device period, not the largest
+/// one (8192 frames at 44.1 kHz plus the fade is more than 200 ms).
 const PAUSE_SETTLE: Duration = Duration::from_millis(200);
 const XRUN_LOG_INTERVAL: Duration = Duration::from_secs(10);
 /// How long `consumed` may stand still, with frames in the ring while
@@ -931,7 +932,11 @@ mod tests {
         tx.send(Command::SetOutput { ring: ring_b, rate: 44100, generation: 0 }).unwrap();
         wait_until(|| shared.flush.load(Ordering::Acquire), 2);
         let t0 = Instant::now();
+        let mut early = 0;
         while t0.elapsed() < Duration::from_millis(60) {
+            if shared.flush.load(Ordering::Acquire) && shared.out_rate() == 48000 {
+                early += 1;
+            }
             let p = pos();
             assert!(
                 (p - p0).abs() < 0.005,
@@ -941,11 +946,22 @@ mod tests {
             std::thread::sleep(Duration::from_millis(1));
         }
 
-        wait_for(&ev_rx, |e| matches!(e, Event::Seeked { .. }), 5);
+        assert!(early > 0, "sampler never saw the old rate before the rebase");
+
+        let mut seen = Vec::new();
+        loop {
+            let e = ev_rx.recv_timeout(Duration::from_secs(5)).expect("timed out waiting for Seeked");
+            let done = matches!(e, Event::Seeked { .. });
+            seen.push(e);
+            if done {
+                break;
+            }
+        }
         wait_until(|| shared.out_rate() == 44100, 2);
         assert!((pos() - p0).abs() < 0.005, "position after reopen {} (was {p0})", pos());
+        seen.extend(ev_rx.try_iter());
         assert!(
-            !ev_rx.try_iter().any(|e| matches!(e, Event::StateChanged(PlayerState::Playing))),
+            !seen.iter().any(|e| matches!(e, Event::StateChanged(PlayerState::Playing))),
             "paused engine started playing across a reopen"
         );
 
@@ -953,6 +969,21 @@ mod tests {
         shared.flush.store(false, Ordering::Release);
         tx.send(Command::Play).unwrap();
         wait_for(&ev_rx, |e| matches!(e, Event::StateChanged(PlayerState::Playing)), 5);
+        wait_until(|| ring_b_rx.slots() > 0, 2);
+        // Let the fill that follows Play finish, so it cannot refill the drained ring.
+        let mut last = ring_b_rx.slots();
+        let mut stable = Instant::now();
+        while stable.elapsed() < Duration::from_millis(50) {
+            std::thread::sleep(Duration::from_millis(5));
+            let now = ring_b_rx.slots();
+            if now != last {
+                last = now;
+                stable = Instant::now();
+            }
+        }
+        // No command from here on: only the engine tick can refill the drained ring.
+        let mut ring_b_rx = ring_b_rx;
+        while ring_b_rx.pop().is_ok() {}
         wait_until(|| ring_b_rx.slots() > 0, 2);
         shared.consumed.fetch_add(4410, Ordering::AcqRel);
         let p1 = pos();

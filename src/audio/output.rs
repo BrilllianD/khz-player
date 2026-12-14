@@ -24,9 +24,9 @@ const FADE_SECONDS: f32 = 0.020;
 /// Time for the volume/balance gain to travel the full 0..1 range.
 const GAIN_RAMP_SECONDS: f32 = 0.010;
 
-/// How long `retire` waits for an old stream to close before leaking it.
 /// Frames the callback mixes at once; a longer device buffer is filled in chunks.
 const WORK_FRAMES: usize = 8192;
+/// How long `retire` waits for an old stream to close before leaking it.
 const CLOSE_TIMEOUT: Duration = Duration::from_millis(500);
 
 pub struct Output {

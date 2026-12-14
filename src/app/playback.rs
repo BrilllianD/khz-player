@@ -28,7 +28,9 @@ pub enum Sleep {
     Off,
     Armed { deadline: Instant },
     Fading { since: Instant },
-    Pausing { since: Instant },
+    /// `paused_seen`: the player was seen not playing since the pause, so a later
+    /// `playing` is the user resuming, not a missed Pause.
+    Pausing { since: Instant, paused_seen: bool },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -56,21 +58,28 @@ fn sleep_step(s: Sleep, now: Instant, playing: bool) -> (Sleep, SleepStep) {
         Sleep::Fading { since } => {
             let e = now.saturating_duration_since(since);
             if !playing {
-                (Sleep::Pausing { since: now }, SleepStep::Idle)
+                (Sleep::Pausing { since: now, paused_seen: true }, SleepStep::Idle)
             } else if e >= SLEEP_FADE {
-                (Sleep::Pausing { since: now }, SleepStep::Pause)
+                (Sleep::Pausing { since: now, paused_seen: false }, SleepStep::Pause)
             } else {
                 (s, SleepStep::Gain(fade_gain(e)))
             }
         }
-        Sleep::Pausing { since } => {
+        Sleep::Pausing { since, paused_seen } => {
             let e = now.saturating_duration_since(since);
-            if !playing && e >= SLEEP_RESTORE_DELAY {
+            if !playing {
+                if e >= SLEEP_RESTORE_DELAY {
+                    (Sleep::Off, SleepStep::Restore)
+                } else {
+                    (Sleep::Pausing { since, paused_seen: true }, SleepStep::Idle)
+                }
+            } else if paused_seen {
+                // Paused, then playing again: the user resumed during the window.
                 (Sleep::Off, SleepStep::Restore)
             } else if e >= SLEEP_PAUSE_RETRY {
-                // Still playing: the engine missed the Pause (a queued auto-advance
-                // `Load` with `play` can override it).
-                (Sleep::Pausing { since: now }, SleepStep::Repause)
+                // Still playing, never seen paused: the engine missed the Pause (a
+                // queued auto-advance `Load` with `play` can override it).
+                (Sleep::Pausing { since: now, paused_seen: false }, SleepStep::Repause)
             } else {
                 (s, SleepStep::Idle)
             }
@@ -412,7 +421,7 @@ mod tests {
         let at = t0 + SLEEP_FADE;
         assert_eq!(
             sleep_step(s, at, true),
-            (Sleep::Pausing { since: at }, SleepStep::Pause)
+            (Sleep::Pausing { since: at, paused_seen: false }, SleepStep::Pause)
         );
     }
 
@@ -422,9 +431,9 @@ mod tests {
         let t1 = t0 + secs(3);
         assert_eq!(
             sleep_step(Sleep::Fading { since: t0 }, t1, false),
-            (Sleep::Pausing { since: t1 }, SleepStep::Idle)
+            (Sleep::Pausing { since: t1, paused_seen: true }, SleepStep::Idle)
         );
-        let p = Sleep::Pausing { since: t1 };
+        let p = Sleep::Pausing { since: t1, paused_seen: true };
         assert_eq!(sleep_step(p, t1 + Duration::from_millis(100), false), (p, SleepStep::Idle));
         assert_eq!(
             sleep_step(p, t1 + SLEEP_RESTORE_DELAY, false),
@@ -435,7 +444,7 @@ mod tests {
     #[test]
     fn sleep_restore_waits_for_state_and_delay() {
         let t0 = Instant::now();
-        let p = Sleep::Pausing { since: t0 };
+        let p = Sleep::Pausing { since: t0, paused_seen: false };
         assert_eq!(sleep_step(p, t0 + Duration::from_millis(100), true), (p, SleepStep::Idle));
         assert_eq!(
             sleep_step(p, t0 + Duration::from_millis(200), false),
@@ -443,10 +452,28 @@ mod tests {
         );
         assert_eq!(
             sleep_step(p, t0 + secs(2), true),
-            (Sleep::Pausing { since: t0 + secs(2) }, SleepStep::Repause)
+            (Sleep::Pausing { since: t0 + secs(2), paused_seen: false }, SleepStep::Repause)
         );
-        let late = Sleep::Pausing { since: t0 };
+        let late = Sleep::Pausing { since: t0, paused_seen: false };
         assert_eq!(sleep_step(late, t0 + secs(3), false), (Sleep::Off, SleepStep::Restore));
+    }
+
+    #[test]
+    fn sleep_user_play_after_seen_pause_restores_at_once() {
+        let t0 = Instant::now();
+        let p = Sleep::Pausing { since: t0, paused_seen: false };
+        let (seen, step) = sleep_step(p, t0 + Duration::from_millis(50), false);
+        assert_eq!(step, SleepStep::Idle);
+        assert_eq!(seen, Sleep::Pausing { since: t0, paused_seen: true });
+        assert_eq!(
+            sleep_step(seen, t0 + Duration::from_millis(100), true),
+            (Sleep::Off, SleepStep::Restore)
+        );
+        // Never seen paused: a late playing still means a missed Pause.
+        assert_eq!(
+            sleep_step(p, t0 + secs(2), true),
+            (Sleep::Pausing { since: t0 + secs(2), paused_seen: false }, SleepStep::Repause)
+        );
     }
 
     #[test]
