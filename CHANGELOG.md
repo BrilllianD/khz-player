@@ -4,6 +4,7 @@
 
 Native Opus playback, downloads with yt-dlp, and video in a separate mpv window.
 
+- Settings: the Visualization choices no longer shift when the mouse passes over them.
 - The sleep timer and stop-after indicator sits in a dimmer, smaller line under the time
   digits, so it no longer blends into them.
 - Clear cover cache keeps the cover shown now, a second unreadable settings file no longer
