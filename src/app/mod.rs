@@ -404,7 +404,7 @@ impl App {
             .iter()
             .map(|r| expand_tilde(r))
             .collect();
-        if needs_rescan(&app.library, &live_roots(&roots)) {
+        if needs_rescan(&app.library, || live_roots(&roots)) {
             app.rescan();
         }
         app
@@ -653,11 +653,18 @@ impl eframe::App for App {
 /// (`Meta::Stale`, db v6) under a reachable root (`live_roots`); the stamp check then
 /// re-reads exactly those files. Stale rows under a missing or empty root, or under no
 /// root, do not trigger it.
-pub(crate) fn needs_rescan(library: &[Track], live_roots: &[PathBuf]) -> bool {
-    library.is_empty()
-        || library
-            .iter()
-            .any(|t| t.meta == Meta::Stale && live_roots.iter().any(|r| t.path.starts_with(r)))
+/// `live_roots` runs only when a stale row exists, so a clean start never probes the roots.
+pub(crate) fn needs_rescan(library: &[Track], live_roots: impl FnOnce() -> Vec<PathBuf>) -> bool {
+    if library.is_empty() {
+        return true;
+    }
+    if !library.iter().any(|t| t.meta == Meta::Stale) {
+        return false;
+    }
+    let live = live_roots();
+    library
+        .iter()
+        .any(|t| t.meta == Meta::Stale && live.iter().any(|r| t.path.starts_with(r)))
 }
 
 /// The roots that are a directory with at least one entry (an unmounted mount point is an
@@ -691,21 +698,28 @@ mod tests {
             ..Default::default()
         };
         let r = |mtime| Meta::Read { mtime };
-        let live = [PathBuf::from("/m")];
-        assert!(needs_rescan(&[], &live));
+        let live = || vec![PathBuf::from("/m")];
+        assert!(needs_rescan(&[], live));
         assert!(!needs_rescan(
             &[t(r(5), "/m/a.wav"), t(r(6), "/m/b.wav")],
-            &live
+            live
         ));
         assert!(needs_rescan(
             &[t(r(5), "/m/a.wav"), t(Meta::Stale, "/m/a.wav")],
-            &live
+            live
         ));
-        assert!(!needs_rescan(&[t(Meta::Stale, "/m/a.wav")], &[]));
-        assert!(!needs_rescan(&[t(Meta::Stale, "/other/a.wav")], &live));
-        assert!(!needs_rescan(&[t(Meta::Stale, "/mx/a.wav")], &live));
-        assert!(!needs_rescan(&[t(Meta::Unread, "/m/a.wav")], &live));
-        assert!(!needs_rescan(&[t(Meta::Missing, "/m/a.wav")], &live));
+        assert!(!needs_rescan(&[t(Meta::Stale, "/m/a.wav")], Vec::new));
+        let probed = std::cell::Cell::new(false);
+        let spy = || {
+            probed.set(true);
+            vec![PathBuf::from("/m")]
+        };
+        assert!(!needs_rescan(&[t(r(5), "/m/a.wav")], spy));
+        assert!(!probed.get(), "roots probed without a stale row");
+        assert!(!needs_rescan(&[t(Meta::Stale, "/other/a.wav")], live));
+        assert!(!needs_rescan(&[t(Meta::Stale, "/mx/a.wav")], live));
+        assert!(!needs_rescan(&[t(Meta::Unread, "/m/a.wav")], live));
+        assert!(!needs_rescan(&[t(Meta::Missing, "/m/a.wav")], live));
     }
 
     #[test]
@@ -740,13 +754,13 @@ mod tests {
         }
         tx.commit().unwrap();
         let roots = [root.clone()];
-        assert!(!needs_rescan(&load_tracks(&conn).unwrap(), &live_roots(&roots)));
+        assert!(!needs_rescan(&load_tracks(&conn).unwrap(), || live_roots(&roots)));
         let tx = conn.transaction().unwrap();
         mark_seen_stale(&tx, &root.join("b.wav")).unwrap();
         tx.commit().unwrap();
-        assert!(needs_rescan(&load_tracks(&conn).unwrap(), &live_roots(&roots)));
+        assert!(needs_rescan(&load_tracks(&conn).unwrap(), || live_roots(&roots)));
         std::fs::remove_file(root.join("x.wav")).unwrap();
-        assert!(!needs_rescan(&load_tracks(&conn).unwrap(), &live_roots(&roots)));
+        assert!(!needs_rescan(&load_tracks(&conn).unwrap(), || live_roots(&roots)));
         std::fs::remove_dir_all(d).unwrap();
     }
 

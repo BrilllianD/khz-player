@@ -82,8 +82,14 @@ fn collect(
                 }
                 batch.push(track_for(conn, f));
                 if batch.len() == BATCH {
+                    if cancel() {
+                        return;
+                    }
                     send(AddEvent::Tracks(std::mem::take(&mut batch)));
                 }
+            }
+            if cancel() {
+                return;
             }
             send_chunks(batch, send);
         } else if is_playlist_file(p) {
@@ -115,6 +121,9 @@ fn collect(
                             "{}: skipped {skipped} entries that are folders or playlists",
                             p.display()
                         )));
+                    }
+                    if cancel() {
+                        return;
                     }
                     send_chunks(tracks, send);
                 }
@@ -264,6 +273,88 @@ mod tests {
         let sink = RefCell::new(Vec::new());
         collect(std::slice::from_ref(&d), None, &|| true, &|ev| sink.borrow_mut().push(ev));
         assert!(!sink.into_inner().iter().any(|e| matches!(e, AddEvent::Tracks(_))));
+    }
+
+    /// Runs `collect` with a cancel that is true only on its `n`th call (1-based);
+    /// returns the events and the number of cancel calls made.
+    fn run_cancel_at(paths: &[PathBuf], n: usize) -> (Vec<AddEvent>, usize) {
+        let sink = RefCell::new(Vec::new());
+        let calls = std::cell::Cell::new(0usize);
+        collect(
+            paths,
+            None,
+            &|| {
+                calls.set(calls.get() + 1);
+                calls.get() == n
+            },
+            &|ev| sink.borrow_mut().push(ev),
+        );
+        (sink.into_inner(), calls.get())
+    }
+
+    fn tracks_sent(ev: &[AddEvent]) -> usize {
+        ev.iter().filter(|e| matches!(e, AddEvent::Tracks(_))).count()
+    }
+
+    #[test]
+    fn cancel_between_files_of_a_folder() {
+        let d = test_dir("adder-cancel-file");
+        for n in ["a", "b", "c"] {
+            write_wav(&d.join(format!("{n}.wav")), 800);
+        }
+        // Walk: 4 entries (calls 1-4); per-file checks are calls 5-7; call 6 is file b.
+        let (ev, calls) = run_cancel_at(std::slice::from_ref(&d), 6);
+        assert_eq!(tracks_sent(&ev), 0);
+        assert_eq!(calls, 6);
+    }
+
+    #[test]
+    fn cancel_during_the_last_file_drops_the_folder_batch() {
+        let d = test_dir("adder-cancel-last");
+        write_wav(&d.join("a.wav"), 800);
+        // Walk: 2 entries, per-file check is call 3, final check before sending is call 4.
+        let (ev, _) = run_cancel_at(std::slice::from_ref(&d), 4);
+        assert_eq!(tracks_sent(&ev), 0);
+    }
+
+    #[test]
+    fn cancel_during_the_file_that_fills_a_batch_drops_it() {
+        let d = test_dir("adder-cancel-full");
+        for i in 0..BATCH {
+            write_wav(&d.join(format!("{i:03}.wav")), 800);
+        }
+        // Walk: BATCH + 1 entries, BATCH per-file checks, then the full-batch check.
+        let (ev, _) = run_cancel_at(std::slice::from_ref(&d), 2 * BATCH + 2);
+        assert_eq!(tracks_sent(&ev), 0);
+    }
+
+    #[test]
+    fn cancel_between_m3u_entries() {
+        let d = test_dir("adder-cancel-m3u");
+        let list = d.join("l.m3u");
+        let body: String = ["a", "b", "c"]
+            .iter()
+            .map(|n| {
+                write_wav(&d.join(format!("{n}.wav")), 800);
+                format!("{}\n", d.join(format!("{n}.wav")).display())
+            })
+            .collect();
+        std::fs::write(&list, body).unwrap();
+        // Per-entry checks are calls 1-3; call 2 is entry b.
+        let (ev, calls) = run_cancel_at(std::slice::from_ref(&list), 2);
+        assert_eq!(tracks_sent(&ev), 0);
+        assert_eq!(calls, 2);
+    }
+
+    #[test]
+    fn cancel_during_the_last_m3u_entry_drops_the_batch() {
+        let d = test_dir("adder-cancel-m3u-last");
+        let list = d.join("l.m3u");
+        write_wav(&d.join("a.wav"), 800);
+        std::fs::write(&list, format!("{}\n", d.join("a.wav").display())).unwrap();
+        // Per-entry check is call 1, final check before sending is call 2.
+        let (ev, _) = run_cancel_at(std::slice::from_ref(&list), 2);
+        assert_eq!(tracks_sent(&ev), 0);
     }
 
     #[test]

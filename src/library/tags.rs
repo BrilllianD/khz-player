@@ -115,9 +115,14 @@ fn parse_rg(s: &str) -> Option<f32> {
 /// Beyond any real ReplayGain value (ID3 RVA2 tops out near +-64 dB); larger gains are dropped.
 const MAX_TAG_GAIN_DB: f32 = 64.0;
 
+/// Drops a gain beyond `MAX_TAG_GAIN_DB`; applied to tags read from disk and to stored rows.
+pub(crate) fn limit_gain(g: Option<f32>) -> Option<f32> {
+    g.filter(|g| g.abs() <= MAX_TAG_GAIN_DB)
+}
+
 fn replay_gain(tag: &Tag) -> ReplayGain {
     let get = |k: ItemKey| tag.get_string(k).and_then(parse_rg);
-    let gain = |k: ItemKey| get(k).filter(|g| g.abs() <= MAX_TAG_GAIN_DB);
+    let gain = |k: ItemKey| limit_gain(get(k));
     ReplayGain {
         track_gain_db: gain(ItemKey::ReplayGainTrackGain),
         track_peak: get(ItemKey::ReplayGainTrackPeak).filter(|p| *p >= 0.0),

@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use rusqlite::types::ValueRef;
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
 
-use super::{Meta, ReplayGain, Track};
+use super::{Meta, ReplayGain, Track, tags};
 use crate::playlist::Playlist;
 
 const SCHEMA_V1: &str = "
@@ -241,9 +241,9 @@ fn row_to_track(r: &Row<'_>) -> rusqlite::Result<Track> {
         sample_rate: r.get(13)?,
         channels: r.get(14)?,
         replay_gain: ReplayGain {
-            track_gain_db: r.get(15)?,
+            track_gain_db: tags::limit_gain(r.get(15)?),
             track_peak: r.get(16)?,
-            album_gain_db: r.get(17)?,
+            album_gain_db: tags::limit_gain(r.get(17)?),
             album_peak: r.get(18)?,
         },
     })
@@ -835,7 +835,7 @@ mod tests {
         assert_eq!(stamps(&conn).unwrap()[Path::new("/m/a.mp3")], (-1, 2));
         assert!(crate::app::needs_rescan(
             &load_tracks(&conn).unwrap(),
-            &[PathBuf::from("/m")]
+            || vec![PathBuf::from("/m")]
         ));
     }
 
@@ -872,6 +872,23 @@ mod tests {
         upsert_track(&tx, &track("/m/a.mp3", "A")).unwrap();
         tx.commit().unwrap();
         assert_eq!(rg(&conn, "/m/a.mp3"), ReplayGain::default());
+    }
+
+    #[test]
+    fn stored_out_of_range_gain_is_dropped_on_load() {
+        let mut conn = open_memory().unwrap();
+        let rg = ReplayGain {
+            track_gain_db: Some(800.0),
+            track_peak: Some(0.5),
+            album_gain_db: Some(-65.0),
+            album_peak: Some(1.0),
+        };
+        let tx = conn.transaction().unwrap();
+        upsert_track(&tx, &Track { replay_gain: rg, ..track("/m/a.mp3", "A") }).unwrap();
+        tx.commit().unwrap();
+        let want = ReplayGain { track_gain_db: None, album_gain_db: None, ..rg };
+        assert_eq!(get_track(&conn, Path::new("/m/a.mp3")).unwrap().unwrap().replay_gain, want);
+        assert_eq!(load_tracks(&conn).unwrap()[0].replay_gain, want);
     }
 
     #[test]
