@@ -177,7 +177,8 @@ pub fn read(path: &Path) -> Track {
     if !dur.is_zero() {
         t.duration_ms = Some(dur.as_millis() as u64);
     }
-    // lofty sees only the first link of a chained Ogg: sum the links instead.
+    // lofty divides the last link's granule by the first link's rate, so for a chained Ogg
+    // the result is neither link's length: sum the links instead.
     let is_ogg = path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
         ["ogg", "oga", "opus"].iter().any(|o| e.eq_ignore_ascii_case(o))
     });

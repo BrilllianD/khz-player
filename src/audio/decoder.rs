@@ -107,7 +107,9 @@ fn last_page_serial<R: Read + Seek>(r: &mut R, len: u64) -> Option<u32> {
 }
 
 fn frames_to_duration(frames: u64, rate: u32) -> Duration {
-    Duration::from_nanos((frames as u128 * 1_000_000_000 / rate as u128) as u64)
+    let rate = rate as u64;
+    let nanos = (frames % rate) as u128 * 1_000_000_000 / rate as u128;
+    Duration::new(frames / rate, nanos as u32)
 }
 
 struct LinkScan {
@@ -266,13 +268,23 @@ fn probe(path: &Path, source: Box<dyn MediaSource>) -> anyhow::Result<Box<dyn Fo
         .map_err(|e| anyhow!("unsupported format: {e}"))
 }
 
+fn is_regular_file(file: &File) -> bool {
+    file.metadata().is_ok_and(|m| m.is_file())
+}
+
 impl Decoder {
     pub fn open(path: &Path) -> anyhow::Result<Self> {
         let mut file = File::open(path).with_context(|| format!("open {}", path.display()))?;
         let size = file.metadata().map(|m| m.len()).unwrap_or(0);
-        let chain = scan_chain(&mut file);
-        file.seek(SeekFrom::Start(0))
-            .with_context(|| format!("seek {}", path.display()))?;
+        // A named pipe cannot be scanned or rewound; Symphonia probes it as it is.
+        let chain = if is_regular_file(&file) {
+            let chain = scan_chain(&mut file);
+            file.seek(SeekFrom::Start(0))
+                .with_context(|| format!("seek {}", path.display()))?;
+            chain
+        } else {
+            None
+        };
         Self::from_source(path, Box::new(file), size, chain)
     }
 
@@ -411,22 +423,22 @@ impl Decoder {
     /// codec for its parameters. Returns `Ok(false)` when no audio track is
     /// left. `info.duration` describes the whole chain (see `scan_chain`), not the first stream.
     fn reset_track(&mut self) -> anyhow::Result<bool> {
-        let Some(track) = self.reader.default_track(TrackType::Audio) else {
+        let Some(setup) = TrackSetup::new(self.reader.as_ref())? else {
             return Ok(false);
         };
-        let Some(params) = track.codec_params.as_ref().and_then(|p| p.audio()) else {
-            return Ok(false);
-        };
-        self.decoder = codecs()
-            .make_audio_decoder(params, &AudioDecoderOptions::default())
-            .map_err(|e| anyhow!("unsupported codec: {e}"))?;
-        self.track_id = track.id;
-        self.time_base = track.time_base;
-        if let Some(rate) = params.sample_rate {
+        self.apply_setup(setup);
+        Ok(true)
+    }
+
+    fn apply_setup(&mut self, setup: TrackSetup) {
+        self.decoder = setup.decoder;
+        self.track_id = setup.track_id;
+        self.time_base = setup.time_base;
+        if let Some(rate) = setup.rate {
             self.info.sample_rate = rate;
         }
-        if let Some(ch) = &params.channels {
-            self.info.channels = ch.count();
+        if let Some(ch) = setup.channels {
+            self.info.channels = ch;
         }
         self.skip_until = None;
         tracing::debug!(
@@ -435,16 +447,15 @@ impl Decoder {
             self.info.sample_rate,
             self.info.channels
         );
-        Ok(true)
     }
 
-    /// Reopens the file at the start of chain link `k` and selects its audio track.
-    /// On an open or probe failure the old reader stays untouched.
-    fn reopen_at(&mut self, k: usize) -> anyhow::Result<()> {
+    /// Opens the file at the start of chain link `k` and selects its audio track. Nothing in
+    /// `self` is touched.
+    fn open_link(&self, k: usize) -> anyhow::Result<(Box<dyn FormatReader>, TrackSetup)> {
         let offset = self.chain.as_ref().and_then(|c| c.get(k)).map(|l| l.offset);
         let offset = offset.ok_or_else(|| anyhow!("no link {k}"))?;
-        let path = self.info.path.clone();
-        let mut file = File::open(&path).with_context(|| format!("open {}", path.display()))?;
+        let path = &self.info.path;
+        let mut file = File::open(path).with_context(|| format!("open {}", path.display()))?;
         let len = file
             .metadata()
             .with_context(|| format!("stat {}", path.display()))?
@@ -453,37 +464,36 @@ impl Decoder {
         file.seek(SeekFrom::Start(offset))
             .with_context(|| format!("seek {}", path.display()))?;
         let source = OffsetSource { file, start: offset, len };
-        self.reader = probe(&path, Box::new(source))?;
-        self.link = k;
-        if !self.reset_track()? {
-            return Err(anyhow!("no audio track in link {k}"));
-        }
-        Ok(())
+        let reader = probe(path, Box::new(source))?;
+        let setup = TrackSetup::new(reader.as_ref())?
+            .ok_or_else(|| anyhow!("no audio track in link {k}"))?;
+        Ok((reader, setup))
     }
 
-    /// Seeks to `pos`; returns the position actually reached.
+    /// Seeks to `pos`; returns the position actually reached. On an error `self` is unchanged.
     pub fn seek(&mut self, pos: Duration) -> anyhow::Result<Duration> {
         let mut base = Duration::ZERO;
         let mut pos = pos;
+        let mut target = None;
         if let Some(links) = &self.chain {
             let k = links.iter().rposition(|l| l.start <= pos).unwrap_or(0);
             base = links[k].start;
             pos = pos.saturating_sub(base);
             if k != self.link {
-                self.reopen_at(k)?;
+                let (mut reader, setup) = self.open_link(k)?;
+                let seeked = seek_reader(reader.as_mut(), setup.track_id, pos)?;
+                target = Some((k, reader, setup, seeked));
             }
         }
-        let time = Time::try_from_secs_f64(pos.as_secs_f64()).unwrap_or(Time::ZERO);
-        let seeked = self
-            .reader
-            .seek(
-                SeekMode::Accurate,
-                SeekTo::Time {
-                    time,
-                    track_id: Some(self.track_id),
-                },
-            )
-            .map_err(|e| anyhow!("seek failed: {e}"))?;
+        let seeked = match target {
+            Some((k, reader, setup, seeked)) => {
+                self.reader = reader;
+                self.link = k;
+                self.apply_setup(setup);
+                seeked
+            }
+            None => seek_reader(self.reader.as_mut(), self.track_id, pos)?,
+        };
         self.decoder.reset();
         self.skip_until = Some(seeked.required_ts);
         let reached = self
@@ -492,6 +502,48 @@ impl Decoder {
             .map(|t| Duration::from_secs_f64(t.as_secs_f64().max(0.0)))
             .unwrap_or(pos);
         Ok(base + reached)
+    }
+}
+
+fn seek_reader(
+    reader: &mut dyn FormatReader,
+    track_id: u32,
+    pos: Duration,
+) -> anyhow::Result<symphonia::core::formats::SeekedTo> {
+    let time = Time::try_from_secs_f64(pos.as_secs_f64()).unwrap_or(Time::ZERO);
+    reader
+        .seek(SeekMode::Accurate, SeekTo::Time { time, track_id: Some(track_id) })
+        .map_err(|e| anyhow!("seek failed: {e}"))
+}
+
+/// Codec and stream parameters of a reader's default audio track.
+struct TrackSetup {
+    decoder: Box<dyn AudioDecoder>,
+    track_id: u32,
+    time_base: Option<TimeBase>,
+    rate: Option<u32>,
+    channels: Option<usize>,
+}
+
+impl TrackSetup {
+    /// `Ok(None)` when the reader has no usable audio track.
+    fn new(reader: &dyn FormatReader) -> anyhow::Result<Option<Self>> {
+        let Some(track) = reader.default_track(TrackType::Audio) else {
+            return Ok(None);
+        };
+        let Some(params) = track.codec_params.as_ref().and_then(|p| p.audio()) else {
+            return Ok(None);
+        };
+        let decoder = codecs()
+            .make_audio_decoder(params, &AudioDecoderOptions::default())
+            .map_err(|e| anyhow!("unsupported codec: {e}"))?;
+        Ok(Some(Self {
+            decoder,
+            track_id: track.id,
+            time_base: track.time_base,
+            rate: params.sample_rate,
+            channels: params.channels.as_ref().map(|c| c.count()),
+        }))
     }
 }
 
@@ -771,6 +823,46 @@ mod tests {
         assert!((reached.as_secs_f64() - 25.0).abs() <= 0.02, "{reached:?}");
         assert_eq!(rate, 32000);
         assert!(frames.abs_diff(480_000) <= 2048, "{frames}");
+    }
+
+    #[test]
+    fn failed_cross_link_seek_leaves_decoder_untouched() {
+        let links = [("libvorbis", 44100, "20"), ("libvorbis", 32000, "20")];
+        let Some(p) = fixtures::chained_fixture(&links, "chain-fail.ogg") else { return };
+        let mut d = Decoder::open(&p).unwrap();
+        // Past the end of the last link: link 1 opens and probes, the in-link seek fails.
+        let res = d.seek(Duration::from_secs(10_000));
+        let (link, rate) = (d.link, d.info.sample_rate);
+        let frames = decode_all(&mut d);
+        let _ = std::fs::remove_file(&p);
+        assert!(res.is_err(), "{res:?}");
+        assert_eq!(link, 0);
+        assert_eq!(rate, 44100);
+        assert!(frames.abs_diff(20 * 44100 + 20 * 32000) <= 4096, "{frames}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_does_not_scan_a_named_pipe() {
+        let dir = std::env::temp_dir().join(format!("khz-fifo-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fifo = dir.join("pipe.ogg");
+        let ok = std::process::Command::new("mkfifo").arg(&fifo).status().is_ok_and(|s| s.success());
+        if ok {
+            // Held open for reading and writing so `open` neither blocks nor sees EOF.
+            let f = std::fs::OpenOptions::new().read(true).write(true).open(&fifo).unwrap();
+            assert!(!is_regular_file(&f));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        let f = File::open(file!()).unwrap();
+        assert!(is_regular_file(&f));
+    }
+
+    #[test]
+    fn frames_to_duration_does_not_wrap_on_huge_granules() {
+        let d = frames_to_duration(i64::MAX as u64, 48000);
+        assert_eq!(d.as_secs(), i64::MAX as u64 / 48000);
+        assert_eq!(frames_to_duration(48000 + 24000, 48000), Duration::from_millis(1500));
     }
 
     #[test]
