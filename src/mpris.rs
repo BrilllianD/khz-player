@@ -108,6 +108,12 @@ fn starts_failing(failing: &mut bool, ok: bool) -> bool {
     first
 }
 
+/// Failure streak for an update that may not have touched the bus: `None` (no bus call)
+/// leaves the streak alone, `Some(ok)` is `starts_failing`.
+fn bus_streak(failing: &mut bool, ok: Option<bool>) -> bool {
+    ok.is_some_and(|ok| starts_failing(failing, ok))
+}
+
 /// MIME types in the MPRIS root; `khz-player.desktop` lists the same ones.
 const MIME_TYPES: &[&str] = &[
     "audio/mpeg",
@@ -441,6 +447,8 @@ async fn serve(
         let mut bus_failing = false;
         let mut notify_failing = false;
         while let Ok(u) = updates.recv().await {
+            // Notify and Position make no call on the MPRIS bus: they leave its streak alone.
+            let bus_call = !matches!(u, MprisUpdate::Notify { .. } | MprisUpdate::Position(_));
             let r = match u {
                 MprisUpdate::Status(s) => {
                     player
@@ -523,14 +531,14 @@ async fn serve(
                     .await
                 }
             };
-            if let Err(e) = r {
-                if starts_failing(&mut bus_failing, false) {
+            if let Err(e) = &r {
+                if bus_streak(&mut bus_failing, bus_call.then_some(false)) {
                     tracing::warn!("MPRIS update failed, media controls may be stale: {e}");
                 } else {
                     tracing::debug!("MPRIS update failed: {e}");
                 }
             } else {
-                bus_failing = false;
+                bus_streak(&mut bus_failing, bus_call.then_some(true));
             }
         }
     };
@@ -668,6 +676,17 @@ mod tests {
         assert!(!starts_failing(&mut f, true));
         assert!(!f);
         assert!(starts_failing(&mut f, false));
+    }
+
+    #[test]
+    fn bus_streak_ignores_updates_without_bus_call() {
+        let mut f = false;
+        assert!(bus_streak(&mut f, Some(false)));
+        assert!(!bus_streak(&mut f, None));
+        assert!(f, "no-bus update must not end the streak");
+        assert!(!bus_streak(&mut f, Some(false)));
+        assert!(!bus_streak(&mut f, Some(true)));
+        assert!(bus_streak(&mut f, Some(false)));
     }
 
     #[test]

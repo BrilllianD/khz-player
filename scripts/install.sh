@@ -4,13 +4,10 @@
 #   ./install.sh                  install to ~/.local
 #   PREFIX=/usr/local sudo -E ./install.sh
 #   ./install.sh --uninstall      remove what install.sh put in place
+#   ./install.sh -h | --help      show this help
 set -euo pipefail
 
-usage() {
-    echo "usage: install.sh                  install to ~/.local (PREFIX=/usr/local to change)"
-    echo "       install.sh --uninstall      remove what install.sh put in place"
-    echo "       install.sh -h | --help      show this help"
-}
+usage() { sed -n '2,/^set /{/^set /d;s/^# \{0,1\}//;p}' "$0"; }
 case "$#:${1:-}" in
     0:) mode=install ;;
     1:--uninstall) mode=uninstall ;;
