@@ -342,6 +342,57 @@ mod tests {
     }
 
     #[test]
+    fn stop_key_after_ctrl_sequences() {
+        use egui::Event::{ModifiersChanged as MC, Paste};
+        use Action::{Stop, StopAfterCurrent};
+        let (c, n) = (Modifiers::CTRL, Modifiers::NONE);
+        let paste = || Paste("x".into());
+        let vp = |m| vec![key_event(Key::V, true, false, m)];
+        let vr = |m| vec![key_event(Key::V, false, false, m)];
+        let v_tap = [vp(n), vr(n)];
+        type Case = (&'static str, Vec<Vec<egui::Event>>, Vec<Action>);
+        let cases: Vec<Case> = vec![
+            ("bare Ctrl tap", vec![vec![MC(c)], vec![MC(n)]], vec![Stop]),
+            ("bare Ctrl tap, one frame", vec![vec![MC(c), MC(n)]], vec![Stop]),
+            (
+                "Ctrl+V, V released first",
+                vec![vec![MC(c), paste()], vr(c), vec![MC(n)]],
+                vec![StopAfterCurrent, Stop],
+            ),
+            (
+                "Ctrl+V, Ctrl released first, V autorepeat",
+                vec![vec![MC(c), paste()], vec![MC(n)], vp(n), vr(n)],
+                vec![StopAfterCurrent, Stop],
+            ),
+            (
+                "Ctrl+V with empty clipboard",
+                vec![vec![MC(c)], vr(c), vec![MC(n)]],
+                vec![StopAfterCurrent, Stop],
+            ),
+            (
+                "two Ctrl+V in a row",
+                vec![
+                    vec![MC(c), paste()],
+                    vec![MC(n)],
+                    vp(n),
+                    vr(n),
+                    vec![MC(c), paste()],
+                    vec![MC(n)],
+                    vp(n),
+                    vr(n),
+                ],
+                vec![StopAfterCurrent, StopAfterCurrent, Stop],
+            ),
+        ];
+        for (name, prefix, want) in cases {
+            let all: Vec<_> = prefix.into_iter().chain(v_tap.clone()).collect();
+            for focus in [false, true] {
+                assert_eq!(frames(focus, &all), want, "{name}, playlist focus {focus}");
+            }
+        }
+    }
+
+    #[test]
     fn modified_keys_need_their_binding() {
         let (n, c, sh, alt) = (Modifiers::NONE, Modifiers::CTRL, Modifiers::SHIFT, Modifiers::ALT);
         assert!(press(false, sh, Key::Z).is_empty());
