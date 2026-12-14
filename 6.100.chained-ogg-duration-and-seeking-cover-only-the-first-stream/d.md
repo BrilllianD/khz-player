@@ -6,3 +6,7 @@ Seen during manual check 95 on 2026-10-21: a chain of a 20 s 44100 Hz Vorbis str
 
 on it
 
+## 2026-12-14T22:33:27Z — Bronnikov Aleksandr
+
+Slice 6 closed: d6226ec, a133ced, 877d062, 12e6ad5 + inline overflow fix; chained Ogg duration and seek across links. Ruling: ~/mem/projects/khz-player/runs/2026-12-14-bugs-audit-s6-ruling.md. Hand check open: play a real chained Ogg (radio dump) and seek across links.
+
