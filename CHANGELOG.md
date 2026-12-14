@@ -30,6 +30,8 @@ Native Opus playback, downloads with yt-dlp, and video in a separate mpv window.
   Seeking or pressing Play in the last third of a second of a track acts on the track you
   hear, not the next one, and "stop after current" with gapless off no longer plays one more
   track.
+- Ctrl+V (stop after the current track) no longer stops the track when Ctrl is released
+  before V.
 
 ## 0.3.1 — 2026-11-15
 

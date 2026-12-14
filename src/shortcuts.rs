@@ -135,41 +135,73 @@ fn take(i: &mut egui::InputState, m: Modifiers, k: Key) -> Option<bool> {
     found
 }
 
+/// Per-frame memory of `collect`, kept in egui temp data.
+#[derive(Clone, Copy, Default)]
+struct VState {
+    /// A plain V press (no Ctrl) is held until its release.
+    v_down: bool,
+    /// V is held by a Ctrl+V (a Paste arrived while Ctrl was down) until the
+    /// next V release.
+    v_ctrl: bool,
+    /// Ctrl is down as far as the event walk knows.
+    ctrl: bool,
+}
+
 /// Consumes matching key presses. Call only when no text field has focus.
 /// With `playlist_focus`, PLAYLIST_BINDINGS win over BINDINGS. A repeated
 /// press fires only the actions for which `Action::repeats` holds, but is
 /// consumed either way, so Alt+L held never falls through to plain L.
 ///
 /// Ctrl+V: egui-winit turns a Ctrl+V press into `Event::Paste` (or nothing
-/// with an empty clipboard) and drops the Key event, so a V release with no
-/// plain V press before it is a Ctrl+V, even when Ctrl was released first.
-/// `v_down` (egui temp data) remembers a plain V press until its release.
+/// with an empty clipboard) and drops the Key event. A Paste while Ctrl is
+/// down marks V as held by Ctrl+V until its release, so V autorepeats after
+/// Ctrl goes up do not stop. A V release with no plain V press before it is
+/// still a Ctrl+V. `VState` (egui temp data) holds these marks.
 pub fn collect(ctx: &egui::Context, playlist_focus: bool) -> Vec<Action> {
-    let id = egui::Id::new("khz.shortcuts.v_down");
-    let mut v_down = ctx.data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
+    let id = egui::Id::new("khz.shortcuts.v_state");
+    let mut s = ctx.data(|d| d.get_temp::<VState>(id)).unwrap_or_default();
     let mut stop_after = false;
     let mut actions = ctx.input_mut(|i| {
         i.events.retain(|e| match e {
+            egui::Event::ModifiersChanged(m) => {
+                s.ctrl = m.ctrl || m.command;
+                true
+            }
+            egui::Event::Paste(_) if s.ctrl => {
+                s.v_ctrl = true;
+                true
+            }
+            egui::Event::Key { key: Key::V, pressed: true, .. } if s.v_ctrl => false,
             egui::Event::Key { key: Key::V, pressed: true, modifiers, .. }
                 if !modifiers.ctrl && !modifiers.command =>
             {
-                v_down = true;
+                s.v_down = true;
+                s.ctrl = false;
                 true
             }
-            egui::Event::Key { key: Key::V, pressed: false, .. } => {
-                if v_down {
-                    v_down = false;
+            egui::Event::Key { key: Key::V, pressed: false, modifiers, .. } => {
+                if s.v_ctrl {
+                    s.v_ctrl = false;
+                    stop_after = true;
+                } else if s.v_down {
+                    s.v_down = false;
                 } else {
                     stop_after = true;
                 }
+                s.ctrl = modifiers.ctrl || modifiers.command;
                 false
             }
+            egui::Event::Key { modifiers, .. } => {
+                s.ctrl = modifiers.ctrl || modifiers.command;
+                true
+            }
             egui::Event::WindowFocused(false) => {
-                v_down = false;
+                s = VState::default();
                 true
             }
             _ => true,
         });
+        s.ctrl = i.modifiers.ctrl || i.modifiers.command;
         let first: &[_] = if playlist_focus { PLAYLIST_BINDINGS } else { &[] };
         let mut actions = Vec::new();
         for (m, k, a) in first.iter().chain(BINDINGS) {
@@ -179,7 +211,7 @@ pub fn collect(ctx: &egui::Context, playlist_focus: bool) -> Vec<Action> {
         }
         actions
     });
-    ctx.data_mut(|d| d.insert_temp(id, v_down));
+    ctx.data_mut(|d| d.insert_temp(id, s));
     if stop_after {
         actions.push(Action::StopAfterCurrent);
     }
@@ -251,6 +283,64 @@ mod tests {
         assert_eq!(press(false, n, Key::V), [Action::Stop]);
         assert_eq!(press(false, c, Key::S), [Action::SleepTimer]);
         assert_eq!(press(false, n, Key::S), [Action::ToggleShuffle]);
+    }
+
+    #[test]
+    fn ctrl_v_survives_early_ctrl_release() {
+        use egui::Event::{ModifiersChanged as MC, Paste, WindowFocused};
+        let (c, n) = (Modifiers::CTRL, Modifiers::NONE);
+        let paste = || Paste("x".into());
+        let vp = || key_event(Key::V, true, false, n);
+        let vr = || key_event(Key::V, false, false, n);
+        // Ctrl down + V (Paste), Ctrl up, V autorepeat, V up.
+        let got = frames(
+            false,
+            &[
+                vec![MC(c), paste()],
+                vec![MC(n)],
+                vec![vp()],
+                vec![vp()],
+                vec![vr()],
+            ],
+        );
+        assert_eq!(got, [Action::StopAfterCurrent]);
+        // Ctrl down in an earlier frame than the Paste.
+        let got = frames(
+            false,
+            &[vec![MC(c)], vec![paste()], vec![MC(n)], vec![vp()], vec![vr()]],
+        );
+        assert_eq!(got, [Action::StopAfterCurrent]);
+        // A plain V tap afterwards still stops.
+        let got = frames(
+            false,
+            &[
+                vec![MC(c), paste()],
+                vec![MC(n)],
+                vec![vp()],
+                vec![vr()],
+                vec![vp()],
+                vec![vr()],
+            ],
+        );
+        assert_eq!(got, [Action::StopAfterCurrent, Action::Stop]);
+        // A bare Ctrl tap marks nothing: the next plain V still stops.
+        let got = frames(
+            false,
+            &[vec![MC(c)], vec![MC(n)], vec![vp()], vec![vr()]],
+        );
+        assert_eq!(got, [Action::Stop]);
+        // Shift-only paste is not a Ctrl+V.
+        let got = frames(
+            false,
+            &[vec![MC(Modifiers::SHIFT), paste()], vec![MC(n)], vec![vp()], vec![vr()]],
+        );
+        assert_eq!(got, [Action::Stop]);
+        // Focus loss forgets the held Ctrl+V.
+        let got = frames(
+            false,
+            &[vec![MC(c), paste()], vec![WindowFocused(false)], vec![vp()], vec![vr()]],
+        );
+        assert_eq!(got, [Action::Stop]);
     }
 
     #[test]
