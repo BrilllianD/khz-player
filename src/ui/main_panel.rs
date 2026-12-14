@@ -415,10 +415,24 @@ mod tests {
     fn armed_label_clears_the_digits() {
         let digits_r = Rect::from_min_size(pos2(10.0, 30.0), vec2(180.0, 60.0));
         let p = armed_pos(digits_r);
+        // Painted height: the laid-out label, not the font size.
+        let ctx = egui::Context::default();
+        ctx.run_ui(Default::default(), |_| {}).drop_without_applying_deltas();
+        let half = ctx
+            .fonts_mut(|f| {
+                f.layout_no_wrap(
+                    "Sleep 59:59".to_owned(),
+                    FontId::monospace(ARMED_FONT),
+                    egui::Color32::WHITE,
+                )
+            })
+            .size()
+            .y
+            / 2.0;
         for text in ["  :  ", "0:07", "12:34", "-3:21", "1:02:03", "-1:02:03"] {
             let cells = widgets::lcd_digits_rect(text, digits_r);
-            assert!(cells.bottom() + 1.0 <= p.y - ARMED_FONT / 2.0, "{text}");
-            assert!(p.y + ARMED_FONT / 2.0 <= digits_r.bottom() - 1.0, "{text}");
+            assert!(cells.bottom() + 1.0 <= p.y - half, "{text}");
+            assert!(p.y + half <= digits_r.bottom() - 1.0, "{text}");
         }
     }
 

@@ -29,6 +29,16 @@ fn refresh_hits(jump: &mut JumpState, active: usize, tracks: &[Track]) {
     }
 }
 
+/// Keep the cursor on a hit row (0 when there are none).
+fn clamp_cursor(cursor: usize, hits: &[usize]) -> usize {
+    cursor.min(hits.len().saturating_sub(1))
+}
+
+/// Playlist row Enter plays: the hit under the cursor.
+fn row_at_cursor(hits: &[usize], cursor: usize) -> Option<usize> {
+    hits.get(cursor).copied()
+}
+
 pub fn show(app: &mut App, ctx: &egui::Context) {
     let Some(jump) = &mut app.jump else {
         return;
@@ -50,14 +60,14 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         jump.cursor = jump.cursor.saturating_sub(1);
     }
     if down {
-        jump.cursor = (jump.cursor + 1).min(hits.len().saturating_sub(1));
+        jump.cursor = clamp_cursor(jump.cursor + 1, &hits);
     }
-    jump.cursor = jump.cursor.min(hits.len().saturating_sub(1));
+    jump.cursor = clamp_cursor(jump.cursor, &hits);
 
     let queue_pos: Vec<Option<usize>> = hits.iter().map(|&i| pl.queue_pos(i)).collect();
-    let highlighted = hits.get(jump.cursor).copied();
+    let highlighted = row_at_cursor(&hits, jump.cursor);
     let mut queued = if ctrl_enter { highlighted } else { None };
-    let mut chosen = if enter { hits.get(jump.cursor).copied() } else { None };
+    let mut chosen = if enter { highlighted } else { None };
     let resp = Modal::new(Id::new("jump")).show(ctx, |ui| {
         ui.set_width(480.0);
         ui.label(RichText::new("Jump to file").strong());
@@ -195,7 +205,8 @@ mod tests {
         pl.remove(&std::collections::BTreeSet::from([0]));
         refresh_hits(&mut jump, 0, &pl.tracks);
         assert!(jump.hits.iter().all(|&i| i < pl.len()));
-        let row = jump.hits[jump.cursor.min(jump.hits.len() - 1)];
+        jump.cursor = clamp_cursor(jump.cursor, &jump.hits);
+        let row = row_at_cursor(&jump.hits, jump.cursor).expect("a hit under the cursor");
         assert_eq!(pl.tracks[row].title.as_deref(), Some("Кукушка"));
     }
 

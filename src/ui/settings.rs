@@ -574,6 +574,8 @@ mod tests {
         line_x: f32,
         /// Index of the list item egui reports hovered.
         hovered: Option<usize>,
+        /// How many list items egui reports hovered.
+        hover_count: usize,
     }
 
     fn modal_frame(ctx: &egui::Context, events: Vec<Event>, section: &mut Section) -> Rects {
@@ -602,6 +604,7 @@ mod tests {
                 items: split.items.iter().map(|i| i.rect).collect(),
                 line_x: split.line_x,
                 hovered: split.items.iter().position(|i| i.hovered()),
+                hover_count: split.items.iter().filter(|i| i.hovered()).count(),
             });
         });
         out.unwrap()
@@ -663,13 +666,16 @@ mod tests {
         let pointer = item(&rest, w);
         let hovered = settle(&ctx, vec![Event::PointerMoved(pointer)], &mut section);
         assert!(hovered.items[w].contains(pointer), "pointer outside item {w}");
+        assert_eq!(hovered.hover_count, 1, "not exactly one item hovered");
         assert_eq!(hovered.hovered, Some(w), "egui hovers another item");
         // The framed item grows by its stroke inside the reserved column; nothing else moves.
         let column = rest.right.left() - 2.0 * (rest.right.left() - rest.line_x);
         assert!(hovered.items[w].right() <= column + 1.0, "item grew past the column");
-        let items = rest.items.clone();
+        // Every item as measured at rest, except the hovered one (bounded above).
+        let mut items = hovered.items.clone();
+        items[w] = rest.items[w];
         assert_eq!(
-            Rects { hovered: None, items, ..hovered },
+            Rects { hovered: None, hover_count: 0, items, ..hovered },
             rest,
             "hover changed the layout"
         );
