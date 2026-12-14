@@ -43,6 +43,16 @@ const TRACK_COLS: &str = "path, mtime, size, title, artist, album, album_artist,
      disc_no, year, genre, duration_ms, bitrate, sample_rate, channels, \
      rg_track_gain, rg_track_peak, rg_album_gain, rg_album_peak";
 
+/// `path_expr` followed by every column of `TRACK_COLS` after the first, each prefixed
+/// `{alias}.`. The first column of `TRACK_COLS` must be `path`.
+fn track_cols_as(path_expr: &str, alias: &str) -> String {
+    let mut out = String::from(path_expr);
+    for col in TRACK_COLS.split(',').skip(1) {
+        out.push_str(&format!(", {alias}.{}", col.trim()));
+    }
+    out
+}
+
 pub fn default_path() -> PathBuf {
     crate::config::data_dir().join("library.db")
 }
@@ -411,18 +421,16 @@ pub fn load_playlists(conn: &Connection) -> rusqlite::Result<Vec<Playlist>> {
     let heads: Vec<(i64, String)> = stmt
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
         .collect::<rusqlite::Result<_>>()?;
-    let mut items = conn.prepare(
-        "SELECT i.path, t.mtime, t.size, t.title, t.artist, t.album, t.album_artist, \
-         t.track_no, t.disc_no, t.year, t.genre, t.duration_ms, t.bitrate, t.sample_rate, \
-         t.channels, t.rg_track_gain, t.rg_track_peak, t.rg_album_gain, t.rg_album_peak, \
-         t.path IS NOT NULL \
+    let mut items = conn.prepare(&format!(
+        "SELECT {}, t.path IS NOT NULL AS in_library \
          FROM playlist_items i LEFT JOIN tracks t ON t.path = i.path \
          WHERE i.playlist_id = ?1 ORDER BY i.position",
-    )?;
+        track_cols_as("i.path", "t")
+    ))?;
     for (id, name) in heads {
         let tracks = items
             .query_map([id], |r| {
-                if r.get::<_, bool>(19)? {
+                if r.get::<_, bool>("in_library")? {
                     row_to_track(r)
                 } else {
                     Ok(Track::from_path(get_path(r, 0)?))
@@ -919,6 +927,15 @@ mod tests {
         tx.commit().unwrap();
         assert!(get_track(&conn, &p).unwrap().is_some());
         assert_eq!(stamps(&conn).unwrap()[&p], (1, 2));
+    }
+
+    #[test]
+    fn track_cols_as_follows_track_cols() {
+        assert!(TRACK_COLS.starts_with("path,"));
+        let cols = track_cols_as("i.path", "t");
+        assert!(cols.starts_with("i.path, t.mtime, t.size,"));
+        assert!(cols.ends_with("t.rg_album_peak"));
+        assert_eq!(cols.matches(',').count(), TRACK_COLS.matches(',').count());
     }
 
     #[test]
