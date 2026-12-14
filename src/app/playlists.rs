@@ -1,5 +1,6 @@
 use super::*;
 
+/// Where the tracks of an add request go.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) enum AddTarget {
     List(usize),
@@ -20,6 +21,8 @@ pub(super) struct AddJob {
     target: AddTarget,
     play: bool,
     played: bool,
+    /// Paths of a `Fill` request that got no track back yet.
+    unanswered: HashSet<PathBuf>,
 }
 
 pub(super) const QUEUE_REFUSED: &str = "Queue works on the playing playlist only";
@@ -28,6 +31,18 @@ pub(super) const QUEUE_REFUSED: &str = "Queue works on the playing playlist only
 /// playing list's queue is popped by `next()` and `TrackEnded`.
 fn queue_refused(active: usize, playing_list: usize, loaded: bool, unqueue: bool) -> bool {
     !unqueue && loaded && active != playing_list
+}
+
+/// Marks entries still `Unread` whose path a Fill job got no track for as `Missing`.
+fn mark_missing(playlists: &mut [Playlist], paths: &HashSet<PathBuf>) {
+    if paths.is_empty() {
+        return;
+    }
+    for t in playlists.iter_mut().flat_map(|p| p.tracks.iter_mut()) {
+        if t.meta == Meta::Unread && paths.contains(&t.path) {
+            t.meta = Meta::Missing;
+        }
+    }
 }
 
 impl App {
@@ -55,12 +70,18 @@ impl App {
             return;
         }
         if let Some(req) = self.add_queue.pop_front() {
+            let unanswered = if req.target == AddTarget::Fill {
+                req.paths.iter().cloned().collect()
+            } else {
+                HashSet::new()
+            };
             let job = adder::start(req.paths, db::default_path(), self.ctx.clone());
             self.add_job = Some(AddJob {
                 job,
                 target: req.target,
                 play: req.play,
                 played: false,
+                unanswered,
             });
         }
     }
@@ -84,6 +105,9 @@ impl App {
             let ev = match ev {
                 Poll::Event(ev) => ev,
                 Poll::Lost => {
+                    if let Some(j) = &mut self.add_job {
+                        j.unanswered.clear();
+                    }
                     if target != AddTarget::Fill {
                         self.toast("Adding files stopped unexpectedly".to_string());
                     }
@@ -104,7 +128,14 @@ impl App {
                             }
                         }
                     }
-                    AddTarget::Fill => self.fill_metadata(tracks),
+                    AddTarget::Fill => {
+                        if let Some(j) = &mut self.add_job {
+                            for t in &tracks {
+                                j.unanswered.remove(&t.path);
+                            }
+                        }
+                        self.fill_metadata(tracks);
+                    }
                     _ => {}
                 },
                 AddEvent::Problem(msg) => {
@@ -116,7 +147,9 @@ impl App {
             }
         }
         if finished {
-            self.add_job = None;
+            if let Some(job) = self.add_job.take() {
+                mark_missing(&mut self.playlists, &job.unanswered);
+            }
             self.start_next_add();
         }
     }
@@ -146,6 +179,9 @@ impl App {
             self.sync_title();
         }
         if r.changed {
+            if let Some(j) = &mut self.jump {
+                j.invalidate();
+            }
             self.refresh_prefetch();
         }
     }
@@ -252,6 +288,9 @@ impl App {
 
     /// Call after any change to playlist contents.
     pub fn after_playlist_edit(&mut self) {
+        if let Some(j) = &mut self.jump {
+            j.invalidate();
+        }
         self.mark_cfg();
         self.refresh_prefetch();
     }
@@ -478,6 +517,28 @@ mod tests {
         refresh_entries(&mut pls, None, &fresh, needs_metadata);
         assert_eq!(pls[0].tracks[0].meta, Meta::Read { mtime: 9 });
         assert_eq!(pls[0].tracks[1].meta, Meta::Read { mtime: 9 });
+        assert_eq!(pls[0].tracks[2].meta, Meta::Read { mtime: 3 });
+    }
+
+    #[test]
+    fn mark_missing_only_unread_in_set() {
+        let track = |p: &str, meta| Track {
+            path: p.into(),
+            meta,
+            title: Some("T".into()),
+            ..Default::default()
+        };
+        let mut pls = vec![Playlist::default()];
+        pls[0].tracks = vec![
+            track("/a", Meta::Unread),
+            track("/b", Meta::Unread),
+            track("/c", Meta::Read { mtime: 3 }),
+        ];
+        let set: HashSet<PathBuf> = ["/a", "/c"].iter().map(PathBuf::from).collect();
+        mark_missing(&mut pls, &set);
+        assert_eq!(pls[0].tracks[0].meta, Meta::Missing);
+        assert_eq!(pls[0].tracks[0].title.as_deref(), Some("T"));
+        assert_eq!(pls[0].tracks[1].meta, Meta::Unread);
         assert_eq!(pls[0].tracks[2].meta, Meta::Read { mtime: 3 });
     }
 

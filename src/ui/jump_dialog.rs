@@ -2,7 +2,7 @@
 
 use egui::{Id, Key, Modal, RichText};
 
-use crate::app::App;
+use crate::app::{App, JumpState};
 use crate::library::Track;
 use crate::ui::playlist_panel::ScrollMode;
 use crate::ui::search;
@@ -20,13 +20,23 @@ fn hits(tracks: &[Track], query: &str) -> Vec<usize> {
         .collect()
 }
 
+/// Recompute `jump.hits` only when the active playlist, its length or the query changed.
+fn refresh_hits(jump: &mut JumpState, active: usize, tracks: &[Track]) {
+    let key = (active, tracks.len(), jump.query.clone());
+    if jump.hits_key.as_ref() != Some(&key) {
+        jump.hits = hits(tracks, &jump.query);
+        jump.hits_key = Some(key);
+    }
+}
+
 pub fn show(app: &mut App, ctx: &egui::Context) {
     let Some(jump) = &mut app.jump else {
         return;
     };
     let theme = app.theme.clone();
     let pl = &app.playlists[app.active];
-    let hits = hits(&pl.tracks, &jump.query);
+    refresh_hits(jump, app.active, &pl.tracks);
+    let hits = jump.hits.clone();
 
     let (up, down, ctrl_enter, enter) = ctx.input_mut(|i| {
         (
@@ -141,5 +151,20 @@ mod tests {
         assert_eq!(h.len(), MAX_SHOWN);
         assert_eq!(h.last(), Some(&199));
         assert_eq!(hits(&tracks, "").len(), MAX_SHOWN);
+    }
+
+    #[test]
+    fn refresh_hits_reuses_the_cache() {
+        let mut tracks = vec![track(0, "Кино", "A"), track(1, "Кино", "B"), track(2, "Z", "C")];
+        let mut jump = JumpState { query: "кино".into(), ..Default::default() };
+        refresh_hits(&mut jump, 0, &tracks);
+        assert_eq!(jump.hits, [0, 1]);
+        tracks[1].title = Some("B".into());
+        tracks[1].artist = Some("Other".into());
+        refresh_hits(&mut jump, 0, &tracks);
+        assert_eq!(jump.hits, [0, 1]);
+        jump.invalidate();
+        refresh_hits(&mut jump, 0, &tracks);
+        assert_eq!(jump.hits, [0]);
     }
 }

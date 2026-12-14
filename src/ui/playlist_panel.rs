@@ -1,14 +1,23 @@
 //! Playlist editor: tabs, track list, ADD/REM/SEL/MISC/LIST menus.
 
+use std::collections::HashSet;
+use std::path::PathBuf;
+
 use egui::{Align2, FontId, Rect, RichText, Sense, Ui, pos2, vec2};
 
 use super::confirm_dialog;
 use crate::app::{App, Confirm, Prompt, PromptKind};
 use crate::audio::PlayerState;
 use crate::dialog::Purpose;
-use crate::library::format_duration;
+use crate::library::{Meta, Track, format_duration};
 
 const ROW_H: f32 = 17.0;
+
+/// A row is greyed when its file failed to play or the tag read found it gone.
+/// No file system access: this runs for every visible row each frame.
+fn row_muted(t: &Track, failed: &HashSet<PathBuf>) -> bool {
+    failed.contains(&t.path) || t.meta == Meta::Missing
+}
 
 /// Where a scrolled-to row lands in the view.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -182,9 +191,7 @@ fn rows(app: &mut App, ui: &mut Ui) {
             }
             let color = if current {
                 theme.text_bright
-            } else if app.failed.contains(&t.path)
-                || (t.title.is_none() && t.duration_ms.is_none() && !t.path.exists())
-            {
+            } else if row_muted(t, &app.failed) {
                 theme.muted
             } else {
                 theme.text
@@ -598,6 +605,16 @@ fn footer(app: &mut App, ui: &mut Ui) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn row_muted_from_cached_state_only() {
+        let t = |meta| Track { path: "/nonexistent/khz/x.mp3".into(), meta, ..Default::default() };
+        let none = HashSet::new();
+        assert!(row_muted(&t(Meta::Missing), &none));
+        assert!(!row_muted(&t(Meta::Unread), &none));
+        let failed: HashSet<PathBuf> = [PathBuf::from("/nonexistent/khz/x.mp3")].into();
+        assert!(row_muted(&t(Meta::Unread), &failed));
+    }
 
     #[test]
     fn drop_gap_at_rows_and_below_last() {

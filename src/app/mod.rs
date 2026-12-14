@@ -67,12 +67,22 @@ pub enum Confirm {
     ClearPlaylist(usize),
 }
 
-/// Where the tracks of an add request go.
+/// State of the open "Jump to file" dialog (J).
 #[derive(Debug, Default)]
 pub struct JumpState {
     pub query: String,
     pub cursor: usize,
     pub focus: bool,
+    /// Rows of the active playlist matching `query`, valid for `hits_key`.
+    pub hits: Vec<usize>,
+    /// (active playlist, its length, query) `hits` were computed for; `None` forces a recompute.
+    pub hits_key: Option<(usize, usize, String)>,
+}
+
+impl JumpState {
+    pub fn invalidate(&mut self) {
+        self.hits_key = None;
+    }
 }
 
 pub struct App {
