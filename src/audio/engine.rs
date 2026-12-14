@@ -354,7 +354,7 @@ impl Engine {
                 self.restore_predecessor();
                 self.seek(pos);
             }
-            Command::SeekRel(ms) => {
+            Command::SeekRelMs(ms) => {
                 self.restore_predecessor();
                 if self.cur.is_some() {
                     let pos = self.heard_position().as_millis() as i64 + ms;
@@ -473,7 +473,7 @@ impl Engine {
     /// known end. A failed seek changes nothing but the error event: the ring,
     /// the clock and pending transitions stay as they were. Returns success.
     fn seek(&mut self, pos: Duration) -> bool {
-        // Also the drain after a revoked successor (< 0.3 s): Seek, SeekRel and
+        // Also the drain after a revoked successor (< 0.3 s): Seek, SeekRelMs and
         // Play are silent no-ops there.
         let Some(cur) = self.cur.as_mut() else {
             return false;
@@ -1536,7 +1536,7 @@ mod tests {
         let dir = crate::config::test_dir("engine-window-seek");
         let (mut e, events, mut ring) = test_engine();
         let [a, b] = into_gapless_window(&mut e, &events, &mut ring, &dir);
-        e.handle(Command::SeekRel(-1000));
+        e.handle(Command::SeekRelMs(-1000));
         let evs: Vec<Event> = events.try_iter().collect();
         assert!(!evs.iter().any(|ev| matches!(ev, Event::Advanced { .. })), "{evs:?}");
         let seeked: Vec<_> = evs
@@ -1835,7 +1835,7 @@ mod tests {
         e.load(path, true, ReplayGain::default(), 1);
         events.try_iter().for_each(drop);
 
-        e.handle(Command::SeekRel(60_000));
+        e.handle(Command::SeekRelMs(60_000));
         let seeked: Vec<Duration> = events
             .try_iter()
             .filter_map(|ev| match ev {
@@ -1851,7 +1851,7 @@ mod tests {
         assert_eq!(e.state, PlayerState::Playing);
 
         // And before the start, to zero.
-        e.handle(Command::SeekRel(-60_000));
+        e.handle(Command::SeekRelMs(-60_000));
         assert!(
             events
                 .try_iter()
@@ -1863,12 +1863,12 @@ mod tests {
 
     /// Needs a chained Ogg of two or more streams, ideally at different rates
     /// (`cat a.ogg b.ogg > chained.ogg`):
-    /// `RMP_TEST_CHAINED_OGG=/path/chained.ogg cargo test chained_ogg -- --ignored`.
+    /// `KHZ_TEST_CHAINED_OGG=/path/chained.ogg cargo test chained_ogg -- --ignored`.
     #[test]
     #[ignore]
     fn chained_ogg_real_file() {
         let path =
-            PathBuf::from(std::env::var("RMP_TEST_CHAINED_OGG").expect("RMP_TEST_CHAINED_OGG"));
+            PathBuf::from(std::env::var("KHZ_TEST_CHAINED_OGG").expect("KHZ_TEST_CHAINED_OGG"));
         // The decoder runs through every stream; record (rate, frames) runs.
         let mut d = Decoder::open(&path).unwrap();
         let first = d.info.duration.expect("duration").as_secs_f64();
@@ -1913,11 +1913,11 @@ mod tests {
         );
     }
 
-    /// Needs a real file: `RMP_TEST_FILE=/path/song.mp3 cargo test engine_real -- --ignored`.
+    /// Needs a real file: `KHZ_TEST_FILE=/path/song.mp3 cargo test engine_real -- --ignored`.
     #[test]
     #[ignore]
     fn engine_real_file() {
-        let path = PathBuf::from(std::env::var("RMP_TEST_FILE").expect("RMP_TEST_FILE"));
+        let path = PathBuf::from(std::env::var("KHZ_TEST_FILE").expect("KHZ_TEST_FILE"));
         let t = spawn_engine();
 
         t.tx.send(Command::Load { path: path.clone(), play: true, gain: ReplayGain::default(), token: 1 }).unwrap();
@@ -2443,7 +2443,7 @@ mod tests {
         assert!(e.shared.flush.load(Ordering::Acquire));
         play_unacked(&e, &mut ring, 4800);
         events.try_iter().for_each(drop);
-        e.handle(Command::SeekRel(500));
+        e.handle(Command::SeekRelMs(500));
         let seeked: Vec<Duration> = events
             .try_iter()
             .filter_map(|ev| match ev {

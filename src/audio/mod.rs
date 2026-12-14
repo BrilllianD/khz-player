@@ -39,7 +39,7 @@ pub enum Command {
     Stop,
     Seek(Duration),
     /// Relative seek in milliseconds.
-    SeekRel(i64),
+    SeekRelMs(i64),
     /// Opens the next track ahead of time for gapless playback.
     PrefetchNext(Option<(PathBuf, ReplayGain, LoadToken)>),
     /// The output was reopened: feed `ring` at `rate` from now on.

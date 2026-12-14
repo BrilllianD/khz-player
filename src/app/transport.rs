@@ -305,7 +305,7 @@ impl App {
     /// Seek relative to the current position, in milliseconds.
     pub fn t_seek_rel(&mut self, ms: i64) {
         if self.backend != Backend::Video {
-            self.audio.send(Command::SeekRel(ms));
+            self.audio.send(Command::SeekRelMs(ms));
         } else if self.video_cur.as_ref().is_some_and(|c| c.loaded)
             && let Some(v) = &self.video
         {
