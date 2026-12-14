@@ -61,6 +61,9 @@ Native Opus playback, downloads with yt-dlp, and video in a separate mpv window.
   track's AUTO preset, a focused button no longer blocks the keys, an empty prompt stays open,
   and right-clicking Stop arms stop after current.
 - A config value outside its range is named in the start notice instead of being changed silently.
+- Right-click menus in the playlist and library stay on the row they were opened on when the
+  list scrolls or changes; a dragged row released outside the playlist no longer moves; a
+  library header click during a search that holds it open no longer changes it for later.
 
 ## 0.3.1 — 2026-11-15
 

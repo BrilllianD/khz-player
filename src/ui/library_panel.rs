@@ -47,6 +47,10 @@ pub struct Cache {
     open_artists: HashSet<String>,
     /// Expanded album headers, by (artist, album) name.
     open_albums: HashSet<(String, String)>,
+    /// Visible lines as of the last build; valid while `rows_for` is `Some`.
+    rows: Vec<Row>,
+    /// `searching` flag `rows` was built for; `None` = stale.
+    rows_for: Option<bool>,
 }
 
 fn haystack(t: &Track) -> String {
@@ -126,6 +130,7 @@ pub fn refresh(cache: &mut Cache, library: &[Track], generation: u64, query: &st
     }
     cache.matches = matches;
     cache.artists = artists;
+    cache.rows_for = None;
 }
 
 pub enum Act {
@@ -244,13 +249,51 @@ const ROW_H: f32 = 18.0;
 const INDENT: f32 = 14.0;
 
 impl Cache {
+    /// A search with few enough matches holds every artist header open.
+    fn artist_forced(&self, searching: bool) -> bool {
+        searching && self.matches <= 200
+    }
+
+    fn album_forced(&self, searching: bool) -> bool {
+        searching && self.matches <= 60
+    }
+
     fn artist_open(&self, a: &Artist, searching: bool) -> bool {
-        (searching && self.matches <= 200) || self.open_artists.contains(&a.name)
+        self.artist_forced(searching) || self.open_artists.contains(&a.name)
     }
 
     fn album_open(&self, a: &Artist, al: &Album, searching: bool) -> bool {
-        (searching && self.matches <= 60)
+        self.album_forced(searching)
             || self.open_albums.contains(&(a.name.clone(), al.name.clone()))
+    }
+
+    /// Opens or closes a header; no change while a search holds it open.
+    pub fn toggle(&mut self, row: Row, searching: bool) {
+        match row {
+            Row::Artist(ai) if !self.artist_forced(searching) => {
+                let name = self.artists[ai].name.clone();
+                if !self.open_artists.remove(&name) {
+                    self.open_artists.insert(name);
+                }
+            }
+            Row::Album(ai, bi) if !self.album_forced(searching) => {
+                let a = &self.artists[ai];
+                let key = (a.name.clone(), a.albums[bi].name.clone());
+                if !self.open_albums.remove(&key) {
+                    self.open_albums.insert(key);
+                }
+            }
+            _ => return,
+        }
+        self.rows_for = None;
+    }
+
+    /// Rebuilds `rows` when stale.
+    fn ensure_rows(&mut self, searching: bool) {
+        if self.rows_for != Some(searching) {
+            self.rows = self.visible_rows(searching);
+            self.rows_for = Some(searching);
+        }
     }
 
     /// Lines under the open headers, in tree order.
@@ -288,7 +331,7 @@ fn arrow(p: &egui::Painter, at: egui::Pos2, open: bool, color: egui::Color32) {
 pub fn tree(ui: &mut Ui, cache: &mut Cache, lib: &[Track], searching: bool, theme: &Theme) -> Option<Act> {
     let mut act: Option<Act> = None;
     let mut toggle: Option<Row> = None;
-    let rows = cache.visible_rows(searching);
+    cache.ensure_rows(searching);
     let header_font = egui::TextStyle::Body.resolve(ui.style());
     let track_font = FontId::monospace(11.0);
     // show_rows takes its row stride from this ui's spacing, so zero it
@@ -298,10 +341,19 @@ pub fn tree(ui: &mut Ui, cache: &mut Cache, lib: &[Track], searching: bool, them
         egui::ScrollArea::vertical()
             .id_salt("library-tree")
             .auto_shrink([false, false])
-            .show_rows(ui, ROW_H, rows.len(), |ui, range| {
-                for &row in &rows[range] {
-                    let (rect, resp) =
-                        ui.allocate_exact_size(vec2(ui.available_width(), ROW_H), Sense::click());
+            .show_rows(ui, ROW_H, cache.rows.len(), |ui, range| {
+                for &row in &cache.rows[range] {
+                    let (_, rect) = ui.allocate_space(vec2(ui.available_width(), ROW_H));
+                    let id = match row {
+                        Row::Artist(ai) => egui::Id::new(("lib-artist", &cache.artists[ai].name)),
+                        Row::Album(ai, bi) => egui::Id::new((
+                            "lib-album",
+                            &cache.artists[ai].name,
+                            &cache.artists[ai].albums[bi].name,
+                        )),
+                        Row::Track(i) => egui::Id::new(("lib-track", &lib[i].path)),
+                    };
+                    let resp = ui.interact(rect, id, Sense::click());
                     let p = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
                     if resp.hovered() {
                         p.rect_filled(rect, 0.0, theme.bg_dark);
@@ -404,21 +456,8 @@ pub fn tree(ui: &mut Ui, cache: &mut Cache, lib: &[Track], searching: bool, them
                 }
             });
     });
-    match toggle {
-        Some(Row::Artist(ai)) => {
-            let name = cache.artists[ai].name.clone();
-            if !cache.open_artists.remove(&name) {
-                cache.open_artists.insert(name);
-            }
-        }
-        Some(Row::Album(ai, bi)) => {
-            let a = &cache.artists[ai];
-            let key = (a.name.clone(), a.albums[bi].name.clone());
-            if !cache.open_albums.remove(&key) {
-                cache.open_albums.insert(key);
-            }
-        }
-        _ => {}
+    if let Some(row) = toggle {
+        cache.toggle(row, searching);
     }
     act
 }
@@ -526,6 +565,38 @@ mod tests {
         refresh(&mut c, &lib, 1, "КИНО звез");
         assert_eq!(c.matches, 1);
         assert_eq!(c.artists[0].tracks(), [0]);
+    }
+
+    #[test]
+    fn header_click_ignored_while_search_forces_open() {
+        let lib = vec![track("a", "A1", 1, "x"), track("b", "B1", 1, "y")];
+        let mut c = Cache::default();
+        refresh(&mut c, &lib, 1, "x");
+        c.toggle(Row::Artist(0), true);
+        assert!(c.open_artists.is_empty());
+        c.toggle(Row::Album(0, 0), true);
+        assert!(c.open_albums.is_empty());
+        c.toggle(Row::Artist(0), false);
+        assert!(c.open_artists.contains("a"));
+        c.toggle(Row::Album(0, 0), false);
+        assert!(c.open_albums.contains(&("a".to_string(), "A1".to_string())));
+    }
+
+    #[test]
+    fn cached_rows_follow_toggle_and_refresh() {
+        let lib = vec![track("a", "A1", 1, "x"), track("b", "B1", 1, "y")];
+        let mut c = Cache::default();
+        refresh(&mut c, &lib, 1, "");
+        c.ensure_rows(false);
+        assert_eq!(c.rows, c.visible_rows(false));
+        c.toggle(Row::Artist(0), false);
+        c.ensure_rows(false);
+        assert_eq!(c.rows, c.visible_rows(false));
+        assert!(c.rows.len() > 2);
+        refresh(&mut c, &lib, 1, "y");
+        c.ensure_rows(false);
+        assert_eq!(c.rows, c.visible_rows(false));
+        assert_eq!(c.rows, [Row::Artist(0)]);
     }
 
     #[test]

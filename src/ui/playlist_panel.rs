@@ -111,12 +111,47 @@ fn tabs(app: &mut App, ui: &mut Ui) {
     }
 }
 
+/// egui id root of one playlist's list state: the DB id once saved, else the index.
+fn list_id(db_id: Option<i64>, index: usize) -> egui::Id {
+    match db_id {
+        Some(id) => egui::Id::new(("pl-db", id)),
+        None => egui::Id::new(("pl-new", index)),
+    }
+}
+
+/// Id of row `row` of the list `list`.
+fn row_id(list: egui::Id, row: usize) -> egui::Id {
+    list.with(("row", row))
+}
+
+/// The row a context menu was opened on, and the file it held then.
+#[derive(Debug, Clone, PartialEq)]
+struct MenuTarget {
+    row: usize,
+    path: PathBuf,
+}
+
+/// `Some(target.row)` only while `tracks[target.row]` still has `target.path`.
+fn menu_row(target: &MenuTarget, tracks: &[Track]) -> Option<usize> {
+    tracks.get(target.row).filter(|t| t.path == target.path).map(|_| target.row)
+}
+
+/// Always empties `slot`; returns the request only when its row is `< n`.
+fn take_scroll(
+    slot: &mut Option<(usize, ScrollMode)>,
+    n: usize,
+) -> Option<(usize, ScrollMode)> {
+    slot.take().filter(|&(row, _)| row < n)
+}
+
 fn rows(app: &mut App, ui: &mut Ui) {
     let theme = app.theme.clone();
     app.playlist_page_rows = ((ui.available_height() / ROW_H).floor() as usize).max(1);
     let active = app.active;
     let is_playing_list = active == app.playing_list && app.now.is_some();
     let n = app.playlists[active].len();
+    let list = list_id(app.playlists[active].id, active);
+    let scroll = take_scroll(&mut app.scroll_to, n);
     if n == 0 {
         ui.painter().text(
             ui.max_rect().center(),
@@ -135,7 +170,7 @@ fn rows(app: &mut App, ui: &mut Ui) {
     let mut queue_ctx = false;
     let mut info_ctx: Option<usize> = None;
     // Drag-reorder: set when a row drag starts, cleared on release.
-    let drag_id = egui::Id::new(("pl-drag", active));
+    let drag_id = list.with("drag");
     let mut dragging = ui.ctx().data(|d| d.get_temp::<bool>(drag_id)).unwrap_or(false);
     // The release can happen where this panel never sees it (outside the
     // window, another tab, panel hidden); a flag with no button held, or with
@@ -153,11 +188,11 @@ fn rows(app: &mut App, ui: &mut Ui) {
     let mut drop_gap: Option<usize> = None;
 
     let mut area = egui::ScrollArea::vertical()
-        .id_salt(("pl-rows", active))
+        .id_salt(list.with("rows"))
         .auto_shrink([false, false]);
     // Scroll offset and height of the list as last shown.
-    let view_id = egui::Id::new(("pl-view", active));
-    if let Some((row, mode)) = app.scroll_to.take() {
+    let view_id = list.with("view");
+    if let Some((row, mode)) = scroll {
         let view = ui.ctx().data(|d| d.get_temp::<(f32, f32)>(view_id));
         let view = view.unwrap_or((f32::NAN, ui.available_height()));
         if let Some(y) = scroll_target(row, view, mode) {
@@ -171,8 +206,8 @@ fn rows(app: &mut App, ui: &mut Ui) {
         let pl = &app.playlists[active];
         for i in range {
             let t = &pl.tracks[i];
-            let (rect, resp) =
-                ui.allocate_exact_size(vec2(ui.available_width(), ROW_H), Sense::click_and_drag());
+            let (_, rect) = ui.allocate_space(vec2(ui.available_width(), ROW_H));
+            let resp = ui.interact(rect, row_id(list, i), Sense::click_and_drag());
             let selected = pl.selected.contains(&i);
             let current = is_playing_list && pl.current == Some(i);
             let p = ui.painter();
@@ -239,8 +274,7 @@ fn rows(app: &mut App, ui: &mut Ui) {
             }
             if dragging
                 && let Some(pos) = pointer
-                && let Some(gap) =
-                    drop_gap_at(pos.y, i, n, rect.top(), rect.bottom(), ui.clip_rect().bottom())
+                && let Some(gap) = drop_gap_at(pos, i, n, rect, ui.clip_rect())
             {
                 let y = if gap == i { rect.top() } else { rect.bottom() };
                 p.hline(rect.x_range(), y, egui::Stroke::new(2.0, theme.accent));
@@ -254,9 +288,18 @@ fn rows(app: &mut App, ui: &mut Ui) {
             if resp.secondary_clicked() && !selected {
                 clicked = Some((i, egui::Modifiers::NONE));
             }
+            if resp.secondary_clicked() {
+                let target = MenuTarget { row: i, path: t.path.clone() };
+                ui.ctx().data_mut(|d| d.insert_temp(list.with("menu"), target));
+            }
             resp.context_menu(|ui| {
+                let target = ui.ctx().data(|d| d.get_temp::<MenuTarget>(list.with("menu")));
+                let Some(row) = target.and_then(|m| menu_row(&m, &pl.tracks)) else {
+                    ui.close();
+                    return;
+                };
                 if ui.button("Play").clicked() {
-                    play = Some(i);
+                    play = Some(row);
                     ui.close();
                 }
                 if ui.button("Queue / unqueue (Q)").clicked() {
@@ -264,7 +307,7 @@ fn rows(app: &mut App, ui: &mut Ui) {
                     ui.close();
                 }
                 if ui.button("File info (Alt+3)").clicked() {
-                    info_ctx = Some(i);
+                    info_ctx = Some(row);
                     ui.close();
                 }
                 if ui.button("Remove selected").clicked() {
@@ -272,7 +315,11 @@ fn rows(app: &mut App, ui: &mut Ui) {
                     ui.close();
                 }
                 ui.separator();
-                ui.label(RichText::new(t.path.to_string_lossy()).small().color(theme.text_dim));
+                ui.label(
+                    RichText::new(pl.tracks[row].path.to_string_lossy())
+                        .small()
+                        .color(theme.text_dim),
+                );
             });
         }
         // Scroll while dragging near the top or bottom edge.
@@ -350,8 +397,13 @@ fn rows(app: &mut App, ui: &mut Ui) {
     }
 }
 
-/// Drop gap for pointer `y` over row `i` of `n` (`top..bottom`); the last row also owns the space down to `list_bottom`.
-fn drop_gap_at(y: f32, i: usize, n: usize, top: f32, bottom: f32, list_bottom: f32) -> Option<usize> {
+/// Drop gap for pointer `pos` over row `i` of `n`; `None` outside `clip` (x or above its top).
+/// The last row also owns the space down to the bottom of `clip`.
+fn drop_gap_at(pos: egui::Pos2, i: usize, n: usize, row: Rect, clip: Rect) -> Option<usize> {
+    if pos.x < clip.left() || pos.x > clip.right() || pos.y < clip.top() {
+        return None;
+    }
+    let (y, top, bottom, list_bottom) = (pos.y, row.top(), row.bottom(), clip.bottom());
     if y >= top && y < (top + bottom) / 2.0 {
         Some(i)
     } else if y >= (top + bottom) / 2.0 && y < bottom {
@@ -618,12 +670,43 @@ mod tests {
 
     #[test]
     fn drop_gap_at_rows_and_below_last() {
-        // Row 2 of 3 spans 34..51, list ends at 100.
-        assert_eq!(drop_gap_at(36.0, 2, 3, 34.0, 51.0, 100.0), Some(2));
-        assert_eq!(drop_gap_at(45.0, 2, 3, 34.0, 51.0, 100.0), Some(3));
-        assert_eq!(drop_gap_at(80.0, 2, 3, 34.0, 51.0, 100.0), Some(3));
-        assert_eq!(drop_gap_at(80.0, 1, 3, 17.0, 34.0, 100.0), None);
-        assert_eq!(drop_gap_at(101.0, 2, 3, 34.0, 51.0, 100.0), None);
+        // Row 2 of 3 spans 34..51, list clip ends at 100.
+        let clip = Rect::from_min_max(pos2(10.0, 0.0), pos2(200.0, 100.0));
+        let row = |top: f32| Rect::from_min_max(pos2(10.0, top), pos2(200.0, top + 17.0));
+        let at = |x: f32, y: f32, i: usize, top: f32| drop_gap_at(pos2(x, y), i, 3, row(top), clip);
+        assert_eq!(at(50.0, 36.0, 2, 34.0), Some(2));
+        assert_eq!(at(50.0, 45.0, 2, 34.0), Some(3));
+        assert_eq!(at(50.0, 80.0, 2, 34.0), Some(3));
+        assert_eq!(at(50.0, 80.0, 1, 17.0), None);
+        assert_eq!(at(50.0, 101.0, 2, 34.0), None);
+        // Pointer left of the list: not a drop target.
+        assert_eq!(at(5.0, 36.0, 2, 34.0), None);
+    }
+
+    #[test]
+    fn menu_row_hits_unchanged_row() {
+        let t = |p: &str| Track { path: p.into(), ..Default::default() };
+        let tracks = [t("/m/a.mp3"), t("/m/b.mp3")];
+        let target = MenuTarget { row: 1, path: "/m/b.mp3".into() };
+        assert_eq!(menu_row(&target, &tracks), Some(1));
+        // The row moved: the old index now holds another file.
+        let moved = [t("/m/a.mp3"), t("/m/c.mp3"), t("/m/b.mp3")];
+        assert_eq!(menu_row(&target, &moved), None);
+        // The row is gone.
+        assert_eq!(menu_row(&target, &tracks[..1]), None);
+    }
+
+    #[test]
+    fn take_scroll_drops_request_on_empty_list() {
+        let mut slot = Some((3, ScrollMode::Third));
+        assert_eq!(take_scroll(&mut slot, 0), None);
+        assert_eq!(slot, None);
+        let mut slot = Some((3, ScrollMode::Third));
+        assert_eq!(take_scroll(&mut slot, 10), Some((3, ScrollMode::Third)));
+        assert_eq!(slot, None);
+        let mut slot = Some((10, ScrollMode::Nearest));
+        assert_eq!(take_scroll(&mut slot, 10), None);
+        assert_eq!(slot, None);
     }
 
     #[test]
