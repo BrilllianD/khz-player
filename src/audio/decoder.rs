@@ -2,6 +2,7 @@
 //! the libopus adapter.
 
 use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::Duration;
@@ -38,6 +39,157 @@ pub struct TrackInfo {
     pub codec: String,
 }
 
+/// One logical link of a chained Ogg file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OggLink {
+    /// Byte offset of the link's first BOS page.
+    pub offset: u64,
+    /// Sum of the durations of all earlier links.
+    pub start: Duration,
+    /// (last granule - pre-skip) / rate of the link's audio stream.
+    pub duration: Duration,
+}
+
+const OGG_HEADER_LEN: usize = 27;
+const OGG_MAX_PAGE: usize = OGG_HEADER_LEN + 255 + 255 * 255;
+
+struct PageHeader {
+    bos: bool,
+    granule: i64,
+    serial: u32,
+    /// Header (27 + lacing bytes) plus body.
+    header_len: u64,
+    body_len: u64,
+}
+
+/// Reads one page header. `Ok(None)` at a clean EOF before the first byte.
+fn read_page_header<R: Read>(r: &mut R) -> std::io::Result<Option<PageHeader>> {
+    let mut h = [0u8; OGG_HEADER_LEN];
+    let mut got = 0;
+    while got < h.len() {
+        match r.read(&mut h[got..])? {
+            0 if got == 0 => return Ok(None),
+            0 => return Err(std::io::ErrorKind::UnexpectedEof.into()),
+            n => got += n,
+        }
+    }
+    if &h[..4] != b"OggS" || h[4] != 0 {
+        return Err(std::io::Error::other("not an ogg page"));
+    }
+    let mut lacing = [0u8; 255];
+    let lacing = &mut lacing[..h[26] as usize];
+    r.read_exact(lacing)?;
+    Ok(Some(PageHeader {
+        bos: h[5] & 0x02 != 0,
+        granule: i64::from_le_bytes(h[6..14].try_into().unwrap()),
+        serial: u32::from_le_bytes(h[14..18].try_into().unwrap()),
+        header_len: (OGG_HEADER_LEN + lacing.len()) as u64,
+        body_len: lacing.iter().map(|&b| b as u64).sum(),
+    }))
+}
+
+/// Serial of the last page when it ends exactly at the end of `r` (`len` bytes).
+fn last_page_serial<R: Read + Seek>(r: &mut R, len: u64) -> Option<u32> {
+    let tail_len = len.min(OGG_MAX_PAGE as u64);
+    r.seek(SeekFrom::Start(len - tail_len)).ok()?;
+    let mut tail = vec![0u8; tail_len as usize];
+    r.read_exact(&mut tail).ok()?;
+    (0..tail.len().saturating_sub(OGG_HEADER_LEN - 1)).rev().find_map(|i| {
+        if &tail[i..i + 4] != b"OggS" || tail[i + 4] != 0 {
+            return None;
+        }
+        let ns = tail[i + 26] as usize;
+        let lacing = tail.get(i + OGG_HEADER_LEN..i + OGG_HEADER_LEN + ns)?;
+        let body: usize = lacing.iter().map(|&b| b as usize).sum();
+        (i + OGG_HEADER_LEN + ns + body == tail.len())
+            .then(|| u32::from_le_bytes(tail[i + 14..i + 18].try_into().unwrap()))
+    })
+}
+
+fn frames_to_duration(frames: u64, rate: u32) -> Duration {
+    Duration::from_nanos((frames as u128 * 1_000_000_000 / rate as u128) as u64)
+}
+
+struct LinkScan {
+    offset: u64,
+    /// (serial, rate, pre-skip) of the first Vorbis or Opus stream.
+    audio: Option<(u32, u32, u64)>,
+    last_granule: Option<i64>,
+}
+
+/// Links of a chained Ogg; `None` when not Ogg, fewer than 2 links, first and last page
+/// serial equal, a link without a Vorbis or Opus stream or without a granule, or a malformed
+/// page or read error. Reader position afterwards is unspecified.
+pub fn scan_chain<R: Read + Seek>(r: &mut R) -> Option<Vec<OggLink>> {
+    let len = r.seek(SeekFrom::End(0)).ok()?;
+    r.seek(SeekFrom::Start(0)).ok()?;
+    let first = read_page_header(r).ok()??;
+    if last_page_serial(r, len)? == first.serial {
+        return None;
+    }
+    r.seek(SeekFrom::Start(0)).ok()?;
+    let mut scans: Vec<LinkScan> = Vec::new();
+    let mut prev_bos = false;
+    let mut pos = 0u64;
+    while let Some(page) = read_page_header(r).ok()? {
+        if pos + page.header_len + page.body_len > len {
+            return None;
+        }
+        if page.bos {
+            if !prev_bos {
+                scans.push(LinkScan { offset: pos, audio: None, last_granule: None });
+            }
+            let mut body = vec![0u8; page.body_len as usize];
+            r.read_exact(&mut body).ok()?;
+            let link = scans.last_mut()?;
+            if link.audio.is_none() {
+                if body.starts_with(b"\x01vorbis") && body.len() >= 16 {
+                    let rate = u32::from_le_bytes(body[12..16].try_into().unwrap());
+                    link.audio = Some((page.serial, rate, 0));
+                } else if body.starts_with(b"OpusHead") && body.len() >= 12 {
+                    let skip = u16::from_le_bytes(body[10..12].try_into().unwrap());
+                    link.audio = Some((page.serial, 48000, skip as u64));
+                }
+            }
+        } else {
+            r.seek(SeekFrom::Current(page.body_len as i64)).ok()?;
+            let link = scans.last_mut()?;
+            if link.audio.is_some_and(|(s, _, _)| s == page.serial) && page.granule != -1 {
+                link.last_granule = Some(page.granule);
+            }
+        }
+        prev_bos = page.bos;
+        pos += page.header_len + page.body_len;
+    }
+    if scans.len() < 2 {
+        return None;
+    }
+    let mut start = Duration::ZERO;
+    let mut links = Vec::with_capacity(scans.len());
+    for s in scans {
+        let (_, rate, skip) = s.audio?;
+        if rate == 0 {
+            return None;
+        }
+        let frames = (s.last_granule?.max(0) as u64).saturating_sub(skip);
+        let duration = frames_to_duration(frames, rate);
+        links.push(OggLink { offset: s.offset, start, duration });
+        start += duration;
+    }
+    Some(links)
+}
+
+/// Opens `path` and calls `scan_chain`; `None` on open failure.
+pub fn scan_chain_path(path: &Path) -> Option<Vec<OggLink>> {
+    let file = File::open(path).ok()?;
+    scan_chain(&mut std::io::BufReader::new(file))
+}
+
+/// `last.start + last.duration`; `Duration::ZERO` for an empty slice.
+pub fn chain_duration(links: &[OggLink]) -> Duration {
+    links.last().map_or(Duration::ZERO, |l| l.start + l.duration)
+}
+
 pub struct Decoder {
     reader: Box<dyn FormatReader>,
     decoder: Box<dyn AudioDecoder>,
@@ -47,23 +199,34 @@ pub struct Decoder {
     tmp: Vec<f32>,
     /// After an accurate seek, frames before this timestamp are dropped.
     skip_until: Option<Timestamp>,
+    /// Links of a chained Ogg file; `None` for everything else.
+    #[allow(dead_code)] // read by seek once chained seeking lands
+    chain: Option<Vec<OggLink>>,
 }
 
 impl Decoder {
     pub fn open(path: &Path) -> anyhow::Result<Self> {
-        let file = File::open(path).with_context(|| format!("open {}", path.display()))?;
+        let mut file = File::open(path).with_context(|| format!("open {}", path.display()))?;
         let size = file.metadata().map(|m| m.len()).unwrap_or(0);
-        Self::from_source(path, Box::new(file), size)
+        let chain = scan_chain(&mut file);
+        file.seek(SeekFrom::Start(0))
+            .with_context(|| format!("seek {}", path.display()))?;
+        Self::from_source(path, Box::new(file), size, chain)
     }
 
     /// Test seam: opens an in-memory or failing source as if it were `path`.
     #[cfg(test)]
     pub(crate) fn open_source(path: &Path, source: Box<dyn MediaSource>) -> anyhow::Result<Self> {
         let size = source.byte_len().unwrap_or(0);
-        Self::from_source(path, source, size)
+        Self::from_source(path, source, size, None)
     }
 
-    fn from_source(path: &Path, source: Box<dyn MediaSource>, size: u64) -> anyhow::Result<Self> {
+    fn from_source(
+        path: &Path,
+        source: Box<dyn MediaSource>,
+        size: u64,
+        chain: Option<Vec<OggLink>>,
+    ) -> anyhow::Result<Self> {
         let mss = MediaSourceStream::new(source, Default::default());
         let mut hint = Hint::new();
         if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
@@ -99,6 +262,7 @@ impl Decoder {
             })
             .filter(|s| s.is_finite() && *s > 0.0)
             .map(Duration::from_secs_f64);
+        let duration = chain.as_deref().map(chain_duration).or(duration);
         let decoder = codecs()
             .make_audio_decoder(&params, &AudioDecoderOptions::default())
             .map_err(|e| anyhow!("unsupported codec: {e}"))?;
@@ -126,6 +290,7 @@ impl Decoder {
             info,
             tmp: Vec::new(),
             skip_until: None,
+            chain,
         })
     }
 
@@ -365,6 +530,26 @@ pub(crate) mod fixtures {
             Ok(_) => Some(out),
         }
     }
+
+    /// Concatenates one ffmpeg Ogg per `(codec, sample_rate, secs)` into `name`.
+    /// `None` when ffmpeg is missing.
+    pub(crate) fn chained_fixture(links: &[(&str, u32, &str)], name: &str) -> Option<PathBuf> {
+        let mut bytes = Vec::new();
+        let mut dir = None;
+        for (i, (codec, rate, secs)) in links.iter().enumerate() {
+            let src = format!("sine=frequency=440:sample_rate={rate}:duration={secs}");
+            let part = ffmpeg_fixture(
+                &["-f", "lavfi", "-i", &src, "-c:a", codec, "-f", "ogg"],
+                &format!("{name}.{i}.part"),
+            )?;
+            bytes.extend(std::fs::read(&part).unwrap());
+            let _ = std::fs::remove_file(&part);
+            dir = part.parent().map(Path::to_path_buf);
+        }
+        let out = dir?.join(name);
+        std::fs::write(&out, bytes).unwrap();
+        Some(out)
+    }
 }
 
 #[cfg(test)]
@@ -428,6 +613,54 @@ mod tests {
         let args = sine(secs);
         let refs: Vec<&str> = args.iter().map(String::as_str).collect();
         fixtures::ffmpeg_fixture(&refs, name)
+    }
+
+    fn near(d: Duration, secs: f64) -> bool {
+        (d.as_secs_f64() - secs).abs() <= 0.001
+    }
+
+    #[test]
+    fn chained_vorbis_duration_sums_links_at_their_own_rates() {
+        let links = [("libvorbis", 44100, "20"), ("libvorbis", 32000, "20")];
+        let Some(p) = fixtures::chained_fixture(&links, "chain-vorbis.ogg") else { return };
+        let scan = scan_chain_path(&p);
+        let bytes = std::fs::read(&p).unwrap();
+        let opened = Decoder::open(&p);
+        let _ = std::fs::remove_file(&p);
+        let scan = scan.expect("chain");
+        assert_eq!(scan.len(), 2);
+        assert_eq!(scan[0].offset, 0);
+        assert!(bytes[scan[1].offset as usize..].starts_with(b"OggS"));
+        assert!(near(scan[0].duration, 20.0), "{:?}", scan[0]);
+        assert!(near(scan[1].duration, 20.0), "{:?}", scan[1]);
+        assert!(near(scan[1].start, 20.0), "{:?}", scan[1]);
+        assert!(near(opened.unwrap().info.duration.unwrap(), 40.0));
+    }
+
+    #[test]
+    fn chained_opus_uses_48k_minus_pre_skip() {
+        let links = [("libopus", 48000, "3"), ("libopus", 24000, "2")];
+        let Some(p) = fixtures::chained_fixture(&links, "chain-opus.opus") else { return };
+        let scan = scan_chain_path(&p);
+        let _ = std::fs::remove_file(&p);
+        let total = chain_duration(&scan.expect("chain"));
+        assert!(near(total, 5.0), "{total:?}");
+    }
+
+    #[test]
+    fn plain_ogg_is_not_a_chain() {
+        if let Some(p) = fixture("1", "plain-chain.opus") {
+            let scan = scan_chain_path(&p);
+            let _ = std::fs::remove_file(&p);
+            assert_eq!(scan, None);
+        }
+        let args = ["-f", "lavfi", "-i", "sine=frequency=440:sample_rate=44100:duration=1"];
+        let args = [&args[..], &["-c:a", "libvorbis", "-f", "ogg"]].concat();
+        if let Some(p) = fixtures::ffmpeg_fixture(&args, "plain-chain.ogg") {
+            let scan = scan_chain_path(&p);
+            let _ = std::fs::remove_file(&p);
+            assert_eq!(scan, None);
+        }
     }
 
     #[test]

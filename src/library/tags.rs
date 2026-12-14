@@ -177,6 +177,13 @@ pub fn read(path: &Path) -> Track {
     if !dur.is_zero() {
         t.duration_ms = Some(dur.as_millis() as u64);
     }
+    // lofty sees only the first link of a chained Ogg: sum the links instead.
+    let is_ogg = path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+        ["ogg", "oga", "opus"].iter().any(|o| e.eq_ignore_ascii_case(o))
+    });
+    if is_ogg && let Some(links) = crate::audio::decoder::scan_chain_path(path) {
+        t.duration_ms = Some(crate::audio::decoder::chain_duration(&links).as_millis() as u64);
+    }
     t.bitrate = props.audio_bitrate().or(props.overall_bitrate());
     t.sample_rate = props.sample_rate();
     t.channels = props.channels();
@@ -434,6 +441,17 @@ mod tests {
         let t = super::read(&w);
         let _ = std::fs::remove_file(&w);
         assert_eq!(t.path, w);
+    }
+
+    #[test]
+    fn chained_ogg_duration_ms_is_the_sum() {
+        use crate::audio::decoder::fixtures::chained_fixture;
+        let links = [("libvorbis", 44100, "20"), ("libvorbis", 32000, "20")];
+        let Some(p) = chained_fixture(&links, "tags-chain.ogg") else { return };
+        let t = super::read(&p);
+        let _ = std::fs::remove_file(&p);
+        let ms = t.duration_ms.unwrap();
+        assert!((39999..=40001).contains(&ms), "{ms}");
     }
 
     fn tag_with(ty: TagType, items: &[(ItemKey, &str)]) -> Tag {

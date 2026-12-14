@@ -13,6 +13,9 @@ Native Opus playback, downloads with yt-dlp, and video in a separate mpv window.
 - The playlist no longer checks files on disk while it is drawn, so it does not stall on a slow
   network mount; a missing file is greyed once the startup tag read finds it gone. Jump to file
   (J) filters only when the text or the playlist changes.
+- A chained Ogg file (several Vorbis or Opus recordings joined end to end) now shows the total
+  length of all its parts instead of only the first. Files already in the library show it
+  after their tags are re-read.
 - Settings: the Visualization choices no longer shift when the mouse passes over them.
 - The sleep timer and stop-after indicator sits in a dimmer, smaller line under the time
   digits, so it no longer blends into them.
