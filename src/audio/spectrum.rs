@@ -165,6 +165,8 @@ impl Spectrum {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     #[test]
     fn key_check_edges_unchanged_at_44k_and_48k() {
         // Frozen on purpose: verbatim copy of the 12e6ad5 `compute_edges` loop.
@@ -186,8 +188,6 @@ mod tests {
             assert!(edges.windows(2).all(|w| w[0] < w[1]), "rate {rate}: {edges:?}");
         }
     }
-
-    use super::*;
 
     #[test]
     fn recent_returns_latest_oldest_first() {
@@ -217,6 +217,7 @@ mod tests {
 
     #[test]
     fn sine_lights_the_right_band() {
+        const MIN: f32 = 0.5;
         for rate in [44100u32, 48000] {
             for k in [3usize, 10, 17] {
                 let edges = Spectrum::new(rate).edges;
@@ -227,6 +228,7 @@ mod tests {
                     .max_by(|&x, &y| s.bars[x].total_cmp(&s.bars[y]))
                     .unwrap();
                 assert_eq!(loudest, k, "rate {rate}, k {k}, bars {:?}", s.bars);
+                assert!(s.bars[loudest] > MIN, "rate {rate}, k {k}, level {}", s.bars[loudest]);
             }
         }
     }

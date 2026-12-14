@@ -267,6 +267,8 @@ pub fn soft_clip(x: f32) -> f32 {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     #[test]
     fn key_check_coeffs_unchanged_at_44k_and_48k() {
         // Frozen on purpose: verbatim copy of the 12e6ad5 `Coeffs::peaking` body.
@@ -300,8 +302,6 @@ mod tests {
             }
         }
     }
-
-    use super::*;
 
     /// Interleaved stereo sine, `frames` frames long.
     fn sine(frames: usize, amp: f32) -> Vec<f32> {

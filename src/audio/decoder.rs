@@ -974,7 +974,7 @@ mod tests {
     }
 
     fn wav_2s(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("khz-s7t1-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("khz-s7t1-{}-{name}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let p = dir.join(name);
         fixtures::write_wav_ch(&p, 16000, 8000, 1);
@@ -984,13 +984,29 @@ mod tests {
     #[test]
     fn unrepresentable_seek_time_fails_and_keeps_position() {
         let p = wav_2s("seek-range.wav");
+        // The fixture is silence; a ramp makes every chunk distinct.
+        let mut bytes = std::fs::read(&p).unwrap();
+        for (i, c) in bytes[44..].chunks_mut(2).enumerate() {
+            c.copy_from_slice(&((i % 30000) as i16).to_le_bytes());
+        }
+        std::fs::write(&p, bytes).unwrap();
         let mut d = Decoder::open(&p).unwrap();
         let mut out = Vec::new();
         d.next_frames(&mut out).unwrap();
         let bad = d.seek(Duration::MAX);
+        let mut after = Vec::new();
+        d.next_frames(&mut after).unwrap();
+        let mut fresh = Decoder::open(&p).unwrap();
+        let mut first = Vec::new();
+        fresh.next_frames(&mut first).unwrap();
+        let mut want = Vec::new();
+        fresh.next_frames(&mut want).unwrap();
         let ok = d.seek(Duration::from_secs(1));
-        let _ = std::fs::remove_file(&p);
+        let _ = std::fs::remove_dir_all(p.parent().unwrap());
         assert!(bad.is_err());
+        assert!(!want.is_empty());
+        assert_ne!(first, want, "chunks must differ for the check to mean anything");
+        assert_eq!(after, want, "failed seek moved the reader");
         let reached = ok.unwrap().as_secs_f64();
         assert!((reached - 1.0).abs() <= 0.05, "{reached}");
     }
@@ -999,7 +1015,7 @@ mod tests {
     fn zero_size_gives_no_kbps() {
         let p = wav_2s("kbps.wav");
         let bytes = std::fs::read(&p).unwrap();
-        let _ = std::fs::remove_file(&p);
+        let _ = std::fs::remove_dir_all(p.parent().unwrap());
         let zero = Decoder::from_source(&p, Box::new(fixtures::TestSource::new(bytes.clone(), None, true)), 0, None)
             .unwrap();
         assert_eq!(zero.info.kbps, None);
