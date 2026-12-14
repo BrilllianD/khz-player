@@ -31,9 +31,16 @@ pub fn track_for(conn: Option<&Connection>, path: &Path) -> Track {
         .unwrap_or_else(|| tags::read(path))
 }
 
-fn send_chunks(tracks: Vec<Track>, send: &dyn Fn(AddEvent)) {
+/// Sends `tracks` in batches; a cancel between batches drops the rest. The caller checks
+/// cancel before the first batch.
+fn send_chunks(tracks: Vec<Track>, cancel: &dyn Fn() -> bool, send: &dyn Fn(AddEvent)) {
     let mut it = tracks.into_iter().peekable();
+    let mut first = true;
     while it.peek().is_some() {
+        if !first && cancel() {
+            return;
+        }
+        first = false;
         send(AddEvent::Tracks(it.by_ref().take(BATCH).collect()));
     }
 }
@@ -91,7 +98,7 @@ fn collect(
             if cancel() {
                 return;
             }
-            send_chunks(batch, send);
+            send_chunks(batch, cancel, send);
         } else if is_playlist_file(p) {
             match m3u::read(p) {
                 Ok(entries) => {
@@ -125,7 +132,7 @@ fn collect(
                     if cancel() {
                         return;
                     }
-                    send_chunks(tracks, send);
+                    send_chunks(tracks, cancel, send);
                 }
                 Err(e) => send(AddEvent::Problem(format!(
                     "Cannot read {}: {e}",
@@ -344,6 +351,21 @@ mod tests {
         let (ev, calls) = run_cancel_at(std::slice::from_ref(&list), 2);
         assert_eq!(tracks_sent(&ev), 0);
         assert_eq!(calls, 2);
+    }
+
+    #[test]
+    fn cancel_between_m3u_batches_drops_the_rest() {
+        let d = test_dir("adder-cancel-m3u-batches");
+        let list = d.join("l.m3u");
+        let body: String = (0..=BATCH)
+            .map(|i| format!("{}\n", d.join(format!("gone-{i}.wav")).display()))
+            .collect();
+        std::fs::write(&list, body).unwrap();
+        // BATCH+1 per-entry checks, the check before the first batch, then the one before
+        // the second batch.
+        let (ev, calls) = run_cancel_at(std::slice::from_ref(&list), BATCH + 3);
+        assert_eq!(tracks_sent(&ev), 1);
+        assert_eq!(calls, BATCH + 3);
     }
 
     #[test]

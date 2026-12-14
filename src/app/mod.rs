@@ -667,12 +667,12 @@ pub(crate) fn needs_rescan(library: &[Track], live_roots: impl FnOnce() -> Vec<P
         .any(|t| t.meta == Meta::Stale && live.iter().any(|r| t.path.starts_with(r)))
 }
 
-/// The roots that are a directory with at least one entry (an unmounted mount point is an
+/// The roots that are a directory whose first entry reads fine (an unmounted mount point is an
 /// empty directory). Reads each root once; runs on the UI thread at start.
 pub(crate) fn live_roots(roots: &[PathBuf]) -> Vec<PathBuf> {
     roots
         .iter()
-        .filter(|r| std::fs::read_dir(r).is_ok_and(|mut d| d.next().is_some()))
+        .filter(|r| std::fs::read_dir(r).is_ok_and(|mut d| d.next().is_some_and(|e| e.is_ok())))
         .cloned()
         .collect()
 }
