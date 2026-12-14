@@ -4,6 +4,8 @@
 
 Native Opus playback, downloads with yt-dlp, and video in a separate mpv window.
 
+- A library folder on an unplugged or unmounted drive no longer makes every start rescan the
+  whole library.
 - The playlist no longer checks files on disk while it is drawn, so it does not stall on a slow
   network mount; a missing file is greyed once the startup tag read finds it gone. Jump to file
   (J) filters only when the text or the playlist changes.

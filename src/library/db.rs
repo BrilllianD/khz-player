@@ -833,7 +833,10 @@ mod tests {
             Some("Pop")
         );
         assert_eq!(stamps(&conn).unwrap()[Path::new("/m/a.mp3")], (-1, 2));
-        assert!(crate::app::needs_rescan(&load_tracks(&conn).unwrap()));
+        assert!(crate::app::needs_rescan(
+            &load_tracks(&conn).unwrap(),
+            &[PathBuf::from("/m")]
+        ));
     }
 
     #[test]

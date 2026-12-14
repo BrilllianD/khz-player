@@ -398,7 +398,13 @@ impl App {
             });
             app.start_next_add();
         }
-        if needs_rescan(&app.library) {
+        let roots: Vec<PathBuf> = app
+            .cfg
+            .library_roots
+            .iter()
+            .map(|r| expand_tilde(r))
+            .collect();
+        if needs_rescan(&app.library, &live_roots(&roots)) {
             app.rescan();
         }
         app
@@ -644,9 +650,24 @@ impl eframe::App for App {
 }
 
 /// Scan on start when the library is empty, or when a schema migration marked rows stale
-/// (`Meta::Stale`, db v6); the stamp check then re-reads exactly those files.
-pub(crate) fn needs_rescan(library: &[Track]) -> bool {
-    library.is_empty() || library.iter().any(|t| t.meta == Meta::Stale)
+/// (`Meta::Stale`, db v6) under a reachable root (`live_roots`); the stamp check then
+/// re-reads exactly those files. Stale rows under a missing or empty root, or under no
+/// root, do not trigger it.
+pub(crate) fn needs_rescan(library: &[Track], live_roots: &[PathBuf]) -> bool {
+    library.is_empty()
+        || library
+            .iter()
+            .any(|t| t.meta == Meta::Stale && live_roots.iter().any(|r| t.path.starts_with(r)))
+}
+
+/// The roots that are a directory with at least one entry (an unmounted mount point is an
+/// empty directory). Reads each root once; runs on the UI thread at start.
+pub(crate) fn live_roots(roots: &[PathBuf]) -> Vec<PathBuf> {
+    roots
+        .iter()
+        .filter(|r| std::fs::read_dir(r).is_ok_and(|mut d| d.next().is_some()))
+        .cloned()
+        .collect()
 }
 
 fn expand_tilde(p: &Path) -> PathBuf {
@@ -664,16 +685,40 @@ mod tests {
 
     #[test]
     fn needs_rescan_on_empty_or_stale() {
-        let t = |meta| Track {
+        let t = |meta, path: &str| Track {
             meta,
+            path: PathBuf::from(path),
             ..Default::default()
         };
         let r = |mtime| Meta::Read { mtime };
-        assert!(needs_rescan(&[]));
-        assert!(!needs_rescan(&[t(r(5)), t(r(6))]));
-        assert!(needs_rescan(&[t(r(5)), t(r(6)), t(Meta::Stale)]));
-        assert!(!needs_rescan(&[t(Meta::Unread)]));
-        assert!(!needs_rescan(&[t(Meta::Missing)]));
+        let live = [PathBuf::from("/m")];
+        assert!(needs_rescan(&[], &live));
+        assert!(!needs_rescan(
+            &[t(r(5), "/m/a.wav"), t(r(6), "/m/b.wav")],
+            &live
+        ));
+        assert!(needs_rescan(
+            &[t(r(5), "/m/a.wav"), t(Meta::Stale, "/m/a.wav")],
+            &live
+        ));
+        assert!(!needs_rescan(&[t(Meta::Stale, "/m/a.wav")], &[]));
+        assert!(!needs_rescan(&[t(Meta::Stale, "/other/a.wav")], &live));
+        assert!(!needs_rescan(&[t(Meta::Stale, "/mx/a.wav")], &live));
+        assert!(!needs_rescan(&[t(Meta::Unread, "/m/a.wav")], &live));
+        assert!(!needs_rescan(&[t(Meta::Missing, "/m/a.wav")], &live));
+    }
+
+    #[test]
+    fn live_roots_needs_a_non_empty_dir() {
+        let d = crate::config::test_dir("live-roots");
+        let full = d.join("full");
+        std::fs::create_dir(&full).unwrap();
+        std::fs::write(full.join("a.wav"), b"x").unwrap();
+        let empty = d.join("empty");
+        std::fs::create_dir(&empty).unwrap();
+        let gone = d.join("gone");
+        assert_eq!(live_roots(&[full.clone(), empty, gone]), [full]);
+        std::fs::remove_dir_all(d).unwrap();
     }
 
     #[test]
