@@ -187,6 +187,31 @@ mod tests {
         assert!((crossings as f32 - expected).abs() < 4.0, "{crossings} vs {expected}");
     }
 
+    #[test]
+    fn reset_restarts_like_new() {
+        let frames = 44100;
+        let mut input = Vec::with_capacity(frames * 2);
+        for n in 0..frames {
+            let s = (2.0 * std::f32::consts::PI * 1000.0 * n as f32 / 44100.0).sin() * 0.5;
+            input.push(s);
+            input.push(s);
+        }
+        let run = |r: &mut Resampler| {
+            let mut out = Vec::new();
+            for piece in input.chunks(1152 * 2) {
+                r.process(piece, &mut out).unwrap();
+            }
+            r.finish(&mut out).unwrap();
+            out
+        };
+        let a = run(&mut Resampler::new(44100, 48000).unwrap());
+        let mut r = Resampler::new(44100, 48000).unwrap();
+        r.process(&vec![0.25f32; 5000 * 2], &mut Vec::new()).unwrap();
+        r.reset();
+        let b = run(&mut r);
+        assert_eq!(b, a);
+    }
+
     /// A mid-stream rate change: the old resampler flushes its tail, a new
     /// one takes over. Together they emit exactly each part's length.
     #[test]

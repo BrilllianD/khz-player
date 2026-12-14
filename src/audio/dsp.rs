@@ -32,9 +32,12 @@ impl Coeffs {
         a2: 0.0,
     };
 
-    /// RBJ cookbook peaking EQ, normalized by a0.
+    /// RBJ cookbook peaking EQ, normalized by a0. A band above 0.45·fs cannot be placed and is
+    /// bypassed.
     pub fn peaking(f0: f64, gain_db: f64, q: f64, fs: f64) -> Self {
-        let f0 = f0.min(fs * 0.45);
+        if f0 > fs * 0.45 {
+            return Coeffs::UNITY;
+        }
         let a = 10f64.powf(gain_db / 40.0);
         let w0 = 2.0 * std::f64::consts::PI * f0 / fs;
         let alpha = w0.sin() / (2.0 * q);
@@ -281,14 +284,24 @@ mod tests {
             let db = 20.0 * c.magnitude(1000.0, 48000.0).log10();
             assert!((db - g).abs() < 0.01, "{db} vs {g}");
             let far = 20.0 * c.magnitude(20.0, 48000.0).log10();
-            assert!(far.abs() < 0.5);
+            assert!(far.abs() < 0.01, "{far}");
+            for f in [707.0, 1414.0] {
+                let r = 20.0 * c.magnitude(f, 48000.0).log10() / g;
+                assert!((0.5..0.65).contains(&r), "{f} Hz ratio {r}");
+            }
         }
     }
 
     #[test]
-    fn f0_clamped_below_nyquist() {
-        let c = Coeffs::peaking(16000.0, 12.0, Q, 22050.0);
-        assert!(c.b0.is_finite() && c.a1.is_finite());
+    fn band_above_the_limit_is_bypassed() {
+        let fs = 22050.0;
+        let c = Coeffs::peaking(16000.0, 12.0, Q, fs);
+        for f in [5000.0, 9922.0] {
+            assert!((c.magnitude(f, fs) - 1.0).abs() < 1e-9, "{f} Hz");
+        }
+        let c = Coeffs::peaking(9000.0, 12.0, Q, fs);
+        let db = 20.0 * c.magnitude(9000.0, fs).log10();
+        assert!((db - 12.0).abs() < 0.01, "{db}");
     }
 
     #[test]

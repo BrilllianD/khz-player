@@ -76,10 +76,13 @@ impl Spectrum {
     fn compute_edges(&mut self) {
         let max_bin = N / 2;
         let ratio = F_MAX / F_MIN;
+        let mut prev = 0;
         for k in 0..=BARS {
             let f = F_MIN * ratio.powf(k as f32 / BARS as f32);
             let bin = (f * N as f32 / self.rate.max(1) as f32).round() as usize;
-            self.edges[k] = bin.clamp(1, max_bin);
+            let edge = bin.max(prev + 1).min(max_bin);
+            self.edges[k] = edge;
+            prev = edge;
         }
     }
 
@@ -178,8 +181,7 @@ mod tests {
         assert_eq!(s.recent(10_000).count(), N);
     }
 
-    fn with_sine(freq: f32, amp: f32) -> Spectrum {
-        let rate = 48000;
+    fn with_sine(freq: f32, amp: f32, rate: u32) -> Spectrum {
         let mut s = Spectrum::new(rate);
         let (mut tx, mut rx) = rtrb::RingBuffer::new(4096);
         for i in 0..N {
@@ -193,20 +195,33 @@ mod tests {
 
     #[test]
     fn sine_lights_the_right_band() {
-        let s = with_sine(1000.0, 0.5);
-        let loudest = (0..BARS)
-            .max_by(|&a, &b| s.bars[a].total_cmp(&s.bars[b]))
-            .unwrap();
-        // 1 kHz on a 50..16000 log scale with 20 bars sits in bar ~10.
-        let expected = ((1000.0f32 / F_MIN).ln() / (F_MAX / F_MIN).ln() * BARS as f32) as usize;
-        assert!(loudest.abs_diff(expected) <= 1, "{loudest} vs {expected}");
-        assert!(s.bars[loudest] > 0.8);
+        for rate in [44100u32, 48000] {
+            for k in [3usize, 10, 17] {
+                let edges = Spectrum::new(rate).edges;
+                let b = (edges[k] + edges[k + 1]) / 2;
+                let freq = b as f32 * rate as f32 / N as f32;
+                let s = with_sine(freq, 0.25, rate);
+                let loudest = (0..BARS)
+                    .max_by(|&x, &y| s.bars[x].total_cmp(&s.bars[y]))
+                    .unwrap();
+                assert_eq!(loudest, k, "rate {rate}, k {k}, bars {:?}", s.bars);
+            }
+        }
+    }
+
+    #[test]
+    fn edges_strictly_increase_at_high_rates() {
+        for rate in [96000u32, 192000] {
+            let s = Spectrum::new(rate);
+            assert!(s.edges.windows(2).all(|w| w[0] < w[1]), "{rate}: {:?}", s.edges);
+            assert!(s.edges[BARS] <= N / 2, "{rate}");
+        }
     }
 
     #[test]
     fn loud_bass_does_not_pin() {
         // -6 dBFS at 60 Hz is ordinary for a modern master's kick.
-        let s = with_sine(60.0, 0.5);
+        let s = with_sine(60.0, 0.5, 48000);
         let top = s.bars.iter().copied().fold(0.0f32, f32::max);
         assert!(top > 0.5 && top < 0.8, "{top}");
     }

@@ -53,6 +53,9 @@ Native Opus playback, downloads with yt-dlp, and video in a separate mpv window.
   before V.
 - Keys pressed with Shift or Alt no longer trigger the plain-key shortcut (Shift+Z no longer
   skips back); Shift++ still raises the volume.
+- At output rates below 44.1 kHz the equalizer skips the bands it cannot place instead of piling
+  them onto one frequency, the spectrum bars no longer repeat each other at 96 kHz and above, and
+  a file whose size cannot be read shows its tag bitrate instead of 0 kbps.
 
 ## 0.3.1 — 2026-11-15
 

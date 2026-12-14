@@ -336,7 +336,8 @@ impl Decoder {
             .map_err(|e| anyhow!("unsupported codec: {e}"))?;
         let kbps = duration
             .filter(|d| d.as_secs_f64() > 0.5)
-            .map(|d| (size as f64 * 8.0 / d.as_secs_f64() / 1000.0).round() as u32);
+            .map(|d| (size as f64 * 8.0 / d.as_secs_f64() / 1000.0).round() as u32)
+            .filter(|&k| k > 0);
         let codec = path
             .extension()
             .and_then(|e| e.to_str())
@@ -395,7 +396,10 @@ impl Decoder {
                     tracing::debug!("decode error (skipped): {e}");
                     continue;
                 }
-                Err(Error::IoError(_)) => continue,
+                Err(Error::IoError(e)) => {
+                    tracing::debug!("decode io error (skipped): {e}");
+                    continue;
+                }
                 Err(e) => return Err(anyhow!("decode error: {e}")),
             };
             let frames = buf.frames();
@@ -517,7 +521,8 @@ fn seek_reader(
     track_id: u32,
     pos: Duration,
 ) -> anyhow::Result<symphonia::core::formats::SeekedTo> {
-    let time = Time::try_from_secs_f64(pos.as_secs_f64()).unwrap_or(Time::ZERO);
+    let time = Time::try_from_secs_f64(pos.as_secs_f64())
+        .ok_or_else(|| anyhow!("seek time out of range: {pos:?}"))?;
     reader
         .seek(SeekMode::Accurate, SeekTo::Time { time, track_id: Some(track_id) })
         .map_err(|e| anyhow!("seek failed: {e}"))
@@ -966,5 +971,41 @@ mod tests {
         let frames = decode_all(&mut d);
         let _ = std::fs::remove_file(&p);
         assert!((45600..=50400).contains(&frames), "{frames}");
+    }
+
+    fn wav_2s(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("khz-s7t1-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join(name);
+        fixtures::write_wav_ch(&p, 16000, 8000, 1);
+        p
+    }
+
+    #[test]
+    fn unrepresentable_seek_time_fails_and_keeps_position() {
+        let p = wav_2s("seek-range.wav");
+        let mut d = Decoder::open(&p).unwrap();
+        let mut out = Vec::new();
+        d.next_frames(&mut out).unwrap();
+        let bad = d.seek(Duration::MAX);
+        let ok = d.seek(Duration::from_secs(1));
+        let _ = std::fs::remove_file(&p);
+        assert!(bad.is_err());
+        let reached = ok.unwrap().as_secs_f64();
+        assert!((reached - 1.0).abs() <= 0.05, "{reached}");
+    }
+
+    #[test]
+    fn zero_size_gives_no_kbps() {
+        let p = wav_2s("kbps.wav");
+        let bytes = std::fs::read(&p).unwrap();
+        let _ = std::fs::remove_file(&p);
+        let zero = Decoder::from_source(&p, Box::new(fixtures::TestSource::new(bytes.clone(), None, true)), 0, None)
+            .unwrap();
+        assert_eq!(zero.info.kbps, None);
+        let size = bytes.len() as u64;
+        let full = Decoder::from_source(&p, Box::new(fixtures::TestSource::new(bytes, None, true)), size, None)
+            .unwrap();
+        assert!(full.info.kbps.is_some_and(|k| k > 0), "{:?}", full.info.kbps);
     }
 }
