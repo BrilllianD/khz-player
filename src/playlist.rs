@@ -1094,7 +1094,7 @@ mod tests {
                 p.current = p.shuffle_order.last().copied();
                 let peek = p.peek_next(repeat, true, false);
                 let got = p.next(repeat, true, false);
-                assert!(peek.is_none() || peek == got, "{repeat:?}: peek {peek:?} got {got:?}");
+                assert_eq!(peek, None, "{repeat:?}: a shuffle wrap cannot be predicted, got {peek:?} (next {got:?})");
             }
         }
     }

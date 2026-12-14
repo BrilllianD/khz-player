@@ -237,7 +237,13 @@ pub fn migrate_legacy_dirs() {
 
 /// Where config and data go when the platform gives no home directory.
 fn fallback_dir() -> PathBuf {
-    std::env::temp_dir().join("khz-player")
+    fallback_in(std::env::temp_dir())
+}
+
+/// `tmp/khz-player`, with `/tmp` standing in for a relative `tmp` (a relative `TMPDIR`).
+fn fallback_in(tmp: PathBuf) -> PathBuf {
+    let tmp = if tmp.is_absolute() { tmp } else { PathBuf::from("/tmp") };
+    tmp.join("khz-player")
 }
 
 pub fn config_dir() -> PathBuf {
@@ -1061,6 +1067,8 @@ mod tests {
     #[test]
     fn fallback_dir_is_absolute() {
         assert!(fallback_dir().is_absolute());
+        assert_eq!(fallback_in("rel/tmp".into()), PathBuf::from("/tmp/khz-player"));
+        assert_eq!(fallback_in("/var/t".into()), PathBuf::from("/var/t/khz-player"));
     }
 
     #[test]
@@ -1116,6 +1124,9 @@ mod tests {
             std::fs::write(&path, format!("[download]\nmax_height = {written}\n")).unwrap();
             let (c, err) = Config::load_from(&path);
             assert_eq!(err.is_some(), written != 480);
+            if written != 480 {
+                assert!(err.unwrap().contains("download.max_height"), "{written}");
+            }
             assert_eq!(c.download.max_height, want);
         }
     }

@@ -538,7 +538,6 @@ impl App {
     }
 }
 
-/// Engine events are stale while mpv owns the track, except failures worth a toast.
 /// Scan to start after one ended: the queued one, else a plain rescan when a finished scan
 /// ran over roots that have changed since.
 fn rescan_after(queued: Option<bool>, done: bool, started: &[PathBuf], now: &[PathBuf]) -> Option<bool> {
@@ -585,6 +584,7 @@ pub(super) fn start_cover_worker(
     }
 }
 
+/// Engine events are stale while mpv owns the track, except failures worth a toast.
 fn engine_event_applies(backend: Backend, ev: &Event) -> bool {
     backend == Backend::Engine || matches!(ev, Event::Error { .. } | Event::LoadFailed { .. })
 }

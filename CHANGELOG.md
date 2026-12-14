@@ -4,7 +4,6 @@
 
 Native Opus playback, downloads with yt-dlp, and video in a separate mpv window.
 
-- A config value outside its range is named in the start notice instead of being changed silently.
 - The sleep timer no longer returns to full volume when its pause did not take; it pauses again.
 - Short accented titles that mix plain Latin and accented letters ("Ça été") are no longer
   mistaken for Russian text, out-of-range ReplayGain tags are ignored, playlist files that list
@@ -61,6 +60,7 @@ Native Opus playback, downloads with yt-dlp, and video in a separate mpv window.
   during a scan runs after it, an EQ slider held across a track change no longer erases the new
   track's AUTO preset, a focused button no longer blocks the keys, an empty prompt stays open,
   and right-clicking Stop arms stop after current.
+- A config value outside its range is named in the start notice instead of being changed silently.
 
 ## 0.3.1 — 2026-11-15
 

@@ -410,7 +410,9 @@ fn import_problem(path: &Path) -> Option<String> {
         Ok(_) if !crate::library::adder::is_playlist_file(path) => {
             Some(format!("Not an M3U playlist: {}", path.display()))
         }
-        Ok(_) => None,
+        Ok(_) => std::fs::File::open(path)
+            .err()
+            .map(|e| format!("Cannot read {}: {e}", path.display())),
     }
 }
 
@@ -501,6 +503,16 @@ mod tests {
         assert!(import_problem(&dir).unwrap().starts_with("Not a file: "));
         assert!(import_problem(&txt).unwrap().starts_with("Not an M3U playlist: "));
         assert_eq!(import_problem(&m3u), None);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let locked = dir.join("locked.m3u");
+            std::fs::write(&locked, "#EXTM3U\n").unwrap();
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+            if std::fs::File::open(&locked).is_err() {
+                assert!(import_problem(&locked).unwrap().starts_with("Cannot read "));
+            }
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
