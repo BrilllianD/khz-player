@@ -14,12 +14,25 @@ type Decoded = (PathBuf, Option<ColorImage>);
 
 /// Widest or tallest source picture `decode` accepts, in pixels.
 const MAX_SRC_PX: u32 = 8192;
+/// Largest encoded cover file `decode` opens, in bytes.
+const MAX_SRC_FILE_BYTES: u64 = 32 * 1024 * 1024;
 /// Most memory `decode` lets the image decoder allocate.
 const MAX_SRC_BYTES: u64 = 128 * 1024 * 1024;
 
 /// Reads a JPEG or PNG (format guessed by content), downscaled to at most
 /// `max_px` per side with the aspect ratio kept. Never upscales.
 pub fn decode(path: &Path, max_px: u32) -> Option<ColorImage> {
+    match std::fs::metadata(path) {
+        Ok(m) if m.len() > MAX_SRC_FILE_BYTES => {
+            tracing::debug!("cover decode {}: file is {} bytes", path.display(), m.len());
+            return None;
+        }
+        Ok(_) => {}
+        Err(e) => {
+            tracing::debug!("cover decode {}: {e}", path.display());
+            return None;
+        }
+    }
     let res = image::ImageReader::open(path)
         .map_err(image::ImageError::IoError)
         .and_then(|r| r.with_guessed_format().map_err(image::ImageError::IoError))
@@ -44,6 +57,29 @@ pub fn decode(path: &Path, max_px: u32) -> Option<ColorImage> {
     let (w, h) = (img.width() as usize, img.height() as usize);
     let rgba = img.into_rgba8();
     Some(ColorImage::from_rgba_unmultiplied([w, h], rgba.as_raw()))
+}
+
+/// Sends `(key, None)` on drop unless `send` ran, so a panicking decode
+/// still clears the key in flight.
+struct ResultGuard {
+    tx: Sender<Decoded>,
+    key: PathBuf,
+    sent: bool,
+}
+
+impl ResultGuard {
+    fn send(mut self, img: Option<ColorImage>) {
+        self.sent = true;
+        let _ = self.tx.send((self.key.clone(), img));
+    }
+}
+
+impl Drop for ResultGuard {
+    fn drop(&mut self) {
+        if !self.sent {
+            let _ = self.tx.send((self.key.clone(), None));
+        }
+    }
 }
 
 /// One egui texture that follows a wanted picture. Decoding runs on a
@@ -96,16 +132,17 @@ impl CoverTexture {
         }
         if should_spawn(self.want.as_deref(), self.pending.as_deref(), self.loaded.as_deref()) {
             let Some(p) = self.want.clone() else { return };
-            let tx = self.tx.clone();
+            let guard = ResultGuard { tx: self.tx.clone(), key: p.clone(), sent: false };
             let ctx = ctx.clone();
             let key = p.clone();
             let spawned = std::thread::Builder::new().name("cover-decode".into()).spawn(move || {
+                let guard = guard;
                 let img = if find {
                     art::find(&p).and_then(|c| decode(&c, COVER_PX))
                 } else {
                     decode(&p, COVER_PX)
                 };
-                let _ = tx.send((p, img));
+                guard.send(img);
                 ctx.request_repaint();
             });
             match spawned {
@@ -233,5 +270,52 @@ mod tests {
         let d = tmp("wide");
         let p = png(&d, "wide.png", MAX_SRC_PX + 1, 1);
         assert!(decode(&p, 64).is_none());
+    }
+
+    #[test]
+    fn decode_refuses_oversized_file() {
+        let d = tmp("huge");
+        // A valid PNG padded with sparse zeros past the cap: only the size check refuses it.
+        let p = png(&d, "huge.png", 10, 8);
+        assert!(decode(&p, 64).is_some());
+        let f = std::fs::OpenOptions::new().write(true).open(&p).unwrap();
+        f.set_len(MAX_SRC_FILE_BYTES + 1).unwrap();
+        assert!(decode(&p, 64).is_none());
+    }
+
+    #[test]
+    fn dropped_guard_still_reports_its_key() {
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let g = ResultGuard { tx: tx.clone(), key: "a".into(), sent: false };
+        drop(g);
+        assert_eq!(rx.try_recv().unwrap(), (PathBuf::from("a"), None));
+        let g = ResultGuard { tx, key: "b".into(), sent: false };
+        g.send(None);
+        assert_eq!(rx.try_recv().unwrap(), (PathBuf::from("b"), None));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn same_cover_reloads_after_none() {
+        let d = tmp("again");
+        let p = png(&d, "a.png", 10, 8);
+        let ctx = egui::Context::default();
+        let mut c = CoverTexture::new("t");
+        let wait = |c: &mut CoverTexture, want: Option<&Path>| {
+            for _ in 0..200 {
+                ctx.run_ui(Default::default(), |ui| c.sync(ui.ctx(), want))
+                    .drop_without_applying_deltas();
+                if want.is_none() || c.texture().is_some() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        };
+        wait(&mut c, Some(&p));
+        assert!(c.texture().is_some());
+        wait(&mut c, None);
+        assert!(c.texture().is_none());
+        wait(&mut c, Some(&p));
+        assert_eq!(c.texture().unwrap().size(), [10, 8]);
     }
 }

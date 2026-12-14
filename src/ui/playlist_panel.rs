@@ -397,10 +397,11 @@ fn rows(app: &mut App, ui: &mut Ui) {
     }
 }
 
-/// Drop gap for pointer `pos` over row `i` of `n`; `None` outside `clip` (x or above its top).
+/// Drop gap for pointer `pos` over row `i` of `n`; `None` outside `clip` (x, above its top or
+/// below its bottom, so a row partly scrolled out takes no release on its hidden part).
 /// The last row also owns the space down to the bottom of `clip`.
 fn drop_gap_at(pos: egui::Pos2, i: usize, n: usize, row: Rect, clip: Rect) -> Option<usize> {
-    if pos.x < clip.left() || pos.x > clip.right() || pos.y < clip.top() {
+    if pos.x < clip.left() || pos.x > clip.right() || pos.y < clip.top() || pos.y > clip.bottom() {
         return None;
     }
     let (y, top, bottom, list_bottom) = (pos.y, row.top(), row.bottom(), clip.bottom());
@@ -679,6 +680,9 @@ mod tests {
         assert_eq!(at(50.0, 80.0, 2, 34.0), Some(3));
         assert_eq!(at(50.0, 80.0, 1, 17.0), None);
         assert_eq!(at(50.0, 101.0, 2, 34.0), None);
+        // Row 5 spans 90..107, partly below the clip bottom (100): its hidden part takes no drop.
+        assert_eq!(at(50.0, 95.0, 5, 90.0), Some(5));
+        assert_eq!(at(50.0, 103.0, 5, 90.0), None);
         // Pointer left of the list: not a drop target.
         assert_eq!(at(5.0, 36.0, 2, 34.0), None);
     }
