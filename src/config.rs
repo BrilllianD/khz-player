@@ -839,6 +839,46 @@ mod tests {
     }
 
     #[test]
+    fn write_atomic_failure_keeps_old_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = test_dir("atomic-ro");
+        let path = dir.join("config.toml");
+        std::fs::write(&path, "old").unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        if std::fs::File::create(dir.join("probe")).is_ok() {
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+            return;
+        }
+        let res = write_atomic(&path, "new");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let content = std::fs::read_to_string(&path).unwrap();
+        let names: Vec<_> =
+            std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name()).collect();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(res.is_err());
+        assert_eq!(content, "old");
+        assert_eq!(names, ["config.toml"]);
+    }
+
+    #[test]
+    fn write_atomic_replaces_and_tmp_names_unique() {
+        let dir = test_dir("atomic-replace");
+        let p = dir.join("config.toml");
+        write_atomic(&p, "a").unwrap();
+        write_atomic(&p, "b").unwrap();
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "b");
+        let names: Vec<_> =
+            std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name()).collect();
+        assert_eq!(names, ["config.toml"]);
+        let (t1, t2) = (tmp_path(&p), tmp_path(&p));
+        assert_ne!(t1, t2);
+        for t in [&t1, &t2] {
+            assert_eq!(t.parent(), Some(dir.as_path()));
+            assert!(t.file_name().unwrap().to_string_lossy().starts_with(".config.toml."));
+        }
+    }
+
+    #[test]
     fn set_aside_keeps_earlier_broken() {
         let dir = test_dir("config-bad-twice");
         let path = dir.join("config.toml");
