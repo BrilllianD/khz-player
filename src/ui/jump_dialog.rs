@@ -167,4 +167,60 @@ mod tests {
         refresh_hits(&mut jump, 0, &tracks);
         assert_eq!(jump.hits, [0]);
     }
+
+    fn playlist(tracks: Vec<Track>) -> crate::playlist::Playlist {
+        let mut pl = crate::playlist::Playlist::new("t");
+        pl.add(tracks);
+        pl
+    }
+
+    #[test]
+    fn jump_hits_follow_appended_rows() {
+        let mut pl = playlist(vec![track(0, "Кино", "A"), track(1, "Кино", "B"), track(2, "Z", "C")]);
+        let mut jump = JumpState { query: "кино".into(), ..Default::default() };
+        refresh_hits(&mut jump, 0, &pl.tracks);
+        assert_eq!(jump.hits, [0, 1]);
+        pl.add([track(3, "Кино", "Кукушка")]);
+        refresh_hits(&mut jump, 0, &pl.tracks);
+        assert_eq!(jump.hits, [0, 1, 3]);
+    }
+
+    #[test]
+    fn jump_hits_follow_removed_rows() {
+        let mut pl = playlist(vec![track(0, "Кино", "A"), track(1, "Z", "B"), track(2, "Кино", "Кукушка")]);
+        let mut jump = JumpState { query: "кино".into(), ..Default::default() };
+        refresh_hits(&mut jump, 0, &pl.tracks);
+        assert_eq!(jump.hits, [0, 2]);
+        jump.cursor = 1;
+        pl.remove(&std::collections::BTreeSet::from([0]));
+        refresh_hits(&mut jump, 0, &pl.tracks);
+        assert!(jump.hits.iter().all(|&i| i < pl.len()));
+        let row = jump.hits[jump.cursor.min(jump.hits.len() - 1)];
+        assert_eq!(pl.tracks[row].title.as_deref(), Some("Кукушка"));
+    }
+
+    #[test]
+    fn jump_hits_follow_refreshed_entries() {
+        let mut pl = playlist(vec![track(0, "Кино", "A"), track(1, "Кино", "B"), track(2, "Z", "C")]);
+        let mut jump = JumpState { query: "кино".into(), ..Default::default() };
+        refresh_hits(&mut jump, 0, &pl.tracks);
+        assert_eq!(jump.hits, [0, 1]);
+        pl.tracks[2].artist = Some("Кино".into());
+        jump.invalidate();
+        refresh_hits(&mut jump, 0, &pl.tracks);
+        assert_eq!(jump.hits, [0, 1, 2]);
+    }
+
+    #[test]
+    fn jump_hits_follow_active_playlist() {
+        let pls = [
+            playlist(vec![track(0, "Кино", "A"), track(1, "Z", "B")]),
+            playlist(vec![track(0, "Z", "A"), track(1, "Кино", "B")]),
+        ];
+        let mut jump = JumpState { query: "кино".into(), ..Default::default() };
+        refresh_hits(&mut jump, 0, &pls[0].tracks);
+        assert_eq!(jump.hits, [0]);
+        refresh_hits(&mut jump, 1, &pls[1].tracks);
+        assert_eq!(jump.hits, [1]);
+    }
 }
