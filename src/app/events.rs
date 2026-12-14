@@ -95,6 +95,7 @@ impl App {
             &mut self.playlists[self.playing_list],
             repeat,
             shuffle,
+            self.sleep,
         );
         if let Some(i) = next {
             self.play_index(self.playing_list, i);

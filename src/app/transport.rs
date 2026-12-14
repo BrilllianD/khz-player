@@ -408,7 +408,7 @@ mod tests {
         pl: &mut crate::playlist::Playlist,
     ) {
         if tokens.accept(ev) {
-            super::super::playback::advance_after_end(stop_after, pl, crate::playlist::Repeat::Off, false);
+            super::super::playback::advance_after_end(stop_after, pl, crate::playlist::Repeat::Off, false, super::super::playback::Sleep::Off);
         }
     }
 

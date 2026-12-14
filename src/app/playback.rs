@@ -4,13 +4,16 @@ use crate::config::ReplayGainMode;
 use crate::playlist::Repeat;
 
 /// Next row after the current track ended on its own, honouring stop-after-current.
+/// None while the sleep timer is pausing: an auto-advance `Load` with `play` queued
+/// behind the sleep Pause would read as the user resuming.
 pub(super) fn advance_after_end(
     stop_after: &mut bool,
     pl: &mut Playlist,
     repeat: Repeat,
     shuffle: bool,
+    sleep: Sleep,
 ) -> Option<usize> {
-    if std::mem::take(stop_after) {
+    if matches!(sleep, Sleep::Pausing { .. }) || std::mem::take(stop_after) {
         None
     } else {
         pl.next(repeat, shuffle, true)
@@ -344,25 +347,33 @@ mod tests {
     fn advance_after_end_rules() {
         let mut stop = false;
         let mut p = pl3(0);
-        assert_eq!(advance_after_end(&mut stop, &mut p, Repeat::Off, false), Some(1));
+        assert_eq!(advance_after_end(&mut stop, &mut p, Repeat::Off, false, Sleep::Off), Some(1));
 
         let mut stop = true;
         let mut p = pl3(0);
-        assert_eq!(advance_after_end(&mut stop, &mut p, Repeat::Off, false), None);
+        assert_eq!(advance_after_end(&mut stop, &mut p, Repeat::Off, false, Sleep::Off), None);
         assert!(!stop);
         assert_eq!(p.current, Some(0));
 
         let mut stop = false;
         let mut p = pl3(2);
-        assert_eq!(advance_after_end(&mut stop, &mut p, Repeat::Off, false), None);
+        assert_eq!(advance_after_end(&mut stop, &mut p, Repeat::Off, false, Sleep::Off), None);
         let mut p = pl3(2);
-        assert_eq!(advance_after_end(&mut stop, &mut p, Repeat::All, false), Some(0));
+        assert_eq!(advance_after_end(&mut stop, &mut p, Repeat::All, false, Sleep::Off), Some(0));
         let mut p = pl3(2);
-        assert_eq!(advance_after_end(&mut stop, &mut p, Repeat::One, false), Some(2));
+        assert_eq!(advance_after_end(&mut stop, &mut p, Repeat::One, false, Sleep::Off), Some(2));
 
         let mut p = pl3(0);
         p.enqueue(2);
-        assert_eq!(advance_after_end(&mut stop, &mut p, Repeat::Off, false), Some(2));
+        assert_eq!(advance_after_end(&mut stop, &mut p, Repeat::Off, false, Sleep::Off), Some(2));
+
+        // The sleep timer is pausing: no auto-advance, stop-after kept.
+        let pausing = Sleep::Pausing { since: Instant::now(), paused_seen: false };
+        let mut stop = true;
+        let mut p = pl3(0);
+        assert_eq!(advance_after_end(&mut stop, &mut p, Repeat::All, false, pausing), None);
+        assert!(stop);
+        assert_eq!(p.current, Some(0));
     }
 
     #[test]
