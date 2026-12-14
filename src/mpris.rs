@@ -97,8 +97,34 @@ impl Mpris {
 }
 
 fn time(d: Duration) -> Time {
-    Time::from_micros(d.as_micros() as i64)
+    Time::from_micros(i64::try_from(d.as_micros()).unwrap_or(i64::MAX))
 }
+
+/// Edge detector for a failure streak: sets `*failing = !ok`, returns `true` only on the
+/// first failure after a success.
+fn starts_failing(failing: &mut bool, ok: bool) -> bool {
+    let first = !*failing && !ok;
+    *failing = !ok;
+    first
+}
+
+/// MIME types in the MPRIS root; `khz-player.desktop` lists the same ones.
+const MIME_TYPES: &[&str] = &[
+    "audio/mpeg",
+    "audio/mp2",
+    "audio/flac",
+    "audio/x-flac",
+    "audio/ogg",
+    "audio/x-vorbis+ogg",
+    "audio/mp4",
+    "audio/aac",
+    "audio/x-m4a",
+    "audio/x-aiff",
+    "audio/x-aifc",
+    "audio/x-wav",
+    "audio/x-mpegurl",
+    "audio/mpegurl",
+];
 
 fn loop_status(r: Repeat) -> LoopStatus {
     match r {
@@ -201,7 +227,7 @@ pub fn path_from_file_url(url: &str) -> Option<PathBuf> {
 
 /// `arg` as a `file://` URL, relative paths resolved against `cwd`.
 fn forward_url(arg: &Path, cwd: &Path) -> String {
-    file_url(&cwd.join(arg).components().collect::<PathBuf>())
+    file_url(&cwd.join(crate::app::expand_tilde(arg)).components().collect::<PathBuf>())
 }
 
 /// Outcome of handing the command line to an already running instance.
@@ -360,18 +386,7 @@ async fn serve(
         .can_raise(true)
         .can_quit(true)
         .supported_uri_schemes(["file"])
-        .supported_mime_types([
-            "audio/mpeg",
-            "audio/flac",
-            "audio/x-flac",
-            "audio/ogg",
-            "audio/x-vorbis+ogg",
-            "audio/mp4",
-            "audio/aac",
-            "audio/x-m4a",
-            "audio/x-aiff",
-            "audio/x-wav",
-        ])
+        .supported_mime_types(MIME_TYPES.iter().copied())
         .build()
         .await?;
 
@@ -423,6 +438,8 @@ async fn serve(
     let update_loop = async {
         let mut notify_conn: Option<mpris_server::zbus::Connection> = None;
         let mut notify_id: u32 = 0;
+        let mut bus_failing = false;
+        let mut notify_failing = false;
         while let Ok(u) = updates.recv().await {
             let r = match u {
                 MprisUpdate::Status(s) => {
@@ -453,25 +470,36 @@ async fn serve(
                     player.set_metadata(m).await
                 }
                 MprisUpdate::Notify { summary, body, icon } => {
+                    let mut res: Result<(), String> = Ok(());
                     if notify_conn.is_none() {
-                        notify_conn = match mpris_server::zbus::connection::Builder::session() {
-                            Ok(b) => b.method_timeout(NOTIFY_TIMEOUT).build().await.ok(),
-                            Err(_) => None,
-                        };
+                        match mpris_server::zbus::connection::Builder::session() {
+                            Ok(b) => match b.method_timeout(NOTIFY_TIMEOUT).build().await {
+                                Ok(c) => notify_conn = Some(c),
+                                Err(e) => res = Err(e.to_string()),
+                            },
+                            Err(e) => res = Err(e.to_string()),
+                        }
                     }
-                    match &notify_conn {
-                        Some(conn) => {
-                            let r = notify(conn, notify_id, &summary, &body, icon.as_deref())
-                                .await
-                                .map(|id| notify_id = id);
-                            if r.is_err() {
+                    if let Some(conn) = &notify_conn {
+                        match notify(conn, notify_id, &summary, &body, icon.as_deref()).await {
+                            Ok(id) => notify_id = id,
+                            Err(e) => {
                                 // The bus may have restarted: reconnect next time.
                                 notify_conn = None;
+                                res = Err(e.to_string());
                             }
-                            r
                         }
-                        None => Ok(()),
                     }
+                    if let Err(e) = res {
+                        if starts_failing(&mut notify_failing, false) {
+                            tracing::warn!("desktop notification failed: {e}");
+                        } else {
+                            tracing::debug!("desktop notification failed: {e}");
+                        }
+                    } else {
+                        notify_failing = false;
+                    }
+                    Ok(())
                 }
                 MprisUpdate::Position(p) => {
                     player.set_position(time(p));
@@ -496,7 +524,13 @@ async fn serve(
                 }
             };
             if let Err(e) = r {
-                tracing::debug!("mpris update: {e}");
+                if starts_failing(&mut bus_failing, false) {
+                    tracing::warn!("MPRIS update failed, media controls may be stale: {e}");
+                } else {
+                    tracing::debug!("MPRIS update failed: {e}");
+                }
+            } else {
+                bus_failing = false;
             }
         }
     };
@@ -609,6 +643,43 @@ mod tests {
         let cwd = Path::new("/home/u");
         assert_eq!(forward_url(Path::new("a b.mp3"), cwd), "file:///home/u/a%20b.mp3");
         assert_eq!(forward_url(Path::new("./x/a.mp3"), cwd), "file:///home/u/x/a.mp3");
+    }
+
+    #[test]
+    fn forward_url_expands_tilde() {
+        let home = directories::BaseDirs::new().unwrap().home_dir().to_path_buf();
+        assert_eq!(
+            path_from_file_url(&forward_url(Path::new("~/a b.mp3"), Path::new("/cwd"))),
+            Some(home.join("a b.mp3"))
+        );
+    }
+
+    #[test]
+    fn time_saturates() {
+        assert_eq!(time(Duration::MAX), Time::MAX);
+        assert_eq!(time(Duration::from_micros(i64::MAX as u64 + 1)), Time::MAX);
+    }
+
+    #[test]
+    fn starts_failing_edges() {
+        let mut f = false;
+        assert!(starts_failing(&mut f, false));
+        assert!(!starts_failing(&mut f, false));
+        assert!(!starts_failing(&mut f, true));
+        assert!(!f);
+        assert!(starts_failing(&mut f, false));
+    }
+
+    #[test]
+    fn desktop_mime_types_match_mpris() {
+        let line = include_str!("../khz-player.desktop")
+            .lines()
+            .find(|l| l.starts_with("MimeType="))
+            .unwrap();
+        let all: Vec<&str> = line["MimeType=".len()..].split(';').filter(|x| !x.is_empty()).collect();
+        assert!(all.contains(&"inode/directory"));
+        let audio: Vec<&str> = all.into_iter().filter(|x| *x != "inode/directory").collect();
+        assert_eq!(audio, MIME_TYPES);
     }
 
     #[test]

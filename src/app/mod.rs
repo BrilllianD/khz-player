@@ -703,7 +703,7 @@ fn shortcuts_allowed(ctx: &egui::Context) -> bool {
     true
 }
 
-fn expand_tilde(p: &Path) -> PathBuf {
+pub(crate) fn expand_tilde(p: &Path) -> PathBuf {
     if let Ok(rest) = p.strip_prefix("~")
         && let Some(b) = directories::BaseDirs::new()
     {
