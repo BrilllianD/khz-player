@@ -183,7 +183,8 @@ pub fn read(path: &Path) -> Track {
         ["ogg", "oga", "opus"].iter().any(|o| e.eq_ignore_ascii_case(o))
     });
     if is_ogg && let Some(links) = crate::audio::decoder::scan_chain_path(path) {
-        t.duration_ms = Some(crate::audio::decoder::chain_duration(&links).as_millis() as u64);
+        let ms = crate::audio::decoder::chain_duration(&links).as_millis();
+        t.duration_ms = Some(u64::try_from(ms).unwrap_or(u64::MAX));
     }
     t.bitrate = props.audio_bitrate().or(props.overall_bitrate());
     t.sample_rate = props.sample_rate();

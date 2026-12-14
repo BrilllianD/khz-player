@@ -166,6 +166,12 @@ pub fn scan_chain<R: Read + Seek>(r: &mut R) -> Option<Vec<OggLink>> {
     if scans.len() < 2 {
         return None;
     }
+    build_links(scans)
+}
+
+/// Link offsets and durations from scanned links; `None` when a link lacks a Vorbis or Opus
+/// stream or a granule, has rate 0, or the running total overflows `Duration`.
+fn build_links(scans: Vec<LinkScan>) -> Option<Vec<OggLink>> {
     let mut start = Duration::ZERO;
     let mut links = Vec::with_capacity(scans.len());
     for s in scans {
@@ -176,7 +182,7 @@ pub fn scan_chain<R: Read + Seek>(r: &mut R) -> Option<Vec<OggLink>> {
         let frames = (s.last_granule?.max(0) as u64).saturating_sub(skip);
         let duration = frames_to_duration(frames, rate);
         links.push(OggLink { offset: s.offset, start, duration });
-        start += duration;
+        start = start.checked_add(duration)?;
     }
     Some(links)
 }
@@ -470,7 +476,8 @@ impl Decoder {
         Ok((reader, setup))
     }
 
-    /// Seeks to `pos`; returns the position actually reached. On an error `self` is unchanged.
+    /// Seeks to `pos`; returns the position actually reached. A failed seek into another link
+    /// leaves `self` unchanged; a failed seek within the current link may move its reader.
     pub fn seek(&mut self, pos: Duration) -> anyhow::Result<Duration> {
         let mut base = Duration::ZERO;
         let mut pos = pos;
@@ -856,6 +863,17 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let f = File::open(file!()).unwrap();
         assert!(is_regular_file(&f));
+    }
+
+    #[test]
+    fn huge_link_durations_reject_the_chain_instead_of_overflowing() {
+        let link = |offset| LinkScan {
+            offset,
+            audio: Some((offset as u32, 1, 0)),
+            last_granule: Some(i64::MAX),
+        };
+        assert!(build_links(vec![link(0), link(1), link(2)]).is_none());
+        assert_eq!(build_links(vec![link(0), link(1)]).map(|l| l.len()), Some(2));
     }
 
     #[test]
