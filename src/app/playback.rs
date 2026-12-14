@@ -19,7 +19,7 @@ pub(super) fn advance_after_end(
 
 pub const SLEEP_FADE: Duration = Duration::from_secs(10);
 const SLEEP_RESTORE_DELAY: Duration = Duration::from_millis(200);
-const SLEEP_RESTORE_TIMEOUT: Duration = Duration::from_secs(2);
+const SLEEP_PAUSE_RETRY: Duration = Duration::from_secs(2);
 
 /// Sleep timer state; advanced once per frame by `sleep_step`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -36,6 +36,8 @@ enum SleepStep {
     Idle,
     Gain(f32),
     Pause,
+    /// Still playing after the pause window: the engine missed the Pause.
+    Repause,
     Restore,
 }
 
@@ -63,8 +65,12 @@ fn sleep_step(s: Sleep, now: Instant, playing: bool) -> (Sleep, SleepStep) {
         }
         Sleep::Pausing { since } => {
             let e = now.saturating_duration_since(since);
-            if (!playing && e >= SLEEP_RESTORE_DELAY) || e >= SLEEP_RESTORE_TIMEOUT {
+            if !playing && e >= SLEEP_RESTORE_DELAY {
                 (Sleep::Off, SleepStep::Restore)
+            } else if e >= SLEEP_PAUSE_RETRY {
+                // Still playing: the engine missed the Pause (a queued auto-advance
+                // `Load` with `play` can override it).
+                (Sleep::Pausing { since: now }, SleepStep::Repause)
             } else {
                 (s, SleepStep::Idle)
             }
@@ -215,6 +221,10 @@ impl App {
                 self.audio.shared.sleep_gain.store(0.0);
                 self.t_pause();
                 self.notice("Sleep timer: paused");
+            }
+            SleepStep::Repause => {
+                self.audio.shared.sleep_gain.store(0.0);
+                self.t_pause();
             }
             SleepStep::Restore => self.audio.shared.sleep_gain.store(1.0),
         }
@@ -431,7 +441,12 @@ mod tests {
             sleep_step(p, t0 + Duration::from_millis(200), false),
             (Sleep::Off, SleepStep::Restore)
         );
-        assert_eq!(sleep_step(p, t0 + secs(2), true), (Sleep::Off, SleepStep::Restore));
+        assert_eq!(
+            sleep_step(p, t0 + secs(2), true),
+            (Sleep::Pausing { since: t0 + secs(2) }, SleepStep::Repause)
+        );
+        let late = Sleep::Pausing { since: t0 };
+        assert_eq!(sleep_step(late, t0 + secs(3), false), (Sleep::Off, SleepStep::Restore));
     }
 
     #[test]

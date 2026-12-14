@@ -4,6 +4,7 @@
 
 Native Opus playback, downloads with yt-dlp, and video in a separate mpv window.
 
+- The sleep timer no longer returns to full volume when its pause did not take; it pauses again.
 - Short accented titles that mix plain Latin and accented letters ("Ça été") are no longer
   mistaken for Russian text, out-of-range ReplayGain tags are ignored, playlist files that list
   folders or other playlists skip those entries with a message, unreadable entries in an added

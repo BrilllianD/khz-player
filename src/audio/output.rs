@@ -25,6 +25,8 @@ const FADE_SECONDS: f32 = 0.020;
 const GAIN_RAMP_SECONDS: f32 = 0.010;
 
 /// How long `retire` waits for an old stream to close before leaking it.
+/// Frames the callback mixes at once; a longer device buffer is filled in chunks.
+const WORK_FRAMES: usize = 8192;
 const CLOSE_TIMEOUT: Duration = Duration::from_millis(500);
 
 pub struct Output {
@@ -147,6 +149,7 @@ pub fn open(
         let stream = match build(&device, format, config, state, repaint.clone()) {
             Ok(stream) => stream,
             Err(e) => {
+                // No stream exists here: dropping `state` frees only memory.
                 tracing::debug!("stream config {format} {config:?} failed: {e}");
                 last_err = Some(e.to_string());
                 continue;
@@ -155,6 +158,12 @@ pub fn open(
         if let Err(e) = stream.play() {
             tracing::debug!("stream config {format} {config:?} failed to start: {e}");
             last_err = Some(e.to_string());
+            // The stream may have started and run a callback: retire it so it goes
+            // silent and its close is bounded.
+            retire(Output {
+                _stream: stream,
+                retired,
+            });
             continue;
         }
         tracing::info!(
@@ -400,7 +409,7 @@ impl CallbackState {
             tap,
             eq: Equalizer::new(rate as f64),
             channels: channels.max(1),
-            work: vec![0.0; 8192 * 2],
+            work: vec![0.0; WORK_FRAMES * 2],
             fade: 0.0,
             fade_step: 1.0 / (rate as f32 * FADE_SECONDS).max(1.0),
             gain,
@@ -414,6 +423,12 @@ impl CallbackState {
             data.fill(T::EQUILIBRIUM);
             return;
         }
+        for part in data.chunks_mut(WORK_FRAMES * self.channels) {
+            self.fill_chunk(part);
+        }
+    }
+
+    fn fill_chunk<T: SizedSample + FromSample<f32>>(&mut self, data: &mut [T]) {
         // Cloned so `finish_flush` can borrow `self` mutably; no allocation.
         let shared = Arc::clone(&self.shared);
         let shared = &*shared;
@@ -434,10 +449,6 @@ impl CallbackState {
             return;
         }
 
-        if self.work.len() < frames * 2 {
-            // Only if the device suddenly asks for a huge buffer.
-            self.work.resize(frames * 2, 0.0);
-        }
         let work = &mut self.work[..frames * 2];
         let avail = (self.ring.slots() / 2).min(frames);
         let (got, _) = self.ring.pop_partial_slice(&mut work[..avail * 2]);
@@ -970,6 +981,25 @@ mod tests {
 
         assert!(out.iter().all(|s| s.is_finite() && s.abs() <= 0.5));
         assert_eq!(out[599 * 2], 0.0);
+    }
+
+    #[test]
+    fn fill_longer_than_work_buffer_does_not_grow_it() {
+        let shared = Arc::new(Shared::new(1.0, 0.0));
+        let (mut ring, _tap, mut st) = callback(&shared, 2 * 12000, 64);
+        warm_up(&mut st);
+        push(&mut ring, &[(0.5, 0.5); 10000]);
+        let before = shared.consumed.load(Ordering::Acquire);
+
+        let mut out = vec![0.0f32; 10000 * 2];
+        st.fill(&mut out);
+
+        assert_eq!(st.work.len(), WORK_FRAMES * 2);
+        assert_eq!(shared.consumed.load(Ordering::Acquire) - before, 10000);
+        let want = soft_clip(0.5 * st.gain.0);
+        for (i, s) in out.iter().enumerate() {
+            assert!((s - want).abs() < 1e-6, "sample {i}: {s} vs {want}");
+        }
     }
 
     #[test]

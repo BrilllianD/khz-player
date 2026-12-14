@@ -17,6 +17,9 @@ use crate::library::ReplayGain;
 const IDLE_WAIT: Duration = Duration::from_millis(5);
 /// The ack comes after up to one device period plus the 20 ms flush fade-out.
 const FLUSH_TIMEOUT: Duration = Duration::from_millis(120);
+/// How long a paused engine keeps ticking while a gapless mark is pending: the 20 ms
+/// callback fade-out plus one device period (up to 8192 frames) can still cross it.
+const PAUSE_SETTLE: Duration = Duration::from_millis(200);
 const XRUN_LOG_INTERVAL: Duration = Duration::from_secs(10);
 /// How long `consumed` may stand still, with frames in the ring while
 /// playing, before the output counts as lost.
@@ -87,6 +90,8 @@ struct Engine {
     repaint: egui::Context,
     out_rate: u32,
     state: PlayerState,
+    /// When `state` last changed.
+    state_since: Instant,
     cur: Option<Current>,
     /// Path of the audible track, so Play after Stop restarts it.
     last_path: Option<PathBuf>,
@@ -137,9 +142,11 @@ pub fn run(
     // The engine keeps a sender, so this never disconnects.
     let prefetched = e.prefetch_rx.clone();
     loop {
-        // Only playback (or a gapless mark still to cross) needs ticks; otherwise
-        // nothing changes until a command or a finished prefetch arrives.
-        let wake = if e.state == PlayerState::Playing || !e.transitions.is_empty() {
+        // Only playback (or a gapless mark still to cross, for `PAUSE_SETTLE` after a
+        // pause) needs ticks; otherwise nothing changes until a command or a finished
+        // prefetch arrives. A mark crossed after the settle window is announced by the
+        // next command's `check_progress`.
+        let wake = if e.needs_tick(Instant::now()) {
             select! {
                 recv(rx) -> c => Wake::Command(c.ok()),
                 recv(prefetched) -> r => Wake::Prefetched(r.ok()),
@@ -191,9 +198,16 @@ impl Engine {
         self.repaint.request_repaint();
     }
 
+    fn needs_tick(&self, now: Instant) -> bool {
+        self.state == PlayerState::Playing
+            || (!self.transitions.is_empty()
+                && now.saturating_duration_since(self.state_since) < PAUSE_SETTLE)
+    }
+
     fn set_state(&mut self, s: PlayerState) {
         if self.state != s {
             self.state = s;
+            self.state_since = Instant::now();
             self.shared
                 .paused
                 .store(s != PlayerState::Playing, Ordering::Relaxed);
@@ -220,6 +234,7 @@ impl Engine {
             repaint,
             out_rate,
             state: PlayerState::Stopped,
+            state_since: Instant::now(),
             cur: None,
             last_path: None,
             last_gain: ReplayGain::default(),
@@ -502,7 +517,14 @@ impl Engine {
     /// flush: the last seek target), resampled to the new rate. When that seek
     /// fails, it resumes at the decoder position instead. The state is kept: paused stays paused. The prefetched
     /// decoder is dropped; the app announces the next track again.
+    /// The UI keeps the old rate with the old clock until the clock is rebased:
+    /// the rate is published after the rebase, on every exit.
     fn set_output(&mut self, ring: rtrb::Producer<f32>, rate: u32, generation: u64) {
+        self.switch_output(ring, rate, generation);
+        self.shared.out_rate.store(rate, Ordering::Release);
+    }
+
+    fn switch_output(&mut self, ring: rtrb::Producer<f32>, rate: u32, generation: u64) {
         // First: the seek below flushes and must wait for the new callback.
         // A stale `SetOutput` (an older reopen) must not end a newer one.
         if generation == self.shared.reopen_gen.load(Ordering::Acquire) {
@@ -526,7 +548,6 @@ impl Engine {
             Duration::from_secs_f64((decoded_end - cur_start).max(0) as f64 / self.out_rate.max(1) as f64);
         self.ring = ring;
         self.out_rate = rate;
-        self.shared.out_rate.store(rate, Ordering::Relaxed);
         self.cancel_prefetch();
         // Frames resampled for the old rate.
         self.buf.clear();
@@ -1098,6 +1119,34 @@ mod tests {
         e.check_stall(ms(t0, 7000));
         assert!(!lost(&e));
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn needs_tick_only_briefly_while_paused_with_a_transition() {
+        let (mut e, _ev, _ring) = test_engine();
+        e.transitions.push_back((
+            0,
+            TrackInfo {
+                path: "t.wav".into(),
+                sample_rate: 48000,
+                channels: 2,
+                duration: None,
+                kbps: None,
+                codec: "pcm".into(),
+            },
+            ReplayGain::default(),
+            2,
+        ));
+        e.state = PlayerState::Paused;
+        let t = e.state_since;
+        assert!(e.needs_tick(t));
+        assert!(!e.needs_tick(t + PAUSE_SETTLE));
+
+        e.transitions.clear();
+        e.state = PlayerState::Playing;
+        assert!(e.needs_tick(t + Duration::from_secs(10)));
+        e.state = PlayerState::Paused;
+        assert!(!e.needs_tick(t));
     }
 
     #[test]

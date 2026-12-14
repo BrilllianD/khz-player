@@ -235,11 +235,29 @@ impl Drop for RepaintOnExit {
     }
 }
 
+/// How long dropping the handle waits for the engine thread to stop.
+const ENGINE_JOIN_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// Joins `t` when it finishes within `timeout`; otherwise detaches it and returns false.
+fn join_bounded(t: std::thread::JoinHandle<()>, timeout: Duration) -> bool {
+    let start = std::time::Instant::now();
+    while !t.is_finished() {
+        if start.elapsed() >= timeout {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let _ = t.join();
+    true
+}
+
 impl Drop for AudioHandle {
     fn drop(&mut self) {
         let _ = self.tx.send(Command::Shutdown);
-        if let Some(t) = self.thread.take() {
-            let _ = t.join();
+        if let Some(t) = self.thread.take()
+            && !join_bounded(t, ENGINE_JOIN_TIMEOUT)
+        {
+            tracing::warn!("audio engine did not stop within {ENGINE_JOIN_TIMEOUT:?}; detaching it");
         }
         if let Some(old) = self._output.take() {
             output::retire(old);
@@ -262,6 +280,25 @@ mod tests {
             std::thread::sleep(Duration::from_millis(1));
         }
         assert!(h.engine_stopped());
+    }
+
+    #[test]
+    fn join_bounded_gives_up_on_a_hung_thread() {
+        let (tx, rx) = crossbeam_channel::unbounded::<()>();
+        let h = std::thread::spawn(move || {
+            let _ = rx.recv();
+        });
+        // Frees the hung thread after the check, and ends a wrong unbounded join.
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(3));
+            let _ = tx.send(());
+        });
+        let t0 = std::time::Instant::now();
+        assert!(!join_bounded(h, Duration::from_millis(50)));
+        assert!(t0.elapsed() < Duration::from_secs(1), "waited {:?}", t0.elapsed());
+
+        let quick = std::thread::spawn(|| {});
+        assert!(join_bounded(quick, Duration::from_secs(5)));
     }
 
     #[test]
