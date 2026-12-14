@@ -14,8 +14,9 @@ type Decoded = (PathBuf, Option<ColorImage>);
 
 /// Widest or tallest source picture `decode` accepts, in pixels.
 const MAX_SRC_PX: u32 = 8192;
-/// Largest encoded cover file `decode` opens, in bytes.
-const MAX_SRC_FILE_BYTES: u64 = 32 * 1024 * 1024;
+/// Largest encoded cover file `decode` opens, in bytes. Same as the decode memory cap: an
+/// uncompressed picture that fits the memory cap still passes.
+const MAX_SRC_FILE_BYTES: u64 = 128 * 1024 * 1024;
 /// Most memory `decode` lets the image decoder allocate.
 const MAX_SRC_BYTES: u64 = 128 * 1024 * 1024;
 
