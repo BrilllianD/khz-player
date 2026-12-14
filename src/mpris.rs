@@ -710,6 +710,30 @@ mod tests {
         );
         assert_eq!(m.artist(), Some(vec!["A".to_string()]));
         assert_eq!(m.album(), Some("B"));
-        assert_eq!(m.length(), Some(time(Duration::from_secs(3))));
+        assert_eq!(m.length(), Some(Time::from_micros(3_000_000)));
+        let m = track_metadata(1, "t".into(), None, None, Some(Duration::from_millis(3250)), Path::new("/m/a.mp3"));
+        assert_eq!(m.length(), Some(Time::from_micros(3_250_000)));
+    }
+
+    #[test]
+    fn time_is_microseconds() {
+        assert_eq!(time(Duration::from_millis(1500)), Time::from_micros(1_500_000));
+        assert_eq!(time(Duration::from_micros(1)), Time::from_micros(1));
+        assert_eq!(time(Duration::from_secs(3 * 3600)), Time::from_micros(10_800_000_000));
+    }
+
+    #[test]
+    fn set_position_bounds_in_micros() {
+        let m = track_metadata(4, "t".into(), None, None, Some(Duration::from_secs(3)), Path::new("/m/a.mp3"));
+        let ok = |us| set_position_ok(m.trackid().as_ref(), m.length(), &track_id(4), Time::from_micros(us));
+        assert!(ok(3_000_000));
+        assert!(!ok(3_000_001));
+    }
+
+    #[test]
+    fn seek_past_end_in_micros() {
+        let len = Some(Duration::from_secs(3));
+        assert!(seek_past_end(Duration::from_secs(2), 1_000_000, len));
+        assert!(!seek_past_end(Duration::from_secs(2), 999_999, len));
     }
 }
