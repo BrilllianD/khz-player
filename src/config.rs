@@ -472,16 +472,20 @@ pub fn write_atomic(path: &Path, text: &str) -> anyhow::Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    let tmp = tmp_path(path);
-    let res = (|| -> std::io::Result<()> {
-        use std::io::Write;
-        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
-        f.write_all(text.as_bytes())?;
+    write_via(&tmp_path(path), path, text)
+}
+
+/// Writes `text` to `tmp` (which must not exist) and renames it onto `path`.
+/// Removes `tmp` on failure only when this call created it.
+fn write_via(tmp: &Path, path: &Path, text: &str) -> anyhow::Result<()> {
+    use std::io::Write;
+    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(tmp)?;
+    let res = f.write_all(text.as_bytes()).and_then(|()| {
         drop(f);
-        std::fs::rename(&tmp, path)
-    })();
+        std::fs::rename(tmp, path)
+    });
     if let Err(e) = res {
-        let _ = std::fs::remove_file(&tmp);
+        let _ = std::fs::remove_file(tmp);
         return Err(e.into());
     }
     Ok(())
@@ -499,6 +503,15 @@ pub fn test_dir(name: &str) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn write_via_keeps_a_preexisting_tmp() {
+        let d = test_dir("atomic-tmp-exists");
+        let tmp = d.join(".x.tmp");
+        std::fs::write(&tmp, "other").unwrap();
+        assert!(write_via(&tmp, &d.join("x"), "new").is_err());
+        assert_eq!(std::fs::read_to_string(&tmp).unwrap(), "other");
+    }
 
     #[test]
     fn migrate_dirs_moves_into_missing_parent() {
@@ -887,7 +900,10 @@ mod tests {
         std::fs::write(&path, "volume = nope\n").unwrap();
         let (_, err) = Config::load_from(&path);
         assert!(err.is_some_and(|e| e.contains("config.toml.broken.1")));
-        assert_eq!(std::fs::read_to_string(dir.join("config.toml.broken")).unwrap(), "volume = oops\n");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("config.toml.broken")).unwrap(),
+            "volume = oops\n"
+        );
         assert_eq!(
             std::fs::read_to_string(dir.join("config.toml.broken.1")).unwrap(),
             "volume = nope\n"

@@ -185,10 +185,6 @@ mod tests {
     use super::*;
     use lofty::tag::TagType;
 
-    fn tmp(name: &str) -> PathBuf {
-        crate::config::test_dir(&format!("art-{name}"))
-    }
-
     const PNG: &[u8] = b"\x89PNG\r\n\x1a\nrest";
     const JPG: &[u8] = &[0xFF, 0xD8, 0xFF, 0xE0, 1, 2, 3];
 
@@ -228,7 +224,7 @@ mod tests {
 
     #[test]
     fn cache_name_is_hash_and_ext() {
-        let dir = tmp("cache").join("sub");
+        let dir = crate::config::test_dir("art-cache").join("sub");
         let p = cache_picture(JPG, &dir).unwrap();
         assert_eq!(p, dir.join(format!("{:016x}.jpg", fnv1a64(JPG))));
         assert_eq!(fs::read(&p).unwrap(), JPG);
@@ -241,7 +237,7 @@ mod tests {
 
     #[test]
     fn folder_fallback_order_and_case() {
-        let dir = tmp("folder");
+        let dir = crate::config::test_dir("art-folder");
         for f in ["Front.PNG", "Folder.jpg", "cover.txt", "back.jpg", "track.mp3"] {
             fs::write(dir.join(f), b"xx").unwrap();
         }
@@ -252,7 +248,7 @@ mod tests {
         assert_eq!(find_in(&track, &cache), Some(dir.join("COVER.jpeg")));
         fs::remove_dir_all(&dir).unwrap();
 
-        let dir = tmp("folder-none");
+        let dir = crate::config::test_dir("art-folder-none");
         fs::write(dir.join("back.jpg"), b"xx").unwrap();
         fs::write(dir.join("track.mp3"), b"xx").unwrap();
         assert_eq!(find_in(&dir.join("track.mp3"), &dir.join("cache")), None);
@@ -269,7 +265,7 @@ mod tests {
 
     #[test]
     fn clear_dir_keeps_in_use() {
-        let dir = tmp("clear");
+        let dir = crate::config::test_dir("art-clear");
         let fill = || {
             for n in ["a.jpg", "b.png", ".x.1.0.tmp"] {
                 fs::write(dir.join(n), b"x").unwrap();
@@ -290,7 +286,7 @@ mod tests {
 
     #[test]
     fn sweep_removes_foreign_leftovers() {
-        let dir = tmp("sweep");
+        let dir = crate::config::test_dir("art-sweep");
         let own = std::process::id();
         let mine = format!(".abc.{own}.0.tmp");
         for n in [".abc.1.0.tmp", mine.as_str(), "abc.jpg", "notes.tmp"] {
