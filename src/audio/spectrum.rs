@@ -165,6 +165,28 @@ impl Spectrum {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn key_check_edges_unchanged_at_44k_and_48k() {
+        // Frozen on purpose: verbatim copy of the 12e6ad5 `compute_edges` loop.
+        #[allow(clippy::needless_range_loop)]
+        fn head_edges(rate: u32) -> [usize; BARS + 1] {
+            let mut edges = [0; BARS + 1];
+            let max_bin = N / 2;
+            let ratio = F_MAX / F_MIN;
+            for k in 0..=BARS {
+                let f = F_MIN * ratio.powf(k as f32 / BARS as f32);
+                let bin = (f * N as f32 / rate.max(1) as f32).round() as usize;
+                edges[k] = bin.clamp(1, max_bin);
+            }
+            edges
+        }
+        for rate in [44100, 48000] {
+            let edges = Spectrum::new(rate).edges;
+            assert_eq!(edges, head_edges(rate), "rate {rate}");
+            assert!(edges.windows(2).all(|w| w[0] < w[1]), "rate {rate}: {edges:?}");
+        }
+    }
+
     use super::*;
 
     #[test]

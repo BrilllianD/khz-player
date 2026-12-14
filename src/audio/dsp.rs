@@ -267,6 +267,40 @@ pub fn soft_clip(x: f32) -> f32 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn key_check_coeffs_unchanged_at_44k_and_48k() {
+        // Frozen on purpose: verbatim copy of the 12e6ad5 `Coeffs::peaking` body.
+        fn head_peaking(f0: f64, gain_db: f64, q: f64, fs: f64) -> Coeffs {
+            let f0 = f0.min(fs * 0.45);
+            let a = 10f64.powf(gain_db / 40.0);
+            let w0 = 2.0 * std::f64::consts::PI * f0 / fs;
+            let alpha = w0.sin() / (2.0 * q);
+            let cw = w0.cos();
+            let a0 = 1.0 + alpha / a;
+            Coeffs {
+                b0: (1.0 + alpha * a) / a0,
+                b1: (-2.0 * cw) / a0,
+                b2: (1.0 - alpha * a) / a0,
+                a1: (-2.0 * cw) / a0,
+                a2: (1.0 - alpha / a) / a0,
+            }
+        }
+        for fs in [44100.0, 48000.0] {
+            for (band, &f0) in BAND_FREQS.iter().enumerate() {
+                for gain_db in [-12.0, -6.0, 0.5, 6.0, 12.0] {
+                    let got = Coeffs::peaking(f0 as f64, gain_db, Q, fs);
+                    let want = head_peaking(f0 as f64, gain_db, Q, fs);
+                    let ctx = format!("fs {fs} band {band} gain {gain_db}");
+                    assert!(got.b0 == want.b0, "b0 {ctx}");
+                    assert!(got.b1 == want.b1, "b1 {ctx}");
+                    assert!(got.b2 == want.b2, "b2 {ctx}");
+                    assert!(got.a1 == want.a1, "a1 {ctx}");
+                    assert!(got.a2 == want.a2, "a2 {ctx}");
+                }
+            }
+        }
+    }
+
     use super::*;
 
     /// Interleaved stereo sine, `frames` frames long.
