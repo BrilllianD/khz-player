@@ -64,6 +64,10 @@ Native Opus playback, downloads with yt-dlp, and video in a separate mpv window.
 - Right-click menus in the playlist and library stay on the row they were opened on when the
   list scrolls or changes; a dragged row released outside the playlist no longer moves; a
   library header click during a search that holds it open no longer changes it for later.
+- Titles with line breaks scroll on one line; a capitalised light `mode` in the Omarchy theme
+  is no longer drawn dark; Settings says when no usable Omarchy colors are found; the EQ scale
+  shows the real range; a slow `fc-match` holds start-up at most 2 s; a missing configured
+  font is logged.
 
 ## 0.3.1 — 2026-11-15
 

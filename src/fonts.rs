@@ -1,7 +1,10 @@
 //! Picks a system Nerd Font (monospace) and installs it as the primary font.
 
+use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use egui::{FontData, FontDefinitions, FontFamily};
 
@@ -11,14 +14,57 @@ const CANDIDATES: &[&str] = &[
     "/usr/share/fonts/TTF/JetBrainsMonoNLNerdFont-Regular.ttf",
 ];
 
+/// Longest `fc-match` is given before start-up goes on without it.
+const FC_MATCH_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Runs `cmd` and returns its stdout; kills it and fails past `limit`.
+fn run_with_timeout(mut cmd: Command, limit: Duration) -> Result<Vec<u8>, String> {
+    let mut child = cmd
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    let start = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {}
+            Err(e) => return Err(e.to_string()),
+        }
+        if start.elapsed() >= limit {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!("timed out after {limit:?}"));
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    if !status.success() {
+        return Err(format!("exit {status}"));
+    }
+    let mut out = Vec::new();
+    if let Some(mut so) = child.stdout.take() {
+        so.read_to_end(&mut out).map_err(|e| e.to_string())?;
+    }
+    Ok(out)
+}
+
 fn fc_match() -> Option<PathBuf> {
-    let out = std::process::Command::new("fc-match")
-        .args(["-f", "%{file}", "monospace"])
-        .output()
-        .ok()?;
-    let s = String::from_utf8(out.stdout).ok()?;
-    let p = PathBuf::from(s.trim());
-    p.is_file().then_some(p)
+    let mut cmd = Command::new("fc-match");
+    cmd.args(["-f", "%{file}", "monospace"]);
+    let out = match run_with_timeout(cmd, FC_MATCH_TIMEOUT) {
+        Ok(o) => o,
+        Err(e) => {
+            tracing::warn!("fc-match: {e}");
+            return None;
+        }
+    };
+    let p = PathBuf::from(String::from_utf8(out).ok()?.trim());
+    if p.is_file() {
+        Some(p)
+    } else {
+        tracing::warn!("fc-match: {} is not a file", p.display());
+        None
+    }
 }
 
 fn be_u32(b: &[u8], at: usize) -> Option<u32> {
@@ -78,21 +124,25 @@ pub fn rejection(path: &Path) -> Option<String> {
     load(path).err().map(|r| format!("Rejected: {r}"))
 }
 
-fn find(configured: Option<&Path>) -> Option<(PathBuf, Vec<u8>)> {
-    let sources = configured
+/// Font paths to try, in order: the configured one first (not filtered, so a missing file is
+/// reported), then the known candidates that exist.
+fn sources(configured: Option<&Path>) -> impl Iterator<Item = PathBuf> {
+    configured
         .map(Path::to_path_buf)
         .into_iter()
-        .chain(CANDIDATES.iter().map(PathBuf::from))
-        .filter(|p| p.is_file());
-    sources
+        .chain(CANDIDATES.iter().map(PathBuf::from).filter(|p| p.is_file()))
+}
+
+fn find(configured: Option<&Path>) -> Option<(PathBuf, Vec<u8>)> {
+    sources(configured)
         .chain(std::iter::once_with(fc_match).flatten())
         .find_map(|p| match load(&p) {
-        Ok(bytes) => Some((p, bytes)),
-        Err(r) => {
-            tracing::warn!("font {}: {r}", p.display());
-            None
-        }
-    })
+            Ok(bytes) => Some((p, bytes)),
+            Err(r) => {
+                tracing::warn!("font {}: {r}", p.display());
+                None
+            }
+        })
 }
 
 /// Returns true when a Nerd Font was installed (icon glyphs available).
@@ -119,6 +169,26 @@ pub fn install(ctx: &egui::Context, configured: Option<&Path>) -> bool {
 mod tests {
     use super::*;
     use crate::config::test_dir;
+
+    #[test]
+    fn run_with_timeout_kills_and_reports() {
+        let mut sleep = Command::new("sleep");
+        sleep.arg("5");
+        let t = Instant::now();
+        let e = run_with_timeout(sleep, Duration::from_millis(100)).unwrap_err();
+        assert!(e.starts_with("timed out"), "{e}");
+        assert!(t.elapsed() < Duration::from_secs(1));
+        let mut ok = Command::new("printf");
+        ok.arg("x");
+        assert_eq!(run_with_timeout(ok, Duration::from_secs(5)), Ok(b"x".to_vec()));
+        assert!(run_with_timeout(Command::new("false"), Duration::from_secs(5)).is_err());
+    }
+
+    #[test]
+    fn missing_configured_path_is_tried_first() {
+        let missing = Path::new("/nonexistent/khz-font.ttf");
+        assert_eq!(sources(Some(missing)).next().as_deref(), Some(missing));
+    }
 
     #[test]
     fn rejects_text_file_and_install_does_not_panic() {

@@ -397,6 +397,13 @@ fn appearance(app: &mut App, ui: &mut egui::Ui) {
     if ui.checkbox(&mut follow, "Follow Omarchy theme").changed() {
         app.set_follow_theme(follow);
     }
+    if app.cfg.follow_omarchy_theme && app.theme.is_builtin() {
+        ui.label(
+            RichText::new("No usable Omarchy colors.toml found; showing the Winamp colors")
+                .small()
+                .color(dim),
+        );
+    }
     if ui.checkbox(&mut app.cfg.double_size, "Double size (Ctrl+D)").changed() {
         app.mark_cfg();
     }

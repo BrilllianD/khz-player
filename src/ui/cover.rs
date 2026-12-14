@@ -12,13 +12,25 @@ pub const COVER_PX: u32 = 256;
 
 type Decoded = (PathBuf, Option<ColorImage>);
 
+/// Widest or tallest source picture `decode` accepts, in pixels.
+const MAX_SRC_PX: u32 = 8192;
+/// Most memory `decode` lets the image decoder allocate.
+const MAX_SRC_BYTES: u64 = 128 * 1024 * 1024;
+
 /// Reads a JPEG or PNG (format guessed by content), downscaled to at most
 /// `max_px` per side with the aspect ratio kept. Never upscales.
 pub fn decode(path: &Path, max_px: u32) -> Option<ColorImage> {
     let res = image::ImageReader::open(path)
         .map_err(image::ImageError::IoError)
         .and_then(|r| r.with_guessed_format().map_err(image::ImageError::IoError))
-        .and_then(|r| r.decode());
+        .and_then(|mut r| {
+            let mut l = image::Limits::default();
+            l.max_image_width = Some(MAX_SRC_PX);
+            l.max_image_height = Some(MAX_SRC_PX);
+            l.max_alloc = Some(MAX_SRC_BYTES);
+            r.limits(l);
+            r.decode()
+        });
     let mut img = match res {
         Ok(i) => i,
         Err(e) => {
@@ -39,6 +51,10 @@ pub fn decode(path: &Path, max_px: u32) -> Option<ColorImage> {
 pub struct CoverTexture {
     name: &'static str,
     want: Option<PathBuf>,
+    /// Key of the decode thread in flight, if any. One thread at a time.
+    pending: Option<PathBuf>,
+    /// Key whose result was applied (even a missing image), so it is not decoded again.
+    loaded: Option<PathBuf>,
     tex: Option<TextureHandle>,
     tx: Sender<Decoded>,
     rx: Receiver<Decoded>,
@@ -47,7 +63,7 @@ pub struct CoverTexture {
 impl CoverTexture {
     pub fn new(name: &'static str) -> Self {
         let (tx, rx) = crossbeam_channel::unbounded();
-        Self { name, want: None, tex: None, tx, rx }
+        Self { name, want: None, pending: None, loaded: None, tex: None, tx, rx }
     }
 
     /// `image` is an image file. Call every frame while the picture is wanted.
@@ -68,30 +84,44 @@ impl CoverTexture {
     fn sync_with(&mut self, ctx: &egui::Context, key: Option<&Path>, find: bool) {
         if key != self.want.as_deref() {
             self.want = key.map(Path::to_path_buf);
+            self.loaded = None;
             self.tex = None;
-            if let Some(p) = self.want.clone() {
-                let tx = self.tx.clone();
-                let ctx = ctx.clone();
-                let spawned = std::thread::Builder::new().name("cover-decode".into()).spawn(move || {
-                    let img = if find {
-                        art::find(&p).and_then(|c| decode(&c, COVER_PX))
-                    } else {
-                        decode(&p, COVER_PX)
-                    };
-                    let _ = tx.send((p, img));
-                    ctx.request_repaint();
-                });
-                if let Err(e) = spawned {
+        }
+        for (p, img) in self.rx.try_iter() {
+            self.pending = None;
+            if self.want.as_deref() == Some(p.as_path()) {
+                self.tex = img.map(|i| ctx.load_texture(self.name, i, TextureOptions::LINEAR));
+                self.loaded = Some(p);
+            }
+        }
+        if should_spawn(self.want.as_deref(), self.pending.as_deref(), self.loaded.as_deref()) {
+            let Some(p) = self.want.clone() else { return };
+            let tx = self.tx.clone();
+            let ctx = ctx.clone();
+            let key = p.clone();
+            let spawned = std::thread::Builder::new().name("cover-decode".into()).spawn(move || {
+                let img = if find {
+                    art::find(&p).and_then(|c| decode(&c, COVER_PX))
+                } else {
+                    decode(&p, COVER_PX)
+                };
+                let _ = tx.send((p, img));
+                ctx.request_repaint();
+            });
+            match spawned {
+                Ok(_) => self.pending = Some(key),
+                Err(e) => {
                     tracing::warn!("cover decode thread: {e}");
+                    self.loaded = self.want.clone();
                 }
             }
         }
-        for (p, img) in self.rx.try_iter() {
-            if self.want.as_deref() == Some(p.as_path()) {
-                self.tex = img.map(|i| ctx.load_texture(self.name, i, TextureOptions::LINEAR));
-            }
-        }
     }
+}
+
+/// Whether to start a decode: a picture is wanted, none is in flight, and it is not loaded yet.
+fn should_spawn(want: Option<&Path>, pending: Option<&Path>, loaded: Option<&Path>) -> bool {
+    want.is_some() && pending.is_none() && loaded != want
 }
 
 #[cfg(test)]
@@ -166,5 +196,42 @@ mod tests {
         ctx.run_ui(Default::default(), |ui| c.sync(ui.ctx(), None))
             .drop_without_applying_deltas();
         assert!(c.texture().is_none());
+    }
+
+    #[test]
+    fn should_spawn_one_in_flight() {
+        let (a, c) = (Path::new("a"), Path::new("c"));
+        assert!(!should_spawn(Some(c), Some(a), None));
+        assert!(should_spawn(Some(c), None, None));
+        assert!(!should_spawn(Some(c), None, Some(c)));
+        assert!(!should_spawn(None, None, None));
+    }
+
+    #[test]
+    fn last_wanted_cover_wins() {
+        let d = tmp("last");
+        let (a, b, c) = (png(&d, "a.png", 10, 8), png(&d, "b.png", 12, 8), png(&d, "c.png", 14, 8));
+        let ctx = egui::Context::default();
+        let mut t = CoverTexture::new("t");
+        for p in [&a, &b, &c] {
+            ctx.run_ui(Default::default(), |ui| t.sync(ui.ctx(), Some(p)))
+                .drop_without_applying_deltas();
+        }
+        for _ in 0..200 {
+            ctx.run_ui(Default::default(), |ui| t.sync(ui.ctx(), Some(&c)))
+                .drop_without_applying_deltas();
+            if t.texture().is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(t.texture().unwrap().size(), [14, 8]);
+    }
+
+    #[test]
+    fn decode_refuses_oversized_source() {
+        let d = tmp("wide");
+        let p = png(&d, "wide.png", MAX_SRC_PX + 1, 1);
+        assert!(decode(&p, 64).is_none());
     }
 }

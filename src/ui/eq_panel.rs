@@ -99,11 +99,11 @@ pub fn show(app: &mut App, ui: &mut Ui) {
     let bands_right = (bands_left + col_w * BANDS as f32).min(body.right());
     let curve_r = Rect::from_min_max(pos2(bands_left, body.top()), pos2(bands_right, body.top() + slider_h));
     widgets::lcd(ui, curve_r, &theme);
+    let mid = curve_r.center().y;
+    let y_of = |db: f32| mid - db / MAX_DB * (slider_h / 2.0 - 8.0);
     {
         let p = ui.painter().with_clip_rect(curve_r);
-        let mid = curve_r.center().y;
         p.hline(curve_r.x_range(), mid, Stroke::new(1.0, theme.frame));
-        let y_of = |db: f32| mid - db / MAX_DB * (slider_h / 2.0 - 8.0);
         let pts: Vec<egui::Pos2> = (0..BANDS)
             .map(|i| pos2(bands_left + col_w * (i as f32 + 0.5), y_of(app.cfg.eq.bands[i])))
             .collect();
@@ -162,11 +162,26 @@ pub fn show(app: &mut App, ui: &mut Ui) {
 
     // dB scale labels.
     let scale_x = bands_left - 4.0;
-    for (db, y) in [
-        ("+12", curve_r.top() + 8.0),
-        ("0", curve_r.center().y),
-        ("-12", curve_r.bottom() - 8.0),
-    ] {
-        widgets::small_label(ui, pos2(scale_x, y), Align2::RIGHT_CENTER, db, theme.text_dim);
+    for (text, db) in scale_labels(MAX_DB) {
+        let y = y_of(db);
+        widgets::small_label(ui, pos2(scale_x, y), Align2::RIGHT_CENTER, &text, theme.text_dim);
+    }
+}
+
+/// Labels for the dB scale beside the curve, top to bottom, each with the dB it marks.
+fn scale_labels(max_db: f32) -> [(String, f32); 3] {
+    [(format!("+{max_db}"), max_db), ("0".to_string(), 0.0), (format!("-{max_db}"), -max_db)]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scale_labels_follow_range() {
+        let l = scale_labels(12.0);
+        assert_eq!(l.clone().map(|(t, _)| t), ["+12", "0", "-12"]);
+        assert_eq!(l.map(|(_, d)| d), [12.0, 0.0, -12.0]);
+        assert_eq!(scale_labels(7.5)[0].0, "+7.5");
     }
 }

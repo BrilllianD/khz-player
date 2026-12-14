@@ -89,11 +89,7 @@ impl Theme {
         if found == 0 {
             anyhow::bail!("no usable colors");
         }
-        t.dark = match table.get("mode").and_then(|v| v.as_str()) {
-            Some("light") => false,
-            Some(_) => true,
-            None => luminance(t.bg) < 0.5,
-        };
+        t.dark = mode_dark(table.get("mode").and_then(|v| v.as_str()), t.bg);
         Ok(t)
     }
 
@@ -121,8 +117,20 @@ impl Theme {
                     Self::winamp()
                 }
             },
-            Err(_) => Self::winamp(),
+            Err(e) => {
+                if e.kind() == std::io::ErrorKind::NotFound {
+                    tracing::info!("theme {}: not found; using Winamp colors", path.display());
+                } else {
+                    tracing::warn!("theme {}: {e}; using Winamp colors", path.display());
+                }
+                Self::winamp()
+            }
         }
+    }
+
+    /// True when this is the built-in Winamp palette, not an Omarchy theme.
+    pub fn is_builtin(&self) -> bool {
+        *self == Self::winamp()
     }
 
     pub fn visuals(&self) -> Visuals {
@@ -214,6 +222,20 @@ fn parse_hex(s: &str) -> Option<Color32> {
     }
 }
 
+/// Dark or light from the `mode` key (case-blind, trimmed); a missing or unknown value
+/// falls back to the background brightness.
+fn mode_dark(mode: Option<&str>, bg: Color32) -> bool {
+    match mode.map(str::trim) {
+        Some(m) if m.eq_ignore_ascii_case("light") => false,
+        Some(m) if m.eq_ignore_ascii_case("dark") => true,
+        Some(m) => {
+            tracing::warn!("theme mode {m:?} unknown; using background brightness");
+            luminance(bg) < 0.5
+        }
+        None => luminance(bg) < 0.5,
+    }
+}
+
 fn luminance(c: Color32) -> f32 {
     (0.2126 * c.r() as f32 + 0.7152 * c.g() as f32 + 0.0722 * c.b() as f32) / 255.0
 }
@@ -264,6 +286,22 @@ hyprland_active_border = "rgba(509475ee) 45deg"
     fn garbage_fails() {
         assert!(Theme::from_omarchy("not = [toml", "x").is_err());
         assert!(Theme::from_omarchy("a = 1\n", "x").is_err());
+    }
+
+    #[test]
+    fn mode_parse_is_case_blind_and_falls_back() {
+        let (white, black) = (Color32::WHITE, Color32::BLACK);
+        assert!(!mode_dark(Some("Light"), black));
+        assert!(mode_dark(Some(" dark "), white));
+        assert!(!mode_dark(Some("auto"), white));
+        assert!(mode_dark(Some("auto"), black));
+        assert!(!mode_dark(None, white));
+    }
+
+    #[test]
+    fn builtin_only_for_winamp_palette() {
+        assert!(Theme::winamp().is_builtin());
+        assert!(!Theme::from_omarchy(OSAKA, "osaka-jade").unwrap().is_builtin());
     }
 
     #[test]

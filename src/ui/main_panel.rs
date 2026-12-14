@@ -45,16 +45,16 @@ pub fn show(app: &mut App, ui: &mut Ui) {
     let close_r = Rect::from_center_size(pos2(title.right() - 14.0, title.center().y), bsz);
     let min_r = Rect::from_center_size(pos2(title.right() - 36.0, title.center().y), bsz);
     let gear_r = Rect::from_center_size(pos2(title.right() - 58.0, title.center().y), bsz);
-    if title_button(ui, gear_r, icons.settings, &theme)
+    if widgets::button_at(ui, gear_r, Id::new(("title-btn", icons.settings)), icons.settings, FontId::monospace(10.0), &theme)
         .on_hover_text("Settings (Ctrl+P)")
         .clicked()
     {
         app.settings_open = true;
     }
-    if title_button(ui, close_r, "x", &theme).clicked() {
+    if widgets::button_at(ui, close_r, Id::new(("title-btn", "x")), "x", FontId::monospace(10.0), &theme).clicked() {
         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
     }
-    if title_button(ui, min_r, "_", &theme).clicked() {
+    if widgets::button_at(ui, min_r, Id::new(("title-btn", "_")), "_", FontId::monospace(10.0), &theme).clicked() {
         ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
     }
 
@@ -326,16 +326,6 @@ fn draw_cover(ui: &Ui, r: Rect, tex: Option<&egui::TextureHandle>, theme: &crate
             egui::Color32::WHITE,
         );
     }
-}
-
-fn title_button(ui: &mut Ui, rect: Rect, text: &str, theme: &crate::theme::Theme) -> egui::Response {
-    let resp = ui.interact(rect, Id::new(("title-btn", text)), Sense::click());
-    let p = ui.painter();
-    let bg = if resp.hovered() { theme.selection } else { theme.bg_dark };
-    p.rect_filled(rect, 0.0, bg);
-    p.rect_stroke(rect, 0.0, egui::Stroke::new(1.0, theme.frame), egui::StrokeKind::Inside);
-    p.text(rect.center(), Align2::CENTER_CENTER, text, FontId::monospace(10.0), theme.text_bright);
-    resp
 }
 
 fn marquee_text(app: &App) -> String {

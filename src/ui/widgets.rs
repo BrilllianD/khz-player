@@ -113,7 +113,18 @@ pub fn digits(ui: &mut Ui, rect: Rect, text: &str, theme: &Theme) -> Response {
 }
 
 /// Scrolling title. Scrolls only when the text does not fit.
+/// `text` with each control character (a line break, a tab) replaced by a space, so a title
+/// with a line break still scrolls on one line.
+fn one_line(text: &str) -> std::borrow::Cow<'_, str> {
+    if text.chars().any(char::is_control) {
+        text.chars().map(|c| if c.is_control() { ' ' } else { c }).collect::<String>().into()
+    } else {
+        text.into()
+    }
+}
+
 pub fn marquee(ui: &mut Ui, rect: Rect, text: &str, elapsed: f32, theme: &Theme) {
+    let text = one_line(text);
     lcd(ui, rect, theme);
     let font = FontId::monospace(13.0);
     let painter = ui.painter().with_clip_rect(rect.shrink(2.0));
@@ -212,6 +223,33 @@ pub fn led_toggle(ui: &mut Ui, on: bool, label: &str, theme: &Theme) -> Response
 /// Flat transport button with an icon glyph.
 pub fn button(ui: &mut Ui, size: Vec2, glyph: &str, active: bool, theme: &Theme) -> Response {
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    paint_button(ui, rect, &resp, glyph, FontId::proportional(14.0), active, theme);
+    resp
+}
+
+/// A `button` at a fixed rect with its own id and glyph font (title-bar buttons).
+pub fn button_at(
+    ui: &mut Ui,
+    rect: Rect,
+    id: egui::Id,
+    glyph: &str,
+    font: FontId,
+    theme: &Theme,
+) -> Response {
+    let resp = ui.interact(rect, id, Sense::click());
+    paint_button(ui, rect, &resp, glyph, font, false, theme);
+    resp
+}
+
+fn paint_button(
+    ui: &Ui,
+    rect: Rect,
+    resp: &Response,
+    glyph: &str,
+    font: FontId,
+    active: bool,
+    theme: &Theme,
+) {
     let p = ui.painter();
     let (bg, fg) = if resp.is_pointer_button_down_on() {
         (theme.accent, theme.bg_darker)
@@ -224,8 +262,7 @@ pub fn button(ui: &mut Ui, size: Vec2, glyph: &str, active: bool, theme: &Theme)
     };
     p.rect_filled(rect, CornerRadius::ZERO, bg);
     p.rect_stroke(rect, CornerRadius::ZERO, Stroke::new(1.0, theme.frame), StrokeKind::Inside);
-    p.text(rect.center(), Align2::CENTER_CENTER, glyph, FontId::proportional(14.0), fg);
-    resp
+    p.text(rect.center(), Align2::CENTER_CENTER, glyph, font, fg);
 }
 
 /// Horizontal bar slider (seek / volume / balance). Returns the new fraction while
@@ -273,6 +310,12 @@ pub fn small_label(ui: &Ui, pos: Pos2, align: Align2, text: &str, color: Color32
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_line_flattens_controls() {
+        assert_eq!(one_line("a\nb\tc\r"), "a b c ");
+        assert!(matches!(one_line("abc"), std::borrow::Cow::Borrowed("abc")));
+    }
 
     #[test]
     fn scope_points_span_and_clamp() {
