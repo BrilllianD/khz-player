@@ -738,6 +738,41 @@ mod tests {
         assert!(frames.abs_diff(320_000) <= 2048, "{frames}");
     }
 
+    /// Decodes until the reader crosses into the 32 kHz link.
+    fn cross_into_link_1(d: &mut Decoder) {
+        let mut out = Vec::new();
+        while d.info.sample_rate != 32000 {
+            assert!(d.next_frames(&mut out).unwrap(), "ended before link 1");
+            out.clear();
+        }
+    }
+
+    #[test]
+    fn chained_ogg_key_check() {
+        let links = [("libvorbis", 44100, "20"), ("libvorbis", 32000, "20")];
+        let Some(p) = fixtures::chained_fixture(&links, "chain-key.ogg") else { return };
+        let mut d = Decoder::open(&p).unwrap();
+        assert!(near(d.info.duration.unwrap(), 40.0), "{:?}", d.info.duration);
+        cross_into_link_1(&mut d);
+
+        let reached = d.seek(Duration::from_secs(5)).unwrap();
+        let rate = d.info.sample_rate;
+        let frames = decode_all(&mut d);
+        assert!((reached.as_secs_f64() - 5.0).abs() <= 0.02, "{reached:?}");
+        assert_eq!(rate, 44100);
+        assert!(frames.abs_diff(15 * 44100 + 20 * 32000) <= 4096, "{frames}");
+
+        let mut d = Decoder::open(&p).unwrap();
+        cross_into_link_1(&mut d);
+        let reached = d.seek(Duration::from_secs(25)).unwrap();
+        let rate = d.info.sample_rate;
+        let frames = decode_all(&mut d);
+        let _ = std::fs::remove_file(&p);
+        assert!((reached.as_secs_f64() - 25.0).abs() <= 0.02, "{reached:?}");
+        assert_eq!(rate, 32000);
+        assert!(frames.abs_diff(480_000) <= 2048, "{frames}");
+    }
+
     #[test]
     fn chained_opus_uses_48k_minus_pre_skip() {
         let links = [("libopus", 48000, "3"), ("libopus", 24000, "2")];
