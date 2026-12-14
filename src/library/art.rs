@@ -12,11 +12,14 @@ use lofty::probe::Probe;
 use lofty::tag::Tag;
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+static SWEPT: std::sync::Once = std::sync::Once::new();
 
 /// Cover of `track`: embedded front cover, else the first embedded JPEG/PNG (written once to
 /// the cache), else `cover|folder|front.(jpg|jpeg|png)` in the track's directory.
 pub fn find(track: &Path) -> Option<PathBuf> {
-    find_in(track, &cache_dir())
+    let cache = cache_dir();
+    SWEPT.call_once(|| sweep_leftovers(&cache, std::process::id()));
+    find_in(track, &cache)
 }
 
 pub fn cache_dir() -> PathBuf {
@@ -25,9 +28,9 @@ pub fn cache_dir() -> PathBuf {
         .unwrap_or_else(|| std::env::temp_dir().join("khz-player-art"))
 }
 
-/// Removes every cached cover; a missing cache dir is fine.
-pub fn clear_cache() -> std::io::Result<()> {
-    clear_dir(&cache_dir())
+/// Removes every cached cover except `keep` (the cover in use); a missing cache dir is fine.
+pub fn clear_cache(keep: Option<&Path>) -> std::io::Result<()> {
+    clear_dir(&cache_dir(), keep)
 }
 
 fn find_in(track: &Path, cache: &Path) -> Option<PathBuf> {
@@ -139,10 +142,41 @@ fn folder_cover(dir: &Path) -> Option<PathBuf> {
     best.map(|(_, p)| p)
 }
 
-fn clear_dir(dir: &Path) -> std::io::Result<()> {
-    match fs::remove_dir_all(dir) {
-        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
-        r => r,
+fn clear_dir(dir: &Path, keep: Option<&Path>) -> std::io::Result<()> {
+    let entries = match fs::read_dir(dir) {
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        r => r?,
+    };
+    for entry in entries {
+        let entry = entry?;
+        let path = entry.path();
+        if Some(path.as_path()) == keep {
+            continue;
+        }
+        if entry.file_type()?.is_dir() {
+            fs::remove_dir_all(&path)?;
+        } else {
+            fs::remove_file(&path)?;
+        }
+    }
+    Ok(())
+}
+
+/// Removes `.<hash>.<pid>.<n>.tmp` files that other, dead processes left in the cache.
+fn sweep_leftovers(cache: &Path, own_pid: u32) {
+    let Ok(entries) = fs::read_dir(cache) else { return };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else { continue };
+        let parts: Vec<&str> = name.split('.').collect();
+        let foreign = matches!(parts.as_slice(),
+            ["", _, pid, _, "tmp"] if pid.parse::<u32>().is_ok_and(|p| p != own_pid));
+        if foreign
+            && path.is_file()
+            && let Err(e) = fs::remove_file(&path)
+        {
+            tracing::debug!("cover sweep {}: {e}", path.display());
+        }
     }
 }
 
@@ -152,10 +186,7 @@ mod tests {
     use lofty::tag::TagType;
 
     fn tmp(name: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("khz-art-{}-{name}", std::process::id()));
-        let _ = fs::remove_dir_all(&d);
-        fs::create_dir_all(&d).unwrap();
-        d
+        crate::config::test_dir(&format!("art-{name}"))
     }
 
     const PNG: &[u8] = b"\x89PNG\r\n\x1a\nrest";
@@ -237,11 +268,43 @@ mod tests {
     }
 
     #[test]
-    fn clear_dir_ok_when_missing() {
+    fn clear_dir_keeps_in_use() {
         let dir = tmp("clear");
-        fs::write(dir.join("a.jpg"), b"x").unwrap();
-        clear_dir(&dir).unwrap();
-        assert!(!dir.exists());
-        clear_dir(&dir).unwrap();
+        let fill = || {
+            for n in ["a.jpg", "b.png", ".x.1.0.tmp"] {
+                fs::write(dir.join(n), b"x").unwrap();
+            }
+        };
+        fill();
+        clear_dir(&dir, Some(Path::new("/elsewhere/a.jpg"))).unwrap();
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+        fill();
+        clear_dir(&dir, Some(&dir.join("a.jpg"))).unwrap();
+        let names: Vec<_> = fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name()).collect();
+        assert_eq!(names, ["a.jpg"]);
+        clear_dir(&dir, None).unwrap();
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+        fs::remove_dir(&dir).unwrap();
+        clear_dir(&dir, None).unwrap();
+    }
+
+    #[test]
+    fn sweep_removes_foreign_leftovers() {
+        let dir = tmp("sweep");
+        let own = std::process::id();
+        let mine = format!(".abc.{own}.0.tmp");
+        for n in [".abc.1.0.tmp", mine.as_str(), "abc.jpg", "notes.tmp"] {
+            fs::write(dir.join(n), b"x").unwrap();
+        }
+        sweep_leftovers(&dir, own);
+        let mut names: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        let mut want = vec![mine, "abc.jpg".to_string(), "notes.tmp".to_string()];
+        want.sort();
+        assert_eq!(names, want);
     }
 }

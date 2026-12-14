@@ -115,10 +115,7 @@ mod tests {
     }
 
     fn tmp(name: &str) -> Tmp {
-        let d = std::env::temp_dir().join(format!("khz-cover-{}-{name}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&d);
-        std::fs::create_dir_all(&d).unwrap();
-        Tmp(d)
+        Tmp(crate::config::test_dir(&format!("cover-{name}")))
     }
 
     fn png(dir: &Path, name: &str, w: u32, h: u32) -> PathBuf {

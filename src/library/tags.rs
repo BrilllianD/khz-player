@@ -550,8 +550,7 @@ mod tests {
 
     #[test]
     fn aiff_opens_in_decoder() {
-        let dir = std::env::temp_dir().join(format!("khz-aiff-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::config::test_dir("aiff-decoder");
         let path = dir.join("a.aiff");
         crate::library::scanner::tests::write_aiff(&path, 8000);
         let mut d = crate::audio::decoder::Decoder::open(&path).unwrap();

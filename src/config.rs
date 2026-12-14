@@ -436,16 +436,34 @@ pub(crate) fn in_range(v: f32, lo: f32, hi: f32, fallback: f32) -> f32 {
     if v.is_finite() { v.clamp(lo, hi) } else { fallback }
 }
 
-/// Renames a file that failed to parse to `<name>.broken`, so the next save
-/// does not overwrite what the user wrote. Returns a message for the user.
+/// Renames a file that failed to parse to `<name>.broken` (or `<name>.broken.1`, `.2`, ... when
+/// that exists), so neither the next save nor an earlier broken copy is overwritten. Returns a
+/// message for the user.
 pub fn set_aside(path: &Path, err: &dyn std::fmt::Display) -> String {
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let mut broken = path.as_os_str().to_owned();
-    broken.push(".broken");
+    let mut n = 0u32;
+    let (broken_name, broken) = loop {
+        let broken_name =
+            if n == 0 { format!("{name}.broken") } else { format!("{name}.broken.{n}") };
+        let broken = path.with_file_name(&broken_name);
+        if std::fs::symlink_metadata(&broken).is_err() {
+            break (broken_name, broken);
+        }
+        n += 1;
+    };
     match std::fs::rename(path, &broken) {
-        Ok(()) => format!("{name} could not be read, moved to {name}.broken: {err}"),
+        Ok(()) => format!("{name} could not be read, moved to {broken_name}: {err}"),
         Err(e) => format!("{name} could not be read ({err}); moving it aside failed: {e}"),
     }
+}
+
+static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Unique hidden sibling of `path` for `write_atomic`.
+fn tmp_path(path: &Path) -> PathBuf {
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let n = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    path.with_file_name(format!(".{name}.{}.{n}.tmp", std::process::id()))
 }
 
 /// Writes through a temporary file and a rename, so a crash never leaves a
@@ -454,10 +472,18 @@ pub fn write_atomic(path: &Path, text: &str) -> anyhow::Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    let mut tmp = path.as_os_str().to_owned();
-    tmp.push(".tmp");
-    std::fs::write(&tmp, text)?;
-    std::fs::rename(tmp, path)?;
+    let tmp = tmp_path(path);
+    let res = (|| -> std::io::Result<()> {
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+        f.write_all(text.as_bytes())?;
+        drop(f);
+        std::fs::rename(&tmp, path)
+    })();
+    if let Err(e) = res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.into());
+    }
     Ok(())
 }
 
@@ -799,6 +825,33 @@ mod tests {
     fn notify_track_change_loads() {
         let c: Config = toml::from_str("notify_track_change = true\n").unwrap();
         assert!(c.notify_track_change);
+    }
+
+    #[test]
+    fn write_atomic_rename_failure_removes_tmp() {
+        let dir = test_dir("atomic-rename");
+        let target = dir.join("config.toml");
+        std::fs::create_dir_all(target.join("inner")).unwrap();
+        assert!(write_atomic(&target, "x").is_err());
+        let names: Vec<_> =
+            std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name()).collect();
+        assert_eq!(names, ["config.toml"]);
+    }
+
+    #[test]
+    fn set_aside_keeps_earlier_broken() {
+        let dir = test_dir("config-bad-twice");
+        let path = dir.join("config.toml");
+        std::fs::write(&path, "volume = oops\n").unwrap();
+        let _ = Config::load_from(&path);
+        std::fs::write(&path, "volume = nope\n").unwrap();
+        let (_, err) = Config::load_from(&path);
+        assert!(err.is_some_and(|e| e.contains("config.toml.broken.1")));
+        assert_eq!(std::fs::read_to_string(dir.join("config.toml.broken")).unwrap(), "volume = oops\n");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("config.toml.broken.1")).unwrap(),
+            "volume = nope\n"
+        );
     }
 
     #[test]

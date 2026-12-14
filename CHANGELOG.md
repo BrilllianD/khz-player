@@ -4,6 +4,8 @@
 
 Native Opus playback, downloads with yt-dlp, and video in a separate mpv window.
 
+- Clear cover cache keeps the cover shown now, a second unreadable settings file no longer
+  overwrites the first `.broken` copy, and a failed settings save leaves no temporary file.
 - `man khz-player`: a man page with the options, keys and file locations; the release tarball
   installs it.
 - Arch Linux: `packaging/arch/PKGBUILD` builds a `khz-player-git` package with video

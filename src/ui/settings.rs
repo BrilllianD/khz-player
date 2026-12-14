@@ -184,7 +184,7 @@ fn library(app: &mut App, ui: &mut egui::Ui) {
         app.reread_tags();
     }
     if clear_covers {
-        match crate::library::art::clear_cache() {
+        match crate::library::art::clear_cache(app.cover.as_deref()) {
             Ok(()) => app.notice("Cover cache cleared"),
             Err(e) => app.toast(format!("Clear cover cache: {e}")),
         }

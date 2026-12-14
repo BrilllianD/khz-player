@@ -388,10 +388,7 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
 
     fn tdir(name: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("khz-dl-{}-{name}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&d);
-        std::fs::create_dir_all(&d).unwrap();
-        d
+        crate::config::test_dir(&format!("dl-{name}"))
     }
 
     fn fake(dir: &Path, name: &str, body: &str) -> PathBuf {
