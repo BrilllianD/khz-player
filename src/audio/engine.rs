@@ -867,6 +867,55 @@ mod tests {
         }
     }
 
+    /// Ring size of the test engines: 0.3 s of 48 kHz stereo.
+    const TEST_RING: usize = 48000 * 2 * 3 / 10;
+
+    /// An engine thread plus a fake callback thread, wired to one `Shared`.
+    struct Threaded {
+        tx: crossbeam_channel::Sender<Command>,
+        events: Receiver<Event>,
+        shared: Arc<Shared>,
+        stop: Arc<AtomicBool>,
+        eng: std::thread::JoinHandle<()>,
+        cb: std::thread::JoinHandle<()>,
+    }
+
+    fn spawn_engine() -> Threaded {
+        let shared = Arc::new(Shared::new(1.0, 0.0));
+        let (ring_tx, ring_rx) = rtrb::RingBuffer::new(TEST_RING);
+        let stop = Arc::new(AtomicBool::new(false));
+        let cb = {
+            let (s, st) = (shared.clone(), stop.clone());
+            std::thread::spawn(move || fake_callback(s, ring_rx, st))
+        };
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let (ev_tx, events) = crossbeam_channel::unbounded();
+        let eng = {
+            let s = shared.clone();
+            std::thread::spawn(move || run(rx, ev_tx, s, ring_tx, egui::Context::default()))
+        };
+        Threaded { tx, events, shared, stop, eng, cb }
+    }
+
+    impl Threaded {
+        /// `position_frames` at the 48 kHz test rate.
+        fn pos(&self) -> Duration {
+            Duration::from_secs_f64(self.shared.position_frames() as f64 / 48000.0)
+        }
+
+        /// Sends `Shutdown` when `shutdown`, drops `tx`, joins the engine, then stops and joins the callback.
+        fn finish(self, shutdown: bool) {
+            let Threaded { tx, events: _events, shared: _shared, stop, eng, cb } = self;
+            if shutdown {
+                tx.send(Command::Shutdown).unwrap();
+            }
+            drop(tx);
+            eng.join().unwrap();
+            stop.store(true, Ordering::Relaxed);
+            cb.join().unwrap();
+        }
+    }
+
     #[test]
     fn resume_loads_paused_at_position() {
         let dir = std::env::temp_dir().join(format!("khz-resume-{}", std::process::id()));
@@ -874,33 +923,17 @@ mod tests {
         let path = dir.join("t.wav");
         crate::library::scanner::tests::write_wav(&path, 8000 * 4);
 
-        let shared = Arc::new(Shared::new(1.0, 0.0));
-        let (ring_tx, ring_rx) = rtrb::RingBuffer::new(48000 * 2 * 3 / 10);
-        let stop = Arc::new(AtomicBool::new(false));
-        let cb = {
-            let (s, st) = (shared.clone(), stop.clone());
-            std::thread::spawn(move || fake_callback(s, ring_rx, st))
-        };
-        let (tx, rx) = crossbeam_channel::unbounded();
-        let (ev_tx, ev_rx) = crossbeam_channel::unbounded();
-        let eng = {
-            let s = shared.clone();
-            std::thread::spawn(move || run(rx, ev_tx, s, ring_tx, egui::Context::default()))
-        };
-        let pos = || Duration::from_secs_f64(shared.position_frames() as f64 / 48000.0);
+        let t = spawn_engine();
 
-        tx.send(Command::Resume { path, at: Duration::from_millis(2500), gain: ReplayGain::default(), token: 1 }).unwrap();
-        wait_for(&ev_rx, |e| matches!(e, Event::StateChanged(PlayerState::Paused)), 5);
-        assert!((pos().as_secs_f64() - 2.5).abs() < 0.05, "{:?}", pos());
+        t.tx.send(Command::Resume { path, at: Duration::from_millis(2500), gain: ReplayGain::default(), token: 1 }).unwrap();
+        wait_for(&t.events, |e| matches!(e, Event::StateChanged(PlayerState::Paused)), 5);
+        assert!((t.pos().as_secs_f64() - 2.5).abs() < 0.05, "{:?}", t.pos());
 
-        tx.send(Command::Play).unwrap();
-        wait_for(&ev_rx, |e| matches!(e, Event::StateChanged(PlayerState::Playing)), 5);
-        wait_until(|| pos() > Duration::from_millis(2500), 5);
+        t.tx.send(Command::Play).unwrap();
+        wait_for(&t.events, |e| matches!(e, Event::StateChanged(PlayerState::Playing)), 5);
+        wait_until(|| t.pos() > Duration::from_millis(2500), 5);
 
-        tx.send(Command::Shutdown).unwrap();
-        eng.join().unwrap();
-        stop.store(true, Ordering::Relaxed);
-        cb.join().unwrap();
+        t.finish(true);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -911,7 +944,7 @@ mod tests {
         crate::library::scanner::tests::write_wav(&path, 8000 * 4);
 
         let shared = Arc::new(Shared::new(1.0, 0.0));
-        let (ring_a, _ring_a_rx) = rtrb::RingBuffer::new(48000 * 2 * 3 / 10);
+        let (ring_a, _ring_a_rx) = rtrb::RingBuffer::new(TEST_RING);
         let (tx, rx) = crossbeam_channel::unbounded();
         let (ev_tx, ev_rx) = crossbeam_channel::unbounded();
         let eng = {
@@ -1003,28 +1036,16 @@ mod tests {
         let path = dir.join("t.wav");
         crate::library::scanner::tests::write_wav(&path, 8000);
 
-        let shared = Arc::new(Shared::new(1.0, 0.0));
-        let (ring_tx, ring_rx) = rtrb::RingBuffer::new(48000 * 2 * 3 / 10);
-        let stop = Arc::new(AtomicBool::new(false));
-        let cb = {
-            let (s, st) = (shared.clone(), stop.clone());
-            std::thread::spawn(move || fake_callback(s, ring_rx, st))
-        };
-        let (tx, rx) = crossbeam_channel::unbounded();
-        let (ev_tx, ev_rx) = crossbeam_channel::unbounded();
-        let eng = std::thread::spawn(move || run(rx, ev_tx, shared, ring_tx, egui::Context::default()));
+        let t = spawn_engine();
 
         // Stopped: the engine is blocked on the channel and must still react.
-        tx.send(Command::Load { path, play: true, gain: ReplayGain::default(), token: 1 }).unwrap();
-        wait_for(&ev_rx, |e| matches!(e, Event::StateChanged(PlayerState::Playing)), 5);
-        tx.send(Command::Stop).unwrap();
-        wait_for(&ev_rx, |e| matches!(e, Event::StateChanged(PlayerState::Stopped)), 5);
+        t.tx.send(Command::Load { path, play: true, gain: ReplayGain::default(), token: 1 }).unwrap();
+        wait_for(&t.events, |e| matches!(e, Event::StateChanged(PlayerState::Playing)), 5);
+        t.tx.send(Command::Stop).unwrap();
+        wait_for(&t.events, |e| matches!(e, Event::StateChanged(PlayerState::Stopped)), 5);
 
         // Dropping the sender while blocked ends the thread.
-        drop(tx);
-        eng.join().unwrap();
-        stop.store(true, Ordering::Relaxed);
-        cb.join().unwrap();
+        t.finish(false);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -1039,7 +1060,7 @@ mod tests {
 
     fn test_engine() -> (Engine, Receiver<Event>, rtrb::Consumer<f32>) {
         let shared = Arc::new(Shared::new(1.0, 0.0));
-        let (ring, ring_rx) = rtrb::RingBuffer::new(48000 * 2 * 3 / 10);
+        let (ring, ring_rx) = rtrb::RingBuffer::new(TEST_RING);
         let (ev_tx, ev_rx) = crossbeam_channel::unbounded();
         let e = Engine::new(ev_tx, shared, ring, egui::Context::default());
         (e, ev_rx, ring_rx)
@@ -1897,62 +1918,46 @@ mod tests {
     #[ignore]
     fn engine_real_file() {
         let path = PathBuf::from(std::env::var("RMP_TEST_FILE").expect("RMP_TEST_FILE"));
-        let shared = Arc::new(Shared::new(1.0, 0.0));
-        let (ring_tx, ring_rx) = rtrb::RingBuffer::new(48000 * 2 * 3 / 10);
-        let stop = Arc::new(AtomicBool::new(false));
-        let cb = {
-            let (s, st) = (shared.clone(), stop.clone());
-            std::thread::spawn(move || fake_callback(s, ring_rx, st))
-        };
-        let (tx, rx) = crossbeam_channel::unbounded();
-        let (ev_tx, ev_rx) = crossbeam_channel::unbounded();
-        let eng = {
-            let s = shared.clone();
-            std::thread::spawn(move || run(rx, ev_tx, s, ring_tx, egui::Context::default()))
-        };
-        let pos = || Duration::from_secs_f64(shared.position_frames() as f64 / 48000.0);
+        let t = spawn_engine();
 
-        tx.send(Command::Load { path: path.clone(), play: true, gain: ReplayGain::default(), token: 1 }).unwrap();
-        let Event::Loaded { info, .. } = wait_for(&ev_rx, |e| matches!(e, Event::Loaded { .. }), 5) else {
+        t.tx.send(Command::Load { path: path.clone(), play: true, gain: ReplayGain::default(), token: 1 }).unwrap();
+        let Event::Loaded { info, .. } = wait_for(&t.events, |e| matches!(e, Event::Loaded { .. }), 5) else {
             unreachable!()
         };
         let dur = info.duration.expect("duration");
         println!("loaded {info:?}");
         std::thread::sleep(Duration::from_millis(500));
-        assert!(pos() > Duration::from_millis(200), "position does not advance: {:?}", pos());
+        assert!(t.pos() > Duration::from_millis(200), "position does not advance: {:?}", t.pos());
 
         // Accurate seek.
         let target = dur / 2;
-        tx.send(Command::Seek(target)).unwrap();
-        let Event::Seeked { pos: reached, .. } = wait_for(&ev_rx, |e| matches!(e, Event::Seeked { .. }), 5) else {
+        t.tx.send(Command::Seek(target)).unwrap();
+        let Event::Seeked { pos: reached, .. } = wait_for(&t.events, |e| matches!(e, Event::Seeked { .. }), 5) else {
             unreachable!()
         };
         let diff = reached.as_secs_f64() - target.as_secs_f64();
         assert!(diff.abs() < 0.1, "seek reached {reached:?} for {target:?}");
-        assert!((pos().as_secs_f64() - target.as_secs_f64()).abs() < 0.2);
+        assert!((t.pos().as_secs_f64() - target.as_secs_f64()).abs() < 0.2);
 
         // Pause holds the position.
-        tx.send(Command::Pause).unwrap();
+        t.tx.send(Command::Pause).unwrap();
         std::thread::sleep(Duration::from_millis(100));
-        let p1 = pos();
+        let p1 = t.pos();
         std::thread::sleep(Duration::from_millis(300));
-        assert_eq!(p1, pos());
-        tx.send(Command::Play).unwrap();
+        assert_eq!(p1, t.pos());
+        t.tx.send(Command::Play).unwrap();
 
         // Gapless: prefetch the same file and run into the end.
-        tx.send(Command::PrefetchNext(Some((path.clone(), ReplayGain::default(), 2)))).unwrap();
-        tx.send(Command::Seek(dur.saturating_sub(Duration::from_secs(2)))).unwrap();
-        wait_for(&ev_rx, |e| matches!(e, Event::Advanced { .. }), 10);
-        assert!(pos() < Duration::from_secs(2), "position not reset: {:?}", pos());
+        t.tx.send(Command::PrefetchNext(Some((path.clone(), ReplayGain::default(), 2)))).unwrap();
+        t.tx.send(Command::Seek(dur.saturating_sub(Duration::from_secs(2)))).unwrap();
+        wait_for(&t.events, |e| matches!(e, Event::Advanced { .. }), 10);
+        assert!(t.pos() < Duration::from_secs(2), "position not reset: {:?}", t.pos());
 
         // Without prefetch the track ends and the engine stops.
-        tx.send(Command::Seek(dur.saturating_sub(Duration::from_secs(1)))).unwrap();
-        wait_for(&ev_rx, |e| matches!(e, Event::TrackEnded { .. }), 10);
+        t.tx.send(Command::Seek(dur.saturating_sub(Duration::from_secs(1)))).unwrap();
+        wait_for(&t.events, |e| matches!(e, Event::TrackEnded { .. }), 10);
 
-        tx.send(Command::Shutdown).unwrap();
-        eng.join().unwrap();
-        stop.store(true, Ordering::Relaxed);
-        cb.join().unwrap();
+        t.finish(true);
     }
 
     /// Runs the fill / progress / consume loop until `TrackEnded`; returns all events seen.

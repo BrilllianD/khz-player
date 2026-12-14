@@ -269,6 +269,16 @@ pub fn soft_clip(x: f32) -> f32 {
 mod tests {
     use super::*;
 
+    /// Interleaved stereo sine, `frames` frames long.
+    fn sine(frames: usize, amp: f32) -> Vec<f32> {
+        (0..frames * 2).map(|i| ((i / 2) as f32 * 0.05).sin() * amp).collect()
+    }
+
+    /// All bands at +12 dB, enabled.
+    fn boost(preamp_db: f32) -> EqParams {
+        EqParams { enabled: true, preamp_db, bands_db: [12.0; BANDS] }
+    }
+
     #[test]
     fn zero_gain_is_unity() {
         let c = Coeffs::peaking(1000.0, 0.0, Q, 48000.0);
@@ -315,15 +325,8 @@ mod tests {
     #[test]
     fn equalizer_converges_and_stays_stable() {
         let mut eq = Equalizer::new(48000.0);
-        let p = EqParams {
-            enabled: true,
-            preamp_db: -6.0,
-            bands_db: [12.0; BANDS],
-        };
-        let mut buf = vec![0.0f32; 48000 * 2];
-        for (i, s) in buf.iter_mut().enumerate() {
-            *s = ((i / 2) as f32 * 0.05).sin() * 0.1;
-        }
+        let p = boost(-6.0);
+        let mut buf = sine(48000, 0.1);
         eq.process(&mut buf, &p);
         assert!(buf.iter().all(|s| s.is_finite()));
         assert!((eq.cur_db[0] - 12.0).abs() < 1e-6);
@@ -333,15 +336,8 @@ mod tests {
     #[test]
     fn eq_state_flushes_to_zero_in_silence() {
         let mut eq = Equalizer::new(48000.0);
-        let p = EqParams {
-            enabled: true,
-            preamp_db: 0.0,
-            bands_db: [12.0; BANDS],
-        };
-        let mut buf = vec![0.0f32; 24000 * 2];
-        for (i, s) in buf.iter_mut().enumerate() {
-            *s = ((i / 2) as f32 * 0.05).sin() * 0.5;
-        }
+        let p = boost(0.0);
+        let mut buf = sine(24000, 0.5);
         eq.process(&mut buf, &p);
         let state = |eq: &Equalizer| -> Vec<f64> {
             eq.filters
@@ -377,17 +373,10 @@ mod tests {
     #[test]
     fn eq_recovers_from_nan_frame_within_one_block() {
         let mut eq = Equalizer::new(48000.0);
-        let p = EqParams {
-            enabled: true,
-            preamp_db: 0.0,
-            bands_db: [12.0; BANDS],
-        };
-        let sine = || -> Vec<f32> {
-            (0..1024 * 2).map(|i| ((i / 2) as f32 * 0.05).sin() * 0.5).collect()
-        };
-        eq.process(&mut sine(), &p);
+        let p = boost(0.0);
+        eq.process(&mut sine(1024, 0.5), &p);
         eq.process(&mut [f32::NAN, f32::NAN], &p);
-        let mut block = sine();
+        let mut block = sine(1024, 0.5);
         eq.process(&mut block, &p);
         assert!(block.iter().all(|s| s.is_finite()));
     }
@@ -395,15 +384,8 @@ mod tests {
     #[test]
     fn eq_reset_clears_state_keeps_gains() {
         let mut eq = Equalizer::new(48000.0);
-        let p = EqParams {
-            enabled: true,
-            preamp_db: 0.0,
-            bands_db: [12.0; BANDS],
-        };
-        let mut buf = vec![0.0f32; 24000 * 2];
-        for (i, s) in buf.iter_mut().enumerate() {
-            *s = ((i / 2) as f32 * 0.05).sin() * 0.5;
-        }
+        let p = boost(0.0);
+        let mut buf = sine(24000, 0.5);
         eq.process(&mut buf, &p);
         assert!(eq.filters.iter().any(|f| f.z1.iter().any(|&z| z != 0.0)));
         eq.reset();
