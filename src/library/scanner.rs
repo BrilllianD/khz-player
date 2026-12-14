@@ -81,6 +81,17 @@ fn walk_root(root: &Path) -> RootWalk {
     walk
 }
 
+/// Writes one scan result; returns 1 when a row was updated.
+fn apply_read(tx: &rusqlite::Transaction<'_>, path: &Path, track: &Option<Track>) -> rusqlite::Result<usize> {
+    match track {
+        None => db::mark_seen(tx, path).map(|()| 0),
+        // Vanished since the walk: keep any old row, stamp it stale so the next scan re-reads
+        // it (a forced re-read is not lost) or prunes it.
+        Some(t) if t.meta == Meta::Missing => db::mark_seen_stale(tx, path).map(|()| 0),
+        Some(t) => db::upsert_track(tx, t).map(|()| 1),
+    }
+}
+
 fn scan(
     roots: &[PathBuf],
     db_path: &std::path::Path,
@@ -134,15 +145,7 @@ fn scan(
             .collect();
         let tx = conn.transaction()?;
         for (path, track) in batch.iter().zip(&work) {
-            match track {
-                None => db::mark_seen(&tx, path)?,
-                // Vanished since the walk: keep any old row so the next scan re-reads or prunes it.
-                Some(t) if t.meta == Meta::Missing => db::mark_seen(&tx, path)?,
-                Some(t) => {
-                    db::upsert_track(&tx, t)?;
-                    updated += 1;
-                }
-            }
+            updated += apply_read(&tx, path, track)?;
         }
         tx.commit()?;
         send(ScanEvent::Progress {
@@ -336,6 +339,25 @@ pub(crate) mod tests {
         std::fs::remove_file(music.join("b.wav")).unwrap();
         assert_eq!(run_roots(&[music], &db), (2, 0, 1, 1));
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn vanished_file_keeps_old_row_stale_and_uncounted() {
+        let mut conn = db::open_memory().unwrap();
+        let path = PathBuf::from("/m/a.wav");
+        let old = Track { path: path.clone(), meta: Meta::Read { mtime: 5 }, size: 9, ..Default::default() };
+        let tx = conn.transaction().unwrap();
+        db::upsert_track(&tx, &old).unwrap();
+        // The file vanished between the walk and the read: tags::read gives Missing.
+        let gone = Some(Track { path: path.clone(), meta: Meta::Missing, ..Default::default() });
+        assert_eq!(apply_read(&tx, &path, &gone).unwrap(), 0);
+        tx.commit().unwrap();
+        let rows = db::load_tracks(&conn).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].size, 9);
+        // Stale stamp: a returning file with the old mtime and size is re-read, not skipped.
+        assert_eq!(rows[0].meta, Meta::Stale);
+        assert_eq!(db::delete_unseen(&conn).unwrap(), 0);
     }
 
     #[test]

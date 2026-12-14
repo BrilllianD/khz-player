@@ -393,6 +393,7 @@ fn upsert_each(db: &Connection, tracks: &[Track]) -> (usize, Vec<(PathBuf, rusql
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::library::Meta;
 
     fn track(p: &str, title: &str) -> Track {
         Track {

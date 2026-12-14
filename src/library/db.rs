@@ -319,6 +319,13 @@ pub fn mark_seen(tx: &Transaction<'_>, path: &Path) -> rusqlite::Result<()> {
     Ok(())
 }
 
+/// Marks a known row seen but stale (`mtime = -1`), so the next scan re-reads it.
+pub fn mark_seen_stale(tx: &Transaction<'_>, path: &Path) -> rusqlite::Result<()> {
+    tx.prepare_cached("UPDATE tracks SET seen = 1, mtime = -1 WHERE path = ?1")?
+        .execute([path_bytes(path)])?;
+    Ok(())
+}
+
 /// Key range `[root + "/", root + "0")`: '0' is '/' + 1, so it covers exactly the subtree
 /// and uses the primary key index.
 fn subtree_range(root: &Path) -> (Vec<u8>, Vec<u8>) {

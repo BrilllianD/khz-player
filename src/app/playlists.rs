@@ -125,7 +125,7 @@ impl App {
     pub(super) fn fill_metadata(&mut self, tracks: Vec<Track>) {
         // Not marked dirty: playlists store only paths.
         let now = self.now.as_ref().map(|n| n.path.clone());
-        let r = refresh_entries(&mut self.playlists, now.as_deref(), &tracks, |old, _| matches!(old.meta, Meta::Unread | Meta::Missing));
+        let r = refresh_entries(&mut self.playlists, now.as_deref(), &tracks, needs_metadata);
         self.after_entries_refreshed(r);
     }
 
@@ -367,6 +367,11 @@ pub(super) struct Refreshed {
     pub now: Option<Track>,
 }
 
+/// `fill_metadata` refreshes only entries that never had tags read.
+fn needs_metadata(old: &Track, _fresh: &Track) -> bool {
+    matches!(old.meta, Meta::Unread | Meta::Missing)
+}
+
 /// Replaces playlist entries that `replace(old, fresh)` accepts by their `fresh` counterpart by path.
 pub(super) fn refresh_entries(
     playlists: &mut [Playlist],
@@ -470,7 +475,7 @@ mod tests {
             track("/b", Meta::Read { mtime: 9 }),
             track("/c", Meta::Read { mtime: 9 }),
         ];
-        refresh_entries(&mut pls, None, &fresh, |old, _| matches!(old.meta, Meta::Unread | Meta::Missing));
+        refresh_entries(&mut pls, None, &fresh, needs_metadata);
         assert_eq!(pls[0].tracks[0].meta, Meta::Read { mtime: 9 });
         assert_eq!(pls[0].tracks[1].meta, Meta::Read { mtime: 9 });
         assert_eq!(pls[0].tracks[2].meta, Meta::Read { mtime: 3 });
