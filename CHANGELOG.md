@@ -15,7 +15,8 @@ Native Opus playback, downloads with yt-dlp, and video in a separate mpv window.
   (J) filters only when the text or the playlist changes.
 - A chained Ogg file (several Vorbis or Opus recordings joined end to end) now shows the total
   length of all its parts instead of only the first. Files already in the library show it
-  after their tags are re-read.
+  after their tags are re-read. Seeking in such a file reaches any point, also back into an
+  earlier part.
 - Settings: the Visualization choices no longer shift when the mouse passes over them.
 - The sleep timer and stop-after indicator sits in a dimmer, smaller line under the time
   digits, so it no longer blends into them.

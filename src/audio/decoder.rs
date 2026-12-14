@@ -200,8 +200,70 @@ pub struct Decoder {
     /// After an accurate seek, frames before this timestamp are dropped.
     skip_until: Option<Timestamp>,
     /// Links of a chained Ogg file; `None` for everything else.
-    #[allow(dead_code)] // read by seek once chained seeking lands
     chain: Option<Vec<OggLink>>,
+    /// Index into `chain` of the link the reader is in; 0 when not chained.
+    link: usize,
+}
+
+/// Bytes `start..start + len` of a file, presented as a whole stream.
+struct OffsetSource {
+    file: File,
+    start: u64,
+    len: u64,
+}
+
+impl Read for OffsetSource {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.file.read(buf)
+    }
+}
+
+impl Seek for OffsetSource {
+    fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+        let target = match pos {
+            SeekFrom::Start(n) => self.file.seek(SeekFrom::Start(self.start.saturating_add(n)))?,
+            SeekFrom::Current(d) => self.file.seek(SeekFrom::Current(d))?,
+            SeekFrom::End(d) => {
+                let end = (self.start + self.len) as i64;
+                match end.checked_add(d).and_then(|t| u64::try_from(t).ok()) {
+                    Some(t) => self.file.seek(SeekFrom::Start(t))?,
+                    None => return Err(std::io::ErrorKind::InvalidInput.into()),
+                }
+            }
+        };
+        match target.checked_sub(self.start) {
+            Some(p) => Ok(p),
+            None => {
+                self.file.seek(SeekFrom::Start(self.start))?;
+                Err(std::io::ErrorKind::InvalidInput.into())
+            }
+        }
+    }
+}
+
+impl MediaSource for OffsetSource {
+    fn is_seekable(&self) -> bool {
+        true
+    }
+    fn byte_len(&self) -> Option<u64> {
+        Some(self.len)
+    }
+}
+
+fn probe(path: &Path, source: Box<dyn MediaSource>) -> anyhow::Result<Box<dyn FormatReader>> {
+    let mss = MediaSourceStream::new(source, Default::default());
+    let mut hint = Hint::new();
+    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+        hint.with_extension(ext);
+    }
+    symphonia::default::get_probe()
+        .probe(
+            &hint,
+            mss,
+            FormatOptions::default(),
+            MetadataOptions::default(),
+        )
+        .map_err(|e| anyhow!("unsupported format: {e}"))
 }
 
 impl Decoder {
@@ -227,19 +289,7 @@ impl Decoder {
         size: u64,
         chain: Option<Vec<OggLink>>,
     ) -> anyhow::Result<Self> {
-        let mss = MediaSourceStream::new(source, Default::default());
-        let mut hint = Hint::new();
-        if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
-            hint.with_extension(ext);
-        }
-        let reader = symphonia::default::get_probe()
-            .probe(
-                &hint,
-                mss,
-                FormatOptions::default(),
-                MetadataOptions::default(),
-            )
-            .map_err(|e| anyhow!("unsupported format: {e}"))?;
+        let reader = probe(path, source)?;
         let track = reader
             .default_track(TrackType::Audio)
             .ok_or_else(|| anyhow!("no audio track"))?;
@@ -291,6 +341,7 @@ impl Decoder {
             tmp: Vec::new(),
             skip_until: None,
             chain,
+            link: 0,
         })
     }
 
@@ -304,6 +355,9 @@ impl Decoder {
                 // Chained Ogg: a new physical stream starts with its own
                 // track list and possibly another rate or channel count.
                 Err(Error::ResetRequired) => {
+                    if let Some(c) = &self.chain {
+                        self.link = (self.link + 1).min(c.len() - 1);
+                    }
                     if self.reset_track()? {
                         continue;
                     }
@@ -355,7 +409,7 @@ impl Decoder {
 
     /// Re-selects the audio track after `ResetRequired` and rebuilds the
     /// codec for its parameters. Returns `Ok(false)` when no audio track is
-    /// left. `info.duration` keeps describing the first stream.
+    /// left. `info.duration` describes the whole chain (see `scan_chain`), not the first stream.
     fn reset_track(&mut self) -> anyhow::Result<bool> {
         let Some(track) = self.reader.default_track(TrackType::Audio) else {
             return Ok(false);
@@ -384,8 +438,41 @@ impl Decoder {
         Ok(true)
     }
 
+    /// Reopens the file at the start of chain link `k` and selects its audio track.
+    /// On an open or probe failure the old reader stays untouched.
+    fn reopen_at(&mut self, k: usize) -> anyhow::Result<()> {
+        let offset = self.chain.as_ref().and_then(|c| c.get(k)).map(|l| l.offset);
+        let offset = offset.ok_or_else(|| anyhow!("no link {k}"))?;
+        let path = self.info.path.clone();
+        let mut file = File::open(&path).with_context(|| format!("open {}", path.display()))?;
+        let len = file
+            .metadata()
+            .with_context(|| format!("stat {}", path.display()))?
+            .len()
+            .saturating_sub(offset);
+        file.seek(SeekFrom::Start(offset))
+            .with_context(|| format!("seek {}", path.display()))?;
+        let source = OffsetSource { file, start: offset, len };
+        self.reader = probe(&path, Box::new(source))?;
+        self.link = k;
+        if !self.reset_track()? {
+            return Err(anyhow!("no audio track in link {k}"));
+        }
+        Ok(())
+    }
+
     /// Seeks to `pos`; returns the position actually reached.
     pub fn seek(&mut self, pos: Duration) -> anyhow::Result<Duration> {
+        let mut base = Duration::ZERO;
+        let mut pos = pos;
+        if let Some(links) = &self.chain {
+            let k = links.iter().rposition(|l| l.start <= pos).unwrap_or(0);
+            base = links[k].start;
+            pos = pos.saturating_sub(base);
+            if k != self.link {
+                self.reopen_at(k)?;
+            }
+        }
         let time = Time::try_from_secs_f64(pos.as_secs_f64()).unwrap_or(Time::ZERO);
         let seeked = self
             .reader
@@ -404,7 +491,7 @@ impl Decoder {
             .and_then(|tb| tb.calc_time(seeked.required_ts))
             .map(|t| Duration::from_secs_f64(t.as_secs_f64().max(0.0)))
             .unwrap_or(pos);
-        Ok(reached)
+        Ok(base + reached)
     }
 }
 
@@ -635,6 +722,20 @@ mod tests {
         assert!(near(scan[1].duration, 20.0), "{:?}", scan[1]);
         assert!(near(scan[1].start, 20.0), "{:?}", scan[1]);
         assert!(near(opened.unwrap().info.duration.unwrap(), 40.0));
+    }
+
+    #[test]
+    fn chained_seek_forward_into_second_link() {
+        let links = [("libvorbis", 44100, "20"), ("libvorbis", 32000, "20")];
+        let Some(p) = fixtures::chained_fixture(&links, "chain-seek.ogg") else { return };
+        let mut d = Decoder::open(&p).unwrap();
+        let reached = d.seek(Duration::from_secs(30)).unwrap();
+        let rate = d.info.sample_rate;
+        let frames = decode_all(&mut d);
+        let _ = std::fs::remove_file(&p);
+        assert!((reached.as_secs_f64() - 30.0).abs() <= 0.02, "{reached:?}");
+        assert_eq!(rate, 32000);
+        assert!(frames.abs_diff(320_000) <= 2048, "{frames}");
     }
 
     #[test]
