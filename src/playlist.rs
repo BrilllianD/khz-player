@@ -1049,6 +1049,57 @@ mod tests {
     }
 
     #[test]
+    fn peek_next_matches_next_everywhere() {
+        let repeats = [Repeat::Off, Repeat::All, Repeat::One];
+        for n in 1..=5usize {
+            for cur in std::iter::once(None).chain((0..n).map(Some)) {
+                for variant in 0..4 {
+                    for repeat in repeats {
+                        for shuffle in [false, true] {
+                            for auto in [false, true] {
+                                let mut p = pl(n);
+                                p.current = cur;
+                                match variant {
+                                    1 => p.enqueue(n - 1),
+                                    2 => {
+                                        if let Some(c) = cur {
+                                            p.remove(&[c].into());
+                                        }
+                                    }
+                                    3 => {
+                                        let before = p.current_track().map(|t| t.path.clone());
+                                        p.selected = [0].into();
+                                        p.move_selected(n);
+                                        let after = p.current_track().map(|t| t.path.clone());
+                                        assert_eq!(before, after, "n={n} cur={cur:?}");
+                                    }
+                                    _ => {}
+                                }
+                                let peek = p.peek_next(repeat, shuffle, auto);
+                                let got = p.next(repeat, shuffle, auto);
+                                assert!(
+                                    peek.is_none() || peek == got,
+                                    "n={n} cur={cur:?} v={variant} {repeat:?} shuffle={shuffle} auto={auto}: peek {peek:?} got {got:?}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for repeat in [Repeat::All, Repeat::One] {
+            for _ in 0..20 {
+                let mut p = pl(5);
+                p.ensure_shuffle();
+                p.current = p.shuffle_order.last().copied();
+                let peek = p.peek_next(repeat, true, false);
+                let got = p.next(repeat, true, false);
+                assert!(peek.is_none() || peek == got, "{repeat:?}: peek {peek:?} got {got:?}");
+            }
+        }
+    }
+
+    #[test]
     fn move_selected_noop() {
         let mut p = pl(4);
         p.dirty = false;
