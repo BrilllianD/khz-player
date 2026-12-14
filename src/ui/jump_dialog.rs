@@ -22,10 +22,13 @@ fn hits(tracks: &[Track], query: &str) -> Vec<usize> {
 
 /// Recompute `jump.hits` only when the active playlist, its length or the query changed.
 fn refresh_hits(jump: &mut JumpState, active: usize, tracks: &[Track]) {
-    let key = (active, tracks.len(), jump.query.clone());
-    if jump.hits_key.as_ref() != Some(&key) {
+    let fresh = jump
+        .hits_key
+        .as_ref()
+        .is_some_and(|(a, n, q)| *a == active && *n == tracks.len() && *q == jump.query);
+    if !fresh {
         jump.hits = hits(tracks, &jump.query);
-        jump.hits_key = Some(key);
+        jump.hits_key = Some((active, tracks.len(), jump.query.clone()));
     }
 }
 

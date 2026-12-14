@@ -154,10 +154,10 @@ fn clear_dir(dir: &Path, keep: Option<&Path>) -> std::io::Result<()> {
             continue;
         }
         // A cover worker may remove or rename an entry between read_dir and here.
-        let removed = if entry.file_type()?.is_dir() {
-            fs::remove_dir_all(&path)
-        } else {
-            fs::remove_file(&path)
+        let removed = match entry.file_type() {
+            Ok(t) if t.is_dir() => fs::remove_dir_all(&path),
+            Ok(_) => fs::remove_file(&path),
+            Err(e) => Err(e),
         };
         match removed {
             Err(e) if e.kind() == ErrorKind::NotFound => {}

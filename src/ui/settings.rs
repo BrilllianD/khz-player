@@ -671,6 +671,9 @@ mod tests {
         // The framed item grows by its stroke inside the reserved column; nothing else moves.
         let column = rest.right.left() - 2.0 * (rest.right.left() - rest.line_x);
         assert!(hovered.items[w].right() <= column + 1.0, "item grew past the column");
+        let (h, r) = (hovered.items[w], rest.items[w]);
+        assert_eq!((h.left(), h.top(), h.height()), (r.left(), r.top(), r.height()), "item moved");
+        assert!((r.width()..=r.width() + 2.0).contains(&h.width()), "item width {}", h.width());
         // Every item as measured at rest, except the hovered one (bounded above).
         let mut items = hovered.items.clone();
         items[w] = rest.items[w];
