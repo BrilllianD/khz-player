@@ -568,6 +568,8 @@ impl eframe::App for App {
             for a in shortcuts::collect(ctx, self.playlist_focus) {
                 self.dispatch(ctx, a);
             }
+        } else {
+            shortcuts::suspend(ctx);
         }
 
         if let Some(tap) = &mut self.audio.tap {

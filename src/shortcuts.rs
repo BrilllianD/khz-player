@@ -155,9 +155,22 @@ struct VState {
     /// V is held by a Ctrl+V (a Paste arrived while Ctrl was down) until the
     /// next V release.
     v_ctrl: bool,
-    /// Ctrl is down as far as the event walk knows.
-    ctrl: bool,
+    /// Modifiers as far as the event walk knows.
+    mods: Modifiers,
 }
+
+/// Ctrl (or Command) without Alt and Shift: the only modifiers of a Ctrl+V.
+fn exact_ctrl(m: Modifiers) -> bool {
+    (m.ctrl || m.command) && !m.alt && !m.shift
+}
+
+/// Call instead of `collect` in a frame where shortcuts are not handled (text field focus,
+/// modal): events of those frames are missed, so the held-V marks and modifiers are forgotten.
+pub fn suspend(ctx: &egui::Context) {
+    ctx.data_mut(|d| d.remove_temp::<VState>(egui::Id::new(V_STATE_ID)));
+}
+
+const V_STATE_ID: &str = "khz.shortcuts.v_state";
 
 /// Consumes matching key presses. Call only when no text field has focus.
 /// With `playlist_focus`, PLAYLIST_BINDINGS win over BINDINGS. A repeated
@@ -168,18 +181,18 @@ struct VState {
 /// with an empty clipboard) and drops the Key event. A Paste while Ctrl is
 /// down marks V as held by Ctrl+V until its release, so V autorepeats after
 /// Ctrl goes up do not stop. A V release with no plain V press before it is
-/// still a Ctrl+V. `VState` (egui temp data) holds these marks.
+/// still a Ctrl+V, unless Alt or Shift is in play. `VState` (egui temp data) holds these marks.
 pub fn collect(ctx: &egui::Context, playlist_focus: bool) -> Vec<Action> {
-    let id = egui::Id::new("khz.shortcuts.v_state");
+    let id = egui::Id::new(V_STATE_ID);
     let mut s = ctx.data(|d| d.get_temp::<VState>(id)).unwrap_or_default();
     let mut stop_after = false;
     let mut actions = ctx.input_mut(|i| {
         i.events.retain(|e| match e {
             egui::Event::ModifiersChanged(m) => {
-                s.ctrl = m.ctrl || m.command;
+                s.mods = *m;
                 true
             }
-            egui::Event::Paste(_) if s.ctrl => {
+            egui::Event::Paste(_) if exact_ctrl(s.mods) => {
                 s.v_ctrl = true;
                 true
             }
@@ -188,23 +201,24 @@ pub fn collect(ctx: &egui::Context, playlist_focus: bool) -> Vec<Action> {
                 if !modifiers.ctrl && !modifiers.command =>
             {
                 s.v_down = true;
-                s.ctrl = false;
+                s.mods = *modifiers;
                 true
             }
             egui::Event::Key { key: Key::V, pressed: false, modifiers, .. } => {
+                // Alt or Shift in play: not a Ctrl+V, so the unmatched release is no toggle.
+                let odd = s.mods.alt || s.mods.shift || modifiers.alt || modifiers.shift;
                 if s.v_ctrl {
-                    s.v_ctrl = false;
                     stop_after = true;
-                } else if s.v_down {
-                    s.v_down = false;
-                } else {
-                    stop_after = true;
+                } else if !s.v_down {
+                    stop_after = !odd;
                 }
-                s.ctrl = modifiers.ctrl || modifiers.command;
+                s.v_ctrl = false;
+                s.v_down = false;
+                s.mods = *modifiers;
                 false
             }
             egui::Event::Key { modifiers, .. } => {
-                s.ctrl = modifiers.ctrl || modifiers.command;
+                s.mods = *modifiers;
                 true
             }
             egui::Event::WindowFocused(false) => {
@@ -213,7 +227,7 @@ pub fn collect(ctx: &egui::Context, playlist_focus: bool) -> Vec<Action> {
             }
             _ => true,
         });
-        s.ctrl = i.modifiers.ctrl || i.modifiers.command;
+        s.mods = i.modifiers;
         let first: &[_] = if playlist_focus { PLAYLIST_BINDINGS } else { &[] };
         let mut actions = Vec::new();
         for (m, k, a) in first.iter().chain(BINDINGS) {
@@ -315,6 +329,7 @@ mod tests {
                 vec![MC(c), paste()],
                 vec![MC(n)],
                 vec![vp()],
+                vec![vp()],
                 vec![vr()],
                 vec![vp()],
                 vec![vr()],
@@ -389,6 +404,102 @@ mod tests {
             for focus in [false, true] {
                 assert_eq!(frames(focus, &all), want, "{name}, playlist focus {focus}");
             }
+        }
+    }
+
+    /// One context, one frame per entry; `(false, events)` is a frame where `suspend` runs
+    /// instead of `collect` (a text field has focus).
+    fn steps(frames: &[(bool, Vec<egui::Event>)]) -> Vec<Action> {
+        let ctx = egui::Context::default();
+        let mut actions = Vec::new();
+        for (handled, events) in frames {
+            let input = egui::RawInput { events: events.clone(), ..Default::default() };
+            ctx.run_ui(input, |ui| {
+                if *handled {
+                    actions.extend(collect(ui.ctx(), false));
+                } else {
+                    suspend(ui.ctx());
+                }
+            })
+            .drop_without_applying_deltas();
+        }
+        actions
+    }
+
+    fn vp(m: Modifiers) -> (bool, Vec<egui::Event>) {
+        (true, vec![key_event(Key::V, true, false, m)])
+    }
+
+    fn vr(m: Modifiers) -> (bool, Vec<egui::Event>) {
+        (true, vec![key_event(Key::V, false, false, m)])
+    }
+
+    fn mc(m: Modifiers) -> (bool, Vec<egui::Event>) {
+        (true, vec![egui::Event::ModifiersChanged(m)])
+    }
+
+    fn paste_with(m: Modifiers) -> (bool, Vec<egui::Event>) {
+        (true, vec![egui::Event::ModifiersChanged(m), egui::Event::Paste("x".into())])
+    }
+
+    /// F1: plain V held, Ctrl pressed (the autorepeat arrives as Paste), release; a later
+    /// empty-clipboard Ctrl+V still toggles stop-after.
+    #[test]
+    fn plain_v_held_then_ctrl_v_clears_both_marks() {
+        use Action::{Stop, StopAfterCurrent};
+        let (c, n) = (Modifiers::CTRL, Modifiers::NONE);
+        let got = steps(&[
+            vp(n),
+            paste_with(c),
+            vr(c),
+            mc(n),
+            mc(c),
+            vr(c),
+            mc(n),
+            vp(n),
+            vr(n),
+        ]);
+        assert_eq!(got, [Stop, StopAfterCurrent, StopAfterCurrent, Stop]);
+    }
+
+    /// S1: V released while a text field has focus; the next plain V tap stops.
+    #[test]
+    fn v_released_in_text_field_is_forgotten() {
+        let (c, n) = (Modifiers::CTRL, Modifiers::NONE);
+        let got = steps(&[
+            paste_with(c),
+            (false, vec![key_event(Key::V, false, false, c)]),
+            (false, vec![egui::Event::ModifiersChanged(n)]),
+            vp(n),
+            vr(n),
+        ]);
+        assert_eq!(got, [Action::Stop]);
+    }
+
+    /// S2: Ctrl released while a text field has focus; a paste without a modifier event
+    /// afterwards (Shift+Insert) is not a Ctrl+V.
+    #[test]
+    fn stale_ctrl_is_forgotten_in_text_field() {
+        let (c, n) = (Modifiers::CTRL, Modifiers::NONE);
+        let got = steps(&[
+            mc(c),
+            (false, vec![egui::Event::ModifiersChanged(n)]),
+            (true, vec![egui::Event::Paste("x".into())]),
+            vp(n),
+            vr(n),
+        ]);
+        assert_eq!(got, [Action::Stop]);
+    }
+
+    /// S4: Ctrl+Shift+V and Ctrl+Alt+V are no Ctrl+V, with or without a clipboard.
+    #[test]
+    fn ctrl_v_needs_exact_alt_and_shift() {
+        let (c, n) = (Modifiers::CTRL, Modifiers::NONE);
+        for m in [c | Modifiers::SHIFT, c | Modifiers::ALT] {
+            let got = steps(&[paste_with(m), vr(m), mc(n)]);
+            assert!(got.is_empty(), "with clipboard, {m:?}: {got:?}");
+            let got = steps(&[mc(m), vr(m), mc(n), vp(n), vr(n)]);
+            assert_eq!(got, [Action::Stop], "empty clipboard, {m:?}");
         }
     }
 
