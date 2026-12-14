@@ -131,6 +131,8 @@ pub struct App {
     pub info_cover: crate::ui::cover::CoverTexture,
     cover_tx: crossbeam_channel::Sender<(u64, PathBuf, Option<PathBuf>)>,
     cover_rx: Receiver<(u64, PathBuf, Option<PathBuf>)>,
+    /// Requests to the one cover-lookup thread; `None` when it could not be started.
+    cover_req: Option<crossbeam_channel::Sender<(u64, PathBuf)>>,
     /// While dragging the seek bar: fraction 0..1.
     pub seek_drag: Option<f32>,
     pub marquee_start: Instant,
@@ -149,7 +151,13 @@ pub struct App {
     pub library: Vec<Track>,
     pub library_gen: u64,
     scan: Option<Job<ScanEvent>>,
+    /// A scan asked for while one runs; the flag is `force`.
+    scan_queued: Option<bool>,
+    /// Roots of the running scan.
+    scan_roots: Vec<PathBuf>,
     pub scan_progress: Option<(usize, usize)>,
+    /// An EQ slider is still held from before the track changed: its drag must not erase the new preset.
+    eq_hold: bool,
     pub library_search: String,
     pub library_cache: ui::library_panel::Cache,
 
@@ -274,6 +282,7 @@ impl App {
         let (user_presets, presets_error) = eq_presets::load_user();
 
         let (cover_tx, cover_rx) = crossbeam_channel::unbounded();
+        let cover_req = events::start_cover_worker(cover_tx.clone(), ctx.clone());
         let mut app = Self {
             ctx,
             builtin_presets: eq_presets::builtin(),
@@ -307,6 +316,7 @@ impl App {
             info_cover: crate::ui::cover::CoverTexture::new("info-cover"),
             cover_tx,
             cover_rx,
+            cover_req,
             seek_drag: None,
             marquee_start: Instant::now(),
             db,
@@ -318,8 +328,11 @@ impl App {
             library,
             library_gen: 0,
             scan: None,
+            scan_queued: None,
+            scan_roots: Vec::new(),
             dialog: None,
             scan_progress: None,
+            eq_hold: false,
             library_search: String::new(),
             library_cache: Default::default(),
             add_queue: Default::default(),
@@ -565,6 +578,7 @@ impl eframe::App for App {
         self.last_frame = now;
 
         self.handle_audio_events();
+        self.release_eq_hold(ctx.input(|i| i.pointer.any_down()));
         self.check_engine();
         self.handle_video_events();
         self.handle_cover_events();
@@ -580,7 +594,7 @@ impl eframe::App for App {
         self.handle_theme(ctx);
         self.handle_drops(ctx);
 
-        if !ctx.egui_wants_keyboard_input() && !self.modal_open() {
+        if !self.modal_open() && shortcuts_allowed(ctx) {
             for a in shortcuts::collect(ctx, self.playlist_focus) {
                 self.dispatch(ctx, a);
             }
@@ -677,6 +691,18 @@ pub(crate) fn live_roots(roots: &[PathBuf]) -> Vec<PathBuf> {
         .collect()
 }
 
+/// Whether the global keys apply: not while text is being edited. Any other focused widget
+/// (a clicked button, a slider) gives up focus so it does not swallow the keys.
+fn shortcuts_allowed(ctx: &egui::Context) -> bool {
+    if ctx.text_edit_focused() {
+        return false;
+    }
+    if let Some(id) = ctx.memory(|m| m.focused()) {
+        ctx.memory_mut(|m| m.surrender_focus(id));
+    }
+    true
+}
+
 fn expand_tilde(p: &Path) -> PathBuf {
     if let Ok(rest) = p.strip_prefix("~")
         && let Some(b) = directories::BaseDirs::new()
@@ -689,6 +715,49 @@ fn expand_tilde(p: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Runs two frames; `add` shows the widget (frame 1 gives it focus); returns the verdict and
+    /// the focused id after the second frame.
+    fn gate(add: impl Fn(&mut egui::Ui, bool)) -> (bool, bool) {
+        let ctx = egui::Context::default();
+        let mut out = (false, false);
+        for frame in 0..2 {
+            ctx.run_ui(egui::RawInput::default(), |ui| {
+                add(ui, frame == 0);
+                if frame == 1 {
+                    out.0 = shortcuts_allowed(ui.ctx());
+                    out.1 = ui.ctx().memory(|m| m.focused()).is_some();
+                }
+            })
+            .drop_without_applying_deltas();
+        }
+        out
+    }
+
+    #[test]
+    fn focused_button_does_not_block_shortcuts() {
+        let (allowed, still_focused) = gate(|ui, first| {
+            let r = ui.button("b");
+            if first {
+                r.request_focus();
+            }
+        });
+        assert!(allowed);
+        assert!(!still_focused);
+    }
+
+    #[test]
+    fn text_edit_blocks_shortcuts() {
+        let mut text = String::new();
+        let cell = std::cell::RefCell::new(&mut text);
+        let (allowed, _) = gate(|ui, first| {
+            let r = ui.add(egui::TextEdit::singleline(&mut **cell.borrow_mut()));
+            if first {
+                r.request_focus();
+            }
+        });
+        assert!(!allowed);
+    }
 
     #[test]
     fn needs_rescan_on_empty_or_stale() {

@@ -56,6 +56,10 @@ Native Opus playback, downloads with yt-dlp, and video in a separate mpv window.
 - At output rates below 44.1 kHz the equalizer skips the bands it cannot place instead of piling
   them onto one frequency, the spectrum bars no longer repeat each other at 96 kHz and above, and
   a file whose size cannot be read shows its tag bitrate instead of 0 kbps.
+- Importing an M3U from a bad path says why instead of opening an empty tab, a rescan asked for
+  during a scan runs after it, an EQ slider held across a track change no longer erases the new
+  track's AUTO preset, a focused button no longer blocks the keys, an empty prompt stays open,
+  and right-clicking Stop arms stop after current.
 
 ## 0.3.1 — 2026-11-15
 

@@ -205,11 +205,13 @@ fn prompt_modal(app: &mut App, ctx: &egui::Context) {
         cancel = true;
     }
     if submit {
-        let p = app.prompt.take().expect("prompt");
-        let text = p.text.trim().to_string();
-        if text.is_empty() {
+        let p = app.prompt.as_mut().expect("prompt");
+        if p.text.trim().is_empty() {
+            p.focus = true;
             return;
         }
+        let p = app.prompt.take().expect("prompt");
+        let text = p.text.trim().to_string();
         match p.kind {
             PromptKind::AddPath => app.add_paths(vec![std::path::PathBuf::from(&text)], false),
             PromptKind::ImportM3u => app.import_m3u_as_new(std::path::Path::new(&text)),

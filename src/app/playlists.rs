@@ -185,6 +185,10 @@ impl App {
 
     pub fn import_m3u_as_new(&mut self, path: &Path) {
         let path = expand_tilde(path);
+        if let Some(problem) = import_problem(&path) {
+            self.toast(problem);
+            return;
+        }
         let name = path
             .file_stem()
             .map(|s| s.to_string_lossy().into_owned())
@@ -376,22 +380,37 @@ impl App {
         self.start_scan(true);
     }
 
-    fn start_scan(&mut self, force: bool) {
+    /// The configured library roots, `~` expanded.
+    pub(super) fn library_roots(&self) -> Vec<PathBuf> {
+        self.cfg.library_roots.iter().map(|r| expand_tilde(r)).collect()
+    }
+
+    pub(super) fn start_scan(&mut self, force: bool) {
         if self.scan.is_some() {
+            self.scan_queued = Some(self.scan_queued.unwrap_or(false) || force);
+            self.notice("Library scan queued");
             return;
         }
-        let roots: Vec<PathBuf> = self
-            .cfg
-            .library_roots
-            .iter()
-            .map(|r| expand_tilde(r))
-            .collect();
+        let roots = self.library_roots();
         if roots.is_empty() {
             self.toast("No library folders configured (library_roots in config.toml)");
             return;
         }
         self.scan_progress = Some((0, 0));
+        self.scan_roots = roots.clone();
         self.scan = Some(scanner::start(roots, db::default_path(), force, self.ctx.clone()));
+    }
+}
+
+/// Why `path` cannot be imported as an M3U playlist, if it cannot.
+fn import_problem(path: &Path) -> Option<String> {
+    match std::fs::metadata(path) {
+        Err(e) => Some(format!("Cannot read {}: {e}", path.display())),
+        Ok(m) if !m.is_file() => Some(format!("Not a file: {}", path.display())),
+        Ok(_) if !crate::library::adder::is_playlist_file(path) => {
+            Some(format!("Not an M3U playlist: {}", path.display()))
+        }
+        Ok(_) => None,
     }
 }
 
@@ -468,6 +487,22 @@ fn lists_after_delete(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn import_problem_names_the_bad_path() {
+        let dir = std::env::temp_dir().join(format!("khz-import-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let txt = dir.join("a.txt");
+        let m3u = dir.join("a.m3u");
+        std::fs::write(&txt, "x").unwrap();
+        std::fs::write(&m3u, "#EXTM3U\n").unwrap();
+        let missing = dir.join("missing.m3u");
+        assert!(import_problem(&missing).unwrap().starts_with("Cannot read "));
+        assert!(import_problem(&dir).unwrap().starts_with("Not a file: "));
+        assert!(import_problem(&txt).unwrap().starts_with("Not an M3U playlist: "));
+        assert_eq!(import_problem(&m3u), None);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn queue_rule_follows_playing_list() {

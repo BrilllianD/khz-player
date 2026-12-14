@@ -35,6 +35,9 @@ impl App {
     /// A slider tweak: the curve no longer matches a named preset, so the
     /// track's mapping goes (one DB write per tweak sequence, not per frame).
     pub fn set_eq_curve(&mut self, preamp: f32, bands: [f32; crate::config::BANDS]) {
+        if self.eq_hold {
+            return;
+        }
         let had_preset = !self.cfg.eq.preset.is_empty();
         self.cfg.eq.preamp = preamp;
         self.cfg.eq.bands = bands;
@@ -107,8 +110,19 @@ impl App {
             self.cfg.eq.preamp = p.preamp;
             self.cfg.eq.preset = p.name;
             self.push_eq();
+            self.mark_cfg();
+            self.eq_hold = self.ctx.input(|i| i.pointer.any_down());
         }
     }
+
+    /// Ends the hold once the pointer is up, so a new press moves the sliders again.
+    pub(super) fn release_eq_hold(&mut self, pointer_down: bool) {
+        self.eq_hold = hold_after(self.eq_hold, pointer_down);
+    }
+}
+
+fn hold_after(hold: bool, pointer_down: bool) -> bool {
+    hold && pointer_down
 }
 
 /// The track whose preset mapping to write: only with AUTO on and a database.
@@ -119,6 +133,14 @@ fn auto_target(auto: bool, db_open: bool, now: Option<&Path>) -> Option<&Path> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hold_ends_with_the_press() {
+        assert!(!hold_after(false, false));
+        assert!(!hold_after(false, true));
+        assert!(!hold_after(true, false));
+        assert!(hold_after(true, true));
+    }
 
     #[test]
     fn auto_target_rules() {

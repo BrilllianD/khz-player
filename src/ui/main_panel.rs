@@ -259,8 +259,12 @@ pub fn show(app: &mut App, ui: &mut Ui) {
         if widgets::button(ui, sz, icons.pause, app.state == PlayerState::Paused, &theme).on_hover_text("Pause (C)").clicked() {
             actions.push(PAUSE_BUTTON);
         }
-        if widgets::button(ui, sz, icons.stop, false, &theme).on_hover_text("Stop (V)").clicked() {
+        let stop = widgets::button(ui, sz, icons.stop, false, &theme)
+            .on_hover_text("Stop (V). Right-click: stop after current (Ctrl+V)");
+        if stop.clicked() {
             actions.push(Action::Stop);
+        } else if stop.secondary_clicked() {
+            actions.push(Action::StopAfterCurrent);
         }
         if widgets::button(ui, sz, icons.next, false, &theme).on_hover_text("Next (B)").clicked() {
             actions.push(Action::Next);

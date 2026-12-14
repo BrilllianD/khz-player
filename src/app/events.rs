@@ -244,17 +244,13 @@ impl App {
         }
     }
 
-    fn spawn_cover_lookup(&self, id: u64, path: PathBuf) {
-        let tx = self.cover_tx.clone();
-        let ctx = self.ctx.clone();
-        let p = path.clone();
-        let spawned = std::thread::Builder::new().name("cover".into()).spawn(move || {
-            let cover = art::find(&p);
-            let _ = tx.send((id, p, cover));
-            ctx.request_repaint();
-        });
-        if let Err(e) = spawned {
-            tracing::warn!("cover thread: {e}");
+    /// Asks the cover thread for the art of `path`; no thread means no art, answered at once.
+    fn request_cover(&self, id: u64, path: PathBuf) {
+        let sent = match &self.cover_req {
+            Some(tx) => tx.send((id, path.clone())).is_ok(),
+            None => false,
+        };
+        if !sent {
             let _ = self.cover_tx.send((id, path, None));
         }
     }
@@ -310,7 +306,7 @@ impl App {
             length: info.duration.or(track.duration()),
             path: info.path.clone(),
         });
-        self.spawn_cover_lookup(self.track_counter, info.path.clone());
+        self.request_cover(self.track_counter, info.path.clone());
         self.auto_eq_for(&info.path);
         self.now_track = Some(track);
         self.now = Some(info);
@@ -334,7 +330,7 @@ impl App {
                 Poll::Event(ev) => ev,
                 Poll::Lost => {
                     self.toast("Library scan stopped unexpectedly".to_string());
-                    self.end_scan();
+                    self.end_scan(false);
                     continue;
                 }
             };
@@ -358,19 +354,25 @@ impl App {
                     if updated + removed > 0 {
                         tracing::info!("library: {updated} updated, {removed} removed");
                     }
-                    self.end_scan();
+                    self.end_scan(true);
                 }
                 ScanEvent::Error(e) => {
                     self.toast(format!("Library scan failed: {e}"));
-                    self.end_scan();
+                    self.end_scan(false);
                 }
             }
         }
     }
 
-    fn end_scan(&mut self) {
+    /// Ends the running scan; runs a queued one, or one for roots changed during a finished scan.
+    fn end_scan(&mut self, done: bool) {
+        let now = self.library_roots();
+        let again = rescan_after(self.scan_queued.take(), done, &self.scan_roots, &now);
         self.scan = None;
         self.scan_progress = None;
+        if let Some(force) = again {
+            self.start_scan(force);
+        }
     }
 
     /// Replaces playlist entries' metadata with fresh library data after a scan.
@@ -537,6 +539,52 @@ impl App {
 }
 
 /// Engine events are stale while mpv owns the track, except failures worth a toast.
+/// Scan to start after one ended: the queued one, else a plain rescan when a finished scan
+/// ran over roots that have changed since.
+fn rescan_after(queued: Option<bool>, done: bool, started: &[PathBuf], now: &[PathBuf]) -> Option<bool> {
+    queued.or((done && started != now).then_some(false))
+}
+
+type CoverRequest = (u64, PathBuf);
+type CoverAnswer = (u64, PathBuf, Option<PathBuf>);
+
+/// Answers cover requests one at a time. Of the requests waiting, only the last one is looked
+/// up: skipping through tracks leaves a single lookup. Returns when `rx` closes.
+fn cover_worker(
+    rx: Receiver<CoverRequest>,
+    out: crossbeam_channel::Sender<CoverAnswer>,
+    find: impl Fn(&Path) -> Option<PathBuf>,
+    wake: impl Fn(),
+) {
+    while let Ok(mut req) = rx.recv() {
+        if let Some(last) = rx.try_iter().last() {
+            req = last;
+        }
+        let (id, path) = req;
+        let cover = find(&path);
+        let _ = out.send((id, path, cover));
+        wake();
+    }
+}
+
+/// Starts the cover thread; `None` (logged) when it cannot be spawned.
+pub(super) fn start_cover_worker(
+    out: crossbeam_channel::Sender<CoverAnswer>,
+    ctx: egui::Context,
+) -> Option<crossbeam_channel::Sender<CoverRequest>> {
+    let (tx, rx) = crossbeam_channel::unbounded();
+    let spawned = std::thread::Builder::new()
+        .name("cover".into())
+        .spawn(move || cover_worker(rx, out, art::find, || ctx.request_repaint()));
+    match spawned {
+        Ok(_) => Some(tx),
+        Err(e) => {
+            tracing::warn!("cover thread: {e}");
+            None
+        }
+    }
+}
+
 fn engine_event_applies(backend: Backend, ev: &Event) -> bool {
     backend == Backend::Engine || matches!(ev, Event::Error { .. } | Event::LoadFailed { .. })
 }
@@ -760,6 +808,40 @@ mod routing_tests {
 mod tests {
     use super::*;
     use std::os::unix::ffi::OsStrExt;
+
+    #[test]
+    fn cover_worker_looks_up_only_the_last_waiting_request() {
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let (out_tx, out_rx) = crossbeam_channel::unbounded();
+        for id in 1..=3 {
+            tx.send((id, PathBuf::from(format!("/m/{id}.mp3")))).unwrap();
+        }
+        drop(tx);
+        let looked = std::cell::RefCell::new(Vec::new());
+        cover_worker(
+            rx,
+            out_tx,
+            |p| {
+                looked.borrow_mut().push(p.to_path_buf());
+                None
+            },
+            || {},
+        );
+        let got: Vec<_> = out_rx.try_iter().collect();
+        assert_eq!(got, vec![(3, PathBuf::from("/m/3.mp3"), None)]);
+        assert_eq!(looked.borrow().len(), 1);
+    }
+
+    #[test]
+    fn rescan_after_cases() {
+        let a = [PathBuf::from("/a")];
+        let b = [PathBuf::from("/b")];
+        assert_eq!(rescan_after(Some(true), true, &a, &a), Some(true));
+        assert_eq!(rescan_after(Some(false), false, &a, &b), Some(false));
+        assert_eq!(rescan_after(None, true, &a, &b), Some(false));
+        assert_eq!(rescan_after(None, true, &a, &a), None);
+        assert_eq!(rescan_after(None, false, &a, &b), None);
+    }
 
     #[test]
     fn non_utf8_root_refused() {
