@@ -7,6 +7,7 @@ Native Opus playback, downloads with yt-dlp, and video in a separate mpv window.
 - MP2 and AIFC files open from the file manager and from desktop media controls, a `~/...` path
   handed to an already running player opens from the home folder, and a lost session bus or
   notification service is logged as a warning.
+- `install.sh` from the release tarball refuses an unknown argument instead of installing.
 - The sleep timer no longer returns to full volume when its pause did not take; it pauses again.
 - Short accented titles that mix plain Latin and accented letters ("Ça été") are no longer
   mistaken for Russian text, out-of-range ReplayGain tags are ignored, playlist files that list

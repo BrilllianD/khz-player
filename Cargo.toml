@@ -7,6 +7,7 @@ description = "Winamp-classic style music player"
 repository = "https://github.com/BrilllianD/khz-player"
 authors = ["Bronnikov Aleksandr <brullik7@gmail.com>"]
 rust-version = "1.98"
+publish = false
 
 [dependencies]
 eframe = { version = "0.36.2", default-features = false, features = ["glow", "wayland", "x11", "default_fonts"] }

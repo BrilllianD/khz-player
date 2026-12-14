@@ -50,17 +50,7 @@ package() {
     cd khz-player
     install -Dm755 target/release/khz-player "$pkgdir/usr/bin/khz-player"
     install -Dm644 khz-player.desktop "$pkgdir/usr/share/applications/khz-player.desktop"
-    local hicolor="$pkgdir/usr/share/icons/hicolor" s
-    for s in 16 24 32; do
-        install -Dm644 "assets/icons/dark-small/png/khz-icon-dark-small-$s.png" \
-            "$hicolor/${s}x${s}/apps/khz-player.png"
-    done
-    for s in 48 64 128 256 512; do
-        install -Dm644 "assets/icons/dark/png/khz-icon-dark-$s.png" \
-            "$hicolor/${s}x${s}/apps/khz-player.png"
-    done
-    install -Dm644 assets/icons/dark-small/khz-icon-dark-small.svg \
-        "$hicolor/scalable/apps/khz-player.svg"
+    bash scripts/install-icons.sh "$pkgdir/usr/share/icons/hicolor"
     install -Dm644 khz-player.1 "$pkgdir/usr/share/man/man1/khz-player.1"
     install -Dm644 README.md CHANGELOG.md -t "$pkgdir/usr/share/doc/khz-player"
 }

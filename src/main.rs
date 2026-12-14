@@ -7,6 +7,8 @@ use std::time::Duration;
 use khz_player::{app, config, mpris};
 use tracing_subscriber::EnvFilter;
 
+const ICON_PNG: &[u8] = include_bytes!("../assets/icons/dark/png/khz-icon-dark-256.png");
+
 const USAGE: &str = "\
 Usage: khz-player [OPTIONS] [FILE | FOLDER | PLAYLIST.m3u]...
 
@@ -121,10 +123,7 @@ fn main() -> eframe::Result {
     let (cfg, cfg_error) = config::Config::load();
     let (size, min) = app::initial_viewport(&cfg);
     // X11 shows this; Wayland compositors take the icon from the desktop file.
-    let icon = eframe::icon_data::from_png_bytes(include_bytes!(
-        "../assets/icons/dark/png/khz-icon-dark-256.png"
-    ))
-    .expect("embedded icon is a valid PNG");
+    let icon = eframe::icon_data::from_png_bytes(ICON_PNG).expect("embedded icon is a valid PNG");
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -157,6 +156,12 @@ fn main() -> eframe::Result {
 mod tests {
     use super::*;
     use std::os::unix::ffi::OsStringExt;
+
+    #[test]
+    fn embedded_icon_decodes() {
+        let i = eframe::icon_data::from_png_bytes(ICON_PNG).unwrap();
+        assert_eq!((i.width, i.height), (256, 256));
+    }
 
     fn p(v: &[&str]) -> Cli {
         parse_args(v.iter().map(OsString::from))

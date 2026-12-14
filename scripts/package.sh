@@ -50,14 +50,7 @@ stage="dist/$name"
 rm -rf "$stage" && mkdir -p "$stage"
 install -Dm755 target/package/release/khz-player "$stage/bin/khz-player"
 install -Dm644 khz-player.desktop "$stage/share/applications/khz-player.desktop"
-hicolor="$stage/share/icons/hicolor"
-for s in 16 24 32; do
-    install -Dm644 "assets/icons/dark-small/png/khz-icon-dark-small-$s.png" "$hicolor/${s}x${s}/apps/khz-player.png"
-done
-for s in 48 64 128 256 512; do
-    install -Dm644 "assets/icons/dark/png/khz-icon-dark-$s.png" "$hicolor/${s}x${s}/apps/khz-player.png"
-done
-install -Dm644 assets/icons/dark-small/khz-icon-dark-small.svg "$hicolor/scalable/apps/khz-player.svg"
+scripts/install-icons.sh "$stage/share/icons/hicolor"
 install -Dm644 khz-player.1 "$stage/share/man/man1/khz-player.1"
 install -Dm755 scripts/install.sh "$stage/install.sh"
 install -Dm644 LICENSE README.md CHANGELOG.md -t "$stage"
