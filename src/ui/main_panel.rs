@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use egui::{Align2, FontId, Id, Rect, Sense, Ui, pos2, vec2};
+use egui::{Align2, FontId, Id, Pos2, Rect, Sense, Ui, pos2, vec2};
 
 use super::widgets;
 use crate::app::App;
@@ -91,12 +91,12 @@ pub fn show(app: &mut App, ui: &mut Ui) {
         );
     }
     if let Some(t) = app.armed_label() {
-        widgets::small_label(
-            ui,
-            digits_r.right_top() + vec2(-8.0, 12.0),
+        ui.painter().text(
+            armed_pos(digits_r),
             Align2::RIGHT_CENTER,
             &t,
-            theme.accent,
+            FontId::monospace(ARMED_FONT),
+            theme.text_dim,
         );
     }
     if app.state == PlayerState::Paused {
@@ -400,9 +400,34 @@ fn wheel_notches(i: &egui::InputState) -> f32 {
         .sum()
 }
 
+const ARMED_FONT: f32 = 9.0;
+
+/// Right end of the sleep / stop-after indicator: in the strip below the digit cells.
+fn armed_pos(digits_r: Rect) -> Pos2 {
+    digits_r.right_bottom() + vec2(-8.0, -6.0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn armed_label_clears_the_digits() {
+        let digits_r = Rect::from_min_size(pos2(10.0, 30.0), vec2(180.0, 60.0));
+        let p = armed_pos(digits_r);
+        for text in ["  :  ", "0:07", "12:34", "-3:21", "1:02:03", "-1:02:03"] {
+            let cells = widgets::lcd_digits_rect(text, digits_r);
+            assert!(cells.bottom() + 1.0 <= p.y - ARMED_FONT / 2.0, "{text}");
+            assert!(p.y + ARMED_FONT / 2.0 <= digits_r.bottom() - 1.0, "{text}");
+        }
+    }
+
+    #[test]
+    fn armed_colour_differs_from_digits() {
+        let t = crate::theme::Theme::winamp();
+        assert_ne!(t.text_dim, t.digits);
+        assert_ne!(t.text_dim, t.accent);
+    }
 
     #[test]
     fn split_cover_takes_square_at_right() {

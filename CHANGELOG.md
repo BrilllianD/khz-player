@@ -4,6 +4,8 @@
 
 Native Opus playback, downloads with yt-dlp, and video in a separate mpv window.
 
+- The sleep timer and stop-after indicator sits in a dimmer, smaller line under the time
+  digits, so it no longer blends into them.
 - Clear cover cache keeps the cover shown now, a second unreadable settings file no longer
   overwrites the first `.broken` copy, and a failed settings save leaves no temporary file.
 - `man khz-player`: a man page with the options, keys and file locations; the release tarball

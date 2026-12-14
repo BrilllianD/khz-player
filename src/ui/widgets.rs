@@ -66,6 +66,12 @@ fn lcd_cells(text: &str, rect: Rect) -> Vec<(char, Rect)> {
     out
 }
 
+/// Union of the digit cell rects of `text` in `rect`; `Rect::NOTHING` when there are none.
+#[cfg(test)]
+pub(crate) fn lcd_digits_rect(text: &str, rect: Rect) -> Rect {
+    lcd_cells(text, rect).into_iter().fold(Rect::NOTHING, |u, (_, c)| u.union(c))
+}
+
 /// Large seven-segment time readout; unlit segments stay faintly visible.
 pub fn digits(ui: &mut Ui, rect: Rect, text: &str, theme: &Theme) -> Response {
     let resp = ui.allocate_rect(rect, Sense::click());
