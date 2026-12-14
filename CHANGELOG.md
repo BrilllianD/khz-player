@@ -32,6 +32,8 @@ Native Opus playback, downloads with yt-dlp, and video in a separate mpv window.
   track.
 - Ctrl+V (stop after the current track) no longer stops the track when Ctrl is released
   before V.
+- Keys pressed with Shift or Alt no longer trigger the plain-key shortcut (Shift+Z no longer
+  skips back); Shift++ still raises the volume.
 
 ## 0.3.1 — 2026-11-15
 

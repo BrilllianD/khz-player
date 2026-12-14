@@ -48,6 +48,9 @@ pub enum Action {
     MoveSelected(isize),
 }
 
+/// Matching is exact on Alt and Shift (see `binding_matches`), so no two rows of a table match
+/// the same press and row order inside a table does not matter (test `rows_never_overlap`).
+/// `PLAYLIST_BINDINGS` wins over `BINDINGS` only because `collect` scans it first.
 const BINDINGS: &[(Modifiers, Key, Action)] = &[
     (Modifiers::NONE, Key::Z, Action::Prev),
     (Modifiers::NONE, Key::X, Action::Play),
@@ -79,8 +82,8 @@ const BINDINGS: &[(Modifiers, Key, Action)] = &[
 ];
 
 /// Consumed before BINDINGS while the playlist has focus (set by a click in it): the cursor
-/// keys and the keys that act on its rows. Ctrl and Shift rows first: an unset
-/// Shift is ignored when matching.
+/// keys and the keys that act on its rows. Matching is exact on Alt and Shift, so row order
+/// does not matter (see the note at `BINDINGS`).
 const PLAYLIST_BINDINGS: &[(Modifiers, Key, Action)] = &[
     (Modifiers::CTRL, Key::A, Action::SelectAll),
     (Modifiers::CTRL, Key::ArrowUp, Action::MoveSelected(-1)),
@@ -118,6 +121,15 @@ impl Action {
     }
 }
 
+/// A press with modifiers `pressed` fires the binding `(m, k)`. Ctrl/Command as in
+/// `matches_logically`; Alt and Shift must equal the binding's, except that Shift is
+/// ignored for `Key::Plus` (Shift+= on US layouts).
+fn binding_matches(pressed: Modifiers, m: Modifiers, k: Key) -> bool {
+    pressed.matches_logically(m)
+        && pressed.alt == m.alt
+        && (pressed.shift == m.shift || k == Key::Plus)
+}
+
 /// Removes every press of `k` matching `m` (as egui's `consume_key` does).
 /// `None`: no match. `Some(true)`: at least one fresh press; `Some(false)`:
 /// only key repeats.
@@ -125,7 +137,7 @@ fn take(i: &mut egui::InputState, m: Modifiers, k: Key) -> Option<bool> {
     let mut found = None;
     i.events.retain(|e| match e {
         egui::Event::Key { key, pressed: true, repeat, modifiers, .. }
-            if *key == k && modifiers.matches_logically(m) =>
+            if *key == k && binding_matches(*modifiers, m, k) =>
         {
             found = Some(found.unwrap_or(false) || !*repeat);
             false
@@ -150,7 +162,7 @@ struct VState {
 /// Consumes matching key presses. Call only when no text field has focus.
 /// With `playlist_focus`, PLAYLIST_BINDINGS win over BINDINGS. A repeated
 /// press fires only the actions for which `Action::repeats` holds, but is
-/// consumed either way, so Alt+L held never falls through to plain L.
+/// consumed either way.
 ///
 /// Ctrl+V: egui-winit turns a Ctrl+V press into `Event::Paste` (or nothing
 /// with an empty clipboard) and drops the Key event. A Paste while Ctrl is
@@ -223,24 +235,10 @@ mod tests {
     use super::*;
 
     fn press(focus: bool, modifiers: Modifiers, key: Key) -> Vec<Action> {
-        let ctx = egui::Context::default();
-        let input = egui::RawInput {
-            events: vec![
-                egui::Event::ModifiersChanged(modifiers),
-                egui::Event::Key {
-                    key,
-                    physical_key: Some(key),
-                    pressed: true,
-                    repeat: false,
-                    modifiers,
-                },
-            ],
-            ..Default::default()
-        };
-        let mut actions = Vec::new();
-        ctx.run_ui(input, |ui| actions = collect(ui.ctx(), focus))
-            .drop_without_applying_deltas();
-        actions
+        frames(
+            focus,
+            &[vec![egui::Event::ModifiersChanged(modifiers), key_event(key, true, false, modifiers)]],
+        )
     }
 
     #[test]
@@ -344,6 +342,34 @@ mod tests {
     }
 
     #[test]
+    fn modified_keys_need_their_binding() {
+        let (n, c, sh, alt) = (Modifiers::NONE, Modifiers::CTRL, Modifiers::SHIFT, Modifiers::ALT);
+        assert!(press(false, sh, Key::Z).is_empty());
+        assert!(press(false, alt, Key::Z).is_empty());
+        assert!(press(false, sh, Key::V).is_empty());
+        assert!(press(false, c | sh, Key::D).is_empty());
+        assert!(press(true, c | sh, Key::ArrowUp).is_empty());
+        assert_eq!(press(false, sh, Key::Plus), [Action::VolumeDelta(0.02)]);
+        assert_eq!(press(true, sh, Key::ArrowDown), [Action::Cursor(Move::By(1), true)]);
+        assert_eq!(press(false, alt, Key::V), [Action::ShowVideo]);
+        assert_eq!(press(false, n, Key::Z), [Action::Prev]);
+    }
+
+    #[test]
+    fn rows_never_overlap() {
+        for table in [BINDINGS, PLAYLIST_BINDINGS] {
+            for (i, (ma, ka, _)) in table.iter().enumerate() {
+                for (j, (mb, kb, _)) in table.iter().enumerate() {
+                    assert!(
+                        i == j || ka != kb || !binding_matches(*ma, *mb, *kb),
+                        "rows {i} ({ma:?} {ka:?}) and {j} ({mb:?} {kb:?}) overlap"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn ctrl_l_downloads() {
         assert_eq!(press(false, Modifiers::CTRL, Key::L), [Action::DownloadUrl]);
         assert_eq!(press(false, Modifiers::NONE, Key::L), [Action::AddFiles]);
@@ -352,8 +378,7 @@ mod tests {
     #[test]
     fn keys_map_to_actions() {
         assert_eq!(press(false, Modifiers::NONE, Key::C), [Action::PauseToggle]);
-        // Alt+L must not also count as a plain L: Alt is ignored when matching,
-        // so the Alt binding has to come first and consume the key.
+        // Alt+L must not also count as a plain L.
         assert_eq!(press(false, Modifiers::ALT, Key::L), [Action::ToggleLibrary]);
         assert_eq!(press(false, Modifiers::NONE, Key::L), [Action::AddFiles]);
         assert_eq!(press(false, Modifiers::CTRL, Key::P), [Action::Settings]);
