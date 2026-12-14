@@ -367,7 +367,7 @@ pub(super) struct Refreshed {
     pub now: Option<Track>,
 }
 
-/// `fill_metadata` refreshes only entries that never had tags read.
+/// `fill_metadata` refreshes only entries whose tags were never read or whose file was missing.
 fn needs_metadata(old: &Track, _fresh: &Track) -> bool {
     matches!(old.meta, Meta::Unread | Meta::Missing)
 }

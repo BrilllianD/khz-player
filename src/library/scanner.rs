@@ -348,6 +348,8 @@ pub(crate) mod tests {
         let old = Track { path: path.clone(), meta: Meta::Read { mtime: 5 }, size: 9, ..Default::default() };
         let tx = conn.transaction().unwrap();
         db::upsert_track(&tx, &old).unwrap();
+        // As at the start of a scan: the row counts as unseen until the read marks it.
+        db::clear_seen(&tx, &[PathBuf::from("/m")]).unwrap();
         // The file vanished between the walk and the read: tags::read gives Missing.
         let gone = Some(Track { path: path.clone(), meta: Meta::Missing, ..Default::default() });
         assert_eq!(apply_read(&tx, &path, &gone).unwrap(), 0);
