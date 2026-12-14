@@ -13,7 +13,7 @@ use symphonia::core::formats::{FormatOptions, Track as SymTrack};
 use symphonia::core::io::MediaSourceStream;
 use symphonia::core::meta::MetadataOptions;
 
-use super::{ReplayGain, Track};
+use super::{Meta, ReplayGain, Track};
 
 /// Extensions the scanner picks up. Every one must decode with the symphonia
 /// features enabled in `Cargo.toml` (Opus through the libopus adapter);
@@ -28,19 +28,16 @@ pub fn is_audio(path: &Path) -> bool {
         .is_some_and(|e| AUDIO_EXTENSIONS.iter().any(|a| a.eq_ignore_ascii_case(e)))
 }
 
-pub fn file_stamp(path: &Path) -> (i64, i64) {
-    match std::fs::metadata(path) {
-        Ok(m) => {
-            let mtime = m
-                .modified()
-                .ok()
-                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                .map(|d| d.as_secs() as i64)
-                .unwrap_or(0);
-            (mtime, m.len() as i64)
-        }
-        Err(_) => (0, 0),
-    }
+/// `(mtime, size)`; `None` when the file cannot be stat'ed.
+pub fn file_stamp(path: &Path) -> Option<(i64, i64)> {
+    let m = std::fs::metadata(path).ok()?;
+    let mtime = m
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    Some((mtime, m.len() as i64))
 }
 
 fn clean(s: Option<std::borrow::Cow<'_, str>>, legacy: bool) -> Option<String> {
@@ -138,10 +135,13 @@ fn parse_opts() -> ParseOptions {
 /// Reads metadata; on failure returns a track with only path and file stamp,
 /// so the title falls back to the file stem.
 pub fn read(path: &Path) -> Track {
-    let (mtime, size) = file_stamp(path);
+    let (meta, size) = match file_stamp(path) {
+        Some((mtime, size)) => (Meta::Read { mtime }, size),
+        None => (Meta::Missing, 0),
+    };
     let mut t = Track {
         path: path.to_path_buf(),
-        mtime,
+        meta,
         size,
         ..Default::default()
     };
@@ -270,10 +270,24 @@ mod tests {
         AUDIO_EXTENSIONS, apply_tag, decode_cp1251, fix_cp1251, is_audio, is_lost, parse_rg,
         pick_replay_gain, is_real_video, url_from_tag, CodecParameters, CODEC_ID_MJPEG, SymTrack,
     };
-    use crate::library::{ReplayGain, Track};
+    use super::read;
+    use crate::library::{Meta, ReplayGain, Track};
     use lofty::prelude::*;
     use lofty::tag::{Tag, TagType};
     use std::path::Path;
+
+    #[test]
+    fn read_meta_missing_and_read() {
+        let dir = crate::config::test_dir("tags-meta");
+        let t = read(&dir.join("nope.mp3"));
+        assert_eq!((t.meta, t.size), (Meta::Missing, 0));
+        let f = dir.join("junk.mp3");
+        std::fs::write(&f, b"not audio").unwrap();
+        let t = read(&f);
+        assert!(matches!(t.meta, Meta::Read { mtime } if mtime > 0), "{:?}", t.meta);
+        assert_eq!(t.size, 9);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     fn album_artist_of(raw: &str) -> Option<String> {
         let mut tag = Tag::new(TagType::Id3v2);

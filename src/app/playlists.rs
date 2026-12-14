@@ -125,7 +125,7 @@ impl App {
     pub(super) fn fill_metadata(&mut self, tracks: Vec<Track>) {
         // Not marked dirty: playlists store only paths.
         let now = self.now.as_ref().map(|n| n.path.clone());
-        let r = refresh_entries(&mut self.playlists, now.as_deref(), &tracks, |old, _| old.mtime == 0);
+        let r = refresh_entries(&mut self.playlists, now.as_deref(), &tracks, |old, _| matches!(old.meta, Meta::Unread | Meta::Missing));
         self.after_entries_refreshed(r);
     }
 
@@ -454,6 +454,26 @@ mod tests {
         assert!(!r.changed && r.now.is_none());
         let r = refresh_entries(&mut pls, None, &[track("/a", Some(9.0))], |_, _| false);
         assert!(!r.changed);
+    }
+
+    #[test]
+    fn fill_replaces_only_unread_or_missing() {
+        let track = |p: &str, meta| Track { path: p.into(), meta, ..Default::default() };
+        let mut pls = vec![Playlist::default()];
+        pls[0].tracks = vec![
+            track("/a", Meta::Unread),
+            track("/b", Meta::Missing),
+            track("/c", Meta::Read { mtime: 3 }),
+        ];
+        let fresh = [
+            track("/a", Meta::Read { mtime: 9 }),
+            track("/b", Meta::Read { mtime: 9 }),
+            track("/c", Meta::Read { mtime: 9 }),
+        ];
+        refresh_entries(&mut pls, None, &fresh, |old, _| matches!(old.meta, Meta::Unread | Meta::Missing));
+        assert_eq!(pls[0].tracks[0].meta, Meta::Read { mtime: 9 });
+        assert_eq!(pls[0].tracks[1].meta, Meta::Read { mtime: 9 });
+        assert_eq!(pls[0].tracks[2].meta, Meta::Read { mtime: 3 });
     }
 
     #[test]

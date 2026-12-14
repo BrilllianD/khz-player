@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use rusqlite::types::ValueRef;
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
 
-use super::{ReplayGain, Track};
+use super::{Meta, ReplayGain, Track};
 use crate::playlist::Playlist;
 
 const SCHEMA_V1: &str = "
@@ -216,7 +216,7 @@ fn get_path(r: &Row<'_>, i: usize) -> rusqlite::Result<PathBuf> {
 fn row_to_track(r: &Row<'_>) -> rusqlite::Result<Track> {
     Ok(Track {
         path: get_path(r, 0)?,
-        mtime: r.get(1)?,
+        meta: Meta::from_db(r.get(1)?),
         size: r.get(2)?,
         title: r.get(3)?,
         artist: r.get(4)?,
@@ -266,6 +266,9 @@ pub fn stamps(conn: &Connection) -> rusqlite::Result<HashMap<PathBuf, (i64, i64)
 }
 
 pub fn upsert_track(tx: &Transaction<'_>, t: &Track) -> rusqlite::Result<()> {
+    let Some(mtime) = t.meta.db_mtime() else {
+        return Ok(());
+    };
     tx.prepare_cached(&format!(
         "INSERT INTO tracks ({TRACK_COLS}, seen) \
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, 1) \
@@ -280,7 +283,7 @@ pub fn upsert_track(tx: &Transaction<'_>, t: &Track) -> rusqlite::Result<()> {
     ))?
     .execute(params![
         path_bytes(&t.path),
-        t.mtime,
+        mtime,
         t.size,
         t.title,
         t.artist,
@@ -514,7 +517,7 @@ mod tests {
     fn track(p: &str, title: &str) -> Track {
         Track {
             path: PathBuf::from(p),
-            mtime: 1,
+            meta: Meta::Read { mtime: 1 },
             size: 2,
             title: Some(title.into()),
             artist: Some("A".into()),
@@ -806,7 +809,7 @@ mod tests {
         assert_eq!(v, 6);
         let t = get_track(&conn, Path::new("/m/a.mp3")).unwrap().unwrap();
         assert_eq!(t.title.as_deref(), Some("Known"));
-        assert_eq!(t.mtime, -1);
+        assert_eq!(t.meta, Meta::Stale);
         assert_eq!(t.replay_gain, ReplayGain::default());
         let lists = load_playlists(&conn).unwrap();
         assert_eq!(lists[0].tracks[0].title.as_deref(), Some("Known"));
@@ -882,6 +885,22 @@ mod tests {
             )
             .unwrap();
         assert_eq!(n, 0);
+    }
+
+    #[test]
+    fn upsert_skips_unstorable_meta() {
+        let mut conn = open_memory().unwrap();
+        let tx = conn.transaction().unwrap();
+        upsert_track(&tx, &Track { meta: Meta::Unread, ..track("/m/u.mp3", "u") }).unwrap();
+        upsert_track(&tx, &Track { meta: Meta::Missing, ..track("/m/x.mp3", "x") }).unwrap();
+        tx.commit().unwrap();
+        assert!(load_tracks(&conn).unwrap().is_empty());
+        let tx = conn.transaction().unwrap();
+        upsert_track(&tx, &track("/m/a.mp3", "a")).unwrap();
+        upsert_track(&tx, &Track { meta: Meta::Stale, ..track("/m/a.mp3", "a") }).unwrap();
+        tx.commit().unwrap();
+        assert_eq!(get_track(&conn, Path::new("/m/a.mp3")).unwrap().unwrap().meta, Meta::Stale);
+        assert_eq!(stamps(&conn).unwrap()[Path::new("/m/a.mp3")], (-1, 2));
     }
 
     #[test]

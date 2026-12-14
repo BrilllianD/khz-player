@@ -13,7 +13,7 @@ use crate::eq_presets::{self, Preset};
 use crate::job::{Job, Poll};
 use crate::library::adder::{self, AddEvent};
 use crate::library::scanner::{self, ScanEvent};
-use crate::library::{Track, db, tags};
+use crate::library::{Meta, Track, db, tags};
 use crate::mpris::{self, Caps, Mpris, MprisAction, MprisUpdate};
 use crate::playlist::Playlist;
 use crate::shortcuts::{self, Action};
@@ -376,7 +376,7 @@ impl App {
         let mut untagged: Vec<PathBuf> = Vec::new();
         let mut seen: std::collections::HashSet<&Path> = std::collections::HashSet::new();
         for t in app.playlists.iter().flat_map(|p| p.tracks.iter()) {
-            if t.mtime == 0 && seen.insert(t.path.as_path()) {
+            if matches!(t.meta, Meta::Unread | Meta::Missing) && seen.insert(t.path.as_path()) {
                 untagged.push(t.path.clone());
             }
         }
@@ -634,9 +634,9 @@ impl eframe::App for App {
 }
 
 /// Scan on start when the library is empty, or when a schema migration marked rows stale
-/// (`mtime = -1`, db v6); the stamp check then re-reads exactly those files.
+/// (`Meta::Stale`, db v6); the stamp check then re-reads exactly those files.
 pub(crate) fn needs_rescan(library: &[Track]) -> bool {
-    library.is_empty() || library.iter().any(|t| t.mtime == -1)
+    library.is_empty() || library.iter().any(|t| t.meta == Meta::Stale)
 }
 
 fn expand_tilde(p: &Path) -> PathBuf {
@@ -654,14 +654,16 @@ mod tests {
 
     #[test]
     fn needs_rescan_on_empty_or_stale() {
-        let t = |m| Track {
-            mtime: m,
+        let t = |meta| Track {
+            meta,
             ..Default::default()
         };
+        let r = |mtime| Meta::Read { mtime };
         assert!(needs_rescan(&[]));
-        assert!(!needs_rescan(&[t(5), t(6)]));
-        assert!(needs_rescan(&[t(5), t(6), t(-1)]));
-        assert!(!needs_rescan(&[t(0)]));
+        assert!(!needs_rescan(&[t(r(5)), t(r(6))]));
+        assert!(needs_rescan(&[t(r(5)), t(r(6)), t(Meta::Stale)]));
+        assert!(!needs_rescan(&[t(Meta::Unread)]));
+        assert!(!needs_rescan(&[t(Meta::Missing)]));
     }
 
     #[test]

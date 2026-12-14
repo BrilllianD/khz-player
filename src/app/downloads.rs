@@ -397,6 +397,7 @@ mod tests {
     fn track(p: &str, title: &str) -> Track {
         Track {
             path: PathBuf::from(p),
+            meta: Meta::Read { mtime: 1 },
             title: Some(title.into()),
             ..Default::default()
         }

@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use walkdir::WalkDir;
 
-use super::{Track, db, tags};
+use super::{Meta, Track, db, tags};
 use crate::job::{self, Job, Terminal};
 
 const BATCH: usize = 200;
@@ -125,7 +125,7 @@ fn scan(
         let work: Vec<Option<Track>> = batch
             .iter()
             .map(|path| {
-                if !force && known.get(path) == Some(&tags::file_stamp(path)) {
+                if !force && tags::file_stamp(path).is_some_and(|s| known.get(path) == Some(&s)) {
                     None
                 } else {
                     Some(tags::read(path))
@@ -136,6 +136,8 @@ fn scan(
         for (path, track) in batch.iter().zip(&work) {
             match track {
                 None => db::mark_seen(&tx, path)?,
+                // Vanished since the walk: keep any old row so the next scan re-reads or prunes it.
+                Some(t) if t.meta == Meta::Missing => db::mark_seen(&tx, path)?,
                 Some(t) => {
                     db::upsert_track(&tx, t)?;
                     updated += 1;
@@ -278,7 +280,7 @@ pub(crate) mod tests {
         let db = dir.join("lib.db");
         let wav = music.join("a.wav");
         write_wav(&wav, 8000);
-        db::write_v5_db(&db, &wav, tags::file_stamp(&wav));
+        db::write_v5_db(&db, &wav, tags::file_stamp(&wav).unwrap());
         assert_eq!(run(&music, &db), (1, 1, 0));
         let conn = db::open(&db).unwrap();
         assert_eq!(db::load_tracks(&conn).unwrap()[0].display_title(), "a");

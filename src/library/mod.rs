@@ -16,10 +16,43 @@ pub struct ReplayGain {
     pub album_peak: Option<f32>,
 }
 
+/// Where a track's metadata came from.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Meta {
+    /// Built from a path only (`Track::from_path`, M3U entry, playlist item with no library row).
+    #[default]
+    Unread,
+    /// Tags read (or attempted) from a file with this modification stamp (seconds since epoch).
+    Read { mtime: i64 },
+    /// Library row marked for re-read (db v6 marker).
+    Stale,
+    /// The file could not be stat'ed when the track was built.
+    Missing,
+}
+
+impl Meta {
+    /// The `tracks.mtime` column value; `None` for states that are never stored.
+    pub fn db_mtime(self) -> Option<i64> {
+        match self {
+            Meta::Read { mtime } => Some(mtime),
+            Meta::Stale => Some(-1),
+            Meta::Unread | Meta::Missing => None,
+        }
+    }
+
+    /// Inverse for a stored column value: -1 -> Stale, m -> Read{mtime: m}.
+    pub fn from_db(mtime: i64) -> Meta {
+        match mtime {
+            -1 => Meta::Stale,
+            m => Meta::Read { mtime: m },
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Track {
     pub path: PathBuf,
-    pub mtime: i64,
+    pub meta: Meta,
     pub size: i64,
     pub title: Option<String>,
     pub artist: Option<String>,
@@ -101,5 +134,20 @@ pub fn format_duration(d: Duration) -> String {
         format!("{}:{:02}:{:02}", s / 3600, (s / 60) % 60, s % 60)
     } else {
         format!("{}:{:02}", s / 60, s % 60)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn meta_db_round_trip() {
+        for m in [Meta::Read { mtime: 0 }, Meta::Read { mtime: 1_700_000_000 }, Meta::Stale] {
+            assert_eq!(Meta::from_db(m.db_mtime().unwrap()), m);
+        }
+        assert_eq!(Meta::Unread.db_mtime(), None);
+        assert_eq!(Meta::Missing.db_mtime(), None);
+        assert_eq!(Track::from_path(PathBuf::from("/a.mp3")).meta, Meta::Unread);
     }
 }
