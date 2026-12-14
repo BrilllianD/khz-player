@@ -697,6 +697,43 @@ mod tests {
     }
 
     #[test]
+    fn menu_target_does_not_follow_a_moved_row() {
+        let t = |p: &str| Track { path: p.into(), ..Default::default() };
+        let target = MenuTarget { row: 1, path: "/m/b.mp3".into() };
+        assert_eq!(menu_row(&target, &[t("/m/a.mp3"), t("/m/b.mp3"), t("/m/c.mp3")]), Some(1));
+        // Row 0 removed: b is row 0 now, row 1 is c.
+        assert_eq!(menu_row(&target, &[t("/m/b.mp3"), t("/m/c.mp3")]), None);
+        // Sorted: c is row 1.
+        assert_eq!(menu_row(&target, &[t("/m/a.mp3"), t("/m/c.mp3"), t("/m/b.mp3")]), None);
+        // Shrunk below the row.
+        assert_eq!(menu_row(&target, &[t("/m/a.mp3")]), None);
+        // Duplicate path: target {1, a}, row 0 removed leaves [a, b]; row 1 is b.
+        let dup = MenuTarget { row: 1, path: "/m/a.mp3".into() };
+        assert_eq!(menu_row(&dup, &[t("/m/a.mp3"), t("/m/a.mp3"), t("/m/b.mp3")]), Some(1));
+        assert_eq!(menu_row(&dup, &[t("/m/a.mp3"), t("/m/b.mp3")]), None);
+    }
+
+    #[test]
+    fn row_ids_follow_list_and_row_not_screen_position() {
+        let l = list_id(Some(7), 0);
+        assert_eq!(row_id(l, 5), row_id(l, 5));
+        assert_ne!(row_id(l, 5), row_id(l, 6));
+        assert_eq!(list_id(Some(7), 0), list_id(Some(7), 3));
+        assert_ne!(list_id(Some(7), 0), list_id(Some(8), 0));
+    }
+
+    #[test]
+    fn drop_outside_list_moves_nothing() {
+        let clip = Rect::from_min_max(pos2(0.0, 17.0), pos2(200.0, 100.0));
+        let row = |top: f32| Rect::from_min_max(pos2(0.0, top), pos2(200.0, top + 17.0));
+        assert_eq!(drop_gap_at(pos2(250.0, 45.0), 2, 3, row(34.0), clip), None);
+        assert_eq!(drop_gap_at(pos2(-5.0, 45.0), 2, 3, row(34.0), clip), None);
+        // Row 0 scrolled above the clip.
+        assert_eq!(drop_gap_at(pos2(100.0, 10.0), 0, 3, row(0.0), clip), None);
+        assert_eq!(drop_gap_at(pos2(100.0, 45.0), 2, 3, row(34.0), clip), Some(3));
+    }
+
+    #[test]
     fn take_scroll_drops_request_on_empty_list() {
         let mut slot = Some((3, ScrollMode::Third));
         assert_eq!(take_scroll(&mut slot, 0), None);
