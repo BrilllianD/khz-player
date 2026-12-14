@@ -346,12 +346,13 @@ impl Playlist {
             .iter()
             .map(|&i| old[i].take().expect("index used once"))
             .collect();
-        self.current = self.current.map(|c| new_pos[c]);
-        self.queue = self.queue.iter().map(|&q| new_pos[q]).collect();
+        let at = |i: usize| new_pos.get(i).copied();
+        self.current = self.current.and_then(at);
+        self.queue = self.queue.iter().copied().filter_map(at).collect();
         self.cursor = self.cursor.filter(|&c| c < n).map(|c| new_pos[c]);
         self.resume_at = self.resume_at.map(|r| if r < n { new_pos[r] } else { r });
-        self.anchor = self.anchor.map(|a| new_pos[a]);
-        self.selected = self.selected.iter().map(|&i| new_pos[i]).collect();
+        self.anchor = self.anchor.and_then(at);
+        self.selected = self.selected.iter().copied().filter_map(at).collect();
         self.invalidate_shuffle();
         self.dirty = true;
         true
@@ -473,8 +474,10 @@ impl Playlist {
         }
     }
 
-    /// Computes the next index without changing state.
-    /// `auto` is true when advancing because a track finished.
+    /// Predicts the row `next` with the same arguments would return. Never
+    /// moves `current`, the queue or the resume point; it may build the
+    /// shuffle order. `None` when that row cannot be known: end of the list,
+    /// or a shuffle wrap (`next` reshuffles there).
     pub fn peek_next(&mut self, repeat: Repeat, shuffle: bool, auto: bool) -> Option<usize> {
         if self.tracks.is_empty() {
             return None;
@@ -491,12 +494,9 @@ impl Playlist {
             if self.current.is_none() {
                 return self.shuffle_order.first().copied();
             }
-            match self.shuffle_order.get(self.shuffle_pos + 1) {
-                Some(&i) => Some(i),
-                // A wrap reshuffles, which cannot be predicted ahead of time.
-                None if repeat != Repeat::Off && !auto => Some(self.shuffle_order[0]),
-                None => None,
-            }
+            // Past the end is a wrap; `next` reshuffles there, which cannot be
+            // predicted ahead of time.
+            self.shuffle_order.get(self.shuffle_pos + 1).copied()
         } else {
             // The row after the current one, or the row that followed a
             // removed current one.
@@ -1024,6 +1024,28 @@ mod tests {
         assert_eq!(p.current, Some(5));
         assert_eq!(p.anchor, Some(4));
         assert_eq!(p.current_track().unwrap().display_title(), "4");
+    }
+
+    #[test]
+    fn move_selected_drops_stale_indices() {
+        let mut p = pl(4);
+        p.selected = [1, 9].into();
+        p.anchor = Some(9);
+        p.queue.push_back(9);
+        assert!(p.move_selected(4));
+        assert_eq!(names(&p), ["0", "2", "3", "1"]);
+        assert_eq!(p.selected, [3].into());
+        assert_eq!(p.anchor, None);
+        assert!(p.queue.is_empty());
+    }
+
+    #[test]
+    fn peek_next_shuffle_wrap_is_unknown() {
+        let mut p = pl(4);
+        p.ensure_shuffle();
+        p.current = p.shuffle_order.last().copied();
+        assert_eq!(p.peek_next(Repeat::All, true, false), None);
+        assert_eq!(p.peek_next(Repeat::All, true, true), None);
     }
 
     #[test]

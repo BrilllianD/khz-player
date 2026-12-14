@@ -235,16 +235,21 @@ pub fn migrate_legacy_dirs() {
     migrate_dirs(&pairs);
 }
 
+/// Where config and data go when the platform gives no home directory.
+fn fallback_dir() -> PathBuf {
+    std::env::temp_dir().join("khz-player")
+}
+
 pub fn config_dir() -> PathBuf {
     project_dirs()
         .map(|d| d.config_dir().to_path_buf())
-        .unwrap_or_else(|| PathBuf::from(".khz-player"))
+        .unwrap_or_else(fallback_dir)
 }
 
 pub fn data_dir() -> PathBuf {
     project_dirs()
         .map(|d| d.data_dir().to_path_buf())
-        .unwrap_or_else(|| PathBuf::from(".khz-player"))
+        .unwrap_or_else(fallback_dir)
 }
 
 impl Config {
@@ -291,7 +296,18 @@ impl Config {
                 None => msg,
             });
         }
-        cfg.clamp();
+        let clamped = cfg.clamp();
+        if !clamped.is_empty() {
+            let name = path.file_name().map_or_else(|| "config".into(), |n| n.to_string_lossy());
+            let msg = format!(
+                "{name}: out-of-range value(s) pulled into range: {}",
+                clamped.join(", ")
+            );
+            err = Some(match err {
+                Some(e) => format!("{e}; {msg}"),
+                None => msg,
+            });
+        }
         (cfg, err)
     }
 
@@ -324,8 +340,11 @@ impl Config {
         write_atomic(path, &toml::to_string_pretty(self)?)
     }
 
-    /// Pulls hand-edited values back into range.
-    pub fn clamp(&mut self) {
+    /// Pulls hand-edited values back into range. Returns the keys whose value
+    /// changed (a NaN counts as changed).
+    pub fn clamp(&mut self) -> Vec<&'static str> {
+        let same = |a: f32, b: f32| a.to_bits() == b.to_bits();
+        let before = self.clone();
         let d = Self::default();
         self.volume = in_range(self.volume, 0.0, 1.0, d.volume);
         self.balance = in_range(self.balance, -1.0, 1.0, 0.0);
@@ -348,6 +367,28 @@ impl Config {
             .folder
             .take()
             .filter(|p| !p.as_os_str().to_string_lossy().trim().is_empty());
+        let mut changed = Vec::new();
+        let mut note = |key: &'static str, hit: bool| {
+            if hit {
+                changed.push(key);
+            }
+        };
+        note("volume", !same(before.volume, self.volume));
+        note("balance", !same(before.balance, self.balance));
+        note("animation_fps", before.animation_fps != self.animation_fps);
+        note("sleep_minutes", before.sleep_minutes != self.sleep_minutes);
+        note("eq.preamp", !same(before.eq.preamp, self.eq.preamp));
+        note(
+            "eq.bands",
+            !before.eq.bands.iter().zip(&self.eq.bands).all(|(&a, &b)| same(a, b)),
+        );
+        note("replaygain.preamp_db", !same(before.replaygain.preamp_db, self.replaygain.preamp_db));
+        note(
+            "replaygain.untagged_db",
+            !same(before.replaygain.untagged_db, self.replaygain.untagged_db),
+        );
+        note("download.max_height", before.download.max_height != self.download.max_height);
+        changed
     }
 }
 
@@ -1001,7 +1042,10 @@ mod tests {
         )
         .unwrap();
         let (c, err) = Config::load_from(&path);
-        assert!(err.is_none());
+        assert_eq!(
+            err.as_deref(),
+            Some("config.toml: out-of-range value(s) pulled into range: volume, balance, animation_fps, sleep_minutes, eq.preamp, eq.bands, replaygain.preamp_db, replaygain.untagged_db")
+        );
         assert_eq!(c.volume, 1.0);
         assert_eq!(c.balance, -1.0);
         assert_eq!(c.animation_fps, 60);
@@ -1015,10 +1059,16 @@ mod tests {
     }
 
     #[test]
+    fn fallback_dir_is_absolute() {
+        assert!(fallback_dir().is_absolute());
+    }
+
+    #[test]
     fn sleep_minutes_zero_clamps_to_one() {
         let mut c: Config = toml::from_str("sleep_minutes = 0\n").unwrap();
-        c.clamp();
+        assert_eq!(c.clamp(), ["sleep_minutes"]);
         assert_eq!(c.sleep_minutes, 1);
+        assert!(Config::default().clamp().is_empty());
     }
 
     #[test]
@@ -1065,7 +1115,7 @@ mod tests {
         for (written, want) in [(0, 144), (99999, 4320), (480, 480)] {
             std::fs::write(&path, format!("[download]\nmax_height = {written}\n")).unwrap();
             let (c, err) = Config::load_from(&path);
-            assert!(err.is_none());
+            assert_eq!(err.is_some(), written != 480);
             assert_eq!(c.download.max_height, want);
         }
     }

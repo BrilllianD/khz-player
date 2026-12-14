@@ -4,6 +4,7 @@
 
 Native Opus playback, downloads with yt-dlp, and video in a separate mpv window.
 
+- A config value outside its range is named in the start notice instead of being changed silently.
 - The sleep timer no longer returns to full volume when its pause did not take; it pauses again.
 - Short accented titles that mix plain Latin and accented letters ("Ça été") are no longer
   mistaken for Russian text, out-of-range ReplayGain tags are ignored, playlist files that list
