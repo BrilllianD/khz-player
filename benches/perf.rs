@@ -4,13 +4,10 @@ use std::hint::black_box;
 use std::path::{Path, PathBuf};
 
 use criterion::{BatchSize, Criterion, criterion_group, criterion_main};
-use khz_player::audio::decoder::Decoder;
-use khz_player::audio::dsp::{EqParams, Equalizer};
-use khz_player::audio::resample::Resampler;
-use khz_player::audio::spectrum::Spectrum;
-use khz_player::library::Track;
-use khz_player::theme::Theme;
-use khz_player::ui::library_panel::{self, Cache};
+use khz_player::{
+    Decoder, EqParams, Equalizer, Resampler, Spectrum, Theme, Track,
+    library_panel::{self, Cache},
+};
 
 const RATE: u32 = 48000;
 

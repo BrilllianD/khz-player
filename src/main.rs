@@ -4,7 +4,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use khz_player::{app, config, mpris};
+use khz_player::{
+    App, Config, Forward, OWNER_WAIT, forward_to_running, initial_viewport, migrate_legacy_dirs,
+    project_dirs,
+};
 use tracing_subscriber::EnvFilter;
 
 const ICON_PNG: &[u8] = include_bytes!("../assets/icons/dark/png/khz-icon-dark-256.png");
@@ -56,7 +59,7 @@ fn lock_path() -> Option<PathBuf> {
     if let Some(dir) = base.as_ref().and_then(|b| b.runtime_dir()) {
         return Some(dir.join("khz-player.lock"));
     }
-    let dirs = config::project_dirs()?;
+    let dirs = project_dirs()?;
     let dir = dirs.cache_dir();
     let _ = std::fs::create_dir_all(dir);
     Some(dir.join("instance.lock"))
@@ -100,7 +103,7 @@ fn main() -> eframe::Result {
     // Taken before the config, the database and the window; held until `main` returns.
     let (_lock, wait) = match lock_path().map(|p| try_instance_lock(&p).map_err(|e| (p, e))) {
         Some(Ok(Some(f))) => (Some(f), Duration::ZERO),
-        Some(Ok(None)) => (None, mpris::OWNER_WAIT),
+        Some(Ok(None)) => (None, OWNER_WAIT),
         Some(Err((p, e))) => {
             tracing::warn!("cannot take the instance lock {}: {e}", p.display());
             (None, Duration::ZERO)
@@ -111,17 +114,17 @@ fn main() -> eframe::Result {
         }
     };
 
-    match mpris::forward_to_running(&paths, wait) {
-        mpris::Forward::Forwarded => return Ok(()),
-        mpris::Forward::Failed(e) => {
+    match forward_to_running(&paths, wait) {
+        Forward::Forwarded => return Ok(()),
+        Forward::Failed(e) => {
             eprintln!("khz-player: cannot reach the running instance: {e}");
             std::process::exit(1);
         }
-        mpris::Forward::NotRunning => {}
+        Forward::NotRunning => {}
     }
-    config::migrate_legacy_dirs();
-    let (cfg, cfg_error) = config::Config::load();
-    let (size, min) = app::initial_viewport(&cfg);
+    migrate_legacy_dirs();
+    let (cfg, cfg_error) = Config::load();
+    let (size, min) = initial_viewport(&cfg);
     // X11 shows this; Wayland compositors take the icon from the desktop file.
     let icon = eframe::icon_data::from_png_bytes(ICON_PNG).expect("embedded icon is a valid PNG");
 
@@ -148,7 +151,7 @@ fn main() -> eframe::Result {
     eframe::run_native(
         "khz-player",
         options,
-        Box::new(move |cc| Ok(Box::new(app::App::new(cc, cfg, paths, cfg_error)))),
+        Box::new(move |cc| Ok(Box::new(App::new(cc, cfg, paths, cfg_error)))),
     )
 }
 

@@ -1,19 +1,36 @@
-//! khz-player library crate: everything except the entry point, so benches can reach it.
+//! khz-player library crate: everything except the entry point; only what `main.rs` and the benches use is public.
 
-pub mod app;
-pub mod audio;
-pub mod config;
-pub mod dialog;
-pub mod download;
-pub mod eq_presets;
-pub mod fonts;
-pub mod job;
-pub mod library;
-pub mod m3u;
-pub mod mpris;
-pub mod playlist;
-pub mod shortcuts;
-pub mod theme;
-pub mod theme_watch;
-pub mod ui;
-pub mod video;
+mod app;
+mod audio;
+mod config;
+mod dialog;
+mod download;
+mod eq_presets;
+mod fonts;
+mod job;
+mod library;
+mod m3u;
+mod mpris;
+mod playlist;
+mod shortcuts;
+mod theme;
+mod theme_watch;
+mod ui;
+mod video;
+
+pub use app::{App, initial_viewport};
+pub use audio::{
+    decoder::Decoder,
+    dsp::{EqParams, Equalizer},
+    resample::Resampler,
+    spectrum::Spectrum,
+};
+pub use config::{Config, migrate_legacy_dirs, project_dirs};
+pub use library::Track;
+pub use mpris::{Forward, OWNER_WAIT, forward_to_running};
+pub use theme::Theme;
+
+/// Library tree items the benches drive.
+pub mod library_panel {
+    pub use crate::ui::library_panel::{Cache, refresh, tree};
+}
