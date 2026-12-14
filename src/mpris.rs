@@ -695,10 +695,7 @@ mod tests {
             .lines()
             .find(|l| l.starts_with("MimeType="))
             .unwrap();
-        let all: Vec<&str> = line["MimeType=".len()..].split(';').filter(|x| !x.is_empty()).collect();
-        assert!(all.contains(&"inode/directory"));
-        let audio: Vec<&str> = all.into_iter().filter(|x| *x != "inode/directory").collect();
-        assert_eq!(audio, MIME_TYPES);
+        assert_eq!(line, format!("MimeType={};inode/directory;", MIME_TYPES.join(";")));
     }
 
     #[test]
