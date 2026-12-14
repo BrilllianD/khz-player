@@ -47,10 +47,7 @@ fn mark_missing(playlists: &mut [Playlist], paths: &HashSet<PathBuf>) {
 
 impl App {
     pub fn track_for(&self, path: &Path) -> Track {
-        self.db
-            .as_ref()
-            .and_then(|db| db::get_track(db, path).ok().flatten())
-            .unwrap_or_else(|| tags::read(path))
+        adder::track_for(self.db.as_ref(), path)
     }
 
     /// Adds files, directories (recursively) and playlist files to the active playlist

@@ -26,7 +26,7 @@ pub fn is_playlist_file(p: &Path) -> bool {
 }
 
 /// Track metadata from the library, else read from the file.
-fn track_for(conn: Option<&Connection>, path: &Path) -> Track {
+pub fn track_for(conn: Option<&Connection>, path: &Path) -> Track {
     conn.and_then(|c| db::get_track(c, path).ok().flatten())
         .unwrap_or_else(|| tags::read(path))
 }
@@ -38,19 +38,48 @@ fn send_chunks(tracks: Vec<Track>, send: &dyn Fn(AddEvent)) {
     }
 }
 
-fn collect(paths: &[PathBuf], conn: Option<&Connection>, send: &dyn Fn(AddEvent)) {
+fn collect(
+    paths: &[PathBuf],
+    conn: Option<&Connection>,
+    cancel: &dyn Fn() -> bool,
+    send: &dyn Fn(AddEvent),
+) {
     for p in paths {
         if p.is_dir() {
-            let mut files: Vec<PathBuf> = WalkDir::new(p)
-                .follow_links(true)
+            let mut found = Vec::new();
+            let mut unreadable = 0usize;
+            let mut first_error = String::new();
+            for entry in WalkDir::new(p).follow_links(true) {
+                if cancel() {
+                    return;
+                }
+                match entry {
+                    Ok(e) => found.push(e),
+                    Err(e) => {
+                        if unreadable == 0 {
+                            first_error = e.to_string();
+                        }
+                        unreadable += 1;
+                    }
+                }
+            }
+            if unreadable > 0 {
+                send(AddEvent::Problem(format!(
+                    "{}: {unreadable} entries could not be read ({first_error})",
+                    p.display()
+                )));
+            }
+            let mut files: Vec<PathBuf> = found
                 .into_iter()
-                .filter_map(Result::ok)
                 .filter(|e| e.file_type().is_file() && tags::is_audio(e.path()))
                 .map(|e| e.into_path())
                 .collect();
             files.sort();
             let mut batch = Vec::new();
             for f in &files {
+                if cancel() {
+                    return;
+                }
                 batch.push(track_for(conn, f));
                 if batch.len() == BATCH {
                     send(AddEvent::Tracks(std::mem::take(&mut batch)));
@@ -60,19 +89,33 @@ fn collect(paths: &[PathBuf], conn: Option<&Connection>, send: &dyn Fn(AddEvent)
         } else if is_playlist_file(p) {
             match m3u::read(p) {
                 Ok(entries) => {
-                    let tracks = entries
-                        .iter()
-                        .map(|e| {
-                            if e.path.exists() {
-                                track_for(conn, &e.path)
+                    let mut tracks = Vec::new();
+                    let mut skipped = 0usize;
+                    for e in &entries {
+                        if cancel() {
+                            return;
+                        }
+                        if e.path.exists() {
+                            if e.path.is_dir() || is_playlist_file(&e.path) {
+                                skipped += 1;
                             } else {
-                                let mut t = Track::from_path(e.path.clone());
-                                t.title = e.title.clone();
-                                t.duration_ms = e.duration_secs.map(|s| s as u64 * 1000);
-                                t
+                                tracks.push(track_for(conn, &e.path));
                             }
-                        })
-                        .collect();
+                        } else {
+                            let mut t = Track::from_path(e.path.clone());
+                            t.title = e.title.clone();
+                            t.duration_ms = e
+                                .duration_secs
+                                .and_then(|s| u64::try_from(s).ok()?.checked_mul(1000));
+                            tracks.push(t);
+                        }
+                    }
+                    if skipped > 0 {
+                        send(AddEvent::Problem(format!(
+                            "{}: skipped {skipped} entries that are folders or playlists",
+                            p.display()
+                        )));
+                    }
                     send_chunks(tracks, send);
                 }
                 Err(e) => send(AddEvent::Problem(format!(
@@ -96,12 +139,20 @@ impl Terminal for AddEvent {
 
 pub fn start(paths: Vec<PathBuf>, db_path: PathBuf, repaint: egui::Context) -> Job<AddEvent> {
     job::spawn("playlist-add", repaint, move |sink, cancel| {
-        let conn = db::open(&db_path).ok();
+        let conn = match db::open(&db_path) {
+            Ok(c) => Some(c),
+            Err(e) => {
+                tracing::warn!("add: cannot open library db {}: {e}", db_path.display());
+                None
+            }
+        };
         for p in &paths {
             if cancel.is_set() {
                 break;
             }
-            collect(std::slice::from_ref(p), conn.as_ref(), &|ev| sink.send(ev));
+            collect(std::slice::from_ref(p), conn.as_ref(), &|| cancel.is_set(), &|ev| {
+                sink.send(ev)
+            });
         }
         sink.send(AddEvent::Done);
     })
@@ -117,7 +168,7 @@ mod tests {
 
     fn run(paths: &[PathBuf]) -> Vec<AddEvent> {
         let sink = RefCell::new(Vec::new());
-        collect(paths, None, &|ev| sink.borrow_mut().push(ev));
+        collect(paths, None, &|| false, &|ev| sink.borrow_mut().push(ev));
         sink.into_inner()
     }
 
@@ -193,5 +244,79 @@ mod tests {
         write_wav(&d.join("z.wav"), 800);
         let ev = run(&[d.join("z.wav"), d.join("dir")]);
         assert_eq!(track_paths(&ev), vec![d.join("z.wav"), d.join("dir/a.wav")]);
+    }
+
+    fn problems(events: &[AddEvent]) -> Vec<&String> {
+        events
+            .iter()
+            .filter_map(|e| match e {
+                AddEvent::Problem(m) => Some(m),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn cancel_stops_inside_a_folder() {
+        let d = test_dir("adder-cancel");
+        write_wav(&d.join("a.wav"), 800);
+        write_wav(&d.join("b.wav"), 800);
+        let sink = RefCell::new(Vec::new());
+        collect(std::slice::from_ref(&d), None, &|| true, &|ev| sink.borrow_mut().push(ev));
+        assert!(!sink.into_inner().iter().any(|e| matches!(e, AddEvent::Tracks(_))));
+    }
+
+    #[test]
+    fn walk_errors_are_reported() {
+        let d = test_dir("adder-walk-err");
+        write_wav(&d.join("a.wav"), 800);
+        std::os::unix::fs::symlink(d.join("nowhere.wav"), d.join("l.wav")).unwrap();
+        let ev = run(std::slice::from_ref(&d));
+        let p = problems(&ev);
+        assert_eq!(p.len(), 1);
+        assert!(p[0].contains("1 entries could not be read"), "{}", p[0]);
+        assert_eq!(track_paths(&ev), vec![d.join("a.wav")]);
+    }
+
+    #[test]
+    fn m3u_skips_folders_and_playlists() {
+        let d = test_dir("adder-m3u-skip");
+        std::fs::create_dir_all(d.join("sub")).unwrap();
+        write_wav(&d.join("a.wav"), 800);
+        std::fs::write(d.join("other.m3u"), "#EXTM3U\n").unwrap();
+        let list = d.join("l.m3u");
+        std::fs::write(
+            &list,
+            format!(
+                "{}\n{}\n{}\n",
+                d.join("a.wav").display(),
+                d.join("sub").display(),
+                d.join("other.m3u").display()
+            ),
+        )
+        .unwrap();
+        let ev = run(&[list]);
+        assert_eq!(track_paths(&ev), vec![d.join("a.wav")]);
+        let p = problems(&ev);
+        assert_eq!(p.len(), 1);
+        assert!(p[0].contains("skipped 2"), "{}", p[0]);
+    }
+
+    #[test]
+    fn huge_extinf_duration_does_not_overflow() {
+        let d = test_dir("adder-huge");
+        let list = d.join("l.m3u");
+        std::fs::write(&list, format!("#EXTM3U\n#EXTINF:9223372036854775807,Huge\n{}\n", d.join("gone.mp3").display()))
+            .unwrap();
+        let ev = run(&[list]);
+        let tracks: Vec<&Track> = ev
+            .iter()
+            .flat_map(|e| match e {
+                AddEvent::Tracks(t) => t.iter().collect(),
+                _ => Vec::new(),
+            })
+            .collect();
+        assert_eq!(tracks.len(), 1);
+        assert_eq!(tracks[0].duration_ms, None);
     }
 }

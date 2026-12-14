@@ -55,7 +55,8 @@ fn is_lost(s: &str) -> bool {
 /// Old Russian rips store CP1251 bytes in tags declared as Latin-1, which decode
 /// to strings like "ËÅÌÏÉÀÄÀ". Re-decode when the text is only Latin-1, at least 3
 /// characters fall in the CP1251 Cyrillic range (0xC0..=0xFF) and they make up at
-/// least half of the letters. Short real Latin-1 like "Café" stays.
+/// least half of the letters, and no word mixes ASCII letters with them. Short real
+/// Latin-1 like "Café" or "Ça été" stays.
 pub fn fix_cp1251(s: &str) -> String {
     if s.chars().any(|c| c as u32 > 0xFF) {
         return s.to_string();
@@ -63,6 +64,16 @@ pub fn fix_cp1251(s: &str) -> String {
     let letters = s.chars().filter(|c| c.is_alphabetic()).count();
     let high = s.chars().filter(|&c| (0xC0..=0xFF).contains(&(c as u32))).count();
     if high < 3 || high * 2 < letters {
+        return s.to_string();
+    }
+    // Latin-1 text puts accents inside Latin words; mojibake words have no ASCII letters.
+    let mixed = s
+        .split(|c: char| c.is_whitespace() || c.is_ascii_punctuation())
+        .any(|w| {
+            w.chars().any(|c| c.is_ascii_alphabetic())
+                && w.chars().any(|c| (0xC0..=0xFF).contains(&(c as u32)))
+        });
+    if mixed {
         return s.to_string();
     }
     s.chars().map(|c| cp1251_char(c as u8)).collect()
@@ -101,12 +112,16 @@ fn parse_rg(s: &str) -> Option<f32> {
     s.trim().replace(',', ".").parse::<f32>().ok().filter(|v| v.is_finite())
 }
 
+/// Beyond any real ReplayGain value (ID3 RVA2 tops out near +-64 dB); larger gains are dropped.
+const MAX_TAG_GAIN_DB: f32 = 64.0;
+
 fn replay_gain(tag: &Tag) -> ReplayGain {
     let get = |k: ItemKey| tag.get_string(k).and_then(parse_rg);
+    let gain = |k: ItemKey| get(k).filter(|g| g.abs() <= MAX_TAG_GAIN_DB);
     ReplayGain {
-        track_gain_db: get(ItemKey::ReplayGainTrackGain),
+        track_gain_db: gain(ItemKey::ReplayGainTrackGain),
         track_peak: get(ItemKey::ReplayGainTrackPeak).filter(|p| *p >= 0.0),
-        album_gain_db: get(ItemKey::ReplayGainAlbumGain),
+        album_gain_db: gain(ItemKey::ReplayGainAlbumGain),
         album_peak: get(ItemKey::ReplayGainAlbumPeak).filter(|p| *p >= 0.0),
     }
 }
@@ -360,6 +375,13 @@ mod tests {
         let mut t = Track::default();
         apply_tag(&mut t, &Tag::new(TagType::VorbisComments));
         assert_eq!(t.replay_gain, ReplayGain::default());
+        let mut tag = Tag::new(TagType::VorbisComments);
+        tag.insert_text(ItemKey::ReplayGainTrackGain, "+99 dB".into());
+        tag.insert_text(ItemKey::ReplayGainAlbumGain, "-64 dB".into());
+        let mut t = Track::default();
+        apply_tag(&mut t, &tag);
+        assert_eq!(t.replay_gain.track_gain_db, None);
+        assert_eq!(t.replay_gain.album_gain_db, Some(-64.0));
     }
 
     #[test]
@@ -567,6 +589,7 @@ mod tests {
         assert_eq!(fix_cp1251("Ïðèâåò"), "Привет");
         assert_eq!(fix_cp1251("Àðèÿ - Îáìàí"), "Ария - Обман");
         assert_eq!(fix_cp1251("¨æèê"), "Ёжик");
+        assert_eq!(fix_cp1251("×åðíûé ïëàù"), "Черный плащ");
     }
 
     #[test]
@@ -591,6 +614,8 @@ mod tests {
         assert_eq!(fix_cp1251("Éé"), "Éé");
         assert_eq!(fix_cp1251("Ça"), "Ça");
         assert_eq!(fix_cp1251("Café"), "Café");
+        assert_eq!(fix_cp1251("Ça été"), "Ça été");
+        assert_eq!(fix_cp1251("Où été"), "Où été");
     }
 
     #[test]

@@ -4,6 +4,10 @@
 
 Native Opus playback, downloads with yt-dlp, and video in a separate mpv window.
 
+- Short French or other accented titles are no longer mistaken for Russian text, out-of-range
+  ReplayGain tags are ignored, playlist files that list folders or other playlists skip those
+  entries with a message, unreadable entries in an added folder are reported, and deleting a
+  playlist stops a folder still being added to it.
 - A library folder on an unplugged or unmounted drive no longer makes every start rescan the
   whole library.
 - The playlist no longer checks files on disk while it is drawn, so it does not stall on a slow
