@@ -100,7 +100,7 @@ fn section_split(
         |ui| {
             let h = body_height(ui);
             ui.set_min_size(egui::vec2(ui.available_width(), h));
-            egui::ScrollArea::vertical()
+            egui::ScrollArea::both()
                 .id_salt(("settings-body", sel.get()))
                 .auto_shrink([false, false])
                 .max_height(h)
@@ -654,6 +654,19 @@ mod tests {
     }
 
     fn modal_frame(ctx: &egui::Context, events: Vec<Event>, section: &mut Section) -> Rects {
+        modal_frame_with(ctx, events, section, &|ui, _| {
+            ui.label("right column");
+        })
+    }
+
+    /// `modal_frame` with `body` as the content of the right column. `Rects::right` is the
+    /// rect of the first widget `body` adds.
+    fn modal_frame_with(
+        ctx: &egui::Context,
+        events: Vec<Event>,
+        section: &mut Section,
+        body: &dyn Fn(&mut egui::Ui, Section),
+    ) -> Rects {
         let mut out = None;
         frame(ctx, events, |ui| {
             let r = Modal::new(Id::new("t")).show(ui.ctx(), |ui| {
@@ -664,7 +677,9 @@ mod tests {
                 let mut shown = Section::Library;
                 let split = section_split(ui, section, |ui, s| {
                     shown = s;
-                    right = ui.label("right column").rect;
+                    let before = ui.cursor().min;
+                    body(ui, s);
+                    right = Rect::from_min_size(before, egui::Vec2::ZERO);
                 });
                 ui.separator();
                 let close = ui.button("Close").rect;
@@ -839,5 +854,146 @@ mod tests {
             assert_eq!(rects, rest_rects, "hover on {i} moved a button");
             assert_eq!(after, rest_after, "hover on {i} moved what follows");
         }
+    }
+
+    /// Stub bodies of very different sizes, one per section.
+    fn stub_body(ui: &mut egui::Ui, s: Section) {
+        match s {
+            Section::Library => {
+                for i in 0..40 {
+                    ui.label(format!("line {i}"));
+                }
+            }
+            Section::Playback => {
+                ui.label("one");
+            }
+            Section::Audio => {
+                ui.allocate_space(egui::vec2(900.0, 10.0));
+            }
+            Section::Appearance => {
+                ui.add(egui::Label::new("word ".repeat(120)).wrap());
+            }
+            Section::Downloads => {}
+        }
+    }
+
+    fn modal_is_one_size_in(ctx: egui::Context) {
+        let mut section = Section::Library;
+        let mut last = settle_with(&ctx, Vec::new(), &mut section);
+        let mut modals = Vec::new();
+        for (i, (want, _)) in SECTIONS.iter().enumerate() {
+            let target = item(&last, i);
+            let button = |pressed| Event::PointerButton {
+                pos: target,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Default::default(),
+            };
+            modal_frame_with(&ctx, vec![Event::PointerMoved(target)], &mut section, &stub_body);
+            modal_frame_with(&ctx, vec![button(true)], &mut section, &stub_body);
+            modal_frame_with(&ctx, vec![button(false)], &mut section, &stub_body);
+            assert_eq!(section, *want, "click on item {i} did not switch");
+            let mut r = modal_frame_with(&ctx, Vec::new(), &mut section, &stub_body);
+            for _ in 0..4 {
+                r = modal_frame_with(&ctx, Vec::new(), &mut section, &stub_body);
+            }
+            modals.push(r.modal);
+            last = r;
+        }
+        for (i, m) in modals.iter().enumerate() {
+            assert_eq!(*m, modals[0], "section {i} has another modal rect");
+            assert!(
+                Rect::from_min_size(Pos2::ZERO, SCREEN).contains_rect(*m),
+                "modal off screen in section {i}: {m:?}"
+            );
+        }
+    }
+
+    fn settle_with(ctx: &egui::Context, events: Vec<Event>, section: &mut Section) -> Rects {
+        let mut r = modal_frame_with(ctx, events, section, &stub_body);
+        for _ in 0..4 {
+            r = modal_frame_with(ctx, Vec::new(), section, &stub_body);
+        }
+        r
+    }
+
+    #[test]
+    fn modal_is_one_size_for_every_section() {
+        modal_is_one_size_in(ctx());
+    }
+
+    #[test]
+    fn modal_is_one_size_for_every_section_with_a_tall_font() {
+        modal_is_one_size_in(tall_ctx());
+    }
+
+    #[test]
+    fn form_controls_share_one_left_edge() {
+        let ctx = ctx();
+        let mut lefts: Vec<(&str, f32)> = Vec::new();
+        for _ in 0..3 {
+            lefts.clear();
+            frame(&ctx, Vec::new(), |ui| {
+                // The left edge of the first control of a row, as the control closure sees it.
+                let mut edge = |ui: &mut egui::Ui, name, label, add: &dyn Fn(&mut egui::Ui)| {
+                    let mut x = 0.0;
+                    row(ui, label, |ui| {
+                        x = ui.cursor().left();
+                        add(ui);
+                    });
+                    lefts.push((name, x));
+                };
+                form(ui, "t-a", |ui| {
+                    edge(ui, "checkbox", "", &|ui| {
+                        ui.checkbox(&mut false, "");
+                    });
+                    edge(ui, "sleep", "Sleep timer", &|ui| {
+                        ui.add(egui::DragValue::new(&mut 5).suffix(" min"));
+                        let _ = ui.button("Start");
+                    });
+                    edge(ui, "slider", "Highest video height", &|ui| {
+                        ui.add(egui::Slider::new(&mut 1.0_f64, 0.0..=2.0));
+                    });
+                });
+                form(ui, "t-b", |ui| {
+                    edge(ui, "cover", "Cover", &|ui| {
+                        ui.checkbox(&mut false, "");
+                    });
+                    edge(ui, "combo", "Output device", &|ui| {
+                        egui::ComboBox::from_id_salt("dev")
+                            .selected_text("default")
+                            .show_ui(ui, |ui| {
+                                ui.label("x");
+                            });
+                    });
+                });
+            });
+        }
+        let first = lefts[0].1;
+        for (name, x) in &lefts {
+            assert!((x - first).abs() < 0.5, "{name} control starts at {x}, want {first}: {lefts:?}");
+        }
+    }
+
+    #[test]
+    fn hover_frame_inside_reserved_size() {
+        let ctx = tall_ctx();
+        // Padding above the stroke width, so a missing padding term shows.
+        ctx.all_styles_mut(|st| st.spacing.button_padding.y = 4.0);
+        frame(&ctx, Vec::new(), |_| {});
+        let (i, _) = widest(&ctx);
+        let mut checked = false;
+        frame(&ctx, Vec::new(), |ui| {
+            let font = egui::TextStyle::Button.resolve(ui.style());
+            let galley = ui
+                .painter()
+                .layout_no_wrap(SECTIONS[i].1.to_owned(), font, egui::Color32::PLACEHOLDER)
+                .size();
+            let framed = galley.y + 2.0 * ui.spacing().button_padding.y;
+            let reserved = steady_size(ui, SECTIONS[i].1).y;
+            assert!(reserved >= framed, "reserved height {reserved} < framed height {framed}");
+            checked = true;
+        });
+        assert!(checked);
     }
 }
