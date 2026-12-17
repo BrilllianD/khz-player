@@ -9,8 +9,7 @@ use crate::app::App;
 use crate::config::Visualization;
 use crate::dialog::Purpose;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(test, derive(Debug))]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 enum Section {
     Library,
     Playback,
@@ -98,10 +97,56 @@ fn section_split(
                 items.push(r);
             }
         },
-        |ui| content(ui, sel.get()),
+        |ui| {
+            let h = body_height(ui);
+            ui.set_min_size(egui::vec2(ui.available_width(), h));
+            egui::ScrollArea::vertical()
+                .id_salt(("settings-body", sel.get()))
+                .auto_shrink([false, false])
+                .max_height(h)
+                .show(ui, |ui| content(ui, sel.get()));
+        },
     );
     *section = sel.get();
     Split { line_x, items }
+}
+
+/// Rows of the fixed settings body; a section with more scrolls.
+const BODY_ROWS: f32 = 13.0;
+
+/// Minimum width of the label column of a settings grid.
+const LABEL_WIDTH: f32 = 140.0;
+
+/// Height of the settings body, the same for every section.
+fn body_height(ui: &egui::Ui) -> f32 {
+    BODY_ROWS * (ui.spacing().interact_size.y + ui.spacing().item_spacing.y)
+}
+
+/// A two-column grid: labels left, controls in one column.
+fn form(ui: &mut egui::Ui, id_salt: &str, add: impl FnOnce(&mut egui::Ui)) {
+    egui::Grid::new(id_salt)
+        .num_columns(2)
+        .min_col_width(LABEL_WIDTH)
+        .min_row_height(ui.spacing().interact_size.y)
+        .spacing([8.0, 4.0])
+        .show(ui, add);
+}
+
+/// One grid row: `label`, then the controls in one horizontal cell.
+fn row<R>(
+    ui: &mut egui::Ui,
+    label: &str,
+    control: impl FnOnce(&mut egui::Ui) -> R,
+) -> egui::InnerResponse<R> {
+    ui.label(label);
+    let r = ui.horizontal(control);
+    ui.end_row();
+    r
+}
+
+/// A dim, wrapped hint in the control column.
+fn hint(ui: &mut egui::Ui, text: impl Into<String>, color: egui::Color32) {
+    row(ui, "", |ui| ui.add(egui::Label::new(RichText::new(text.into()).color(color)).wrap()));
 }
 
 /// The size of the framed selectable `text`: egui frames it when hovered or selected and then
@@ -189,43 +234,52 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
 
 fn library(app: &mut App, ui: &mut egui::Ui) {
     let scanning = app.scan_progress.is_some();
+    let dim = app.theme.text_dim;
     let mut remove: Option<usize> = None;
     let mut add_folder = false;
     let mut rescan = false;
     let mut reread = false;
     let mut clear_covers = false;
 
-    ui.label(RichText::new("Library folders").strong());
-    for (i, root) in app.cfg.library_roots.iter().enumerate() {
-        ui.horizontal(|ui| {
-            if ui.button("Remove").clicked() {
-                remove = Some(i);
+    form(ui, "settings-library", |ui| {
+        if app.cfg.library_roots.is_empty() {
+            row(ui, "Folders", |ui| ui.label(RichText::new("None").color(dim)));
+        }
+        for (i, root) in app.cfg.library_roots.iter().enumerate() {
+            row(ui, if i == 0 { "Folders" } else { "" }, |ui| {
+                if ui.button("Remove").clicked() {
+                    remove = Some(i);
+                }
+                ui.add(egui::Label::new(root.display().to_string()).truncate());
+            });
+        }
+        row(ui, "", |ui| {
+            if ui.button("Add folder…").clicked() {
+                add_folder = true;
             }
-            ui.label(root.display().to_string());
         });
-    }
-    ui.horizontal(|ui| {
-        if ui.button("Add folder…").clicked() {
-            add_folder = true;
-        }
-        if ui
-            .add_enabled(!scanning, egui::Button::new("Rescan now"))
-            .clicked()
-        {
-            rescan = true;
-        }
-        if ui
-            .add_enabled(!scanning, egui::Button::new("Re-read all tags"))
-            .on_hover_text(
-                "Read the tags of every file again, also files whose size and time did not change",
-            )
-            .clicked()
-        {
-            reread = true;
-        }
-        if ui.button("Clear cover cache").clicked() {
-            clear_covers = true;
-        }
+        row(ui, "Scan", |ui| {
+            if ui
+                .add_enabled(!scanning, egui::Button::new("Rescan now"))
+                .clicked()
+            {
+                rescan = true;
+            }
+            if ui
+                .add_enabled(!scanning, egui::Button::new("Re-read all tags"))
+                .on_hover_text(
+                    "Read the tags of every file again, also files whose size and time did not change",
+                )
+                .clicked()
+            {
+                reread = true;
+            }
+        });
+        row(ui, "Covers", |ui| {
+            if ui.button("Clear cover cache").clicked() {
+                clear_covers = true;
+            }
+        });
     });
 
     if let Some(i) = remove {
@@ -250,96 +304,58 @@ fn library(app: &mut App, ui: &mut egui::Ui) {
 }
 
 fn playback(app: &mut App, ui: &mut egui::Ui) {
-    if ui.checkbox(&mut app.cfg.gapless, "Gapless playback").changed() {
-        app.mark_cfg();
-        app.refresh_prefetch();
-    }
-    let mut video_on = app.cfg.video.enabled;
-    if ui.checkbox(&mut video_on, "Play video in a separate window").changed() {
-        app.set_video_enabled(video_on);
-    }
+    let dim = app.theme.text_dim;
     let video_hint = match app.video_error() {
         Some(e) => format!("Video unavailable: {e}. Video files play as audio."),
         None => "Alt+V raises the video window.".to_string(),
     };
-    ui.label(RichText::new(video_hint).color(app.theme.text_dim));
     let mut toggle = false;
-    ui.horizontal(|ui| {
-        ui.label("Sleep timer");
-        let mut m = app.cfg.sleep_minutes;
-        if ui
-            .add(egui::DragValue::new(&mut m).range(1..=480).suffix(" min"))
-            .changed()
-        {
-            app.cfg.sleep_minutes = m;
-            app.mark_cfg();
-        }
-        let label = if app.sleep_running() { "Cancel" } else { "Start" };
-        toggle = ui.button(label).clicked();
+    form(ui, "settings-playback", |ui| {
+        row(ui, "Gapless playback", |ui| {
+            if ui.checkbox(&mut app.cfg.gapless, "").changed() {
+                app.mark_cfg();
+                app.refresh_prefetch();
+            }
+        });
+        let mut video_on = app.cfg.video.enabled;
+        row(ui, "Video window", |ui| {
+            if ui.checkbox(&mut video_on, "").changed() {
+                app.set_video_enabled(video_on);
+            }
+        });
+        hint(ui, video_hint, dim);
+        row(ui, "Sleep timer", |ui| {
+            let mut m = app.cfg.sleep_minutes;
+            if ui
+                .add(egui::DragValue::new(&mut m).range(1..=480).suffix(" min"))
+                .changed()
+            {
+                app.cfg.sleep_minutes = m;
+                app.mark_cfg();
+            }
+            let label = if app.sleep_running() { "Cancel" } else { "Start" };
+            toggle = ui.button(label).clicked();
+        });
+        hint(ui, "Ctrl+S starts or cancels. Fades out over 10 s, then pauses.", dim);
+        row(ui, "Notifications", |ui| {
+            if ui.checkbox(&mut app.cfg.notify_track_change, "").changed() {
+                app.mark_cfg();
+            }
+        });
+        hint(ui, "On track change, only while the window is unfocused.", dim);
     });
-    ui.label(
-        RichText::new("Ctrl+S starts or cancels. Fades out over 10 s, then pauses.")
-            .color(app.theme.text_dim),
-    );
     if toggle {
         app.toggle_sleep();
     }
-    if ui
-        .checkbox(&mut app.cfg.notify_track_change, "Notify on track change")
-        .changed()
-    {
-        app.mark_cfg();
-    }
-    ui.label(RichText::new("Only while the window is unfocused.").color(app.theme.text_dim));
 }
 
 fn audio(app: &mut App, ui: &mut egui::Ui) {
     use crate::config::ReplayGainMode as M;
-    ui.label(RichText::new("ReplayGain").strong());
+    let dim = app.theme.text_dim;
     let mut mode = app.cfg.replaygain.mode;
-    ui.horizontal(|ui| {
-        ui.label("Mode");
-        let shown = match mode {
-            M::Off => "Off",
-            M::Track => "Track",
-            M::Album => "Album",
-            M::Auto => "Auto (album; track when shuffled)",
-        };
-        egui::ComboBox::from_id_salt("rg-mode")
-            .selected_text(shown)
-            .show_ui(ui, |ui| {
-                ui.selectable_value(&mut mode, M::Off, "Off");
-                ui.selectable_value(&mut mode, M::Track, "Track");
-                ui.selectable_value(&mut mode, M::Album, "Album");
-                ui.selectable_value(&mut mode, M::Auto, "Auto (album; track when shuffled)");
-            });
-    });
-    if mode != app.cfg.replaygain.mode {
-        app.cfg.replaygain.mode = mode;
-        app.mark_cfg();
-        app.publish_replay_gain();
-    }
-    ui.add_enabled_ui(mode != M::Off, |ui| {
-        let mut preamp = app.cfg.replaygain.preamp_db;
-        let mut untagged = app.cfg.replaygain.untagged_db;
-        let mut changed = false;
-        for (label, v) in [("Preamp", &mut preamp), ("Untagged tracks", &mut untagged)] {
-            ui.horizontal(|ui| {
-                ui.label(label);
-                changed |= ui
-                    .add(egui::Slider::new(v, -15.0..=15.0).step_by(0.5).suffix(" dB"))
-                    .changed();
-            });
-        }
-        if changed {
-            app.cfg.replaygain.preamp_db = preamp;
-            app.cfg.replaygain.untagged_db = untagged;
-            app.mark_cfg();
-            app.publish_replay_gain();
-        }
-    });
-    ui.label(RichText::new("Peaks are never clipped.").color(app.theme.text_dim));
-    ui.separator();
+    let mut preamp = app.cfg.replaygain.preamp_db;
+    let mut untagged = app.cfg.replaygain.untagged_db;
+    let mut gain_changed = false;
     // Listing makes a new sound-server client: once per settings session, not per frame.
     let cached = ui
         .ctx()
@@ -351,29 +367,71 @@ fn audio(app: &mut App, ui: &mut egui::Ui) {
         list
     });
     let mut sel = app.cfg.output_device.clone();
-    ui.horizontal(|ui| {
-        ui.label("Output device");
-        let shown = match &sel {
-            None => "System default".to_owned(),
-            Some(id) => devices
-                .iter()
-                .find(|(i, _)| i == id)
-                .map(|(_, desc)| desc.clone())
-                .unwrap_or_else(|| format!("{id} (not available)")),
-        };
-        egui::ComboBox::from_id_salt("output-device")
-            .selected_text(shown)
-            .show_ui(ui, |ui| {
-                ui.selectable_value(&mut sel, None, "System default");
-                for (id, desc) in &devices {
-                    ui.selectable_value(&mut sel, Some(id.clone()), desc);
-                }
+
+    form(ui, "settings-audio", |ui| {
+        row(ui, "ReplayGain", |ui| {
+            let shown = match mode {
+                M::Off => "Off",
+                M::Track => "Track",
+                M::Album => "Album",
+                M::Auto => "Auto (album; track when shuffled)",
+            };
+            egui::ComboBox::from_id_salt("rg-mode")
+                .selected_text(shown)
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut mode, M::Off, "Off");
+                    ui.selectable_value(&mut mode, M::Track, "Track");
+                    ui.selectable_value(&mut mode, M::Album, "Album");
+                    ui.selectable_value(&mut mode, M::Auto, "Auto (album; track when shuffled)");
+                });
+        });
+        let enabled = mode != M::Off;
+        for (label, v) in [("Preamp", &mut preamp), ("Untagged tracks", &mut untagged)] {
+            row(ui, label, |ui| {
+                gain_changed |= ui
+                    .add_enabled(
+                        enabled,
+                        egui::Slider::new(v, -15.0..=15.0).step_by(0.5).suffix(" dB"),
+                    )
+                    .changed();
             });
-        if ui.small_button("Refresh").clicked() {
-            ui.ctx()
-                .data_mut(|d| d.remove::<Vec<(String, String)>>(devices_id()));
         }
+        hint(ui, "Peaks are never clipped.", dim);
+        row(ui, "Output device", |ui| {
+            let shown = match &sel {
+                None => "System default".to_owned(),
+                Some(id) => devices
+                    .iter()
+                    .find(|(i, _)| i == id)
+                    .map(|(_, desc)| desc.clone())
+                    .unwrap_or_else(|| format!("{id} (not available)")),
+            };
+            egui::ComboBox::from_id_salt("output-device")
+                .selected_text(shown)
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut sel, None, "System default");
+                    for (id, desc) in &devices {
+                        ui.selectable_value(&mut sel, Some(id.clone()), desc);
+                    }
+                });
+            if ui.small_button("Refresh").clicked() {
+                ui.ctx()
+                    .data_mut(|d| d.remove::<Vec<(String, String)>>(devices_id()));
+            }
+        });
     });
+
+    if mode != app.cfg.replaygain.mode {
+        app.cfg.replaygain.mode = mode;
+        app.mark_cfg();
+        app.publish_replay_gain();
+    }
+    if gain_changed {
+        app.cfg.replaygain.preamp_db = preamp;
+        app.cfg.replaygain.untagged_db = untagged;
+        app.mark_cfg();
+        app.publish_replay_gain();
+    }
     if sel != app.cfg.output_device {
         app.cfg.output_device = sel;
         app.mark_cfg();
@@ -395,76 +453,75 @@ fn appearance(app: &mut App, ui: &mut egui::Ui) {
         .clone()
     });
 
-    if ui.checkbox(&mut follow, "Follow Omarchy theme").changed() {
-        app.set_follow_theme(follow);
-    }
-    if app.cfg.follow_omarchy_theme && app.theme.is_builtin() {
-        ui.label(
-            RichText::new("No usable Omarchy colors.toml found; showing the Winamp colors")
-                .small()
-                .color(dim),
-        );
-    }
-    if ui.checkbox(&mut app.cfg.double_size, "Double size (Ctrl+D)").changed() {
-        app.mark_cfg();
-    }
-    ui.horizontal(|ui| {
-        ui.label("Animation frame rate");
-        let mut fps = app.cfg.animation_fps;
-        if ui.add(egui::Slider::new(&mut fps, 10..=60)).changed() {
-            app.cfg.animation_fps = fps;
-            app.mark_cfg();
+    form(ui, "settings-appearance", |ui| {
+        row(ui, "Omarchy theme", |ui| {
+            if ui.checkbox(&mut follow, "").changed() {
+                app.set_follow_theme(follow);
+            }
+        });
+        if app.cfg.follow_omarchy_theme && app.theme.is_builtin() {
+            hint(ui, "No usable Omarchy colors.toml found; showing the Winamp colors", dim);
+        }
+        row(ui, "Double size", |ui| {
+            if ui.checkbox(&mut app.cfg.double_size, "").changed() {
+                app.mark_cfg();
+            }
+            ui.label(RichText::new("Ctrl+D").color(dim));
+        });
+        row(ui, "Frame rate", |ui| {
+            let mut fps = app.cfg.animation_fps;
+            if ui.add(egui::Slider::new(&mut fps, 10..=60)).changed() {
+                app.cfg.animation_fps = fps;
+                app.mark_cfg();
+            }
+        });
+        row(ui, "Remaining time", |ui| {
+            if ui.checkbox(&mut app.cfg.time_remaining, "").changed() {
+                app.mark_cfg();
+            }
+        });
+        row(ui, "Cover", |ui| {
+            if ui.checkbox(&mut app.cfg.show_cover, "").changed() {
+                app.mark_cfg();
+            }
+        });
+        row(ui, "Visualization", |ui| {
+            let mut v = app.cfg.visualization;
+            visualization_row(ui, &mut v);
+            if v != app.cfg.visualization {
+                app.cfg.visualization = v;
+                app.mark_cfg();
+            }
+        });
+        row(ui, "Font file", |ui| {
+            let te = ui.add(
+                egui::TextEdit::singleline(&mut font_text).desired_width(ui.available_width()),
+            );
+            if te.changed() {
+                let t = font_text.trim();
+                app.cfg.font_path = (!t.is_empty()).then(|| PathBuf::from(t));
+                app.mark_cfg();
+            }
+        });
+        hint(ui, "Empty = automatic Nerd Font. Applies after restart.", dim);
+        let check_id = Id::new("settings-font-check");
+        let text = font_text.trim();
+        let cached: Option<(String, Option<String>)> = ui.ctx().data(|d| d.get_temp(check_id));
+        let rejected = match cached {
+            Some((t, r)) if t == text => r,
+            _ => {
+                let r = (!text.is_empty())
+                    .then(|| crate::fonts::rejection(Path::new(text)))
+                    .flatten();
+                ui.ctx()
+                    .data_mut(|d| d.insert_temp(check_id, (text.to_owned(), r.clone())));
+                r
+            }
+        };
+        if let Some(msg) = rejected {
+            hint(ui, msg, app.theme.warn);
         }
     });
-    if ui
-        .checkbox(&mut app.cfg.time_remaining, "Show remaining time")
-        .changed()
-    {
-        app.mark_cfg();
-    }
-    if ui.checkbox(&mut app.cfg.show_cover, "Show cover").changed() {
-        app.mark_cfg();
-    }
-    ui.horizontal(|ui| {
-        ui.label("Visualization");
-        let mut v = app.cfg.visualization;
-        visualization_row(ui, &mut v);
-        if v != app.cfg.visualization {
-            app.cfg.visualization = v;
-            app.mark_cfg();
-        }
-    });
-    ui.horizontal(|ui| {
-        ui.label("Font file");
-        ui.label(RichText::new("applies after restart").color(dim));
-    });
-    let te = ui.add(
-        egui::TextEdit::singleline(&mut font_text)
-            .hint_text("empty = automatic Nerd Font")
-            .desired_width(f32::INFINITY),
-    );
-    if te.changed() {
-        let t = font_text.trim();
-        app.cfg.font_path = (!t.is_empty()).then(|| PathBuf::from(t));
-        app.mark_cfg();
-    }
-    let check_id = Id::new("settings-font-check");
-    let text = font_text.trim();
-    let cached: Option<(String, Option<String>)> = ui.ctx().data(|d| d.get_temp(check_id));
-    let rejected = match cached {
-        Some((t, r)) if t == text => r,
-        _ => {
-            let r = (!text.is_empty())
-                .then(|| crate::fonts::rejection(Path::new(text)))
-                .flatten();
-            ui.ctx()
-                .data_mut(|d| d.insert_temp(check_id, (text.to_owned(), r.clone())));
-            r
-        }
-    };
-    if let Some(msg) = rejected {
-        ui.label(RichText::new(msg).color(app.theme.warn));
-    }
     ui.ctx().data_mut(|d| d.insert_temp(font_id(), font_text));
 }
 
@@ -481,45 +538,43 @@ fn downloads(app: &mut App, ui: &mut egui::Ui) {
         })
         .clone()
     });
-    ui.label("Download folder");
-    let te = ui.add(
-        egui::TextEdit::singleline(&mut folder)
-            .hint_text("empty = <first library folder>/Downloads")
-            .desired_width(f32::INFINITY),
-    );
-    if te.changed() {
-        let t = folder.trim();
-        app.cfg.download.folder = (!t.is_empty()).then(|| PathBuf::from(t));
-        app.mark_cfg();
-    }
-    ui.ctx().data_mut(|d| d.insert_temp(dl_folder_id(), folder));
-    if ui
-        .checkbox(
-            &mut app.cfg.download.keep_video,
-            "Keep video by default (prompt checkbox)",
-        )
-        .changed()
-    {
-        app.mark_cfg();
-    }
-    ui.horizontal(|ui| {
-        ui.label("Highest video height");
-        let mut h = app.cfg.download.max_height;
-        if ui
-            .add(egui::DragValue::new(&mut h).range(144..=4320).suffix("p"))
-            .changed()
-        {
-            app.cfg.download.max_height = h;
-            app.mark_cfg();
-        }
+    form(ui, "settings-downloads", |ui| {
+        row(ui, "Folder", |ui| {
+            let te = ui.add(
+                egui::TextEdit::singleline(&mut folder)
+                    .hint_text("empty = <first library folder>/Downloads")
+                    .desired_width(ui.available_width()),
+            );
+            if te.changed() {
+                let t = folder.trim();
+                app.cfg.download.folder = (!t.is_empty()).then(|| PathBuf::from(t));
+                app.mark_cfg();
+            }
+        });
+        row(ui, "Keep video", |ui| {
+            if ui.checkbox(&mut app.cfg.download.keep_video, "").changed() {
+                app.mark_cfg();
+            }
+            ui.label(RichText::new("default of the download prompt").color(dim));
+        });
+        row(ui, "Highest video height", |ui| {
+            let mut h = app.cfg.download.max_height;
+            if ui
+                .add(egui::DragValue::new(&mut h).range(144..=4320).suffix("p"))
+                .changed()
+            {
+                app.cfg.download.max_height = h;
+                app.mark_cfg();
+            }
+        });
+        row(ui, "Whole playlists", |ui| {
+            if ui.checkbox(&mut app.cfg.download.playlist, "").changed() {
+                app.mark_cfg();
+            }
+        });
+        hint(ui, "Off: a playlist URL downloads the linked item only.", dim);
     });
-    if ui
-        .checkbox(&mut app.cfg.download.playlist, "Download whole playlists")
-        .changed()
-    {
-        app.mark_cfg();
-    }
-    ui.label(RichText::new("Off: a playlist URL downloads the linked item only.").color(dim));
+    ui.ctx().data_mut(|d| d.insert_temp(dl_folder_id(), folder));
     ui.separator();
     ui.label(RichText::new("Tools").strong());
     let tools = app.tool_status().map(super::jobs_dialog::tool_lines);
@@ -650,7 +705,13 @@ mod tests {
         let rest = settle(&ctx, Vec::new(), &mut section);
         // With `ui.separator()` the modal grows once a list item is hovered.
         let r = settle(&ctx, vec![Event::PointerMoved(item(&rest, widest(&ctx).0))], &mut section);
-        assert!(r.modal.height() < 300.0, "modal too tall: {:?}", r.modal);
+        let st = ctx.global_style();
+        let body_height = BODY_ROWS * (st.spacing.interact_size.y + st.spacing.item_spacing.y);
+        assert!(
+            r.modal.height() < body_height + 120.0,
+            "modal too tall: {:?}",
+            r.modal
+        );
         assert!(
             Rect::from_min_size(Pos2::ZERO, SCREEN).contains_rect(r.modal),
             "modal off screen: {:?}",
