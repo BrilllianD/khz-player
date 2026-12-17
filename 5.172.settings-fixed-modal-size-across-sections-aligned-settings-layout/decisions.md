@@ -14,3 +14,11 @@ why: a child Ui from add_enabled_ui loses the Grid layout, so end_row would not 
 evidence: inferred: egui Grid state lives in the parent ui placer
 result: open
 
+## 2026-12-17T01:45:34Z — Bronnikov Aleksandr
+
+phase: -
+decision: Label checkboxes use empty text; clicking the label no longer toggles
+why: grid label column holds the label
+evidence: inferred: plan Risks
+result: open
+
