@@ -30,3 +30,11 @@ why: a running 0.3.x instance must still receive files without a 10 s wait; clai
 evidence: inferred: coordinator amendment 2026-12-17; forward_to_running src/mpris.rs:251-323, serve src/mpris.rs:379-402
 result: open
 
+## 2026-12-17T02:05:02Z — Bronnikov Aleksandr
+
+phase: -
+decision: zbus interface macro takes 'crate = "mpris_server::zbus"' (not crate_path) and needs 'use mpris_server::zbus;' in scope
+why: macro emits one unprefixed zbus::message::Flags path; alias avoids a direct zbus dependency
+evidence: measured: cargo build errors for crate_path and without the use
+result: open
+
