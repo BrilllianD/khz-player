@@ -740,6 +740,35 @@ mod routing_tests {
     }
 
     #[test]
+    fn second_launch_plays_in_every_state() {
+        for s in [PlayerState::Playing, PlayerState::Paused, PlayerState::Stopped] {
+            for pending in [false, true] {
+                assert!(open_plays(Opener::SecondLaunch, s, pending), "{s:?} pending={pending}");
+            }
+        }
+    }
+
+    #[test]
+    fn plain_open_uri_never_interrupts() {
+        assert!(!open_plays(Opener::MprisOpenUri, PlayerState::Playing, false));
+        assert!(!open_plays(Opener::MprisOpenUri, PlayerState::Paused, false));
+        assert!(open_plays(Opener::MprisOpenUri, PlayerState::Stopped, false));
+        assert!(!open_plays(Opener::MprisOpenUri, PlayerState::Stopped, true));
+    }
+
+    #[test]
+    fn forward_paths_keep_order() {
+        let uris = vec![
+            "file:///m/b.mp3".to_string(),
+            "http://x/y".to_string(),
+            "file:///m/a%20b.mp3".to_string(),
+        ];
+        let (paths, bad) = forward_paths(&uris);
+        assert_eq!(paths, vec![PathBuf::from("/m/b.mp3"), PathBuf::from("/m/a b.mp3")]);
+        assert_eq!(bad, vec!["http://x/y".to_string()]);
+    }
+
+    #[test]
     fn forward_is_one_playing_request() {
         let uris = vec!["file:///m/b.mp3".to_string(), "file:///m/a.mp3".to_string()];
         let (reqs, bad) = forward_requests(&uris, PlayerState::Playing, true);
