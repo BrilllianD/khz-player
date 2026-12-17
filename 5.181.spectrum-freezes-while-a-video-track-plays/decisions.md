@@ -6,3 +6,11 @@ why: Smallest fix: no mpv sample tap; scope also stops showing a frozen frame; c
 evidence: inferred: src/app/mod.rs:605-610 feeds/updates regardless of backend; src/ui/main_panel.rs:154 draws recent() while playing
 result: open
 
+## 2026-12-17T02:14:45Z — Bronnikov Aleksandr
+
+phase: -
+decision: clear history every video frame in tick_spectrum, not only in load_video
+why: also drops engine tail samples written after Stop
+evidence: inferred: plan
+result: open
+
