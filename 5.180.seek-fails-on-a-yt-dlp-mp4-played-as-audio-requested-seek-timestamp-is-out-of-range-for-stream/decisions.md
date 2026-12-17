@@ -6,3 +6,11 @@ why: symphonia-format-isomp4 0.6.1 IsoMp4Reader::seek (demuxer.rs:671-729) seeks
 evidence: inferred: code read of demuxer.rs:706-727 and stts find_sample_for_timestamp; error text matches SeekErrorKind::OutOfRange; real file has a 637 s text chapter track in a 2830 s file
 result: open
 
+## 2026-12-17T01:39:55Z — Bronnikov Aleksandr
+
+phase: -
+decision: The mp4 box scanner and the patching source live in a new private module src/audio/mp4.rs, not in decoder.rs
+why: decoder.rs is already 1027 lines; the box parsing is a separate concern with its own unit tests
+evidence: measured: wc -l src/audio/decoder.rs = 1027
+result: open
+
