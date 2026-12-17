@@ -386,8 +386,10 @@ pub fn forward_to_running(args: &[PathBuf], wait: Duration) -> Forward {
         };
         let deadline = Instant::now() + wait;
         let route = loop {
-            let instance_owned = bus.name_has_owner(instance_name.clone()).await.unwrap_or(false);
+            // Opposite to the server's claim order (instance, then player): a player seen on
+            // `BUS_NAME` has already claimed `INSTANCE_NAME`, so a race cannot misroute.
             let mpris_owned = bus.name_has_owner(name.clone()).await.unwrap_or(false);
+            let instance_owned = bus.name_has_owner(instance_name.clone()).await.unwrap_or(false);
             if let Some(r) = forward_route(instance_owned, mpris_owned) {
                 break r;
             }
@@ -703,6 +705,7 @@ mod tests {
     #[test]
     fn serve_claims_instance_name_before_player() {
         let src = include_str!("mpris.rs");
+        let src = &src[..src.find("mod tests {").unwrap()];
         let serve = &src[src.find("async fn serve(").unwrap()..];
         let instance = serve.find("instance_connection(send.clone())").unwrap();
         let player = serve.find("Player::builder(").unwrap();
