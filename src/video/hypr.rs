@@ -148,4 +148,45 @@ mod tests {
         assert_eq!(rx.recv().unwrap(), classic_focus(VIDEO_CLASS));
         let _ = std::fs::remove_file(path);
     }
+
+    #[test]
+    fn key_check_request_text_both_forms() {
+        assert_eq!(
+            lua_focus(VIDEO_CLASS),
+            "dispatch hl.dsp.focus({ window = \"class:^(khz-player-video)$\" })"
+        );
+        assert_eq!(
+            classic_focus(VIDEO_CLASS),
+            "dispatch focuswindow class:^(khz-player-video)$"
+        );
+    }
+
+    #[test]
+    fn key_check_no_env_no_socket() {
+        let set = Some(OsStr::new("x"));
+        let empty = Some(OsStr::new(""));
+        assert_eq!(socket_path(None, set), None);
+        assert_eq!(socket_path(empty, set), None);
+        assert_eq!(socket_path(set, None), None);
+        assert_eq!(socket_path(set, empty), None);
+    }
+
+    #[test]
+    fn key_check_silent_socket_returns_within_timeout() {
+        let path = std::env::temp_dir().join(format!("khz-hypr-{}-silent.sock", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let listener = UnixListener::bind(&path).unwrap();
+        std::thread::spawn(move || {
+            let Ok((conn, _)) = listener.accept() else { return };
+            std::thread::sleep(Duration::from_secs(5));
+            drop(conn);
+        });
+        let start = std::time::Instant::now();
+        let res = focus(&path, VIDEO_CLASS, Duration::from_millis(200));
+        assert!(res.is_err());
+        assert!(start.elapsed() < Duration::from_secs(1), "took {:?}", start.elapsed());
+
+        let _ = std::fs::remove_file(&path);
+        assert!(request(&path, "version", T).is_err());
+    }
 }
