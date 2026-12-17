@@ -14,3 +14,11 @@ why: decoder.rs is already 1027 lines; the box parsing is a separate concern wit
 evidence: measured: wc -l src/audio/decoder.rs = 1027
 result: open
 
+## 2026-12-17T01:56:05Z — Bronnikov Aleksandr
+
+phase: -
+decision: Hide non-soun traks from symphonia by serving their trak type as free
+why: isomp4 seek fails whole seek when a shorter extra track has no sample at target; skip-forward fallback reads all video bytes, vendoring means a crate copy
+evidence: measured: fixture seek 0.5 s Ok, 2.0 s and 3.8 s Err out-of-range before fix
+result: open
+
