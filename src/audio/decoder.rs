@@ -1024,6 +1024,54 @@ mod tests {
         let _ = std::fs::remove_file(&p);
     }
 
+    /// Seeks a fresh decoder on `p` to `secs`; returns (reached seconds, frames skipped vs `total`).
+    fn seek_skipped(p: &Path, total: usize, secs: f64) -> (f64, i64) {
+        let mut d = Decoder::open(p).unwrap();
+        let reached = d.seek(Duration::from_secs_f64(secs)).unwrap();
+        let rest = decode_all(&mut d);
+        (reached.as_secs_f64(), total as i64 - rest as i64)
+    }
+
+    #[test]
+    fn mp4_seek_lands_on_target() {
+        let Some(p) = fixtures::mp4_extra_tracks("s2t2-lands.mp4") else { return };
+        let total = decode_all(&mut Decoder::open(&p).unwrap());
+        for secs in [0.0, 0.7, 2.0, 3.0, 3.8] {
+            let (reached, skipped) = seek_skipped(&p, total, secs);
+            assert!((reached - secs).abs() <= 0.025, "target {secs}: reached {reached}");
+            let want = (secs * 48000.0) as i64;
+            assert!((skipped - want).abs() <= 2048, "target {secs}: skipped {skipped}");
+        }
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn mp4_seek_does_not_clamp_to_short_track_end() {
+        let Some(p) = fixtures::mp4_extra_tracks("s2t2-clamp.mp4") else { return };
+        let total = decode_all(&mut Decoder::open(&p).unwrap());
+        let (_, skipped) = seek_skipped(&p, total, 2.0);
+        let _ = std::fs::remove_file(&p);
+        assert!((skipped - 48000).abs() > 2048, "clamped to chapter end: skipped {skipped}");
+        assert!((skipped - 96000).abs() <= 2048, "skipped {skipped}");
+    }
+
+    #[test]
+    fn single_track_m4a_opens_unwrapped_and_seeks_exactly() {
+        let args = [
+            "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=3", "-c:a", "aac",
+            "-ac", "2",
+        ];
+        let Some(p) = fixtures::ffmpeg_fixture(&args, "s2-plain.m4a") else { return };
+        let mut f = std::fs::File::open(&p).unwrap();
+        let len = f.metadata().unwrap().len();
+        assert_eq!(crate::audio::mp4::traks_to_hide(&mut f, len), None);
+        let total = decode_all(&mut Decoder::open(&p).unwrap());
+        let (reached, skipped) = seek_skipped(&p, total, 1.5);
+        let _ = std::fs::remove_file(&p);
+        assert!((reached - 1.5).abs() <= 0.025, "target 1.5: reached {reached}");
+        assert!((skipped - 72000).abs() <= 2048, "target 1.5: skipped {skipped}");
+    }
+
     fn wav_2s(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("khz-s7t1-{}-{name}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
