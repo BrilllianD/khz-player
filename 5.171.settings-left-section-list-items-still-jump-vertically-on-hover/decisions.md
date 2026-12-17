@@ -6,3 +6,11 @@ why: egui frames a selectable only when hovered and its framed size is 2*stroke 
 evidence: inferred: egui-0.36.2 widget_style.rs button_style inner_margin = padding + expansion - stroke; button.rs atom_ui unframed uses the same inner margin without the stroke; theme.rs sets padding y 1, interact y 18
 result: open
 
+## 2026-12-17T01:43:32Z — Bronnikov Aleksandr
+
+phase: -
+decision: steady_size follows the plan formula (galley + 2*padding + 2*stroke on y), 2px more than the framed height
+why: framed button is galley+2*padding; extra 2px is harmless, both states get the same min_size
+evidence: measured: HEAD rest 21 vs hover 23 with 18px font, padding.y 1, stroke 1
+result: open
+
