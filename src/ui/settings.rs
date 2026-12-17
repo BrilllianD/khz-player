@@ -144,6 +144,47 @@ fn row<R>(
     r
 }
 
+/// A row with a textless checkbox named by the row label, so a screen reader reads the setting.
+/// Returns whether the box was toggled.
+fn row_check(ui: &mut egui::Ui, label: &str, value: &mut bool) -> bool {
+    row_check_with(ui, label, value, |_| {})
+}
+
+/// `row_check` with `extra` controls after the checkbox.
+fn row_check_with(
+    ui: &mut egui::Ui,
+    label: &str,
+    value: &mut bool,
+    extra: impl FnOnce(&mut egui::Ui),
+) -> bool {
+    let name = ui.label(label);
+    let r = ui.horizontal(|ui| {
+        let changed = ui.checkbox(value, "").labelled_by(name.id).changed();
+        extra(ui);
+        changed
+    });
+    ui.end_row();
+    r.inner
+}
+
+/// `row` whose label is greyed when `enabled` is false. The controls handle their own state.
+fn row_enabled<R>(
+    ui: &mut egui::Ui,
+    enabled: bool,
+    label: &str,
+    control: impl FnOnce(&mut egui::Ui) -> R,
+) -> egui::InnerResponse<R> {
+    if enabled {
+        ui.label(label);
+    } else {
+        let weak = ui.visuals().weak_text_color();
+        ui.label(RichText::new(label).color(weak));
+    }
+    let r = ui.horizontal(control);
+    ui.end_row();
+    r
+}
+
 /// A dim, wrapped hint in the control column.
 fn hint(ui: &mut egui::Ui, text: impl Into<String>, color: egui::Color32) {
     row(ui, "", |ui| ui.add(egui::Label::new(RichText::new(text.into()).color(color)).wrap()));
@@ -311,18 +352,14 @@ fn playback(app: &mut App, ui: &mut egui::Ui) {
     };
     let mut toggle = false;
     form(ui, "settings-playback", |ui| {
-        row(ui, "Gapless playback", |ui| {
-            if ui.checkbox(&mut app.cfg.gapless, "").changed() {
+        if row_check(ui, "Gapless playback", &mut app.cfg.gapless) {
                 app.mark_cfg();
                 app.refresh_prefetch();
-            }
-        });
+        }
         let mut video_on = app.cfg.video.enabled;
-        row(ui, "Video window", |ui| {
-            if ui.checkbox(&mut video_on, "").changed() {
+        if row_check(ui, "Video window", &mut video_on) {
                 app.set_video_enabled(video_on);
-            }
-        });
+        }
         hint(ui, video_hint, dim);
         row(ui, "Sleep timer", |ui| {
             let mut m = app.cfg.sleep_minutes;
@@ -337,11 +374,9 @@ fn playback(app: &mut App, ui: &mut egui::Ui) {
             toggle = ui.button(label).clicked();
         });
         hint(ui, "Ctrl+S starts or cancels. Fades out over 10 s, then pauses.", dim);
-        row(ui, "Notifications", |ui| {
-            if ui.checkbox(&mut app.cfg.notify_track_change, "").changed() {
+        if row_check(ui, "Notifications", &mut app.cfg.notify_track_change) {
                 app.mark_cfg();
-            }
-        });
+        }
         hint(ui, "On track change, only while the window is unfocused.", dim);
     });
     if toggle {
@@ -387,7 +422,7 @@ fn audio(app: &mut App, ui: &mut egui::Ui) {
         });
         let enabled = mode != M::Off;
         for (label, v) in [("Preamp", &mut preamp), ("Untagged tracks", &mut untagged)] {
-            row(ui, label, |ui| {
+            row_enabled(ui, enabled, label, |ui| {
                 gain_changed |= ui
                     .add_enabled(
                         enabled,
@@ -454,20 +489,17 @@ fn appearance(app: &mut App, ui: &mut egui::Ui) {
     });
 
     form(ui, "settings-appearance", |ui| {
-        row(ui, "Omarchy theme", |ui| {
-            if ui.checkbox(&mut follow, "").changed() {
+        if row_check(ui, "Omarchy theme", &mut follow) {
                 app.set_follow_theme(follow);
-            }
-        });
+        }
         if app.cfg.follow_omarchy_theme && app.theme.is_builtin() {
             hint(ui, "No usable Omarchy colors.toml found; showing the Winamp colors", dim);
         }
-        row(ui, "Double size", |ui| {
-            if ui.checkbox(&mut app.cfg.double_size, "").changed() {
-                app.mark_cfg();
-            }
+        if row_check_with(ui, "Double size", &mut app.cfg.double_size, |ui| {
             ui.label(RichText::new("Ctrl+D").color(dim));
-        });
+        }) {
+                app.mark_cfg();
+        }
         row(ui, "Frame rate", |ui| {
             let mut fps = app.cfg.animation_fps;
             if ui.add(egui::Slider::new(&mut fps, 10..=60)).changed() {
@@ -475,16 +507,12 @@ fn appearance(app: &mut App, ui: &mut egui::Ui) {
                 app.mark_cfg();
             }
         });
-        row(ui, "Remaining time", |ui| {
-            if ui.checkbox(&mut app.cfg.time_remaining, "").changed() {
+        if row_check(ui, "Remaining time", &mut app.cfg.time_remaining) {
                 app.mark_cfg();
-            }
-        });
-        row(ui, "Cover", |ui| {
-            if ui.checkbox(&mut app.cfg.show_cover, "").changed() {
+        }
+        if row_check(ui, "Cover", &mut app.cfg.show_cover) {
                 app.mark_cfg();
-            }
-        });
+        }
         row(ui, "Visualization", |ui| {
             let mut v = app.cfg.visualization;
             visualization_row(ui, &mut v);
@@ -551,12 +579,11 @@ fn downloads(app: &mut App, ui: &mut egui::Ui) {
                 app.mark_cfg();
             }
         });
-        row(ui, "Keep video", |ui| {
-            if ui.checkbox(&mut app.cfg.download.keep_video, "").changed() {
-                app.mark_cfg();
-            }
+        if row_check_with(ui, "Keep video", &mut app.cfg.download.keep_video, |ui| {
             ui.label(RichText::new("default of the download prompt").color(dim));
-        });
+        }) {
+                app.mark_cfg();
+        }
         row(ui, "Highest video height", |ui| {
             let mut h = app.cfg.download.max_height;
             if ui
@@ -567,11 +594,9 @@ fn downloads(app: &mut App, ui: &mut egui::Ui) {
                 app.mark_cfg();
             }
         });
-        row(ui, "Whole playlists", |ui| {
-            if ui.checkbox(&mut app.cfg.download.playlist, "").changed() {
+        if row_check(ui, "Whole playlists", &mut app.cfg.download.playlist) {
                 app.mark_cfg();
-            }
-        });
+        }
         hint(ui, "Off: a playlist URL downloads the linked item only.", dim);
     });
     ui.ctx().data_mut(|d| d.insert_temp(dl_folder_id(), folder));
@@ -654,18 +679,16 @@ mod tests {
     }
 
     fn modal_frame(ctx: &egui::Context, events: Vec<Event>, section: &mut Section) -> Rects {
-        modal_frame_with(ctx, events, section, &|ui, _| {
-            ui.label("right column");
-        })
+        modal_frame_with(ctx, events, section, &|ui, _| ui.label("right column"))
     }
 
     /// `modal_frame` with `body` as the content of the right column. `Rects::right` is the
-    /// rect of the first widget `body` adds.
+    /// rect of the response `body` returns.
     fn modal_frame_with(
         ctx: &egui::Context,
         events: Vec<Event>,
         section: &mut Section,
-        body: &dyn Fn(&mut egui::Ui, Section),
+        body: &dyn Fn(&mut egui::Ui, Section) -> egui::Response,
     ) -> Rects {
         let mut out = None;
         frame(ctx, events, |ui| {
@@ -677,9 +700,7 @@ mod tests {
                 let mut shown = Section::Library;
                 let split = section_split(ui, section, |ui, s| {
                     shown = s;
-                    let before = ui.cursor().min;
-                    body(ui, s);
-                    right = Rect::from_min_size(before, egui::Vec2::ZERO);
+                    right = body(ui, s).rect;
                 });
                 ui.separator();
                 let close = ui.button("Close").rect;
@@ -742,7 +763,11 @@ mod tests {
         // Left column (its framed width), item spacing, then half the slot to the line, and the
         // other half plus item spacing to the right column.
         let st = ctx.global_style();
-        let stroke = 1.0; // the app visuals' widest `bg_stroke`, as in `steady_size`
+        let w = &st.visuals.widgets;
+        let stroke = [w.inactive, w.hovered, w.active, w.open]
+            .iter()
+            .map(|v| v.bg_stroke.width)
+            .fold(0.0, f32::max);
         let left_right =
             r.close.left() + widest(&ctx).1 + 2.0 * st.spacing.button_padding.x + 2.0 * stroke;
         let line = left_right + st.spacing.item_spacing.x + SPLIT_SPACING / 2.0;
@@ -857,23 +882,19 @@ mod tests {
     }
 
     /// Stub bodies of very different sizes, one per section.
-    fn stub_body(ui: &mut egui::Ui, s: Section) {
+    fn stub_body(ui: &mut egui::Ui, s: Section) -> egui::Response {
         match s {
             Section::Library => {
-                for i in 0..40 {
+                let first = ui.label("line 0");
+                for i in 1..40 {
                     ui.label(format!("line {i}"));
                 }
+                first
             }
-            Section::Playback => {
-                ui.label("one");
-            }
-            Section::Audio => {
-                ui.allocate_space(egui::vec2(900.0, 10.0));
-            }
-            Section::Appearance => {
-                ui.add(egui::Label::new("word ".repeat(120)).wrap());
-            }
-            Section::Downloads => {}
+            Section::Playback => ui.label("one"),
+            Section::Audio => ui.allocate_response(egui::vec2(900.0, 10.0), egui::Sense::hover()),
+            Section::Appearance => ui.add(egui::Label::new("word ".repeat(120)).wrap()),
+            Section::Downloads => ui.allocate_response(egui::Vec2::ZERO, egui::Sense::hover()),
         }
     }
 
