@@ -84,21 +84,14 @@ fn section_split(
     let line_x = split_row(
         ui,
         |ui| {
-            // `selectable_label` is frameless at rest and framed when hovered; egui sizes the framed
-            // button 2 * stroke width wider. Reserve the framed width so hover moves nothing.
-            let font = egui::TextStyle::Button.resolve(ui.style());
-            let widest = SECTIONS
+            // A selectable is frameless at rest and framed when hovered; egui sizes the framed
+            // button 2 * stroke larger on both axes. Reserve the framed size so hover moves nothing.
+            let size = SECTIONS
                 .iter()
-                .map(|(_, label)| {
-                    ui.painter()
-                        .layout_no_wrap((*label).to_owned(), font.clone(), egui::Color32::PLACEHOLDER)
-                        .size()
-                        .x
-                })
-                .fold(0.0, f32::max);
-            ui.set_min_width(widest + 2.0 * ui.spacing().button_padding.x);
+                .map(|(_, l)| steady_size(ui, l))
+                .fold(egui::Vec2::ZERO, egui::Vec2::max);
             for (s, label) in SECTIONS {
-                let r = ui.selectable_label(sel.get() == s, label);
+                let r = ui.add(egui::Button::selectable(sel.get() == s, label).min_size(size));
                 if r.clicked() {
                     sel.set(s);
                 }
@@ -111,22 +104,30 @@ fn section_split(
     Split { line_x, items }
 }
 
-/// A selectable button whose width does not change when it is hovered: egui frames it then and
-/// sizes it by the stroke width on both sides, so reserve the widest stroke at rest too.
-fn steady_selectable(ui: &mut egui::Ui, selected: bool, text: &str) -> egui::Response {
+/// The size of the framed selectable `text`: egui frames it when hovered or selected and then
+/// sizes it by the stroke width on both sides and both axes, so reserve the widest stroke at
+/// rest too. The height is clamped to `interact_size.y` as egui does.
+fn steady_size(ui: &egui::Ui, text: &str) -> egui::Vec2 {
     let font = egui::TextStyle::Button.resolve(ui.style());
-    let text_w = ui
+    let galley = ui
         .painter()
         .layout_no_wrap(text.to_owned(), font, egui::Color32::PLACEHOLDER)
-        .size()
-        .x;
+        .size();
     let w = &ui.visuals().widgets;
     let stroke = [w.inactive, w.hovered, w.active, w.open]
         .iter()
         .map(|v| v.bg_stroke.width)
         .fold(0.0, f32::max);
-    let min_w = text_w + 2.0 * ui.spacing().button_padding.x + 2.0 * stroke;
-    ui.add(egui::Button::selectable(selected, text).min_size(egui::vec2(min_w, 0.0)))
+    let sp = ui.spacing();
+    egui::vec2(
+        galley.x + 2.0 * sp.button_padding.x + 2.0 * stroke,
+        (galley.y + 2.0 * sp.button_padding.y + 2.0 * stroke).max(sp.interact_size.y),
+    )
+}
+
+/// A selectable button whose size does not change when it is hovered (see `steady_size`).
+fn steady_selectable(ui: &mut egui::Ui, selected: bool, text: &str) -> egui::Response {
+    ui.add(egui::Button::selectable(selected, text).min_size(steady_size(ui, text)))
 }
 
 /// The Visualization choices, in order; a click sets `*v`.
@@ -560,6 +561,18 @@ mod tests {
         ctx
     }
 
+    /// `ctx()` with a font taller than `interact_size.y`, as the app's Nerd Font is: both the
+    /// framed and the unframed button heights are then decided by the text, not the clamp.
+    fn tall_ctx() -> egui::Context {
+        let ctx = ctx();
+        ctx.all_styles_mut(|st| {
+            for ts in [egui::TextStyle::Button, egui::TextStyle::Body] {
+                st.text_styles.insert(ts, egui::FontId::proportional(18.0));
+            }
+        });
+        ctx
+    }
+
     fn frame(ctx: &egui::Context, events: Vec<Event>, ui_fn: impl FnMut(&mut egui::Ui)) {
         let input = egui::RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, SCREEN)),
@@ -653,7 +666,9 @@ mod tests {
         // Left column (its framed width), item spacing, then half the slot to the line, and the
         // other half plus item spacing to the right column.
         let st = ctx.global_style();
-        let left_right = r.close.left() + widest(&ctx).1 + 2.0 * st.spacing.button_padding.x;
+        let stroke = 1.0; // the app visuals' widest `bg_stroke`, as in `steady_size`
+        let left_right =
+            r.close.left() + widest(&ctx).1 + 2.0 * st.spacing.button_padding.x + 2.0 * stroke;
         let line = left_right + st.spacing.item_spacing.x + SPLIT_SPACING / 2.0;
         assert!((r.line_x - line).abs() < 1.0, "line at {}, want {line}", r.line_x);
         let gap = SPLIT_SPACING / 2.0 + st.spacing.item_spacing.x;
@@ -669,26 +684,36 @@ mod tests {
         let ctx = ctx();
         let mut section = Section::Library;
         let rest = settle(&ctx, Vec::new(), &mut section);
-        let w = widest(&ctx).0;
-        let pointer = item(&rest, w);
-        let hovered = settle(&ctx, vec![Event::PointerMoved(pointer)], &mut section);
-        assert!(hovered.items[w].contains(pointer), "pointer outside item {w}");
-        assert_eq!(hovered.hover_count, 1, "not exactly one item hovered");
-        assert_eq!(hovered.hovered, Some(w), "egui hovers another item");
-        // The framed item grows by its stroke inside the reserved column; nothing else moves.
-        let column = rest.right.left() - 2.0 * (rest.right.left() - rest.line_x);
-        assert!(hovered.items[w].right() <= column + 1.0, "item grew past the column");
-        let (h, r) = (hovered.items[w], rest.items[w]);
-        assert_eq!((h.left(), h.top(), h.height()), (r.left(), r.top(), r.height()), "item moved");
-        assert!((r.width()..=r.width() + 2.0).contains(&h.width()), "item width {}", h.width());
-        // Every item as measured at rest, except the hovered one (bounded above).
-        let mut items = hovered.items.clone();
-        items[w] = rest.items[w];
-        assert_eq!(
-            Rects { hovered: None, hover_count: 0, items, ..hovered },
-            rest,
-            "hover changed the layout"
-        );
+        for i in 0..SECTIONS.len() {
+            let pointer = item(&rest, i);
+            let hovered = settle(&ctx, vec![Event::PointerMoved(pointer)], &mut section);
+            assert!(hovered.items[i].contains(pointer), "pointer outside item {i}");
+            assert_eq!(hovered.hover_count, 1, "not exactly one item hovered");
+            assert_eq!(hovered.hovered, Some(i), "egui hovers another item");
+            assert_eq!(
+                Rects { hovered: None, hover_count: 0, ..hovered },
+                rest,
+                "hover on {i} changed the layout"
+            );
+        }
+    }
+
+    #[test]
+    fn hover_moves_no_row_with_a_tall_font() {
+        let ctx = tall_ctx();
+        let mut section = Section::Library;
+        let rest = settle(&ctx, Vec::new(), &mut section);
+        for i in 0..SECTIONS.len() {
+            let pointer = item(&rest, i);
+            let hovered = settle(&ctx, vec![Event::PointerMoved(pointer)], &mut section);
+            assert_eq!(hovered.hover_count, 1, "item {i}: not exactly one item hovered");
+            assert_eq!(hovered.hovered, Some(i), "egui hovers another item");
+            assert_eq!(
+                Rects { hovered: None, hover_count: 0, ..hovered },
+                rest,
+                "hover on {i} changed the layout"
+            );
+        }
     }
 
     #[test]
@@ -712,7 +737,15 @@ mod tests {
 
     #[test]
     fn visualization_hover_moves_nothing() {
-        let ctx = ctx();
+        visualization_hover_moves_nothing_in(ctx());
+    }
+
+    #[test]
+    fn visualization_hover_moves_nothing_with_a_tall_font() {
+        visualization_hover_moves_nothing_in(tall_ctx());
+    }
+
+    fn visualization_hover_moves_nothing_in(ctx: egui::Context) {
         let run = |events: Vec<Event>| {
             let mut out = None;
             {
