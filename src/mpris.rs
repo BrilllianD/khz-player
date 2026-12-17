@@ -8,6 +8,9 @@ use std::time::{Duration, Instant};
 use crossbeam_channel::{Receiver, Sender};
 use mpris_server::{LoopStatus, Metadata, PlaybackStatus, Player, Time, TrackId};
 
+// The `interface` macro emits one unprefixed `zbus::message::Flags` path that ignores `crate`.
+use mpris_server::zbus;
+
 use crate::audio::PlayerState;
 use crate::playlist::Repeat;
 
@@ -15,11 +18,20 @@ use crate::playlist::Repeat;
 /// `main`; a second launch waits for this name to get an owner.
 pub const BUS_NAME: &str = "org.mpris.MediaPlayer2.khz-player";
 
+/// Private well-known name of the second-launch interface. Never under the
+/// `org.mpris.MediaPlayer2.` prefix, which MPRIS clients treat as a player. A 0.3.x instance
+/// owns only `BUS_NAME`, so a launch that sees `BUS_NAME` without this name talks to a legacy
+/// instance.
+pub const INSTANCE_NAME: &str = "org.khz_player.Instance";
+const INSTANCE_PATH: &str = "/org/khz_player/Instance";
+const INSTANCE_IFACE: &str = "org.khz_player.Instance1";
+
 /// Method-call timeout when handing arguments to a running instance: an owner that never
 /// replies must not hang the launch.
 pub const FORWARD_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// How long a second launch waits for the first one to claim `BUS_NAME`.
+/// How long a second launch waits for the first one to claim `INSTANCE_NAME` or, for a
+/// legacy instance, `BUS_NAME`.
 pub const OWNER_WAIT: Duration = Duration::from_secs(10);
 
 /// Poll interval of that wait.
@@ -45,8 +57,36 @@ pub enum MprisAction {
     Repeat(Repeat),
     Raise,
     Quit,
-    /// `file://` URL forwarded by a second `khz-player FILE` invocation.
+    /// Plain MPRIS `OpenUri` from any client.
     OpenUri(String),
+    /// `file://` URLs of one second launch, in argument order; the first one plays.
+    Forward(Vec<String>),
+}
+
+/// Private D-Bus object a second launch calls to hand over its files.
+struct Instance {
+    send: Box<dyn Fn(MprisAction) + Send + Sync>,
+}
+
+#[mpris_server::zbus::interface(
+    name = "org.khz_player.Instance1",
+    crate = "mpris_server::zbus"
+)]
+impl Instance {
+    fn open(&self, uris: Vec<String>) {
+        (self.send)(MprisAction::Forward(uris));
+        (self.send)(MprisAction::Raise);
+    }
+}
+
+async fn instance_connection(
+    send: impl Fn(MprisAction) + Send + Sync + 'static,
+) -> mpris_server::zbus::Result<mpris_server::zbus::Connection> {
+    mpris_server::zbus::connection::Builder::session()?
+        .name(INSTANCE_NAME)?
+        .serve_at(INSTANCE_PATH, Instance { send: Box::new(send) })?
+        .build()
+        .await
 }
 
 #[derive(Debug, Clone)]
@@ -258,10 +298,64 @@ pub enum Forward {
     Failed(String),
 }
 
-/// If a player owns `BUS_NAME`, enqueue `args` there and raise its window (also when `args`
-/// is empty). With a non-zero `wait` the name is polled until it has an owner, and every
-/// failure is `Failed`, so a launch that lost the instance lock never opens a second window.
-/// With a zero `wait` the name is checked once and a missing owner is `NotRunning`.
+/// Which interface of a running instance a launch uses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Route {
+    /// `INSTANCE_NAME` method `Open`.
+    Open,
+    /// Per-file MPRIS `OpenUri` plus `Raise`, for a 0.3.x instance.
+    Legacy,
+}
+
+/// `INSTANCE_NAME` is claimed before `BUS_NAME`, so `BUS_NAME` without it is a legacy instance.
+fn forward_route(instance_owned: bool, mpris_owned: bool) -> Option<Route> {
+    if instance_owned {
+        Some(Route::Open)
+    } else if mpris_owned {
+        Some(Route::Legacy)
+    } else {
+        None
+    }
+}
+
+fn service_unknown(e: &mpris_server::zbus::Error) -> bool {
+    use mpris_server::zbus::{fdo, Error};
+    match e {
+        Error::MethodError(name, ..) => {
+            name.as_str() == "org.freedesktop.DBus.Error.ServiceUnknown"
+        }
+        Error::FDO(b) => matches!(**b, fdo::Error::ServiceUnknown(_)),
+        _ => false,
+    }
+}
+
+/// The 0.3.x forward: `OpenUri` per file on `BUS_NAME`, then MPRIS `Raise`.
+async fn legacy_forward(
+    conn: &mpris_server::zbus::Connection,
+    urls: &[String],
+) -> mpris_server::zbus::Result<()> {
+    let path = "/org/mpris/MediaPlayer2";
+    for u in urls {
+        conn.call_method(
+            Some(BUS_NAME),
+            path,
+            Some("org.mpris.MediaPlayer2.Player"),
+            "OpenUri",
+            &(u,),
+        )
+        .await?;
+    }
+    conn.call_method(Some(BUS_NAME), path, Some("org.mpris.MediaPlayer2"), "Raise", &())
+        .await?;
+    Ok(())
+}
+
+/// If a player owns `INSTANCE_NAME`, hand `args` to it in one `Open` call (it plays the first
+/// file and raises its window; also when `args` is empty). A running 0.3.x instance owns only
+/// `BUS_NAME`: the launch then falls back at once to per-file `OpenUri` plus `Raise` (appends,
+/// plays only when stopped). With a non-zero `wait` the names are polled until one has an
+/// owner, and every failure is `Failed`, so a launch that lost the instance lock never opens
+/// a second window. With a zero `wait` the names are checked once and no owner is `NotRunning`.
 pub fn forward_to_running(args: &[PathBuf], wait: Duration) -> Forward {
     use mpris_server::zbus::{connection::Builder, fdo::DBusProxy};
     let unreachable = |why: &str| {
@@ -282,13 +376,20 @@ pub fn forward_to_running(args: &[PathBuf], wait: Duration) -> Forward {
         else {
             return unreachable("invalid bus name");
         };
+        let Ok(instance_name) =
+            <&str as TryInto<mpris_server::zbus::names::BusName>>::try_into(INSTANCE_NAME)
+        else {
+            return unreachable("invalid bus name");
+        };
         let Ok(bus) = DBusProxy::new(&conn).await else {
             return unreachable("cannot reach the bus daemon");
         };
         let deadline = Instant::now() + wait;
-        loop {
-            if bus.name_has_owner(name.clone()).await.unwrap_or(false) {
-                break;
+        let route = loop {
+            let instance_owned = bus.name_has_owner(instance_name.clone()).await.unwrap_or(false);
+            let mpris_owned = bus.name_has_owner(name.clone()).await.unwrap_or(false);
+            if let Some(r) = forward_route(instance_owned, mpris_owned) {
+                break r;
             }
             if Instant::now() >= deadline {
                 return if wait.is_zero() {
@@ -301,7 +402,7 @@ pub fn forward_to_running(args: &[PathBuf], wait: Duration) -> Forward {
                 };
             }
             std::thread::sleep(OWNER_POLL);
-        }
+        };
         let cwd = if args.is_empty() {
             PathBuf::new()
         } else {
@@ -312,23 +413,26 @@ pub fn forward_to_running(args: &[PathBuf], wait: Duration) -> Forward {
                 }
             }
         };
-        let path = "/org/mpris/MediaPlayer2";
-        let r: mpris_server::zbus::Result<()> = async {
-            for a in args {
-                conn.call_method(
-                    Some(BUS_NAME),
-                    path,
-                    Some("org.mpris.MediaPlayer2.Player"),
-                    "OpenUri",
-                    &(forward_url(a, &cwd),),
-                )
-                .await?;
+        let urls: Vec<String> = args.iter().map(|a| forward_url(a, &cwd)).collect();
+        let r: mpris_server::zbus::Result<()> = match route {
+            Route::Open => {
+                let called = conn
+                    .call_method(
+                        Some(INSTANCE_NAME),
+                        INSTANCE_PATH,
+                        Some(INSTANCE_IFACE),
+                        "Open",
+                        &(&urls,),
+                    )
+                    .await;
+                match called {
+                    Ok(_) => Ok(()),
+                    Err(e) if service_unknown(&e) => legacy_forward(&conn, &urls).await,
+                    Err(e) => Err(e),
+                }
             }
-            conn.call_method(Some(BUS_NAME), path, Some("org.mpris.MediaPlayer2"), "Raise", &())
-                .await?;
-            Ok(())
-        }
-        .await;
+            Route::Legacy => legacy_forward(&conn, &urls).await,
+        };
         match r {
             Ok(()) => Forward::Forwarded,
             Err(e) => Forward::Failed(e.to_string()),
@@ -395,6 +499,19 @@ async fn serve(
     actions: Sender<MprisAction>,
     repaint: egui::Context,
 ) -> mpris_server::zbus::Result<()> {
+    let send = move |a: MprisAction| {
+        let _ = actions.send(a);
+        repaint.request_repaint();
+    };
+    // Claim INSTANCE_NAME before BUS_NAME: a launch that sees BUS_NAME alone takes the legacy
+    // path, so the private name must never lag behind it.
+    let _instance = match instance_connection(send.clone()).await {
+        Ok(c) => Some(c),
+        Err(e) => {
+            tracing::warn!("second-launch forwarding unavailable: {e}");
+            None
+        }
+    };
     let player = Player::builder("khz-player")
         .identity("khz-player")
         .desktop_entry("khz-player")
@@ -410,10 +527,6 @@ async fn serve(
         .build()
         .await?;
 
-    let send = move |a: MprisAction| {
-        let _ = actions.send(a);
-        repaint.request_repaint();
-    };
     {
         let s = send.clone();
         player.connect_play_pause(move |_| s(MprisAction::PlayPause));
@@ -566,6 +679,40 @@ mod tests {
 
     fn tid(n: u64) -> TrackId {
         track_id(n)
+    }
+
+    #[test]
+    fn instance_open_sends_forward_then_raise() {
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let inst = Instance {
+            send: Box::new(move |a| {
+                let _ = tx.send(a);
+            }),
+        };
+        let u1 = "file:///m/a.mp3".to_string();
+        let u2 = "file:///m/b.mp3".to_string();
+        inst.open(vec![u1.clone(), u2.clone()]);
+        drop(inst);
+        let got: Vec<MprisAction> = rx.iter().collect();
+        assert_eq!(got.len(), 2, "{got:?}");
+        assert!(matches!(&got[0], MprisAction::Forward(v) if *v == [u1, u2]), "{got:?}");
+        assert!(matches!(got[1], MprisAction::Raise), "{got:?}");
+    }
+
+    #[test]
+    fn forward_route_prefers_instance() {
+        assert_eq!(forward_route(true, true), Some(Route::Open));
+        assert_eq!(forward_route(true, false), Some(Route::Open));
+        assert_eq!(forward_route(false, true), Some(Route::Legacy));
+        assert_eq!(forward_route(false, false), None);
+    }
+
+    #[test]
+    fn service_unknown_only() {
+        use mpris_server::zbus::{fdo, Error};
+        assert!(service_unknown(&Error::FDO(Box::new(fdo::Error::ServiceUnknown("x".into())))));
+        assert!(!service_unknown(&Error::FDO(Box::new(fdo::Error::Failed("x".into())))));
+        assert!(!service_unknown(&Error::Failure("x".into())));
     }
 
     #[test]

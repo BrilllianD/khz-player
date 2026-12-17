@@ -428,13 +428,31 @@ impl App {
                 MprisAction::Quit => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
                 MprisAction::OpenUri(uri) => match mpris::path_from_file_url(&uri) {
                     Some(p) => {
-                        let play = open_uri_plays(self.state, self.play_add_pending());
+                        let play = open_plays(
+                            Opener::MprisOpenUri,
+                            self.state,
+                            self.play_add_pending(),
+                        );
                         self.add_paths(vec![p], play);
                     }
                     None => {
                         self.toast(format!("Cannot open {uri}: only local files are supported"))
                     }
                 },
+                MprisAction::Forward(uris) => {
+                    let (paths, bad) = forward_paths(&uris);
+                    for uri in bad {
+                        self.toast(format!("Cannot open {uri}: only local files are supported"));
+                    }
+                    if !paths.is_empty() {
+                        let play = open_plays(
+                            Opener::SecondLaunch,
+                            self.state,
+                            self.play_add_pending(),
+                        );
+                        self.add_paths(paths, play);
+                    }
+                }
             }
         }
         if self.state == PlayerState::Playing
@@ -615,10 +633,37 @@ fn add_library_roots(roots: &mut Vec<PathBuf>, picked: Vec<PathBuf>) -> (bool, V
 }
 
 /// MPRIS `OpenUri` starts the file "if the playback is stopped". `play_pending` covers an
-/// earlier add request that will start a track: the engine reports `Playing` only later, and
-/// a forward sends one `OpenUri` per file.
+/// earlier add request that will start a track: the engine reports `Playing` only later.
 fn open_uri_plays(state: PlayerState, play_pending: bool) -> bool {
     state == PlayerState::Stopped && !play_pending
+}
+
+/// Who asks to open files.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Opener {
+    MprisOpenUri,
+    SecondLaunch,
+}
+
+/// A second launch always starts its first file; plain `OpenUri` follows `open_uri_plays`.
+fn open_plays(by: Opener, state: PlayerState, play_pending: bool) -> bool {
+    match by {
+        Opener::SecondLaunch => true,
+        Opener::MprisOpenUri => open_uri_plays(state, play_pending),
+    }
+}
+
+/// Decoded paths of a forward in input order, and the URIs that are not local files.
+fn forward_paths(uris: &[String]) -> (Vec<PathBuf>, Vec<String>) {
+    let mut paths = Vec::new();
+    let mut bad = Vec::new();
+    for u in uris {
+        match mpris::path_from_file_url(u) {
+            Some(p) => paths.push(p),
+            None => bad.push(u.clone()),
+        }
+    }
+    (paths, bad)
 }
 
 /// The engine moved on by itself; advance the playlist pointer to match.
@@ -679,6 +724,8 @@ mod routing_tests {
         assert!(!open_uri_plays(PlayerState::Stopped, true));
         assert!(!open_uri_plays(PlayerState::Playing, false));
         assert!(!open_uri_plays(PlayerState::Paused, false));
+        assert!(open_plays(Opener::SecondLaunch, PlayerState::Playing, false));
+        assert!(!open_plays(Opener::MprisOpenUri, PlayerState::Playing, false));
     }
 
     fn ev_all() -> Vec<Event> {
