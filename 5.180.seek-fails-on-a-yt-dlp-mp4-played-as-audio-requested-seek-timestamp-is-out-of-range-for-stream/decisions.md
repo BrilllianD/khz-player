@@ -1,0 +1,8 @@
+## 2026-12-17T01:39:55Z — Bronnikov Aleksandr
+
+phase: -
+decision: Fix seek on multi-track mp4 by hiding every non-soun trak from symphonia: Decoder::open scans the mp4 box tree and wraps the file in a MediaSource that reads the 4cc of those trak boxes as 'free'
+why: symphonia-format-isomp4 0.6.1 IsoMp4Reader::seek (demuxer.rs:671-729) seeks every track and returns the first OutOfRange, so any non-audio track shorter than the target fails the whole seek; no FormatOptions switch or API avoids that loop. Packet-skip fallback reads all video bytes up to the target (63 MB file); vendoring a patched symphonia adds a crate copy to maintain
+evidence: inferred: code read of demuxer.rs:706-727 and stts find_sample_for_timestamp; error text matches SeekErrorKind::OutOfRange; real file has a 637 s text chapter track in a 2830 s file
+result: open
+
