@@ -109,9 +109,11 @@ pub(crate) struct HideTraks<R> {
     pos: u64,
 }
 
-impl<R> HideTraks<R> {
-    pub(crate) fn new(inner: R, len: u64, offsets: Vec<u64>) -> Self {
-        HideTraks { inner, len, offsets, pos: 0 }
+impl<R: Seek> HideTraks<R> {
+    /// The patch follows the reader's own position, so `inner` need not be at offset 0.
+    pub(crate) fn new(mut inner: R, len: u64, offsets: Vec<u64>) -> Self {
+        let pos = inner.stream_position().unwrap_or(0);
+        HideTraks { inner, len, offsets, pos }
     }
 }
 
@@ -249,6 +251,19 @@ mod tests {
         let first = f.windows(4).position(|w| w == b"trak").unwrap() - 4;
         f[first..first + 4].copy_from_slice(&4u32.to_be_bytes());
         assert_eq!(scan(&f), None);
+    }
+
+    #[test]
+    fn hide_traks_starting_mid_file_patches_right_offsets() {
+        let data: Vec<u8> = (0..40u8).collect();
+        let mut want = data.clone();
+        want[20..24].copy_from_slice(b"free");
+        let mut c = Cursor::new(data);
+        c.set_position(18);
+        let mut h = HideTraks::new(c, 40, vec![20]);
+        let mut got = vec![0u8; 8];
+        h.read_exact(&mut got).unwrap();
+        assert_eq!(got, want[18..26]);
     }
 
     #[test]

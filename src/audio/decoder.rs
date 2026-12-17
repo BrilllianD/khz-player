@@ -692,6 +692,9 @@ pub(crate) mod fixtures {
     pub(crate) fn mp4_extra_tracks(name: &str) -> Option<PathBuf> {
         let dir = std::env::temp_dir().join(format!("khz-fixture-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
+        let cover_args = ["-f", "lavfi", "-i", "color=c=red:size=32x32", "-frames:v", "1"];
+        let cover = ffmpeg_fixture(&cover_args, &format!("{name}.png"))?;
+        let cover_s = cover.to_str().unwrap().to_string();
         let meta = dir.join(format!("{name}.ffmeta"));
         std::fs::write(
             &meta,
@@ -700,9 +703,6 @@ pub(crate) mod fixtures {
         )
         .unwrap();
         let meta = meta.to_str().unwrap().to_string();
-        let cover_args = ["-f", "lavfi", "-i", "color=c=red:size=32x32", "-frames:v", "1"];
-        let cover = ffmpeg_fixture(&cover_args, &format!("{name}.png"))?;
-        let cover_s = cover.to_str().unwrap().to_string();
         let args = [
             "-f", "lavfi", "-i", "testsrc=size=160x120:rate=25:duration=3.5", "-f", "lavfi", "-i",
             "sine=frequency=440:sample_rate=48000:duration=4", "-i", &cover_s,
