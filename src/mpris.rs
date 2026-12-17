@@ -699,6 +699,16 @@ mod tests {
         assert!(matches!(got[1], MprisAction::Raise), "{got:?}");
     }
 
+    /// `serve` needs a bus, so its name-claim order is checked on its source text.
+    #[test]
+    fn serve_claims_instance_name_before_player() {
+        let src = include_str!("mpris.rs");
+        let serve = &src[src.find("async fn serve(").unwrap()..];
+        let instance = serve.find("instance_connection(send.clone())").unwrap();
+        let player = serve.find("Player::builder(").unwrap();
+        assert!(instance < player, "INSTANCE_NAME must be claimed before BUS_NAME");
+    }
+
     #[test]
     fn forward_route_prefers_instance() {
         assert_eq!(forward_route(true, true), Some(Route::Open));

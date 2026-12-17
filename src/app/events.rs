@@ -440,16 +440,12 @@ impl App {
                     }
                 },
                 MprisAction::Forward(uris) => {
-                    let (paths, bad) = forward_paths(&uris);
+                    let (requests, bad) =
+                        forward_requests(&uris, self.state, self.play_add_pending());
                     for uri in bad {
                         self.toast(format!("Cannot open {uri}: only local files are supported"));
                     }
-                    if !paths.is_empty() {
-                        let play = open_plays(
-                            Opener::SecondLaunch,
-                            self.state,
-                            self.play_add_pending(),
-                        );
+                    for (paths, play) in requests {
                         self.add_paths(paths, play);
                     }
                 }
@@ -666,6 +662,21 @@ fn forward_paths(uris: &[String]) -> (Vec<PathBuf>, Vec<String>) {
     (paths, bad)
 }
 
+/// The add requests of a forward: one request with all paths, so the first row added starts.
+fn forward_requests(
+    uris: &[String],
+    state: PlayerState,
+    play_pending: bool,
+) -> (Vec<(Vec<PathBuf>, bool)>, Vec<String>) {
+    let (paths, bad) = forward_paths(uris);
+    let requests = if paths.is_empty() {
+        Vec::new()
+    } else {
+        vec![(paths, open_plays(Opener::SecondLaunch, state, play_pending))]
+    };
+    (requests, bad)
+}
+
 /// The engine moved on by itself; advance the playlist pointer to match.
 fn sync_gapless(pl: &mut Playlist, repeat: Repeat, shuffle: bool, path: &Path) {
     let expected = pl.peek_next(repeat, shuffle, true);
@@ -726,6 +737,15 @@ mod routing_tests {
         assert!(!open_uri_plays(PlayerState::Paused, false));
         assert!(open_plays(Opener::SecondLaunch, PlayerState::Playing, false));
         assert!(!open_plays(Opener::MprisOpenUri, PlayerState::Playing, false));
+    }
+
+    #[test]
+    fn forward_is_one_playing_request() {
+        let uris = vec!["file:///m/b.mp3".to_string(), "file:///m/a.mp3".to_string()];
+        let (reqs, bad) = forward_requests(&uris, PlayerState::Playing, true);
+        assert!(bad.is_empty());
+        assert_eq!(reqs, vec![(vec![PathBuf::from("/m/b.mp3"), PathBuf::from("/m/a.mp3")], true)]);
+        assert!(forward_requests(&[], PlayerState::Stopped, false).0.is_empty());
     }
 
     fn ev_all() -> Vec<Event> {
