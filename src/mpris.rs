@@ -165,6 +165,21 @@ pub fn notify_body(artist: Option<&str>, album: Option<&str>) -> String {
         .join(" — ")
 }
 
+/// `app_icon` of the notification: the program icon, never the cover.
+const NOTIFY_APP_ICON: &str = "khz-player";
+
+/// Notification hints. Per the Desktop Notifications spec `image-path` is the notification
+/// image (the cover) and `app_icon` the program icon; without a cover the map is empty.
+fn notify_hints(
+    icon: Option<&Path>,
+) -> std::collections::HashMap<&'static str, mpris_server::zbus::zvariant::Value<'static>> {
+    let mut hints = std::collections::HashMap::new();
+    if let Some(p) = icon {
+        hints.insert("image-path", mpris_server::zbus::zvariant::Value::from(file_url(p)));
+    }
+    hints
+}
+
 async fn notify(
     conn: &mpris_server::zbus::Connection,
     replaces_id: u32,
@@ -172,8 +187,7 @@ async fn notify(
     body: &str,
     icon: Option<&Path>,
 ) -> mpris_server::zbus::Result<u32> {
-    use mpris_server::zbus::zvariant::Value;
-    let hints: std::collections::HashMap<&str, Value> = std::collections::HashMap::new();
+    let hints = notify_hints(icon);
     let reply = conn
         .call_method(
             Some("org.freedesktop.Notifications"),
@@ -183,7 +197,7 @@ async fn notify(
             &(
                 "khz-player",
                 replaces_id,
-                icon.map(file_url).unwrap_or_default(),
+                NOTIFY_APP_ICON,
                 summary,
                 body,
                 Vec::<&str>::new(),
@@ -560,6 +574,19 @@ mod tests {
         assert!(!should_notify(true, Some(true)));
         assert!(!should_notify(true, None));
         assert!(!should_notify(false, Some(false)));
+    }
+
+    #[test]
+    fn notify_hints_carry_cover_url() {
+        use mpris_server::zbus::zvariant::Value;
+        let hints = notify_hints(Some(Path::new("/m/a b/cover.jpg")));
+        assert_eq!(hints.len(), 1);
+        assert_eq!(
+            hints["image-path"],
+            Value::from("file:///m/a%20b/cover.jpg".to_string())
+        );
+        assert!(notify_hints(None).is_empty());
+        assert_eq!(NOTIFY_APP_ICON, "khz-player");
     }
 
     #[test]
