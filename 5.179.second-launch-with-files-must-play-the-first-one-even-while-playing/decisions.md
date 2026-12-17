@@ -14,3 +14,11 @@ why: one name to wait on, one round trip, no ordering between two connections
 evidence: inferred: forward_to_running src/mpris.rs:251-323
 result: open
 
+## 2026-12-17T01:39:33Z — Bronnikov Aleksandr
+
+phase: -
+decision: Plain OpenUri keeps play_add_pending guard
+why: rapid OpenUri calls from other clients while stopped must not each restart playback; costs nothing
+evidence: inferred: src/app/events.rs:617-622
+result: open
+
