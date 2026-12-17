@@ -33,7 +33,6 @@ optdepends=('pipewire-pulse: named output devices (PulseAudio protocol)'
             'ffmpeg: download post-processing'
             'python-mutagen: covers in Opus downloads'
             'xdg-desktop-portal: file and folder dialogs')
-provides=('khz-player')
 conflicts=('khz-player-git')
 # !lto: makepkg's -flto in CFLAGS turns the C static libs (libopus) into GCC
 # bytecode objects that rust-lld cannot link.

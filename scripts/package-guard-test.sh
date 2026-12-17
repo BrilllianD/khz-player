@@ -18,7 +18,7 @@ if [ "$1" = run ]; then
     mkdir -p target/package/release
     : > target/package/release/khz-player
 fi
-cat > /dev/null
+if [ "$1" = build ]; then cat > /dev/null; fi
 exit 0
 EOF
 cat > "$root/bin/makepkg" <<'EOF'
@@ -86,7 +86,7 @@ run_flags() {
     local dlog="$root/$name.dlog" mlog="$root/$name.mlog" err="$root/$name.err" status=0
     : > "$dlog"; : > "$mlog"
     (cd "$dir" && PATH="$root/bin:$PATH" DOCKER_LOG="$dlog" MAKEPKG_LOG="$mlog" DOCKER_OK="$docker_ok" \
-        bash scripts/package.sh "$@" >/dev/null 2>"$err") || status=$?
+        bash scripts/package.sh "$@" >/dev/null 2>"$err" </dev/null) || status=$?
     if [ "$status" != "$want_exit" ]; then
         echo "FAIL: $name exit $status, want $want_exit" >&2; exit 1
     fi
@@ -101,8 +101,8 @@ run_flags() {
     fi
 }
 
-dirty="package.sh: working tree is not clean"
-notag="package.sh: tag v0.1.1 does not point at HEAD"
+dirty="package.sh: error: working tree is not clean"
+notag="package.sh: error: tag v0.1.1 does not point at HEAD"
 
 d="$root/dirty-modified"; make_repo "$d"; (cd "$d" && g tag v0.1.1 && echo "# x" >> Cargo.toml)
 run_case dirty-modified "$d" 1 no "$dirty"
@@ -147,6 +147,11 @@ run_flags flag-default "$d" 0 yes yes "" DOCKER_OK=1 --
 
 d="$root/flag-arch"; make_full_repo "$d"
 run_flags flag-arch "$d" 0 yes yes "" DOCKER_OK=1 -- --arch
+
+d="$root/flag-arch-only-no-arch"; make_full_repo "$d"
+run_flags flag-arch-only-no-arch "$d" 2 no no "cannot be combined" -- --arch-only --no-arch
+d="$root/flag-no-arch-arch-only"; make_full_repo "$d"
+run_flags flag-no-arch-arch-only "$d" 2 no no "cannot be combined" -- --no-arch --arch-only
 
 # --arch-only skips Docker and the guard: a dirty, untagged tree still builds.
 d="$root/flag-arch-only-dirty"; make_repo "$d"; (cd "$d" && mkdir -p packaging/arch/khz-player && : > stray.txt)

@@ -39,13 +39,19 @@ EOF
 # auto: build the Arch package when makepkg is installed.
 arch=auto
 tarball=1
+no_arch=0
+arch_only=0
 for arg in "$@"; do
     case "$arg" in
         --arch) arch=1 ;;
-        --no-arch) arch=0 ;;
+        --no-arch)
+            arch=0
+            no_arch=1
+            ;;
         --arch-only)
             arch=1
             tarball=0
+            arch_only=1
             ;;
         -h | --help)
             usage
@@ -59,10 +65,20 @@ for arg in "$@"; do
     esac
 done
 
+if ((no_arch && arch_only)); then
+    echo "package.sh: --arch-only and --no-arch cannot be combined" >&2
+    usage >&2
+    exit 2
+fi
+
 cd "$(CDPATH='' cd -- "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 repo=$PWD
 version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
-fail() { echo "package.sh: $1" >&2; exit 1; }
+fail() { echo "package.sh: error: $1" >&2; exit 1; }
+# --arch needs makepkg: fail before the long Docker build, not after it.
+if [ "$arch" = 1 ]; then
+    command -v makepkg >/dev/null 2>&1 || fail "--arch needs makepkg, which is not installed"
+fi
 artifacts=()
 
 build_tarball() {
@@ -136,9 +152,12 @@ if ((arch)); then
     # KHZ_PLAYER_VERSION feeds pkgver in the PKGBUILD; see the comment at its top.
     export KHZ_PLAYER_VERSION="$version" SRCDEST="$repo/dist" PKGDEST="$repo/dist" BUILDDIR="$repo/dist/build"
     (cd "$archdir" && makepkg -f --cleanbuild --clean)
+    pkglist=$(cd "$archdir" && makepkg --packagelist) || fail "makepkg --packagelist failed"
     while IFS= read -r pkg; do
-        if [ -f "$pkg" ]; then artifacts+=("${pkg#"$repo"/}"); fi
-    done < <(cd "$archdir" && makepkg --packagelist)
+        [ -n "$pkg" ] || continue
+        [ -f "$pkg" ] || fail "makepkg did not produce $pkg"
+        artifacts+=("${pkg#"$repo"/}")
+    done <<<"$pkglist"
 fi
 
 echo "==> Artifacts"
