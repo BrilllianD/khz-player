@@ -22,3 +22,11 @@ why: rapid OpenUri calls from other clients while stopped must not each restart 
 evidence: inferred: src/app/events.rs:617-622
 result: open
 
+## 2026-12-17T01:42:06Z — Bronnikov Aleksandr
+
+phase: -
+decision: Forward falls back at once to per-file OpenUri + MPRIS Raise when BUS_NAME is owned but org.khz_player.Instance is not, or when Open returns ServiceUnknown; serve claims the Instance name before building the MPRIS Player
+why: a running 0.3.x instance must still receive files without a 10 s wait; claiming Instance first makes 'BUS_NAME without Instance' mean legacy
+evidence: inferred: coordinator amendment 2026-12-17; forward_to_running src/mpris.rs:251-323, serve src/mpris.rs:379-402
+result: open
+
