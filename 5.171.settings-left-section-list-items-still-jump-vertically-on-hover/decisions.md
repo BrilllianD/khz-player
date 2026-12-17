@@ -14,3 +14,11 @@ why: framed button is galley+2*padding; extra 2px is harmless, both states get t
 evidence: measured: HEAD rest 21 vs hover 23 with 18px font, padding.y 1, stroke 1
 result: open
 
+## 2026-12-17T02:19:52Z — Bronnikov Aleksandr
+
+phase: -
+decision: CHANGELOG: reword the existing Settings hover bullet (Visualization choices) to cover the section list instead of adding a second bullet for 171
+why: Same symptom already listed in Unreleased; outline forbids listing anything twice
+evidence: measured: CHANGELOG.md:25 already holds the Visualization hover fix
+result: open
+
