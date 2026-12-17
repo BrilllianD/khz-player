@@ -2,7 +2,8 @@
 
 ## Unreleased
 
-Native Opus playback, downloads with yt-dlp, and video in a separate mpv window.
+Native Opus playback, downloads with yt-dlp, video in a separate mpv window, ReplayGain, a
+choice of output device, a play queue, a sleep timer and cover art.
 
 - MP2 and AIFC files open from the file manager and from desktop media controls, a `~/...` path
   handed to an already running player opens from the home folder, and a lost session bus or
@@ -22,7 +23,7 @@ Native Opus playback, downloads with yt-dlp, and video in a separate mpv window.
   length of all its parts instead of only the first. Files already in the library show it
   after their tags are re-read. Seeking in such a file reaches any point, also back into an
   earlier part.
-- Settings: the Visualization choices no longer shift when the mouse passes over them.
+- Settings: hovering the section list or the Visualization choices no longer moves anything.
 - The sleep timer and stop-after indicator sits in a dimmer, smaller line under the time
   digits, so it no longer blends into them.
 - Clear cover cache keeps the cover shown now, a second unreadable settings file no longer
@@ -43,6 +44,28 @@ Native Opus playback, downloads with yt-dlp, and video in a separate mpv window.
   balance, spectrum and gapless do not apply; closing the window stops the track.
 - The release tarball is built without video support: video files play as audio.
 - Building needs `cmake` and libmpv (mpv 0.35+), or `--no-default-features`.
+- A play queue: `Q` queues the selected tracks (or the cursor track) to play next, in order;
+  queued rows show their place as `[n]`, and `Ctrl+Enter` in the jump dialog queues the match.
+- `Ctrl+V` stops after the current track, and `Ctrl+S` starts a sleep timer that fades out over
+  10 s and then pauses; its length is set in Settings > Playback.
+- ReplayGain: track, album or auto (album gain, track gain when shuffling), with a preamp and
+  a gain for untagged tracks. Peaks are never clipped, and a track without a peak tag is never
+  boosted above unity. The library is rescanned once after the upgrade to read the tags.
+- Audio goes through PulseAudio (`pipewire-pulse`) when it is available and ALSA otherwise.
+  Settings > Audio picks the output device: any PulseAudio sink, or the system default.
+- The volume control follows a decibel curve over 50 dB and is silent at 0, so the low end
+  of the slider is usable.
+- Covers: the embedded cover, or a `cover`, `folder` or `front` image next to the file, is
+  published to desktop media controls, and can be shown in the main window next to the
+  spectrum (Settings > Appearance, off by default). Settings > Library clears the cover cache.
+- "Notify on track change" (Settings > Playback, off by default): while the window is
+  unfocused, each new track shows a desktop notification with title, artist, album and cover.
+- The file info dialog (`Alt+3` or right-click on a row) shows tags, format, ReplayGain and
+  cover.
+- The time display uses seven-segment LCD digits, the visualization can be bars, scope or
+  off, and `Ctrl+D` doubles the window size.
+- The settings window has sections: Library, Playback, Audio, Appearance and Downloads.
+  Gapless playback can be turned off in Playback.
 - A downloaded file that cannot be written to the library database no longer keeps the
   other finished downloads out of the library; each such file gets its own message.
 - In the Downloads window, long titles and failure messages get a fixed-width column and
@@ -72,6 +95,18 @@ Native Opus playback, downloads with yt-dlp, and video in a separate mpv window.
   is no longer drawn dark; Settings says when no usable Omarchy colors are found; the EQ scale
   shows the real range; a slow `fc-match` holds start-up at most 2 s; a missing configured
   font is logged.
+- The Settings window keeps one size for every section, and each section lines its labels and
+  controls up in two columns; long content scrolls.
+- Seeking now works in downloaded mp4 videos played as audio, including files with chapters.
+- Track-change notifications show the album cover on notification servers that read it from
+  the image hint (such as quickshell on Omarchy).
+- Opening files with `khz-player FILE` while the player runs starts the first file at once,
+  also while another track is playing or paused. MPRIS `OpenUri` still only appends while
+  something plays.
+- On Hyprland, `Alt+V` now brings the video window to the front and focuses it; elsewhere it
+  raises it as before. `Alt+V` pressed inside the video window no longer reaches mpv.
+- While a video track plays, the spectrum falls flat instead of freezing on the last audio
+  it showed.
 
 ## 0.3.1 — 2026-11-15
 
