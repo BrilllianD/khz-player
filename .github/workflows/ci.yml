@@ -36,7 +36,7 @@ jobs:
         run: test "${GITHUB_REF_NAME#v}" = "$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)"
       - name: README install pin matches tag
         run: grep -qxF "v=${GITHUB_REF_NAME#v}" README.md
-      - run: scripts/package.sh
+      - run: scripts/package.sh --no-arch
       - uses: actions/upload-artifact@v4
         with:
           name: khz-player-${{ github.ref_name }}

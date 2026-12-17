@@ -1,0 +1,64 @@
+# Maintainer: khz-player contributors
+#
+# khz-player built from the LOCAL source tree with the default features (video
+# through libmpv). No tarball, no git clone, no source downloads. Cargo fetches
+# the crates pinned in Cargo.lock.
+#
+# Build with `scripts/package.sh` from the repository root (it builds this
+# package whenever makepkg is installed; `--arch` makes it required,
+# `--arch-only` skips the Docker release tarball). The script runs makepkg here
+# with SRCDEST, PKGDEST and BUILDDIR pointing at dist/ and with
+# KHZ_PLAYER_VERSION set from Cargo.toml, so this file needs no edit for a new
+# release. Without it the fallback below is used.
+#
+# The tree is read through $startdir (this directory), so `$startdir/../../..`
+# is the repository root. The packaging/arch/PKGBUILD next to this directory
+# is khz-player-git, which clones GitHub; it stays as it is.
+
+pkgname=khz-player
+pkgver=${KHZ_PLAYER_VERSION:-0.4.0}
+pkgrel=1
+pkgdesc='Winamp-classic style music player'
+arch=('x86_64')
+url='https://github.com/BrilllianD/khz-player'
+license=('GPL-3.0-or-later')
+# ldd of the built binary: libasound, libgcc_s, libc/libm, libmpv, libxkbcommon,
+# libEGL/libGL (libglvnd). fc-match (fontconfig) is spawned at run time.
+depends=('alsa-lib' 'fontconfig' 'gcc-libs' 'glibc' 'hicolor-icon-theme' 'libglvnd'
+         'libxkbcommon' 'mpv')
+makedepends=('cargo' 'cmake')
+optdepends=('pipewire-pulse: named output devices (PulseAudio protocol)'
+            'pulseaudio: named output devices without PipeWire'
+            'yt-dlp: download URLs (Ctrl+L)'
+            'ffmpeg: download post-processing'
+            'python-mutagen: covers in Opus downloads'
+            'xdg-desktop-portal: file and folder dialogs')
+provides=('khz-player')
+conflicts=('khz-player-git')
+# !lto: makepkg's -flto in CFLAGS turns the C static libs (libopus) into GCC
+# bytecode objects that rust-lld cannot link.
+options=('!debug' '!lto')
+source=()
+
+# A separate target dir under the build dir, never target/ or target/package
+# (the Docker build of the release tarball), so the builds do not mix.
+_target() {
+    printf '%s' "${BUILDDIR:-$srcdir}/cargo-target"
+}
+
+build() {
+    cd "$startdir/../../.." || return 1
+    export RUSTUP_TOOLCHAIN=stable CARGO_TARGET_DIR
+    CARGO_TARGET_DIR="$(_target)"
+    cargo build --release --locked
+}
+
+package() {
+    local root="$startdir/../../.."
+    install -Dm755 "$(_target)/release/khz-player" "$pkgdir/usr/bin/khz-player"
+    install -Dm644 "$root/khz-player.desktop" "$pkgdir/usr/share/applications/khz-player.desktop"
+    bash "$root/scripts/install-icons.sh" "$pkgdir/usr/share/icons/hicolor"
+    install -Dm644 "$root/khz-player.1" "$pkgdir/usr/share/man/man1/khz-player.1"
+    install -Dm644 "$root/README.md" "$root/CHANGELOG.md" -t "$pkgdir/usr/share/doc/khz-player"
+    install -Dm644 "$root/LICENSE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}

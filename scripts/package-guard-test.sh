@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Tests the release guard of package.sh in scratch repos with a stub docker.
+# Tests the release guard and the flags of package.sh in scratch repos with a stub
+# docker and a stub makepkg.
 set -euo pipefail
 unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY
 
@@ -7,12 +8,25 @@ root=$(mktemp -d)
 trap 'rm -rf "$root"' EXIT
 src="$(cd "$(dirname "$0")" && pwd)/package.sh"
 mkdir -p "$root/bin"
+# docker fails with 97 unless DOCKER_OK is set; then `docker run` leaves the binary
+# where package.sh expects it, and `docker build` succeeds.
 cat > "$root/bin/docker" <<'EOF'
 #!/bin/sh
 echo called >> "$DOCKER_LOG"
-exit 97
+[ -n "${DOCKER_OK:-}" ] || exit 97
+if [ "$1" = run ]; then
+    mkdir -p target/package/release
+    : > target/package/release/khz-player
+fi
+cat > /dev/null
+exit 0
 EOF
-chmod +x "$root/bin/docker"
+cat > "$root/bin/makepkg" <<'EOF'
+#!/bin/sh
+echo "$*" >> "$MAKEPKG_LOG"
+exit 0
+EOF
+chmod +x "$root/bin/docker" "$root/bin/makepkg"
 
 g() { git -c user.name=t -c user.email=t@t -c commit.gpgsign=false -c tag.gpgsign=false -c core.hooksPath=/dev/null "$@"; }
 
@@ -42,6 +56,45 @@ run_case() {
     fi
     if [ "$want_docker" = no ] && [ -s "$log" ]; then
         echo "FAIL: $name docker called" >&2; exit 1
+    fi
+    if [ -n "$want_err" ] && ! grep -qF "$want_err" "$err"; then
+        echo "FAIL: $name stderr lacks: $want_err" >&2; exit 1
+    fi
+}
+
+make_full_repo() {
+    make_repo "$1"
+    (
+        cd "$1"
+        : > khz-player.desktop; : > khz-player.1; : > LICENSE; : > README.md; : > CHANGELOG.md
+        printf '#!/bin/sh\n' > scripts/install.sh
+        printf '#!/bin/sh\nexit 0\n' > scripts/install-icons.sh
+        chmod +x scripts/install.sh scripts/install-icons.sh
+        mkdir -p packaging/arch/khz-player; : > packaging/arch/khz-player/PKGBUILD
+        git add -A
+        g commit -q -m files
+        g tag v0.1.1
+    )
+}
+
+# run_flags NAME DIR WANT_EXIT WANT_DOCKER WANT_MAKEPKG WANT_ERR [DOCKER_OK=1] -- ARGS...
+run_flags() {
+    local name=$1 dir=$2 want_exit=$3 want_docker=$4 want_makepkg=$5 want_err=$6 docker_ok=""
+    shift 6
+    if [ "$1" = DOCKER_OK=1 ]; then docker_ok=1; shift; fi
+    shift # --
+    local dlog="$root/$name.dlog" mlog="$root/$name.mlog" err="$root/$name.err" status=0
+    : > "$dlog"; : > "$mlog"
+    (cd "$dir" && PATH="$root/bin:$PATH" DOCKER_LOG="$dlog" MAKEPKG_LOG="$mlog" DOCKER_OK="$docker_ok" \
+        bash scripts/package.sh "$@" >/dev/null 2>"$err") || status=$?
+    if [ "$status" != "$want_exit" ]; then
+        echo "FAIL: $name exit $status, want $want_exit" >&2; exit 1
+    fi
+    if { [ "$want_docker" = yes ] && [ ! -s "$dlog" ]; } || { [ "$want_docker" = no ] && [ -s "$dlog" ]; }; then
+        echo "FAIL: $name docker call mismatch (want $want_docker)" >&2; exit 1
+    fi
+    if { [ "$want_makepkg" = yes ] && [ ! -s "$mlog" ]; } || { [ "$want_makepkg" = no ] && [ -s "$mlog" ]; }; then
+        echo "FAIL: $name makepkg call mismatch (want $want_makepkg)" >&2; exit 1
     fi
     if [ -n "$want_err" ] && ! grep -qF "$want_err" "$err"; then
         echo "FAIL: $name stderr lacks: $want_err" >&2; exit 1
@@ -78,5 +131,25 @@ run_case lightweight-tag-ok "$d" 97 yes
 
 d="$root/annotated-tag-ok"; make_repo "$d"; (cd "$d" && g tag -a -m r v0.1.1)
 run_case annotated-tag-ok "$d" 97 yes
+
+# Flags.
+d="$root/flag-unknown"; make_full_repo "$d"
+run_flags flag-unknown "$d" 2 no no "unknown argument: --bogus" -- --bogus
+
+d="$root/flag-help"; make_full_repo "$d"
+run_flags flag-help "$d" 0 no no "" -- --help
+
+d="$root/flag-no-arch"; make_full_repo "$d"
+run_flags flag-no-arch "$d" 0 yes no "" DOCKER_OK=1 -- --no-arch
+
+d="$root/flag-default"; make_full_repo "$d"
+run_flags flag-default "$d" 0 yes yes "" DOCKER_OK=1 --
+
+d="$root/flag-arch"; make_full_repo "$d"
+run_flags flag-arch "$d" 0 yes yes "" DOCKER_OK=1 -- --arch
+
+# --arch-only skips Docker and the guard: a dirty, untagged tree still builds.
+d="$root/flag-arch-only-dirty"; make_repo "$d"; (cd "$d" && mkdir -p packaging/arch/khz-player && : > stray.txt)
+run_flags flag-arch-only-dirty "$d" 0 no yes "" -- --arch-only
 
 echo "package-guard-test: all cases passed"

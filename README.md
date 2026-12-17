@@ -70,6 +70,16 @@ makepkg -si
 This builds a `khz-player-git` package from the latest `main`, with the video
 window. `pipewire-pulse` or `pulseaudio` is optional, for named output devices.
 
+To package your local checkout instead (also with the video window), run
+`scripts/package.sh --arch-only` from the repository root and install the result:
+
+```sh
+scripts/package.sh --arch-only
+sudo pacman -U dist/khz-player-<version>-1-x86_64.pkg.tar.zst
+```
+
+The package `khz-player` conflicts with `khz-player-git`.
+
 ## Build and run
 
 Needs Rust 1.98 or newer, plus ALSA development headers (`alsa-lib`), `cmake` and a C
@@ -111,6 +121,11 @@ there.
 and compiles inside Ubuntu 22.04, so the binary does not depend on the host's
 newer glibc, and without the `video` feature. The script refuses to run unless the
 working tree is clean and `HEAD` carries the tag `v<version>` from `Cargo.toml`.
+When `makepkg` is installed it then also builds the Arch package `khz-player` from
+the local tree, with the video window, into `dist/` (install it with
+`sudo pacman -U dist/khz-player-<version>-1-x86_64.pkg.tar.zst`). `--no-arch` skips
+the Arch package, `--arch` fails when `makepkg` is missing, and `--arch-only` builds
+only the Arch package, with no Docker, from a dirty or untagged tree.
 
 ## Keyboard
 
