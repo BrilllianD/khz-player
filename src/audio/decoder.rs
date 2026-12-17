@@ -283,15 +283,20 @@ impl Decoder {
         let mut file = File::open(path).with_context(|| format!("open {}", path.display()))?;
         let size = file.metadata().map(|m| m.len()).unwrap_or(0);
         // A named pipe cannot be scanned or rewound; Symphonia probes it as it is.
-        let chain = if is_regular_file(&file) {
+        let (chain, hide) = if is_regular_file(&file) {
             let chain = scan_chain(&mut file);
+            let hide = if chain.is_none() { super::mp4::traks_to_hide(&mut file, size) } else { None };
             file.seek(SeekFrom::Start(0))
                 .with_context(|| format!("seek {}", path.display()))?;
-            chain
+            (chain, hide)
         } else {
-            None
+            (None, None)
         };
-        Self::from_source(path, Box::new(file), size, chain)
+        let source: Box<dyn MediaSource> = match hide {
+            Some(offs) => Box::new(super::mp4::HideTraks::new(file, size, offs)),
+            None => Box::new(file),
+        };
+        Self::from_source(path, source, size, chain)
     }
 
     /// Test seam: opens an in-memory or failing source as if it were `path`.
@@ -682,6 +687,36 @@ pub(crate) mod fixtures {
         }
     }
 
+    /// mp4 with aac 4.0 s, h264 3.5 s, a two-chapter text track over 0-1.0 s and a png cover.
+    /// `None` only when ffmpeg is missing.
+    pub(crate) fn mp4_extra_tracks(name: &str) -> Option<PathBuf> {
+        let dir = std::env::temp_dir().join(format!("khz-fixture-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let meta = dir.join(format!("{name}.ffmeta"));
+        std::fs::write(
+            &meta,
+            ";FFMETADATA1\n[CHAPTER]\nTIMEBASE=1/1000\nSTART=0\nEND=500\ntitle=one\n\
+             [CHAPTER]\nTIMEBASE=1/1000\nSTART=500\nEND=1000\ntitle=two\n",
+        )
+        .unwrap();
+        let meta = meta.to_str().unwrap().to_string();
+        let cover_args = ["-f", "lavfi", "-i", "color=c=red:size=32x32", "-frames:v", "1"];
+        let cover = ffmpeg_fixture(&cover_args, &format!("{name}.png"))?;
+        let cover_s = cover.to_str().unwrap().to_string();
+        let args = [
+            "-f", "lavfi", "-i", "testsrc=size=160x120:rate=25:duration=3.5", "-f", "lavfi", "-i",
+            "sine=frequency=440:sample_rate=48000:duration=4", "-i", &cover_s,
+            "-f", "ffmetadata", "-i", &meta, "-map", "0:v",
+            "-map", "1:a", "-map", "2:v", "-map_chapters", "3", "-c:v:0", "libx264", "-pix_fmt",
+            "yuv420p", "-c:v:1", "png", "-disposition:v:1", "attached_pic",
+            "-c:a", "aac", "-ac", "2",
+        ];
+        let r = ffmpeg_fixture(&args, name);
+        let _ = std::fs::remove_file(&meta);
+        let _ = std::fs::remove_file(&cover);
+        r
+    }
+
     /// Concatenates one ffmpeg Ogg per `(codec, sample_rate, secs)` into `name`.
     /// `None` when ffmpeg is missing.
     pub(crate) fn chained_fixture(links: &[(&str, u32, &str)], name: &str) -> Option<PathBuf> {
@@ -971,6 +1006,22 @@ mod tests {
         let frames = decode_all(&mut d);
         let _ = std::fs::remove_file(&p);
         assert!((45600..=50400).contains(&frames), "{frames}");
+    }
+
+    #[test]
+    fn mp4_seek_past_short_tracks() {
+        let Some(p) = fixtures::mp4_extra_tracks("s2-extra.mp4") else { return };
+        let mut failed = Vec::new();
+        for secs in [0.5, 2.0, 3.8] {
+            let mut d = Decoder::open(&p).unwrap();
+            let r = d.seek(Duration::from_secs_f64(secs));
+            println!("seek {secs}: {r:?}");
+            if r.is_err() {
+                failed.push(secs);
+            }
+        }
+        assert!(failed.is_empty(), "seeks failed: {failed:?}");
+        let _ = std::fs::remove_file(&p);
     }
 
     fn wav_2s(name: &str) -> PathBuf {

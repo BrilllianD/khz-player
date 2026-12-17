@@ -1,6 +1,7 @@
 pub mod decoder;
 pub mod dsp;
 pub mod engine;
+mod mp4;
 pub mod output;
 pub mod resample;
 pub mod shared;
