@@ -10,3 +10,7 @@ Epic 148 (Part C: native Opus, yt-dlp downloads, mpv video window) landed on mai
 
 State 2026-12-03: 133 (config contract) and 128 (ReplayGain cap) are done; man page (67) and Arch PKGBUILD landed. Remaining 0.4.0 blockers: the manual checks (14 from the outline, Part C end to end, Hyprland checks for slices 10/11) and CHANGELOG Unreleased entries for milestone 2 and the audit user-visible changes. Loose ends 127, 161-163, 144 and rustfmt of src/app/mod.rs are being fixed first (run dir ~/.claude/plans/khz-tails-2026-12/). New feature filed: 164 playback speed.
 
+## 2026-12-17T02:22:59Z — Bronnikov Aleksandr
+
+Part A done. Walkthrough before 0.4.0 recorded in ~/mem/projects/khz-player/notes/manual-checks.md; 167 closed. Seven failures filed and fixed as release blockers (171, 172, 173, 175, 179, 180, 181; run files ~/mem/projects/khz-player/runs/2026-12-17-walkthrough-fixes-*). Deferred: 174, 176, 177, 178. 0.4.0 released as afeefc0, tag v0.4.0 pushed. Next: Part B (0.5.0).
+
