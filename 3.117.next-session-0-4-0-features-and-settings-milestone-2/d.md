@@ -22,3 +22,7 @@ Still doing: features landed, release 0.4.0 waits for the manual checks (owned b
 
 Manual walkthrough paused 2026-12-08: A1-A3, B2, B3 (partly) pass; bugs 165 (fixed), 166, 167, 168 filed. Remaining checks and resume point: ~/mem/projects/khz-player/notes/manual-checks.md, section 'Walkthrough before 0.4.0'.
 
+## 2026-12-17T02:22:59Z — Bronnikov Aleksandr
+
+Released 0.4.0 (afeefc0, tag v0.4.0). Walkthrough blockers 171-173, 175, 179-181 fixed in slices 1-4, changelog in aae84f0. Deferred to after 0.4.0: 174, 176, 177, 178.
+

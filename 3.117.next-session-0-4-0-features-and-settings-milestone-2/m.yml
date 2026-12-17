@@ -1,9 +1,9 @@
-status: doing
+status: done
 tags:
 - plan
 assignee: claude
 created: 2026-11-15T06:46:58Z
-updated: 2026-12-08T18:08:28Z
+updated: 2026-12-17T02:22:59Z
 attachments: []
 links: []
 related:
@@ -19,3 +19,5 @@ related:
 - '106'
 - '110'
 - '115'
+type: feature
+closed: 2026-12-17T02:22:59Z
