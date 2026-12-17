@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.4.0 — 2026-12-17
 
 Native Opus playback, downloads with yt-dlp, video in a separate mpv window, ReplayGain, a
 choice of output device, a play queue, a sleep timer and cover art.
