@@ -22,3 +22,11 @@ why: grid label column holds the label
 evidence: inferred: plan Risks
 result: open
 
+## 2026-12-17T01:52:59Z — Bronnikov Aleksandr
+
+phase: -
+decision: Keep ScrollArea::both() in the settings modal body
+why: The 900 px Audio stub pushed the modal off SCREEN; wide content now scrolls sideways instead of being clipped
+evidence: measured: modal_is_one_size_for_every_section goes off screen with vertical()
+result: open
+
