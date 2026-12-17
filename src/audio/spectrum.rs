@@ -109,6 +109,12 @@ impl Spectrum {
         (0..n).map(move |i| self.history[(self.write + N - n + i) % N])
     }
 
+    /// Drops buffered samples so the scope and the next FFT start from silence.
+    pub fn clear_samples(&mut self) {
+        self.history.fill(0.0);
+        self.fresh = false;
+    }
+
     /// Advances the animation by `dt` seconds. `active` is false when nothing plays,
     /// in which case bars just decay.
     pub fn update(&mut self, dt: f32, active: bool) {
@@ -201,6 +207,20 @@ mod tests {
         let n = N as f32;
         assert_eq!(last, vec![n + 0.0, n + 1.0, n + 2.0]);
         assert_eq!(s.recent(10_000).count(), N);
+    }
+
+    #[test]
+    fn clear_samples_zeroes_history() {
+        let mut s = Spectrum::new(48000);
+        let (mut tx, mut rx) = rtrb::RingBuffer::new(4096);
+        for i in 0..N + 3 {
+            tx.push(i as f32 + 1.0).unwrap();
+        }
+        s.feed(&mut rx);
+        s.clear_samples();
+        assert!(s.recent(N).all(|v| v == 0.0));
+        s.update(0.033, true);
+        assert!(s.bars.iter().all(|&b| b == 0.0));
     }
 
     fn with_sine(freq: f32, amp: f32, rate: u32) -> Spectrum {

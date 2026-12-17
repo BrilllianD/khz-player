@@ -602,12 +602,15 @@ impl eframe::App for App {
             shortcuts::suspend(ctx);
         }
 
-        if let Some(tap) = &mut self.audio.tap {
-            self.spectrum.feed(tap);
-        }
         let playing = self.state == PlayerState::Playing;
-        self.spectrum
-            .update(dt, playing && self.cfg.visualization == Visualization::Bars);
+        let video = self.backend == transport::Backend::Video;
+        tick_spectrum(
+            &mut self.spectrum,
+            self.audio.tap.as_mut(),
+            dt,
+            playing && self.cfg.visualization == Visualization::Bars,
+            video,
+        );
 
         self.toasts.retain(|(_, t)| t.elapsed() < TOAST_TIME);
         let want = zoom(&self.cfg);
@@ -641,7 +644,7 @@ impl eframe::App for App {
         // Animation rate only when visible; a minimized window still ticks
         // slowly for MPRIS position updates and pending saves.
         let minimized = ctx.input(|i| i.viewport().minimized == Some(true));
-        if (playing || !self.spectrum.is_idle()) && !minimized {
+        if animates(playing, video, self.spectrum.is_idle()) && !minimized {
             ctx.request_repaint_after(Duration::from_secs_f32(1.0 / self.cfg.animation_fps as f32));
         } else if playing || self.cfg_changed.is_some() || !self.toasts.is_empty() {
             ctx.request_repaint_after(Duration::from_millis(250));
@@ -691,6 +694,29 @@ pub(crate) fn live_roots(roots: &[PathBuf]) -> Vec<PathBuf> {
         .collect()
 }
 
+/// One frame of the spectrum. While mpv plays a video track the engine tap carries none of it,
+/// so the tail is drained and dropped and the bars decay as on stop.
+fn tick_spectrum(
+    s: &mut Spectrum,
+    tap: Option<&mut rtrb::Consumer<f32>>,
+    dt: f32,
+    bars: bool,
+    video: bool,
+) {
+    if let Some(tap) = tap {
+        s.feed(tap);
+    }
+    if video {
+        s.clear_samples();
+    }
+    s.update(dt, bars && !video);
+}
+
+/// Whether to repaint at the animation rate: engine playback or bars still moving.
+fn animates(playing: bool, video: bool, idle: bool) -> bool {
+    (playing && !video) || !idle
+}
+
 /// Whether the global keys apply: not while text is being edited. Any other focused widget
 /// (a clicked button, a slider) gives up focus so it does not swallow the keys.
 fn shortcuts_allowed(ctx: &egui::Context) -> bool {
@@ -732,6 +758,55 @@ mod tests {
             .drop_without_applying_deltas();
         }
         out
+    }
+
+    fn lit_spectrum() -> (Spectrum, rtrb::Producer<f32>, rtrb::Consumer<f32>) {
+        let mut s = Spectrum::new(48000);
+        let (mut tx, mut rx) = rtrb::RingBuffer::new(4096);
+        for i in 0..2048 {
+            tx.push(sine(i)).unwrap();
+        }
+        s.feed(&mut rx);
+        s.update(0.033, true);
+        assert!(s.bars.iter().any(|&b| b > 0.5));
+        (s, tx, rx)
+    }
+
+    fn sine(i: usize) -> f32 {
+        (2.0 * std::f32::consts::PI * 1000.0 * i as f32 / 48000.0).sin() * 0.25
+    }
+
+    #[test]
+    fn video_track_drains_and_decays() {
+        let (mut s, mut tx, mut rx) = lit_spectrum();
+        for f in 0..100 {
+            for i in 0..512 {
+                tx.push(sine(f * 512 + i)).unwrap();
+            }
+            tick_spectrum(&mut s, Some(&mut rx), 0.033, true, true);
+        }
+        assert!(s.is_idle());
+        assert!(s.recent(100_000).all(|v| v == 0.0));
+    }
+
+    #[test]
+    fn engine_track_keeps_bars() {
+        let (mut s, mut tx, mut rx) = lit_spectrum();
+        for f in 0..100 {
+            for i in 0..512 {
+                tx.push(sine(f * 512 + i)).unwrap();
+            }
+            tick_spectrum(&mut s, Some(&mut rx), 0.033, true, false);
+        }
+        assert!(s.bars.iter().any(|&b| b > 0.5));
+    }
+
+    #[test]
+    fn animates_rules() {
+        assert!(animates(true, false, true));
+        assert!(!animates(true, true, true));
+        assert!(animates(true, true, false));
+        assert!(!animates(false, false, true));
     }
 
     #[test]
