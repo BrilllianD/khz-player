@@ -1,10 +1,11 @@
-status: doing
+status: done
 tags: []
 assignee: claude
 created: 2026-12-17T00:48:02Z
-updated: 2026-12-17T02:02:21Z
+updated: 2026-12-17T02:02:25Z
 attachments: []
 links: []
 related:
 - '117'
 type: feature
+closed: 2026-12-17T02:02:25Z
