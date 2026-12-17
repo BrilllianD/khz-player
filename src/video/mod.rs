@@ -3,6 +3,8 @@
 
 #[cfg_attr(not(feature = "video"), allow(dead_code))]
 mod events;
+#[cfg_attr(not(feature = "video"), allow(dead_code))]
+mod hypr;
 pub use events::VideoEvent;
 
 #[cfg(feature = "video")]

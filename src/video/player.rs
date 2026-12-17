@@ -12,6 +12,7 @@ use libmpv2::events::{Event, PropertyData};
 use libmpv2::{Format, Mpv, mpv_end_file_reason, mpv_error};
 
 use super::events::{EndReason, Mapper, Raw, VideoEvent, mpv_audio_device, mpv_secs, mpv_volume};
+use super::hypr;
 
 const WAIT_SECS: f64 = 0.5;
 
@@ -75,6 +76,8 @@ impl VideoPlayer {
             mpv.observe_property(name, format, id)
                 .map_err(|e| anyhow!("libmpv: observe {name}: {}", error_text(&e)))?;
         }
+        // mpv's own Alt+v (secondary subtitles) is dropped so the key means one thing here.
+        Self::log("keybind", mpv.command("keybind", &["Alt+v", "ignore"]));
         let mpv = Arc::new(mpv);
         let (tx, rx) = crossbeam_channel::unbounded();
         let last_load = Arc::new(Mutex::new(None));
@@ -196,12 +199,22 @@ impl VideoPlayer {
         }
     }
 
-    /// Best effort: toggling `ontop` raises the window on X11; on Wayland the compositor decides.
+    /// On Hyprland focuses the window through its socket on a background thread; elsewhere
+    /// toggling `ontop` raises on X11 and other Wayland compositors decide.
     pub fn raise(&self) {
-        if self.alive() {
-            Self::log("ontop", self.mpv.set_property("ontop", true));
-            Self::log("ontop", self.mpv.set_property("ontop", false));
+        if !self.alive() {
+            return;
         }
+        let sock = hypr::socket_path(
+            std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").as_deref(),
+            std::env::var_os("XDG_RUNTIME_DIR").as_deref(),
+        );
+        if let Some(sock) = sock {
+            hypr::spawn_focus(sock);
+            return;
+        }
+        Self::log("ontop", self.mpv.set_property("ontop", true));
+        Self::log("ontop", self.mpv.set_property("ontop", false));
     }
 
     pub fn position(&self) -> Duration {
