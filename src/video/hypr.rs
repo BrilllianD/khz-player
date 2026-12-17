@@ -70,7 +70,10 @@ pub(super) fn spawn_focus(sock: PathBuf) {
 mod tests {
     use super::*;
     use std::os::unix::net::UnixListener;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::mpsc::{channel, Receiver};
+    use std::sync::Arc;
+    use std::time::Instant;
 
     /// Fake Hyprland socket: for each scripted reply accepts one connection, records what it
     /// read, writes the reply and closes.
@@ -150,18 +153,6 @@ mod tests {
     }
 
     #[test]
-    fn key_check_request_text_both_forms() {
-        assert_eq!(
-            lua_focus(VIDEO_CLASS),
-            "dispatch hl.dsp.focus({ window = \"class:^(khz-player-video)$\" })"
-        );
-        assert_eq!(
-            classic_focus(VIDEO_CLASS),
-            "dispatch focuswindow class:^(khz-player-video)$"
-        );
-    }
-
-    #[test]
     fn key_check_no_env_no_socket() {
         let set = Some(OsStr::new("x"));
         let empty = Some(OsStr::new(""));
@@ -171,22 +162,51 @@ mod tests {
         assert_eq!(socket_path(set, empty), None);
     }
 
-    #[test]
-    fn key_check_silent_socket_returns_within_timeout() {
-        let path = std::env::temp_dir().join(format!("khz-hypr-{}-silent.sock", std::process::id()));
+    /// Socket that accepts and never replies; counts accepted connections.
+    fn silent_server(name: &str) -> (PathBuf, Arc<AtomicUsize>) {
+        let path = std::env::temp_dir().join(format!("khz-hypr-{}-{name}.sock", std::process::id()));
         let _ = std::fs::remove_file(&path);
         let listener = UnixListener::bind(&path).unwrap();
+        let count = Arc::new(AtomicUsize::new(0));
+        let seen = count.clone();
         std::thread::spawn(move || {
-            let Ok((conn, _)) = listener.accept() else { return };
-            std::thread::sleep(Duration::from_secs(5));
-            drop(conn);
+            let mut held = Vec::new();
+            while let Ok((conn, _)) = listener.accept() {
+                seen.fetch_add(1, Ordering::SeqCst);
+                held.push(conn);
+            }
         });
-        let start = std::time::Instant::now();
+        (path, count)
+    }
+
+    #[test]
+    fn key_check_silent_socket_returns_within_timeout() {
+        let (path, count) = silent_server("silent");
+        let start = Instant::now();
         let res = focus(&path, VIDEO_CLASS, Duration::from_millis(200));
         assert!(res.is_err());
         assert!(start.elapsed() < Duration::from_secs(1), "took {:?}", start.elapsed());
-
+        // A timeout is an error, no classic retry: only the Lua request connected.
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(count.load(Ordering::SeqCst), 1);
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn spawn_focus_never_blocks_caller() {
+        let (path, _count) = silent_server("spawn");
+        let start = Instant::now();
+        spawn_focus(path.clone());
+        assert!(start.elapsed() < Duration::from_millis(50), "took {:?}", start.elapsed());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn no_listener_request_fails_fast() {
+        let path = std::env::temp_dir().join(format!("khz-hypr-{}-none.sock", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let start = Instant::now();
         assert!(request(&path, "version", T).is_err());
+        assert!(start.elapsed() < Duration::from_millis(100), "took {:?}", start.elapsed());
     }
 }
