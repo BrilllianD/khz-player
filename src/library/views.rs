@@ -397,6 +397,7 @@ fn sort_entries<V: Ord>(mut entries: Vec<(Option<V>, TreeKey, usize)>, desc: boo
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ui::library_panel::{Cache, refresh};
 
     fn t(
         path: &str,
@@ -437,8 +438,24 @@ mod tests {
         }
     }
 
+    /// Every track index a tree places: `loose` plus every node's `tracks`,
+    /// recursively through `children`.
+    fn placed(tree: &ViewTree) -> Vec<usize> {
+        fn visit(node: &Node, out: &mut Vec<usize>) {
+            out.extend(node.tracks.iter().copied());
+            for child in &node.children {
+                visit(child, out);
+            }
+        }
+        let mut out = tree.loose.clone();
+        for node in &tree.nodes {
+            visit(node, &mut out);
+        }
+        out
+    }
+
     fn mixed() -> (Vec<Track>, Vec<PathBuf>) {
-        let lib = vec![
+        let mut lib = vec![
             t(
                 "/m/Alpha/A1/1.mp3",
                 Some("Alpha"),
@@ -449,12 +466,12 @@ mod tests {
                 Some(1),
             ),
             t(
-                "/m/Alpha/A1/2.mp3",
+                "/m/Alpha/a1/2.mp3",
                 Some("Alpha"),
+                Some("Alpha"),
+                Some("a1"),
+                Some("rock"),
                 None,
-                Some("A1"),
-                Some("Rock"),
-                Some(2000),
                 Some(2),
             ),
             t(
@@ -476,6 +493,15 @@ mod tests {
                 Some(1),
             ),
             t(
+                "/m/kino/y.mp3",
+                Some("КИНО"),
+                None,
+                Some("ЗВЕЗДА"),
+                Some("  "),
+                None,
+                Some(2),
+            ),
+            t(
                 "/m/Rock/1.mp3",
                 None,
                 None,
@@ -484,15 +510,7 @@ mod tests {
                 None,
                 Some(1),
             ),
-            t(
-                "/m/rock/2.mp3",
-                None,
-                None,
-                Some("Unknown Album"),
-                Some(" "),
-                None,
-                None,
-            ),
+            t("/m/x.mp3", None, None, None, None, None, None),
             t(
                 "/elsewhere/d/w.mp3",
                 Some("Delta"),
@@ -504,6 +522,13 @@ mod tests {
             ),
             t("/mx/q.mp3", None, None, None, None, None, None),
         ];
+        lib[0].duration_ms = Some(2000);
+        lib[0].added_at = Some(100);
+        lib[2].added_at = Some(300);
+        lib[3].added_at = Some(400);
+        lib[5].added_at = Some(500);
+        lib[7].added_at = Some(600);
+        lib[8].added_at = Some(700);
         (lib, vec![PathBuf::from("/m"), PathBuf::from("/m/sub")])
     }
 
@@ -880,6 +905,62 @@ mod tests {
             got.sort();
             got.dedup();
             assert_eq!(got.len(), count, "{view:?}");
+        }
+    }
+
+    #[test]
+    fn every_view_places_each_kept_track_exactly_once() {
+        let (lib, roots) = mixed();
+        let keeps = [all(&lib), vec![8, 0, 5, 3, 7, 2], Vec::new()];
+        for keep in keeps {
+            let mut expected = keep.clone();
+            expected.sort();
+            for view in LibraryView::ALL {
+                let tree = build(view, &lib, &keep, &roots);
+                let mut got = placed(&tree);
+                got.sort();
+                let count = got.len();
+                got.dedup();
+                assert_eq!(
+                    got.len(),
+                    count,
+                    "{view:?} places a track twice for keep {keep:?}"
+                );
+                assert_eq!(
+                    got, expected,
+                    "{view:?} loses or invents tracks for keep {keep:?}"
+                );
+            }
+            for by in TrackSort::ALL {
+                for desc in [false, true] {
+                    let mut got = sort_tracks(&lib, &keep, by, desc);
+                    got.sort();
+                    assert_eq!(
+                        got, expected,
+                        "{by:?} with desc={desc} loses or invents tracks for keep {keep:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Slice 16 ports or deletes this test together with `refresh`.
+    #[test]
+    fn artist_album_equals_panel_refresh() {
+        let (lib, roots) = mixed();
+        let keep = all(&lib);
+        let mut cache = Cache::default();
+        refresh(&mut cache, &lib, 1, "");
+        let tree = build(LibraryView::ArtistAlbum, &lib, &keep, &roots);
+        assert!(tree.loose.is_empty());
+        assert_eq!(tree.nodes.len(), cache.artists.len());
+        for (node, artist) in tree.nodes.iter().zip(&cache.artists) {
+            assert_eq!(node.label, artist.label);
+            assert_eq!(node.children.len(), artist.albums.len());
+            for (album_node, album) in node.children.iter().zip(&artist.albums) {
+                assert_eq!(album_node.label, album.label);
+                assert_eq!(album_node.tracks, album.tracks);
+            }
         }
     }
 }
