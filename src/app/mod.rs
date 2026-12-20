@@ -590,6 +590,23 @@ impl App {
     }
 }
 
+/// Applies one tree key to the panel cache after bringing the cache up to date with the
+/// current library: a rescan or a finished download replaces `library` earlier in the same
+/// frame, and until `show` refreshes it the cache still holds the previous generation's
+/// tree and indices. `refresh` is a no-op while the cache is current.
+fn key_tree(
+    cache: &mut ui::library_panel::Cache,
+    library: &[Track],
+    generation: u64,
+    query: &str,
+    spec: &ui::library_panel::Spec,
+    k: ui::library_panel::TreeKey,
+) -> Option<ui::library_panel::Act> {
+    ui::library_panel::refresh(cache, library, generation, query, spec);
+    let searching = !query.trim().is_empty();
+    ui::library_panel::key(cache, searching, k)
+}
+
 impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         let now = Instant::now();
@@ -618,10 +635,15 @@ impl eframe::App for App {
         for a in shortcuts::frame_actions(ctx, modal, &mut self.ui.key_nav, focus) {
             match ui::library_panel::tree_key(a, self.ui.library_focus) {
                 Some(k) => {
-                    let searching = !self.ui.library_search.trim().is_empty();
-                    if let Some(act) =
-                        ui::library_panel::key(&mut self.ui.library_cache, searching, k)
-                    {
+                    let spec = ui::library_panel::Spec::from_cfg(&self.cfg);
+                    if let Some(act) = key_tree(
+                        &mut self.ui.library_cache,
+                        &self.library,
+                        self.library_gen,
+                        &self.ui.library_search,
+                        &spec,
+                        k,
+                    ) {
                         ui::library_panel::apply(self, act);
                     }
                 }
@@ -887,6 +909,49 @@ mod tests {
             route(&ui, Modifiers::NONE, Key::ArrowUp),
             (vec![], vec![Action::VolumeDelta(0.02)])
         );
+    }
+
+    /// A library track with a unique path and an artist that fixes its Track list order.
+    fn lib_track(artist: &str) -> Track {
+        Track {
+            path: format!("/m/{artist}.mp3").into(),
+            artist: Some(artist.into()),
+            title: Some(artist.into()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn stale_tree_cache_does_not_add_a_wrong_track_after_rescan() {
+        use crate::config::LibraryView;
+        use crate::ui::library_panel::{Act, Cache, Spec, key, refresh};
+
+        let spec = Spec {
+            view: LibraryView::TrackList,
+            ..Spec::default()
+        };
+        // Before the rescan the user selects C, library index 2.
+        let before = vec![lib_track("A"), lib_track("B"), lib_track("C")];
+        // The rescan drops B and adds D: C moves to index 1, and old index 2 is now D.
+        let after = vec![lib_track("A"), lib_track("C"), lib_track("D")];
+        let mut cache = Cache::default();
+        refresh(&mut cache, &before, 1, "", &spec);
+        assert_eq!(
+            key(&mut cache, false, TreeKey::Cursor(Move::Last, false)),
+            None
+        );
+        assert_eq!(cache.sel.tracks(&cache), [2], "the user selected C");
+
+        // Enter runs after the rescan replaced the library and bumped the generation.
+        match key_tree(&mut cache, &after, 2, "", &spec, TreeKey::Add) {
+            None => {}
+            Some(Act::Add(v)) => assert_eq!(
+                v.iter().map(|&i| after[i].path.clone()).collect::<Vec<_>>(),
+                vec![before[2].path.clone()],
+                "Enter may only add the track the user selected, never a shifted index"
+            ),
+            Some(other) => panic!("Enter produced {other:?}"),
+        }
     }
 
     fn lit_spectrum() -> (Spectrum, rtrb::Producer<f32>, rtrb::Consumer<f32>) {
