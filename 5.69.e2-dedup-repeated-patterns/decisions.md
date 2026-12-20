@@ -22,3 +22,11 @@ why: both Download prompt sites (App::dispatch DownloadUrl, playlist_panel add m
 evidence: measured: grep prompt_keep_video shows the only two writers are src/app/mod.rs dispatch and src/ui/playlist_panel.rs add menu, both before Prompt{Download}
 result: open
 
+## 2026-12-20T11:12:33Z — Bronnikov Aleksandr
+
+phase: -
+decision: Slice 9: (repeat, shuffle) accessor is App::play_order(&self) -> (Repeat, bool) in src/app/playback.rs; Default playlist is free fn playlists::default_playlist() -> Playlist (name Default, dirty true)
+why: accessor keeps call sites destructuring as today; free fn (not Playlist method) keeps the 'dirty so it gets saved' policy in the app layer, db test uses plain Playlist::new
+evidence: inferred: 5 tuple sites in playback.rs/events.rs, 2 Default sites in app/mod.rs App::new and playlists.rs delete_playlist
+result: open
+
