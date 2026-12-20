@@ -1,4 +1,4 @@
-status: doing
+status: done
 tags:
 - packaging
 assignee: claude
@@ -9,3 +9,4 @@ links: []
 related:
 - '20'
 type: feature
+closed: 2026-12-20T11:28:23Z
