@@ -46,3 +46,11 @@ why: Copy+Hash rows give Slice 17 a selection model over one generic list; ids k
 evidence: inferred: C7 node ids are stable and unique per tree; today's Row is Artist/Album specific (src/ui/library_panel.rs Row)
 result: open
 
+## 2026-12-20T11:20:39Z — Bronnikov Aleksandr
+
+phase: -
+decision: Slice 16 header: view ComboBox sits next to LIBRARY in the header row; the 'N tracks' label moves to the status row ('N tracks', or 'n of N shown' while searching); search-forced open generalises to depth 0 at <= 200 matches, deeper at <= 60
+why: Header row must fit the 260 px minimum panel width with the combo; forced-open thresholds stay today's numbers for ArtistAlbum
+evidence: measured: Panel::right("library").min_size(260.0) in src/ui/mod.rs; artist_forced/album_forced in src/ui/library_panel.rs
+result: open
+
