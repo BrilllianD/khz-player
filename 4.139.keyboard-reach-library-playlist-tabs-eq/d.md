@@ -6,3 +6,7 @@ Slice 15 task 1 (bb31942): Ctrl+F library search focus, Ctrl+PgDn/PgUp playlist 
 
 on it
 
+## 2026-12-20T13:34:07Z — Bronnikov Aleksandr
+
+Slice 15 Task 2 done in bfcd413: committed tests in src/shortcuts.rs prove no global key fires while a TextEdit or Tab focus holds the keyboard (no_key_fires_in_text_field, tab_focus_holds_keys_until_click, clicked_button_gives_focus_back, modal_suspends_and_clears_key_nav, keys_allowed_table). Both planted defects go red; the gate is green (cargo test 648 passed, clippy both ways, fmt). Task stays open for slice 17b (library tree cursor).
+
