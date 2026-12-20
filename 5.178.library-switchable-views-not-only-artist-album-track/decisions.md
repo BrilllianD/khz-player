@@ -110,3 +110,11 @@ why: The dispatch requires the committed tests to go red on Task 1 step 3's chil
 evidence: measured: with own tracks collected first the test panicked left [5, 0, 1, 2, 3, 7, 4, 6] right [0, 1, 2, 3, 5, 4, 7, 6]
 result: open
 
+## 2026-12-20T14:07:32Z — Bronnikov Aleksandr
+
+phase: -
+decision: Re-ran Task 1's committed forced_open_follows_searching_flag (100-track case) for Task 1 step 9's threshold defect instead of duplicating a 100-track test in Task 2.
+why: Task 2's scope is view switching, open state by id and config restore; a duplicate test would add coverage without protecting anything new.
+evidence: measured: forcing the depth-0 threshold to 60 made it panic left 1 right 2
+result: open
+
