@@ -46,3 +46,11 @@ why: The plan offers no App test harness, so the dispatch arm bodies (Resume gua
 evidence: measured: /tmp/khz-step2-check.sh printed FAIL on both plants and PASS after each revert; output is in slice-10-task-1 report
 result: open
 
+## 2026-12-20T12:20:35Z — Bronnikov Aleksandr
+
+phase: -
+decision: Task 1 Step 2 planted defect verified with a temporary unit test, not a committed one
+why: Task 1's only committed test is click_plain (no Shift); the plan gives Task 2 the click_table key check, and the brief limits Task 1 to one test
+evidence: measured: cargo test tmp_shift_keeps_anchor red {3,4} vs {2,3} on the planted defect, green after revert, temp test removed before 69a4e7e
+result: open
+
