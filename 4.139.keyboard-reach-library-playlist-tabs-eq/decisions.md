@@ -6,3 +6,11 @@ why: shortcuts_allowed surrenders every non-text focus each frame, so egui focus
 evidence: measured: src/app/mod.rs shortcuts_allowed surrenders focus; egui 0.36.2 memory/mod.rs Focus::begin_pass handles Tab/arrows/Escape, slider.rs locks vertical arrows when focused
 result: open
 
+## 2026-12-20T11:15:57Z — Bronnikov Aleksandr
+
+phase: -
+decision: Ctrl+PgDn/Ctrl+PgUp wrap around the playlist list (last to first and back), one step per press, no repeat
+why: browser tab convention; Action::repeats unchanged keeps toggles one-shot
+evidence: inferred: Chrome/Firefox Ctrl+PgDn wraps
+result: open
+
