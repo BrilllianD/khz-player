@@ -42,7 +42,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                     app.delete_user_preset(&name);
                 }
                 if ui.button("Save…").clicked() {
-                    app.prompt = Some(Prompt {
+                    app.ui.prompt = Some(Prompt {
                         kind: PromptKind::SavePreset,
                         text: app.cfg.eq.preset.clone(),
                         focus: true,

@@ -102,7 +102,7 @@ fn tabs(app: &mut App, ui: &mut Ui) {
             PromptKind::RenamePlaylist(i) => app.playlists[*i].name.clone(),
             _ => String::new(),
         };
-        app.prompt = Some(Prompt {
+        app.ui.prompt = Some(Prompt {
             kind,
             text,
             focus: true,
@@ -145,12 +145,12 @@ fn take_scroll(slot: &mut Option<(usize, ScrollMode)>, n: usize) -> Option<(usiz
 
 fn rows(app: &mut App, ui: &mut Ui) {
     let theme = app.theme.clone();
-    app.playlist_page_rows = ((ui.available_height() / ROW_H).floor() as usize).max(1);
+    app.ui.playlist_page_rows = ((ui.available_height() / ROW_H).floor() as usize).max(1);
     let active = app.active;
     let is_playing_list = active == app.playing_list && app.now.is_some();
     let n = app.playlists[active].len();
     let list = list_id(app.playlists[active].id, active);
-    let scroll = take_scroll(&mut app.scroll_to, n);
+    let scroll = take_scroll(&mut app.ui.scroll_to, n);
     if n == 0 {
         ui.painter().text(
             ui.max_rect().center(),
@@ -467,7 +467,7 @@ fn footer(app: &mut App, ui: &mut Ui) {
                 ui.close();
             }
             if ui.button("Type a path…").clicked() {
-                app.prompt = Some(Prompt {
+                app.ui.prompt = Some(Prompt {
                     kind: PromptKind::AddPath,
                     text: String::new(),
                     focus: true,
@@ -475,8 +475,8 @@ fn footer(app: &mut App, ui: &mut Ui) {
                 ui.close();
             }
             if ui.button("Download URL… (Ctrl+L)").clicked() {
-                app.prompt_keep_video = app.cfg.download.keep_video;
-                app.prompt = Some(Prompt {
+                app.ui.prompt_keep_video = app.cfg.download.keep_video;
+                app.ui.prompt = Some(Prompt {
                     kind: PromptKind::Download,
                     text: String::new(),
                     focus: true,
@@ -488,7 +488,7 @@ fn footer(app: &mut App, ui: &mut Ui) {
                 .add_enabled(has_rows, egui::Button::new("Downloads…"))
                 .clicked()
             {
-                app.jobs_open = true;
+                app.ui.jobs_open = true;
                 ui.close();
             }
             if ui.button("Whole library").clicked() {
@@ -636,7 +636,7 @@ fn footer(app: &mut App, ui: &mut Ui) {
                     PromptKind::ImportM3u => format!("{music}/"),
                     _ => String::new(),
                 };
-                app.prompt = Some(Prompt {
+                app.ui.prompt = Some(Prompt {
                     kind,
                     text,
                     focus: true,
@@ -689,7 +689,7 @@ fn footer(app: &mut App, ui: &mut Ui) {
             }
         });
         if open_jobs {
-            app.jobs_open = true;
+            app.ui.jobs_open = true;
         }
     });
 }

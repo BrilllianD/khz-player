@@ -134,7 +134,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             .show(ui, |ui| eq_panel::show(app, ui));
     }
 
-    let border = if app.playlist_focus {
+    let border = if app.ui.playlist_focus {
         app.theme.accent
     } else {
         app.theme.frame
@@ -153,10 +153,10 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             .flatten()
     });
     if let Some(pos) = press {
-        app.playlist_focus = app.cfg.show_playlist && central.response.rect.contains(pos);
+        app.ui.playlist_focus = app.cfg.show_playlist && central.response.rect.contains(pos);
     }
     if !app.cfg.show_playlist {
-        app.playlist_focus = false;
+        app.ui.playlist_focus = false;
     }
 
     prompt_modal(app, &ctx);
@@ -170,7 +170,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
 }
 
 fn prompt_modal(app: &mut App, ctx: &egui::Context) {
-    let Some(prompt) = &mut app.prompt else {
+    let Some(prompt) = &mut app.ui.prompt else {
         return;
     };
     let title = match prompt.kind {
@@ -201,7 +201,7 @@ fn prompt_modal(app: &mut App, ctx: &egui::Context) {
             submit = true;
         }
         if matches!(prompt.kind, PromptKind::Download) {
-            ui.checkbox(&mut app.prompt_keep_video, keep_label.as_str());
+            ui.checkbox(&mut app.ui.prompt_keep_video, keep_label.as_str());
         }
         ui.horizontal(|ui| {
             if ui.button("OK").clicked() {
@@ -216,12 +216,12 @@ fn prompt_modal(app: &mut App, ctx: &egui::Context) {
         cancel = true;
     }
     if submit {
-        let p = app.prompt.as_mut().expect("prompt");
+        let p = app.ui.prompt.as_mut().expect("prompt");
         if p.text.trim().is_empty() {
             p.focus = true;
             return;
         }
-        let p = app.prompt.take().expect("prompt");
+        let p = app.ui.prompt.take().expect("prompt");
         let text = p.text.trim().to_string();
         match p.kind {
             PromptKind::AddPath => app.add_paths(vec![std::path::PathBuf::from(&text)], false),
@@ -233,24 +233,24 @@ fn prompt_modal(app: &mut App, ctx: &egui::Context) {
             PromptKind::RenamePlaylist(i) => app.rename_playlist(i, text),
             PromptKind::SavePreset => app.save_user_preset(text),
             PromptKind::Download => {
-                let kv = app.prompt_keep_video;
+                let kv = app.ui.prompt_keep_video;
                 app.start_download(&text, kv)
             }
         }
     } else if cancel {
-        app.prompt = None;
+        app.ui.prompt = None;
     }
 }
 
 fn toasts(app: &App, ctx: &egui::Context) {
-    if app.toasts.is_empty() {
+    if app.ui.toasts.is_empty() {
         return;
     }
     egui::Area::new(Id::new("toasts"))
         .anchor(Align2::LEFT_BOTTOM, [8.0, -8.0])
         .interactable(false)
         .show(ctx, |ui| {
-            for (msg, _) in app.toasts.iter().rev().take(4) {
+            for (msg, _) in app.ui.toasts.iter().rev().take(4) {
                 Frame::NONE
                     .fill(app.theme.bg_darker)
                     .stroke(egui::Stroke::new(1.0, app.theme.warn))

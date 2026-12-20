@@ -76,7 +76,7 @@ impl App {
     pub(super) fn set_state(&mut self, s: PlayerState) {
         if s == PlayerState::Playing && self.state != s {
             // The marquee holds still when not playing; restart its scroll.
-            self.marquee_start = Instant::now();
+            self.ui.marquee_start = Instant::now();
         }
         self.state = s;
         self.mpris.send(MprisUpdate::Status(s));
@@ -324,8 +324,8 @@ impl App {
         self.now_track = Some(track);
         self.now = Some(info);
         self.sync_title();
-        self.marquee_start = Instant::now();
-        self.scroll_to = self
+        self.ui.marquee_start = Instant::now();
+        self.ui.scroll_to = self
             .playlists
             .get(self.playing_list)
             .filter(|_| self.playing_list == self.active)

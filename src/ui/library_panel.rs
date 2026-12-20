@@ -187,18 +187,18 @@ pub fn show(app: &mut App, ui: &mut Ui) {
         );
     }
     ui.add(
-        egui::TextEdit::singleline(&mut app.library_search)
+        egui::TextEdit::singleline(&mut app.ui.library_search)
             .hint_text("Search artist, album, title…")
             .desired_width(f32::INFINITY),
     );
 
     refresh(
-        &mut app.library_cache,
+        &mut app.ui.library_cache,
         &app.library,
         app.library_gen,
-        &app.library_search,
+        &app.ui.library_search,
     );
-    let searching = !app.library_search.trim().is_empty();
+    let searching = !app.ui.library_search.trim().is_empty();
     let mut act: Option<Act> = None;
 
     // Fixed-height status row: its height must not depend on the match count.
@@ -207,7 +207,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
         vec2(ui.available_width(), STATUS_H),
         egui::Layout::left_to_right(egui::Align::Center),
         |ui| {
-            let n = app.library_cache.matches;
+            let n = app.ui.library_cache.matches;
             ui.label(
                 RichText::new(format!("{n} shown"))
                     .small()
@@ -219,7 +219,8 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                 .clicked()
             {
                 act = Some(Act::Add(
-                    app.library_cache
+                    app.ui
+                        .library_cache
                         .artists
                         .iter()
                         .flat_map(|a| a.albums.iter().flat_map(|al| al.tracks.iter().copied()))
@@ -232,7 +233,13 @@ pub fn show(app: &mut App, ui: &mut Ui) {
 
     let h = ui.available_height();
     ui.allocate_ui(vec2(ui.available_width(), h), |ui| {
-        if let Some(a) = tree(ui, &mut app.library_cache, &app.library, searching, &theme) {
+        if let Some(a) = tree(
+            ui,
+            &mut app.ui.library_cache,
+            &app.library,
+            searching,
+            &theme,
+        ) {
             act = Some(a);
         }
     });

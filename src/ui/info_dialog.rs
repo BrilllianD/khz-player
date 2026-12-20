@@ -8,7 +8,7 @@ use crate::app::App;
 use crate::library::{Track, format_duration};
 
 pub fn show(app: &mut App, ctx: &egui::Context) {
-    let Some(t) = &app.info else {
+    let Some(t) = &app.ui.info else {
         return;
     };
     let path = t.path.clone();
@@ -23,9 +23,9 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         }
     };
     let rows = rows(t, source.as_deref());
-    app.info_cover.sync_track(ctx, Some(&path));
+    app.ui.info_cover.sync_track(ctx, Some(&path));
     let theme = app.theme.clone();
-    let tex = app.info_cover.texture().map(|h| (h.id(), h.size_vec2()));
+    let tex = app.ui.info_cover.texture().map(|h| (h.id(), h.size_vec2()));
 
     let mut close = false;
     let resp = Modal::new(Id::new("info")).show(ctx, |ui| {
@@ -47,9 +47,9 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         }
     });
     if close || resp.should_close() {
-        app.info = None;
+        app.ui.info = None;
         ctx.data_mut(|d| d.remove::<(PathBuf, Option<String>)>(src_id));
-        app.info_cover.sync_track(ctx, None);
+        app.ui.info_cover.sync_track(ctx, None);
     }
 }
 

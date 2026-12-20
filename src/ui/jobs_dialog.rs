@@ -10,7 +10,7 @@ const TITLE_W: f32 = 280.0;
 const STATE_W: f32 = 130.0;
 
 pub fn show(app: &mut App, ctx: &egui::Context) {
-    if !app.jobs_open {
+    if !app.ui.jobs_open {
         return;
     }
     let theme = app.theme.clone();
@@ -59,7 +59,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         app.cancel_download(id);
     }
     if close || resp.should_close() {
-        app.jobs_open = false;
+        app.ui.jobs_open = false;
     }
 }
 

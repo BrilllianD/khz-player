@@ -8,7 +8,7 @@ use crate::app::{App, Confirm};
 pub fn request(app: &mut App, c: Confirm) {
     let (Confirm::DeletePlaylist(i) | Confirm::ClearPlaylist(i)) = c;
     if app.playlists.get(i).is_some_and(|p| !p.is_empty()) {
-        app.confirm = Some(c);
+        app.ui.confirm = Some(c);
     } else {
         run(app, c);
     }
@@ -32,21 +32,21 @@ fn run(app: &mut App, c: Confirm) {
 }
 
 pub fn show(app: &mut App, ctx: &egui::Context) {
-    let Some(c) = app.confirm else {
+    let Some(c) = app.ui.confirm else {
         return;
     };
     let (Confirm::DeletePlaylist(i) | Confirm::ClearPlaylist(i)) = c;
     let Some(p) = app.playlists.get(i) else {
-        app.confirm = None;
+        app.ui.confirm = None;
         return;
     };
     let (title, line, verb) = question(c, &p.name, p.len());
     match answer(ctx, title, &line, verb) {
         Some(true) => {
-            app.confirm = None;
+            app.ui.confirm = None;
             run(app, c);
         }
-        Some(false) => app.confirm = None,
+        Some(false) => app.ui.confirm = None,
         None => {}
     }
 }

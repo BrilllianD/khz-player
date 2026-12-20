@@ -176,7 +176,7 @@ impl App {
             self.sync_title();
         }
         if r.changed {
-            if let Some(j) = &mut self.jump {
+            if let Some(j) = &mut self.ui.jump {
                 j.invalidate();
             }
             self.refresh_prefetch();
@@ -289,7 +289,7 @@ impl App {
 
     /// Call after any change to playlist contents.
     pub fn after_playlist_edit(&mut self) {
-        if let Some(j) = &mut self.jump {
+        if let Some(j) = &mut self.ui.jump {
             j.invalidate();
         }
         self.mark_cfg();

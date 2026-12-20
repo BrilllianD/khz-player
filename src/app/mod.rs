@@ -31,10 +31,12 @@ mod persist;
 mod playback;
 mod playlists;
 mod transport;
+mod ui_state;
 
 pub use downloads::{DownloadRow, DownloadState};
 use persist::should_save;
 use playlists::{AddJob, AddRequest, AddTarget};
+pub use ui_state::UiState;
 
 pub const DOUBLE_ZOOM: f32 = 2.0;
 /// Longest wait after a zoom change for the window to reach its target size.
@@ -127,15 +129,10 @@ pub struct App {
     track_counter: u64,
     /// Cover of the current track (C7); None until its lookup answers.
     pub cover: Option<PathBuf>,
-    pub cover_tex: crate::ui::cover::CoverTexture,
-    pub info_cover: crate::ui::cover::CoverTexture,
     cover_tx: crossbeam_channel::Sender<(u64, PathBuf, Option<PathBuf>)>,
     cover_rx: Receiver<(u64, PathBuf, Option<PathBuf>)>,
     /// Requests to the one cover-lookup thread; `None` when it could not be started.
     cover_req: Option<crossbeam_channel::Sender<(u64, PathBuf)>>,
-    /// While dragging the seek bar: fraction 0..1.
-    pub seek_drag: Option<f32>,
-    pub marquee_start: Instant,
 
     db: Option<Connection>,
     pub playlists: Vec<Playlist>,
@@ -158,15 +155,11 @@ pub struct App {
     pub scan_progress: Option<(usize, usize)>,
     /// An EQ slider is still held from before the track changed: its drag must not erase the new preset.
     eq_hold: bool,
-    pub library_search: String,
-    pub library_cache: ui::library_panel::Cache,
 
     dialog: Option<Receiver<dialog::Picked>>,
     add_queue: std::collections::VecDeque<AddRequest>,
     add_job: Option<AddJob>,
     dl: downloads::Downloads,
-    pub prompt_keep_video: bool,
-    pub jobs_open: bool,
 
     mpris: Mpris,
     last_mpris_pos: Instant,
@@ -175,18 +168,7 @@ pub struct App {
     pub builtin_presets: Vec<Preset>,
     pub user_presets: Vec<Preset>,
 
-    pub prompt: Option<Prompt>,
-    pub confirm: Option<Confirm>,
-    pub settings_open: bool,
-    pub jump: Option<JumpState>,
-    pub info: Option<Track>,
-    pub toasts: Vec<(String, Instant)>,
-    /// Scroll the playlist to this row on the next frame.
-    pub scroll_to: Option<(usize, ui::playlist_panel::ScrollMode)>,
-    /// The playlist has keyboard focus (set by clicks in its panel).
-    pub playlist_focus: bool,
-    /// Rows that fit in the playlist view; written by the panel each frame.
-    pub playlist_page_rows: usize,
+    pub ui: UiState,
     last_frame: Instant,
     zoom_pending: bool,
     zoom_settle: Option<Instant>,
@@ -312,13 +294,9 @@ impl App {
             now_track: None,
             track_counter: 0,
             cover: None,
-            cover_tex: crate::ui::cover::CoverTexture::new("cover"),
-            info_cover: crate::ui::cover::CoverTexture::new("info-cover"),
             cover_tx,
             cover_rx,
             cover_req,
-            seek_drag: None,
-            marquee_start: Instant::now(),
             db,
             playlists,
             active,
@@ -333,25 +311,13 @@ impl App {
             dialog: None,
             scan_progress: None,
             eq_hold: false,
-            library_search: String::new(),
-            library_cache: Default::default(),
             add_queue: Default::default(),
             add_job: None,
             dl: Default::default(),
-            prompt_keep_video: false,
-            jobs_open: false,
             mpris,
             last_mpris_pos: Instant::now(),
             mpris_caps: None,
-            prompt: None,
-            confirm: None,
-            settings_open: false,
-            jump: None,
-            info: None,
-            toasts: Vec::new(),
-            scroll_to: None,
-            playlist_focus: false,
-            playlist_page_rows: 1,
+            ui: UiState::default(),
             last_frame: Instant::now(),
             zoom_pending: false,
             zoom_settle: None,
@@ -427,14 +393,14 @@ impl App {
     pub fn toast(&mut self, msg: impl Into<String>) {
         let msg = msg.into();
         tracing::warn!("{msg}");
-        self.toasts.push((msg, Instant::now()));
+        self.ui.toasts.push((msg, Instant::now()));
     }
 
     /// A non-failure message: shown like a toast, logged at info.
     pub fn notice(&mut self, msg: impl Into<String>) {
         let msg = msg.into();
         tracing::info!("{msg}");
-        self.toasts.push((msg, Instant::now()));
+        self.ui.toasts.push((msg, Instant::now()));
     }
 
     pub fn mark_cfg(&mut self) {
@@ -483,7 +449,7 @@ impl App {
             Action::TogglePlaylist => {
                 self.cfg.show_playlist = !self.cfg.show_playlist;
                 if !self.cfg.show_playlist {
-                    self.playlist_focus = false;
+                    self.ui.playlist_focus = false;
                 }
                 self.resize_window(ctx);
             }
@@ -492,9 +458,9 @@ impl App {
                 self.resize_window(ctx);
             }
             Action::Cursor(mv, extend) => {
-                let rows = self.playlist_page_rows;
+                let rows = self.ui.playlist_page_rows;
                 if let Some(c) = self.playlists[self.active].move_cursor(mv, rows, extend) {
-                    self.scroll_to = Some((c, ScrollMode::Nearest));
+                    self.ui.scroll_to = Some((c, ScrollMode::Nearest));
                 }
             }
             Action::MoveSelected(dir) => {
@@ -502,13 +468,13 @@ impl App {
                     self.after_playlist_edit();
                     let pl = &self.playlists[self.active];
                     if let Some(c) = pl.cursor.or_else(|| pl.selected.first().copied()) {
-                        self.scroll_to = Some((c, ScrollMode::Nearest));
+                        self.ui.scroll_to = Some((c, ScrollMode::Nearest));
                     }
                 }
             }
             Action::AddFiles => self.open_dialog(Purpose::AddFiles),
             Action::Jump => {
-                self.jump = Some(JumpState {
+                self.ui.jump = Some(JumpState {
                     focus: true,
                     ..Default::default()
                 })
@@ -524,8 +490,8 @@ impl App {
             }
             Action::ShowVideo => self.show_video(),
             Action::DownloadUrl => {
-                self.prompt_keep_video = self.cfg.download.keep_video;
-                self.prompt = Some(Prompt {
+                self.ui.prompt_keep_video = self.cfg.download.keep_video;
+                self.ui.prompt = Some(Prompt {
                     kind: PromptKind::Download,
                     text: String::new(),
                     focus: true,
@@ -542,7 +508,7 @@ impl App {
                 }
             }
             Action::SelectAll => self.playlists[self.active].select_all(),
-            Action::Settings => self.settings_open = true,
+            Action::Settings => self.ui.settings_open = true,
             Action::ToggleTimeDisplay => {
                 self.cfg.time_remaining = !self.cfg.time_remaining;
                 self.mark_cfg();
@@ -555,7 +521,7 @@ impl App {
     }
 
     pub fn open_info(&mut self, t: Track) {
-        self.info = Some(t);
+        self.ui.info = Some(t);
     }
 
     pub fn cycle_visualization(&mut self) {
@@ -583,7 +549,7 @@ impl eframe::App for App {
         self.handle_video_events();
         self.handle_cover_events();
         let want = self.cover.as_deref().filter(|_| self.cfg.show_cover);
-        self.cover_tex.sync(ctx, want);
+        self.ui.cover_tex.sync(ctx, want);
         self.handle_output_loss(now);
         self.handle_sleep(now);
         self.handle_scan_events();
@@ -595,7 +561,7 @@ impl eframe::App for App {
         self.handle_drops(ctx);
 
         if !self.modal_open() && shortcuts_allowed(ctx) {
-            for a in shortcuts::collect(ctx, self.playlist_focus) {
+            for a in shortcuts::collect(ctx, self.ui.playlist_focus) {
                 self.dispatch(ctx, a);
             }
         } else {
@@ -612,7 +578,7 @@ impl eframe::App for App {
             video,
         );
 
-        self.toasts.retain(|(_, t)| t.elapsed() < TOAST_TIME);
+        self.ui.toasts.retain(|(_, t)| t.elapsed() < TOAST_TIME);
         let want = zoom(&self.cfg);
         if ctx.zoom_factor() != want {
             ctx.set_zoom_factor(want);
@@ -646,7 +612,7 @@ impl eframe::App for App {
         let minimized = ctx.input(|i| i.viewport().minimized == Some(true));
         if animates(playing, video, self.spectrum.is_idle()) && !minimized {
             ctx.request_repaint_after(Duration::from_secs_f32(1.0 / self.cfg.animation_fps as f32));
-        } else if playing || self.cfg_changed.is_some() || !self.toasts.is_empty() {
+        } else if playing || self.cfg_changed.is_some() || !self.ui.toasts.is_empty() {
             ctx.request_repaint_after(Duration::from_millis(250));
         }
     }

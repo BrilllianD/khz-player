@@ -60,7 +60,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
     .on_hover_text("Settings (Ctrl+P)")
     .clicked()
     {
-        app.settings_open = true;
+        app.ui.settings_open = true;
     }
     if widgets::button_at(
         ui,
@@ -97,7 +97,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
         app.cfg.time_remaining,
         pos,
         dur,
-        app.seek_drag,
+        app.ui.seek_drag,
     );
     if widgets::digits(ui, digits_r, &time_text, &theme).clicked() {
         app.dispatch(&ctx, Action::ToggleTimeDisplay);
@@ -174,7 +174,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
     // paused/stopped it holds at the start.
     let playing = app.state == PlayerState::Playing;
     let marquee_t = if playing {
-        app.marquee_start.elapsed().as_secs_f32()
+        app.ui.marquee_start.elapsed().as_secs_f32()
     } else {
         0.0
     };
@@ -202,7 +202,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
         Visualization::Off => widgets::lcd(ui, spec_r, &theme),
     }
     if let Some(r) = cover_r {
-        draw_cover(ui, r, app.cover_tex.texture(), &theme);
+        draw_cover(ui, r, app.ui.cover_tex.texture(), &theme);
     }
 
     // --- volume / balance / panel toggles ----------------------------------
@@ -282,7 +282,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
     // --- seek bar ----------------------------------------------------------
     let seek_y = row_y + 26.0;
     let seek_r = Rect::from_min_max(pos2(x0, seek_y), pos2(x1, seek_y + 14.0));
-    let frac = match (app.seek_drag, dur) {
+    let frac = match (app.ui.seek_drag, dur) {
         (Some(f), _) => f,
         (None, Some(d)) if !d.is_zero() && app.state != PlayerState::Stopped => {
             (pos.as_secs_f32() / d.as_secs_f32()).clamp(0.0, 1.0)
@@ -292,10 +292,10 @@ pub fn show(app: &mut App, ui: &mut Ui) {
     let (sresp, s) = widgets::bar(ui, seek_r, frac, false, &theme);
     if dur.is_some() && app.now.is_some() && app.state != PlayerState::Stopped {
         if let Some(f) = s {
-            app.seek_drag = Some(f);
+            app.ui.seek_drag = Some(f);
         }
         if (sresp.drag_stopped() || (sresp.clicked() && !sresp.dragged()))
-            && let (Some(f), Some(d)) = (app.seek_drag.take(), dur)
+            && let (Some(f), Some(d)) = (app.ui.seek_drag.take(), dur)
         {
             app.t_seek(d.mul_f32(f));
         }
@@ -305,7 +305,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
             sresp.on_hover_text_at_pointer(format_duration(seek_time_at(p.x, seek_r, d)));
         }
     } else {
-        app.seek_drag = None;
+        app.ui.seek_drag = None;
     }
 
     // --- transport ---------------------------------------------------------

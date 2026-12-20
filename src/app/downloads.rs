@@ -246,12 +246,12 @@ impl App {
     }
 
     pub fn modal_open(&self) -> bool {
-        self.prompt.is_some()
-            || self.confirm.is_some()
-            || self.jump.is_some()
-            || self.info.is_some()
-            || self.settings_open
-            || self.jobs_open
+        self.ui.prompt.is_some()
+            || self.ui.confirm.is_some()
+            || self.ui.jump.is_some()
+            || self.ui.info.is_some()
+            || self.ui.settings_open
+            || self.ui.jobs_open
     }
 
     /// Best effort on exit: the job thread sends the SIGTERM.

@@ -43,7 +43,7 @@ fn row_at_cursor(hits: &[usize], cursor: usize) -> Option<usize> {
 }
 
 pub fn show(app: &mut App, ctx: &egui::Context) {
-    let Some(jump) = &mut app.jump else {
+    let Some(jump) = &mut app.ui.jump else {
         return;
     };
     let theme = app.theme.clone();
@@ -126,11 +126,11 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         app.enqueue_row(i);
     }
     if let Some(i) = chosen {
-        app.jump = None;
+        app.ui.jump = None;
         app.play_index(app.active, i);
-        app.scroll_to = Some((i, ScrollMode::Third));
+        app.ui.scroll_to = Some((i, ScrollMode::Third));
     } else if close {
-        app.jump = None;
+        app.ui.jump = None;
     }
 }
 
