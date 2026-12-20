@@ -14,3 +14,11 @@ why: browser tab convention; Action::repeats unchanged keeps toggles one-shot
 evidence: inferred: Chrome/Firefox Ctrl+PgDn wraps
 result: open
 
+## 2026-12-20T11:15:57Z — Bronnikov Aleksandr
+
+phase: -
+decision: Jump dialog: PgUp/PgDn page the hit list; first/last hit on Ctrl+Home/Ctrl+End, plain Home/End stay with the query caret
+why: the query TextEdit holds focus in the dialog; consuming plain Home/End would break caret movement while typing
+evidence: measured: src/ui/jump_dialog.rs consumes keys before Modal::show while the query TextEdit has focus
+result: open
+
