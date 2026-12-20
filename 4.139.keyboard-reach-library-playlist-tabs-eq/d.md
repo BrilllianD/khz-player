@@ -10,3 +10,7 @@ on it
 
 Slice 15 Task 2 done in bfcd413: committed tests in src/shortcuts.rs prove no global key fires while a TextEdit or Tab focus holds the keyboard (no_key_fires_in_text_field, tab_focus_holds_keys_until_click, clicked_button_gives_focus_back, modal_suspends_and_clears_key_nav, keys_allowed_table). Both planted defects go red; the gate is green (cargo test 648 passed, clippy both ways, fmt). Task stays open for slice 17b (library tree cursor).
 
+## 2026-12-20T14:44:28Z — Bronnikov Aleksandr
+
+Slice 17b task 1 landed: clicking the library panel focuses the tree (accent border), Up/Down/PgUp/PgDn/Home/End move its cursor with Shift extending, Ctrl+A selects visible lines, Enter appends the selection (no play), Q enqueues, Delete and Ctrl+Up/Down are swallowed, and the tree scrolls the cursor into view. README lists the keys. Task 2 adds the key-routing guard tests.
+
