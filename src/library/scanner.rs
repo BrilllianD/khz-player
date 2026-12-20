@@ -414,6 +414,55 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn rescan_and_tag_update_keep_added_at() {
+        let dir = crate::config::test_dir("scan-added-at");
+        let music = dir.join("music");
+        std::fs::create_dir_all(&music).unwrap();
+        let db = dir.join("lib.db");
+        let wav = music.join("a.wav");
+        write_wav(&wav, 8000);
+        assert_eq!(run(&music, &db), (1, 1, 0));
+        let conn = db::open(&db).unwrap();
+        assert_eq!(
+            conn.execute("UPDATE tracks SET added_at = 42", []).unwrap(),
+            1
+        );
+        drop(conn);
+
+        // Unchanged rescan: the file is skipped.
+        assert_eq!(run(&music, &db), (1, 0, 0));
+        let conn = db::open(&db).unwrap();
+        let t = db::get_track(&conn, &wav).unwrap().unwrap();
+        assert_eq!(t.added_at, Some(42));
+        drop(conn);
+
+        // Forced rescan re-reads the unchanged file.
+        match scan(std::slice::from_ref(&music), &db, true, &|_| {}).unwrap() {
+            ScanEvent::Done { updated, .. } => assert_eq!(updated, 1),
+            other => panic!("{other:?}"),
+        }
+        let conn = db::open(&db).unwrap();
+        let t = db::get_track(&conn, &wav).unwrap().unwrap();
+        assert_eq!(t.added_at, Some(42));
+        drop(conn);
+
+        // Tag update: new size and duration rewrite the row.
+        write_wav(&wav, 4000);
+        assert_eq!(run(&music, &db), (1, 1, 0));
+        let conn = db::open(&db).unwrap();
+        let t = db::get_track(&conn, &wav).unwrap().unwrap();
+        assert_eq!(t.duration_ms, Some(500));
+        assert_eq!(t.added_at, Some(42));
+
+        // Download path: a direct upsert keeps the value too.
+        db::upsert_one(&conn, &tags::read(&wav)).unwrap();
+        let t = db::get_track(&conn, &wav).unwrap().unwrap();
+        assert_eq!(t.added_at, Some(42));
+        drop(conn);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn emptied_root_keeps_tracks() {
         let dir = crate::config::test_dir("scan-emptied");
         let music = dir.join("music");
