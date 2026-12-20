@@ -22,3 +22,11 @@ why: DownloadRow is a public Clone/PartialEq view for the UI; keeping argv data 
 evidence: inferred: src/app/downloads.rs DownloadQueue/DownloadRow shape
 result: open
 
+## 2026-12-20T11:08:36Z — Bronnikov Aleksandr
+
+phase: design
+decision: Failed cause: last ERROR: text, else last non-empty non-KHZ stderr line, else exit status; capped at 300 chars; pump tags lines by stream
+why: coordinator ruling 2026-12-20: the observed mise 'Config files ... are not trusted' line has no ERROR: prefix; width elision stays in the UI per 163
+evidence: inferred: yman 174 body, run() merges both pipes into one channel today
+result: open
+
