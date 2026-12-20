@@ -1,6 +1,6 @@
 //! Download queue and wiring: one yt-dlp job runs at a time, the rest wait FIFO.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 
 use super::*;
 use crate::download::{self, DownloadEvent, Request, ToolStatus, Tools};
@@ -12,10 +12,30 @@ pub enum DownloadState {
     Running {
         percent: Option<f32>,
         stage: Option<String>,
+        downloaded: Option<u64>,
+        total: Option<u64>,
+        speed: Option<f64>,
+        eta_secs: Option<u64>,
+        retry: Option<String>,
     },
     Done,
     Failed(String),
     Cancelled,
+}
+
+impl DownloadState {
+    /// A fresh running state with every progress field empty.
+    fn running_empty() -> DownloadState {
+        DownloadState::Running {
+            percent: None,
+            stage: None,
+            downloaded: None,
+            total: None,
+            speed: None,
+            eta_secs: None,
+            retry: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -24,6 +44,8 @@ pub struct DownloadRow {
     pub url: String,
     pub title: Option<String>,
     pub state: DownloadState,
+    pub keep_video: bool,
+    pub files: Vec<PathBuf>,
 }
 
 pub(super) struct Queued {
@@ -38,6 +60,8 @@ pub(super) struct DownloadQueue {
     waiting: VecDeque<Queued>,
     running: Option<u64>,
     next_id: u64,
+    /// Every request ever pushed, by row id, so a failed row can be retried unchanged.
+    requests: HashMap<u64, Request>,
 }
 
 impl DownloadQueue {
@@ -49,7 +73,10 @@ impl DownloadQueue {
             url: req.url.clone(),
             title: None,
             state: DownloadState::Queued,
+            keep_video: req.keep_video,
+            files: Vec::new(),
         });
+        self.requests.insert(id, req.clone());
         self.waiting.push_back(Queued { id, req });
         id
     }
@@ -61,13 +88,7 @@ impl DownloadQueue {
         }
         let q = self.waiting.pop_front()?;
         self.running = Some(q.id);
-        self.set_state(
-            q.id,
-            DownloadState::Running {
-                percent: None,
-                stage: None,
-            },
-        );
+        self.set_state(q.id, DownloadState::running_empty());
         Some(q)
     }
 
@@ -76,25 +97,103 @@ impl DownloadQueue {
         let Some(row) = self.rows.iter_mut().find(|r| r.id == id) else {
             return;
         };
-        let (mut percent, mut stage) = match &row.state {
-            DownloadState::Running { percent, stage } => (*percent, stage.clone()),
-            _ => (None, None),
-        };
+        let (mut percent, mut stage, mut downloaded, mut total, mut speed, mut eta_secs, mut retry) =
+            match &row.state {
+                DownloadState::Running {
+                    percent,
+                    stage,
+                    downloaded,
+                    total,
+                    speed,
+                    eta_secs,
+                    retry,
+                } => (
+                    *percent,
+                    stage.clone(),
+                    *downloaded,
+                    *total,
+                    *speed,
+                    *eta_secs,
+                    retry.clone(),
+                ),
+                _ => (None, None, None, None, None, None, None),
+            };
         match ev {
             DownloadEvent::Title(t) => row.title = Some(t.clone()),
-            DownloadEvent::Progress { percent: p, .. } => percent = *p,
+            DownloadEvent::Progress {
+                percent: p,
+                downloaded: d,
+                total: t,
+                speed: sp,
+                eta_secs: eta,
+            } => {
+                percent = *p;
+                downloaded = *d;
+                total = *t;
+                speed = *sp;
+                eta_secs = *eta;
+                retry = None;
+            }
             DownloadEvent::Stage(s) => stage = Some(s.clone()),
-            DownloadEvent::File(_) => {}
-            DownloadEvent::Retrying(_) => {}
+            DownloadEvent::File(p) => {
+                if !row.files.contains(p) {
+                    row.files.push(p.clone());
+                }
+            }
+            DownloadEvent::Retrying(t) => retry = Some(t.clone()),
             DownloadEvent::Done { .. } => row.state = DownloadState::Done,
             DownloadEvent::Failed(m) => row.state = DownloadState::Failed(m.clone()),
             DownloadEvent::Cancelled => row.state = DownloadState::Cancelled,
         }
         if !ev.is_terminal() {
-            row.state = DownloadState::Running { percent, stage };
+            row.state = DownloadState::Running {
+                percent,
+                stage,
+                downloaded,
+                total,
+                speed,
+                eta_secs,
+                retry,
+            };
         } else if self.running == Some(id) {
             self.running = None;
         }
+    }
+
+    /// Requeues the identical request on a failed or cancelled row; `false` changes nothing.
+    pub(super) fn retry(&mut self, id: u64) -> bool {
+        let Some(row) = self.rows.iter().find(|r| r.id == id) else {
+            return false;
+        };
+        if !matches!(
+            row.state,
+            DownloadState::Failed(_) | DownloadState::Cancelled
+        ) {
+            return false;
+        }
+        let Some(req) = self.requests.get(&id).cloned() else {
+            return false;
+        };
+        let Some(row) = self.rows.iter_mut().find(|r| r.id == id) else {
+            return false;
+        };
+        row.state = DownloadState::Queued;
+        row.files.clear();
+        self.waiting.push_back(Queued { id, req });
+        true
+    }
+
+    /// Rows still waiting or running.
+    pub(super) fn active(&self) -> usize {
+        self.rows
+            .iter()
+            .filter(|r| {
+                matches!(
+                    r.state,
+                    DownloadState::Queued | DownloadState::Running { .. }
+                )
+            })
+            .count()
     }
 
     pub(super) fn lost(&mut self, id: u64) {
@@ -228,6 +327,18 @@ impl App {
         }
     }
 
+    /// Requeues a failed or cancelled download with the request it started with.
+    pub fn retry_download(&mut self, id: u64) {
+        if self.dl.queue.retry(id) {
+            self.start_next_download();
+        }
+    }
+
+    /// Downloads still waiting or running.
+    pub fn downloads_active(&self) -> usize {
+        self.dl.queue.active()
+    }
+
     pub fn downloads(&self) -> &[DownloadRow] {
         self.dl.queue.rows()
     }
@@ -296,7 +407,10 @@ impl App {
             let id = run.id;
             for item in polled {
                 match item {
-                    Poll::Event(DownloadEvent::File(p)) => self.download_file(p),
+                    Poll::Event(DownloadEvent::File(p)) => {
+                        self.dl.queue.apply(id, &DownloadEvent::File(p.clone()));
+                        self.download_file(p);
+                    }
                     Poll::Event(ev) => {
                         if let DownloadEvent::Failed(m) = &ev {
                             self.toast(format!("Download failed: {m}"));
@@ -501,7 +615,12 @@ mod tests {
             row.state,
             DownloadState::Running {
                 percent: Some(55.0),
-                stage: Some("ExtractAudio".into())
+                stage: Some("ExtractAudio".into()),
+                downloaded: None,
+                total: None,
+                speed: None,
+                eta_secs: None,
+                retry: None,
             }
         );
         let id2 = q.push(req("b"));
@@ -566,6 +685,138 @@ mod tests {
         assert_eq!(q.label().as_deref(), Some("DL 2"));
         q.push(req("d"));
         assert_eq!(q.label().as_deref(), Some("DL 3"));
+    }
+
+    #[test]
+    fn progress_fields_and_retry_text() {
+        let mut q = DownloadQueue::default();
+        let id = q.push(req("a"));
+        q.pop_next();
+        q.apply(id, &DownloadEvent::Retrying("r".into()));
+        q.apply(id, &DownloadEvent::Stage("Merger".into()));
+        let DownloadState::Running { stage, retry, .. } = &q.rows()[0].state else {
+            panic!("still running");
+        };
+        assert_eq!(retry.as_deref(), Some("r"));
+        assert_eq!(stage.as_deref(), Some("Merger"));
+        q.apply(
+            id,
+            &DownloadEvent::Progress {
+                percent: Some(1.5),
+                downloaded: Some(2),
+                total: Some(3),
+                speed: Some(4.5),
+                eta_secs: Some(5),
+            },
+        );
+        let DownloadState::Running {
+            percent,
+            downloaded,
+            total,
+            speed,
+            eta_secs,
+            retry,
+            ..
+        } = &q.rows()[0].state
+        else {
+            panic!("still running");
+        };
+        assert_eq!(*percent, Some(1.5));
+        assert_eq!(*downloaded, Some(2));
+        assert_eq!(*total, Some(3));
+        assert_eq!(*speed, Some(4.5));
+        assert_eq!(*eta_secs, Some(5));
+        assert_eq!(*retry, None, "a Progress clears the retry text");
+        let p = PathBuf::from("/d/x.opus");
+        q.apply(id, &DownloadEvent::File(p.clone()));
+        q.apply(id, &DownloadEvent::File(p.clone()));
+        assert_eq!(q.rows()[0].files, vec![p]);
+    }
+
+    #[test]
+    fn retry_requeues_identical_request_on_same_row() {
+        let mut q = DownloadQueue::default();
+        let req = Request {
+            url: "a".into(),
+            dest: PathBuf::from("/d"),
+            keep_video: true,
+            playlist: true,
+            max_height: 720,
+        };
+        assert_eq!(q.push(req.clone()), 1);
+        let popped = q.pop_next().expect("starts");
+        assert_eq!(popped.req, req);
+        q.apply(1, &DownloadEvent::Failed("boom".into()));
+        assert!(q.retry(1));
+        assert_eq!(q.rows().len(), 1, "retry keeps the same row");
+        let row = &q.rows()[0];
+        assert_eq!(row.id, 1);
+        assert_eq!(row.state, DownloadState::Queued);
+        assert!(row.keep_video);
+        assert!(row.files.is_empty());
+        let popped = q.pop_next().expect("runs again");
+        assert_eq!(popped.id, 1);
+        assert_eq!(popped.req, req);
+    }
+
+    #[test]
+    fn retry_requires_failed_or_cancelled() {
+        let mut q = DownloadQueue::default();
+        let id = q.push(req("a"));
+        assert!(!q.retry(id), "queued");
+        assert_eq!(q.rows()[0].state, DownloadState::Queued);
+        q.pop_next();
+        q.apply(id, &prog(10.0));
+        assert!(!q.retry(id), "running");
+        assert!(matches!(q.rows()[0].state, DownloadState::Running { .. }));
+        q.apply(id, &done());
+        assert!(!q.retry(id), "done");
+        assert_eq!(q.rows()[0].state, DownloadState::Done);
+        assert!(!q.retry(99), "unknown id");
+        assert_eq!(q.rows().len(), 1);
+    }
+
+    #[test]
+    fn retry_cancelled_waiting_and_fifo() {
+        let mut q = DownloadQueue::default();
+        q.push(req("a"));
+        q.push(req("b"));
+        q.pop_next();
+        assert!(q.cancel_waiting(2));
+        assert!(q.retry(2));
+        assert_eq!(q.rows()[1].state, DownloadState::Queued);
+        q.apply(1, &done());
+        assert_eq!(q.pop_next().map(|x| x.id), Some(2));
+
+        let mut q = DownloadQueue::default();
+        q.push(req("a"));
+        q.push(req("b"));
+        q.pop_next();
+        q.apply(1, &DownloadEvent::Failed("boom".into()));
+        q.push(req("c"));
+        assert!(q.retry(1));
+        assert_eq!(q.pop_next().map(|x| x.id), Some(2), "queues behind b");
+        q.apply(2, &done());
+        assert_eq!(q.pop_next().map(|x| x.id), Some(3));
+        q.apply(3, &done());
+        assert_eq!(q.pop_next().map(|x| x.id), Some(1));
+    }
+
+    #[test]
+    fn active_counts_queued_and_running() {
+        let mut q = DownloadQueue::default();
+        assert_eq!(q.active(), 0);
+        q.push(req("a"));
+        assert_eq!(q.active(), 1);
+        q.push(req("b"));
+        assert_eq!(q.active(), 2);
+        q.pop_next();
+        assert_eq!(q.active(), 2, "running plus queued");
+        q.apply(1, &done());
+        assert_eq!(q.active(), 1);
+        q.pop_next();
+        q.apply(2, &DownloadEvent::Failed("x".into()));
+        assert_eq!(q.active(), 0);
     }
 
     #[test]

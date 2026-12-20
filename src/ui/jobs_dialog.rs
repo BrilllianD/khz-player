@@ -99,7 +99,7 @@ pub(crate) fn tools_ui(
 pub(crate) fn state_text(s: &DownloadState) -> String {
     match s {
         DownloadState::Queued => "queued".to_string(),
-        DownloadState::Running { percent, stage } => {
+        DownloadState::Running { percent, stage, .. } => {
             let mut parts: Vec<String> = Vec::new();
             if let Some(p) = percent {
                 parts.push(format!("{p:.0}%"));
@@ -148,6 +148,8 @@ mod tests {
             url: "https://x/y".into(),
             title: title.map(String::from),
             state: DownloadState::Queued,
+            keep_video: false,
+            files: vec![],
         }
     }
 
@@ -156,6 +158,11 @@ mod tests {
         let run = |percent, stage: Option<&str>| DownloadState::Running {
             percent,
             stage: stage.map(String::from),
+            downloaded: None,
+            total: None,
+            speed: None,
+            eta_secs: None,
+            retry: None,
         };
         assert_eq!(state_text(&DownloadState::Queued), "queued");
         assert_eq!(state_text(&run(Some(41.6), Some("Merger"))), "42% · Merger");
@@ -175,7 +182,12 @@ mod tests {
         assert!(cancellable(&DownloadState::Queued));
         assert!(cancellable(&DownloadState::Running {
             percent: None,
-            stage: None
+            stage: None,
+            downloaded: None,
+            total: None,
+            speed: None,
+            eta_secs: None,
+            retry: None
         }));
         assert!(!cancellable(&DownloadState::Done));
         assert!(!cancellable(&DownloadState::Failed("x".into())));
