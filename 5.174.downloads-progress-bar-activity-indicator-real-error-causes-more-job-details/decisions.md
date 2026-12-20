@@ -30,3 +30,11 @@ why: coordinator ruling 2026-12-20: the observed mise 'Config files ... are not 
 evidence: inferred: yman 174 body, run() merges both pipes into one channel today
 result: open
 
+## 2026-12-20T11:14:26Z — Bronnikov Aleksandr
+
+phase: -
+decision: Slice 14: main-window download indicator sits in the title strip left of the gear button (download_label text, warn colour while a row is retrying, click opens Downloads); the playlist footer DL label stays
+why: the footer label disappears when the playlist panel is hidden (cfg.show_playlist), which is how the walkthrough missed it; the title strip is always drawn and has free space
+evidence: inferred: src/ui/playlist_panel.rs footer download_label, src/ui/mod.rs show_playlist gate, src/ui/main_panel.rs title strip layout
+result: open
+
