@@ -38,3 +38,11 @@ why: the footer label disappears when the playlist panel is hidden (cfg.show_pla
 evidence: inferred: src/ui/playlist_panel.rs footer download_label, src/ui/mod.rs show_playlist gate, src/ui/main_panel.rs title strip layout
 result: open
 
+## 2026-12-20T11:14:26Z — Bronnikov Aleksandr
+
+phase: -
+decision: Slice 14: Downloads rows drop the 3-column Grid for per-row horizontal lines with fixed-width cells (capped sets min and max width), a progress line and a collapsible Details block
+why: a Grid cannot interleave a progress line and per-row details; fixed cells keep yman 163's elision without Grid's previous-frame column sizing
+evidence: inferred: src/ui/jobs_dialog.rs capped/Grid, yman 163 note on egui 0.36 Grid widths
+result: open
+
