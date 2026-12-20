@@ -14,3 +14,7 @@ Release walkthrough must also cover slice 15 Task 1 Step 11 hand check (skipped:
 
 0.5.0 walkthrough also needs the slice 16 hand checks (no display during the run): pick each of the five library views in the header switch and see tracks in each; pick Folders, restart, the panel restores Folders; in Tracks click Duration twice, the order reverses and the arrow marks the column; Ctrl+F, type a query, switch views, the query survives.
 
+## 2026-12-20T14:24:11Z — Bronnikov Aleksandr
+
+0.5.0 walkthrough also needs the slice 17a hand checks: Ctrl+click two albums and a track, right click one, 'Add selection to playlist' appends in tree order; double click a selected row appends the selection; double click a lone track plays it; Shift+click across an open artist selects the visible lines between; 'Enqueue selection' while another playlist plays shows the toast and adds nothing; both Track list and Folder tree views; selection colour and cursor stroke look right.
+
