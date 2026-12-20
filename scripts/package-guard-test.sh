@@ -4,6 +4,13 @@
 set -euo pipefail
 unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY
 
+repo="$(cd "$(dirname "$0")/.." && pwd)"
+id=io.github.brillliand.khz_player
+command -v appstreamcli >/dev/null 2>&1 || {
+    echo "FAIL: appstreamcli not installed" >&2
+    exit 1
+}
+
 root=$(mktemp -d)
 trap 'rm -rf "$root"' EXIT
 src="$(cd "$(dirname "$0")" && pwd)/package.sh"
@@ -66,8 +73,9 @@ make_full_repo() {
     make_repo "$1"
     (
         cd "$1"
-        : > khz-player.desktop; : > khz-player.metainfo.xml; : > khz-player.1; : > LICENSE; : > README.md; : > CHANGELOG.md
-        printf '#!/bin/sh\n' > scripts/install.sh
+        : > khz-player.desktop; : > khz-player.1; : > LICENSE; : > README.md; : > CHANGELOG.md
+        cp "$repo/khz-player.metainfo.xml" khz-player.metainfo.xml
+        cp "$repo/scripts/install.sh" scripts/install.sh
         printf '#!/bin/sh\nexit 0\n' > scripts/install-icons.sh
         chmod +x scripts/install.sh scripts/install-icons.sh
         mkdir -p packaging/arch/khz-player; : > packaging/arch/khz-player/PKGBUILD
@@ -152,6 +160,54 @@ d="$root/flag-arch-only-no-arch"; make_full_repo "$d"
 run_flags flag-arch-only-no-arch "$d" 2 no no "cannot be combined" -- --arch-only --no-arch
 d="$root/flag-no-arch-arch-only"; make_full_repo "$d"
 run_flags flag-no-arch-arch-only "$d" 2 no no "cannot be combined" -- --no-arch --arch-only
+
+# Metainfo: the staged copy validates, install.sh ships and removes it, both PKGBUILDs
+# install it, and the newest CHANGELOG release has a <release> entry.
+d="$root/metainfo"; make_full_repo "$d"
+run_flags metainfo "$d" 0 yes no "" DOCKER_OK=1 -- --no-arch
+stage="$d/dist/khz-player-0.1.1-x86_64-linux"
+[ -f "$stage/share/metainfo/$id.metainfo.xml" ] || {
+    echo "FAIL: metainfo not staged" >&2
+    exit 1
+}
+if ! appstreamcli validate --no-net "$stage/share/metainfo/$id.metainfo.xml" >"$root/as.log" 2>&1; then
+    cat "$root/as.log" >&2
+    echo "FAIL: metainfo does not validate" >&2
+    exit 1
+fi
+mkdir -p "$stage/share/icons/hicolor"
+PREFIX="$root/prefix" "$stage/install.sh" >/dev/null 2>&1 || {
+    echo "FAIL: install.sh failed" >&2
+    exit 1
+}
+[ -f "$root/prefix/share/metainfo/$id.metainfo.xml" ] || {
+    echo "FAIL: install.sh does not install the metainfo" >&2
+    exit 1
+}
+PREFIX="$root/prefix" "$stage/install.sh" --uninstall >/dev/null 2>&1 || {
+    echo "FAIL: install.sh --uninstall failed" >&2
+    exit 1
+}
+[ ! -e "$root/prefix/share/metainfo/$id.metainfo.xml" ] || {
+    echo "FAIL: install.sh --uninstall leaves the metainfo" >&2
+    exit 1
+}
+for pkgbuild in "$repo/packaging/arch/PKGBUILD" "$repo/packaging/arch/khz-player/PKGBUILD"; do
+    grep -qF "usr/share/metainfo/$id.metainfo.xml" "$pkgbuild" || {
+        echo "FAIL: $pkgbuild does not install metainfo" >&2
+        exit 1
+    }
+done
+top=$(sed -n 's/^## \([0-9][0-9.]*\) — \([0-9-]*\)$/\1 \2/p' "$repo/CHANGELOG.md" | head -1)
+[ -n "$top" ] || {
+    echo "FAIL: no release heading in CHANGELOG.md" >&2
+    exit 1
+}
+ver=${top% *}; date=${top#* }
+grep -qF "<release version=\"$ver\" date=\"$date\"" "$repo/khz-player.metainfo.xml" || {
+    echo "FAIL: metainfo lacks release $ver ($date)" >&2
+    exit 1
+}
 
 # --arch-only skips Docker and the guard: a dirty, untagged tree still builds.
 d="$root/flag-arch-only-dirty"; make_repo "$d"; (cd "$d" && mkdir -p packaging/arch/khz-player && : > stray.txt)
