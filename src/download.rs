@@ -1,6 +1,8 @@
 //! yt-dlp download job. Verified 2026-11-27 with yt-dlp 2026.10.26 (notes in ~/mem khz-player
 //! `notes/yt-dlp-output-contract.md`): `KHZ|T`, `KHZ|P`, `KHZ|F` lines arrive on stdout,
 //! `KHZ|S` and `WARNING:`/`ERROR:` on stderr (both pipes are read). Missing numbers render as `NA`.
+//! `KHZ|P` carries downloaded, total, estimate, eta and speed; a `WARNING:` or
+//! `[download] Got error:` line that mentions `Retrying` becomes `Retrying(text)`.
 //! R1 progress shows without `--no-quiet`: no flag added. R2 `NA` is the only token: nothing
 //! added. R3 `--embed-thumbnail` works for Opus with mutagen installed (cover in the `.opus`).
 //! R4 a repeated download still prints `KHZ|F`: no `--force-overwrites`. Audio `.opus`, AAC
@@ -51,7 +53,7 @@ pub struct ToolStatus {
     pub ffmpeg: Result<String, String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Request {
     pub url: String,
     pub dest: PathBuf,
@@ -63,14 +65,20 @@ pub struct Request {
 #[derive(Debug, Clone, PartialEq)]
 pub enum DownloadEvent {
     Title(String),
+    /// `speed` is bytes/s; `total` is `total_bytes`, else `total_bytes_estimate`.
     Progress {
         percent: Option<f32>,
+        downloaded: Option<u64>,
+        total: Option<u64>,
+        speed: Option<f64>,
         eta_secs: Option<u64>,
     },
     /// Postprocessor name.
     Stage(String),
     /// Final path in `dest`, once per finished item.
     File(PathBuf),
+    /// Text of a yt-dlp line that reports a retry (`Retrying (n/m)`).
+    Retrying(String),
     Done {
         files: Vec<PathBuf>,
     },
@@ -154,24 +162,63 @@ pub fn parse_line(line: &str) -> Option<DownloadEvent> {
             (status == "started").then(|| DownloadEvent::Stage(name.to_string()))
         }
         "P" => {
-            let f: Vec<&str> = body.splitn(4, '|').collect();
-            if f.len() != 4 {
+            let f: Vec<&str> = body.split('|').collect();
+            if f.len() != 4 && f.len() != 5 {
                 return None;
             }
-            let downloaded = na_none(f[0]);
-            let total = na_none(f[1]).filter(|v| *v > 0.0);
-            let estimate = na_none(f[2]).filter(|v| *v > 0.0);
-            let percent = match (downloaded, total.or(estimate)) {
+            let downloaded = na_none(f[0]).filter(|v| *v >= 0.0);
+            let total = na_none(f[1])
+                .filter(|v| *v > 0.0)
+                .or_else(|| na_none(f[2]).filter(|v| *v > 0.0));
+            let percent = match (downloaded, total) {
                 (Some(d), Some(t)) => Some((d / t * 100.0).clamp(0.0, 100.0) as f32),
                 _ => None,
             };
             let eta_secs = na_none(f[3])
                 .filter(|v| *v >= 0.0)
                 .map(|v| v.round() as u64);
-            Some(DownloadEvent::Progress { percent, eta_secs })
+            let speed = f.get(4).and_then(|s| na_none(s)).filter(|v| *v >= 0.0);
+            Some(DownloadEvent::Progress {
+                percent,
+                downloaded: downloaded.map(|v| v.round() as u64),
+                total: total.map(|v| v.round() as u64),
+                speed,
+                eta_secs,
+            })
         }
         _ => None,
     }
+}
+
+/// Text of a yt-dlp line that reports a retry; anything else is `None`.
+pub fn retry_text(line: &str) -> Option<String> {
+    let line = line.trim();
+    let body = if let Some(rest) = line.strip_prefix("WARNING:") {
+        rest.trim()
+    } else if line.starts_with("[download] Got error:") {
+        line
+    } else {
+        return None;
+    };
+    body.contains("Retrying").then(|| body.to_string())
+}
+
+/// Longest `Failed` cause, in chars.
+const CAUSE_MAX: usize = 300;
+
+/// Cause text of a failed run: last `ERROR:` text, else last other stderr line, else `status`.
+fn failure_cause(last_error: Option<&str>, last_stderr: Option<&str>, status: &str) -> String {
+    cap_cause(last_error.or(last_stderr).unwrap_or(status))
+}
+
+/// Caps `s` at `CAUSE_MAX` chars, marking the cut with `…`.
+fn cap_cause(s: &str) -> String {
+    if s.chars().count() <= CAUSE_MAX {
+        return s.to_string();
+    }
+    let mut out: String = s.chars().take(CAUSE_MAX - 1).collect();
+    out.push('…');
+    out
 }
 
 fn prefixed(prefix: &str, path: &Path) -> OsString {
@@ -191,7 +238,7 @@ pub fn build_args(req: &Request, job_temp: &Path) -> Vec<OsString> {
         "never",
         "--no-exec",
         "--progress-template",
-        "download:KHZ|P|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress.eta)s",
+        "download:KHZ|P|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress.eta)s|%(progress.speed)s",
         "--progress-template",
         "postprocess:KHZ|S|%(progress.postprocessor)s|%(progress.status)s",
         "--print",
@@ -242,8 +289,12 @@ fn kill_group(pid: u32, sig: libc::c_int) {
     }
 }
 
-/// Reads `r` line by line (lossy UTF-8) into `tx` until EOF.
-fn pump<R: Read + Send + 'static>(r: R, tx: crossbeam_channel::Sender<String>) {
+/// Reads `r` line by line (lossy UTF-8) into `tx`, tagged with its stream, until EOF.
+fn pump<R: Read + Send + 'static>(
+    r: R,
+    tx: crossbeam_channel::Sender<(bool, String)>,
+    stderr: bool,
+) {
     std::thread::spawn(move || {
         let mut br = BufReader::new(r);
         let mut buf = Vec::new();
@@ -252,7 +303,10 @@ fn pump<R: Read + Send + 'static>(r: R, tx: crossbeam_channel::Sender<String>) {
             match br.read_until(b'\n', &mut buf) {
                 Ok(0) | Err(_) => break,
                 Ok(_) => {
-                    if tx.send(String::from_utf8_lossy(&buf).into_owned()).is_err() {
+                    if tx
+                        .send((stderr, String::from_utf8_lossy(&buf).into_owned()))
+                        .is_err()
+                    {
                         break;
                     }
                 }
@@ -327,17 +381,18 @@ fn run(
         Err(e) => return DownloadEvent::Failed(format!("cannot run yt-dlp: {e}")),
     };
     let pid = child.id();
-    let (tx, rx) = crossbeam_channel::unbounded::<String>();
+    let (tx, rx) = crossbeam_channel::unbounded::<(bool, String)>();
     if let Some(o) = child.stdout.take() {
-        pump(o, tx.clone());
+        pump(o, tx.clone(), false);
     }
     if let Some(e) = child.stderr.take() {
-        pump(e, tx.clone());
+        pump(e, tx.clone(), true);
     }
     drop(tx);
 
     let mut files: Vec<PathBuf> = Vec::new();
     let mut last_error: Option<String> = None;
+    let mut last_stderr: Option<String> = None;
     loop {
         if cancel.is_set() {
             kill_group(pid, libc::SIGTERM);
@@ -354,14 +409,20 @@ fn run(
             return DownloadEvent::Cancelled;
         }
         match rx.recv_timeout(Duration::from_millis(100)) {
-            Ok(raw) => {
+            Ok((from_stderr, raw)) => {
                 let line = raw.trim_end_matches(['\r', '\n']);
+                let trimmed = line.trim();
+                if from_stderr && !trimmed.is_empty() && !trimmed.starts_with("KHZ|") {
+                    last_stderr = Some(trimmed.to_string());
+                }
                 if let Some(ev) = parse_line(line) {
                     if let DownloadEvent::File(p) = &ev {
                         files.push(p.clone());
                     }
                     sink.send(ev);
-                } else if let Some(msg) = line.trim().strip_prefix("ERROR:") {
+                } else if let Some(t) = retry_text(line) {
+                    sink.send(DownloadEvent::Retrying(t));
+                } else if let Some(msg) = trimmed.strip_prefix("ERROR:") {
                     last_error = Some(msg.trim().to_string());
                 } else {
                     tracing::debug!("yt-dlp: {line}");
@@ -373,9 +434,11 @@ fn run(
     }
     match child.wait() {
         Ok(st) if st.success() => DownloadEvent::Done { files },
-        Ok(st) => {
-            DownloadEvent::Failed(last_error.unwrap_or_else(|| format!("yt-dlp exited with {st}")))
-        }
+        Ok(st) => DownloadEvent::Failed(failure_cause(
+            last_error.as_deref(),
+            last_stderr.as_deref(),
+            &format!("yt-dlp exited with {st}"),
+        )),
         Err(e) => DownloadEvent::Failed(format!("cannot wait for yt-dlp: {e}")),
     }
 }
@@ -509,23 +572,97 @@ mod tests {
         );
     }
 
+    fn progress(
+        percent: Option<f32>,
+        downloaded: Option<u64>,
+        total: Option<u64>,
+        speed: Option<f64>,
+        eta_secs: Option<u64>,
+    ) -> Option<DownloadEvent> {
+        Some(DownloadEvent::Progress {
+            percent,
+            downloaded,
+            total,
+            speed,
+            eta_secs,
+        })
+    }
+
     #[test]
     fn parse_line_progress() {
-        let p = |percent, eta_secs| Some(DownloadEvent::Progress { percent, eta_secs });
         assert_eq!(
             parse_line("KHZ|P|1024|252182|NA|NA"),
-            p(Some(1024.0 / 252182.0 * 100.0), None)
+            progress(
+                Some(1024.0 / 252182.0 * 100.0),
+                Some(1024),
+                Some(252182),
+                None,
+                None
+            )
         );
         assert_eq!(
             parse_line("KHZ|P|3072|252182|NA|0"),
-            p(Some(3072.0 / 252182.0 * 100.0), Some(0))
+            progress(
+                Some(3072.0 / 252182.0 * 100.0),
+                Some(3072),
+                Some(252182),
+                None,
+                Some(0)
+            )
         );
-        assert_eq!(parse_line("KHZ|P|50|NA|100|3.4"), p(Some(50.0), Some(3)));
-        assert_eq!(parse_line("KHZ|P|50|NA|NA|3"), p(None, Some(3)));
-        assert_eq!(parse_line("KHZ|P|150|100|NA|None"), p(Some(100.0), None));
-        assert_eq!(parse_line("KHZ|P|NA|NA|NA|NA"), p(None, None));
-        assert_eq!(parse_line("KHZ|P|5|0|NA|"), p(None, None));
+        assert_eq!(
+            parse_line("KHZ|P|3072|252182|NA|0|51234.5"),
+            progress(
+                Some(3072.0 / 252182.0 * 100.0),
+                Some(3072),
+                Some(252182),
+                Some(51234.5),
+                Some(0)
+            )
+        );
+        assert_eq!(
+            parse_line("KHZ|P|50|NA|100|3.4|NA"),
+            progress(Some(50.0), Some(50), Some(100), None, Some(3))
+        );
+        assert_eq!(
+            parse_line("KHZ|P|NA|NA|NA|NA|NA"),
+            progress(None, None, None, None, None)
+        );
+        assert_eq!(
+            parse_line("KHZ|P|NA|NA|NA|3|-1"),
+            progress(None, None, None, None, Some(3))
+        );
+        assert_eq!(
+            parse_line("KHZ|P|150|100|NA|None"),
+            progress(Some(100.0), Some(150), Some(100), None, None)
+        );
+        assert_eq!(
+            parse_line("KHZ|P|5|0|NA|"),
+            progress(None, Some(5), None, None, None)
+        );
         assert_eq!(parse_line("KHZ|P|1|2|3"), None);
+        assert_eq!(parse_line("KHZ|P|1|2|3|4|5|6"), None);
+    }
+
+    #[test]
+    fn retry_text_rules() {
+        assert_eq!(
+            retry_text(
+                "WARNING: [youtube] jNQXAC9IVRw: Read timed out. (read timeout=20.0). Retrying (1/3)..."
+            )
+            .as_deref(),
+            Some("[youtube] jNQXAC9IVRw: Read timed out. (read timeout=20.0). Retrying (1/3)...")
+        );
+        let got = "[download] Got error: HTTP Error 503. Retrying fragment 2 (1/10)...";
+        assert_eq!(retry_text(got).as_deref(), Some(got));
+        for line in [
+            "WARNING: Replacing existing file x.opus",
+            "WARNING: [youtube] TypeError: a.addOnDisposeCallback is not a function",
+            "KHZ|T|Retrying",
+            "ERROR: Retrying failed",
+        ] {
+            assert_eq!(retry_text(line), None, "{line}");
+        }
     }
 
     #[test]
@@ -572,6 +709,8 @@ mod tests {
             assert!(!a.iter().any(|x| x == f), "{f}");
         }
         assert_eq!(a.iter().filter(|x| *x == "--progress-template").count(), 2);
+        assert!(a.iter().any(|x| x
+            == "download:KHZ|P|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress.eta)s|%(progress.speed)s"));
     }
 
     #[test]
@@ -619,7 +758,7 @@ mod tests {
             r#"{FIND}
 printf '%s\n' "$@" > {b}/argv
 echo 'KHZ|T|Song'
-echo 'KHZ|P|50|100|NA|3' >&2
+echo 'KHZ|P|50|100|NA|3|1000' >&2
 echo 'KHZ|S|ExtractAudio|started'
 test -d "$T" || exit 4
 : > "$H/a.opus"
@@ -643,6 +782,9 @@ exit 0"#,
         assert!(evs.contains(&DownloadEvent::Title("Song".into())));
         assert!(evs.contains(&DownloadEvent::Progress {
             percent: Some(50.0),
+            downloaded: Some(50),
+            total: Some(100),
+            speed: Some(1000.0),
             eta_secs: Some(3)
         }));
         assert!(evs.contains(&DownloadEvent::Stage("ExtractAudio".into())));
@@ -671,6 +813,61 @@ exit 0"#,
             Some(DownloadEvent::Failed(m)) => assert!(m.contains("exit"), "{m}"),
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn fake_failure_empty_stderr() {
+        let (evs, _b, _r) = run_fake("emptyerr", "echo garbage; exit 3");
+        match evs.last() {
+            Some(DownloadEvent::Failed(m)) => assert!(m.starts_with("yt-dlp exited with"), "{m}"),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn fake_failure_mise_line() {
+        let body = "echo 'KHZ|S|Merger|started' >&2\n\
+                    echo 'mise ERROR Config files in /home/u/.config/mise/config.toml are not trusted.' >&2\n\
+                    sleep 0.2\n\
+                    echo garbage\n\
+                    exit 1";
+        let (evs, _b, _r) = run_fake("mise", body);
+        assert_eq!(
+            evs.last(),
+            Some(&DownloadEvent::Failed(
+                "mise ERROR Config files in /home/u/.config/mise/config.toml are not trusted."
+                    .into()
+            ))
+        );
+    }
+
+    #[test]
+    fn fake_retry_then_error() {
+        let body = "echo 'WARNING: [youtube] jNQXAC9IVRw: Read timed out. (read timeout=20.0). Retrying (1/3)...' >&2\n\
+                    echo 'ERROR: first' >&2\n\
+                    echo 'ERROR: [youtube] x: Read timed out' >&2\n\
+                    exit 1";
+        let (evs, _b, _r) = run_fake("retry", body);
+        assert!(evs.contains(&DownloadEvent::Retrying(
+            "[youtube] jNQXAC9IVRw: Read timed out. (read timeout=20.0). Retrying (1/3)...".into()
+        )));
+        assert_eq!(
+            evs.last(),
+            Some(&DownloadEvent::Failed("[youtube] x: Read timed out".into()))
+        );
+    }
+
+    #[test]
+    fn failure_cause_order_and_cap() {
+        assert_eq!(failure_cause(Some("e"), Some("s"), "x"), "e");
+        assert_eq!(failure_cause(None, Some("s"), "x"), "s");
+        assert_eq!(failure_cause(None, None, "x"), "x");
+        let long = "Ж".repeat(400);
+        let capped = failure_cause(None, Some(&long), "x");
+        assert_eq!(capped.chars().count(), CAUSE_MAX);
+        assert!(capped.ends_with('…'));
+        let exact = "ж".repeat(CAUSE_MAX);
+        assert_eq!(failure_cause(None, Some(&exact), "x"), exact);
     }
 
     #[test]

@@ -85,6 +85,7 @@ impl DownloadQueue {
             DownloadEvent::Progress { percent: p, .. } => percent = *p,
             DownloadEvent::Stage(s) => stage = Some(s.clone()),
             DownloadEvent::File(_) => {}
+            DownloadEvent::Retrying(_) => {}
             DownloadEvent::Done { .. } => row.state = DownloadState::Done,
             DownloadEvent::Failed(m) => row.state = DownloadState::Failed(m.clone()),
             DownloadEvent::Cancelled => row.state = DownloadState::Cancelled,
@@ -464,6 +465,9 @@ mod tests {
     fn prog(p: f32) -> DownloadEvent {
         DownloadEvent::Progress {
             percent: Some(p),
+            downloaded: None,
+            total: None,
+            speed: None,
             eta_secs: None,
         }
     }
