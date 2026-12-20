@@ -22,3 +22,11 @@ why: The plan's stated build/clippy proof compiles the planted defect and stays 
 evidence: measured: cargo build && cargo clippy --all-targets -- -D warnings stayed green with the defect; the source check printed FAIL: reenable_video calls t_play/t_resume on it and OK after revert
 result: open
 
+## 2026-12-20T12:03:40Z — Bronnikov Aleksandr
+
+phase: -
+decision: reopen_rules stays a pure decision-table test; it cannot cover Task 1's t_play trap
+why: the task's non-goal excludes App wiring tests (needs mpv and an engine); the trap remains covered by Task 1's source check
+evidence: inferred: reopen() takes no App and no load tokens, so a wrong t_resume+t_play call in reenable_video leaves the table green
+result: open
+
