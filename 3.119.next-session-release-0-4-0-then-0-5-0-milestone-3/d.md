@@ -14,3 +14,7 @@ State 2026-12-03: 133 (config contract) and 128 (ReplayGain cap) are done; man p
 
 Part A done. Walkthrough before 0.4.0 recorded in ~/mem/projects/khz-player/notes/manual-checks.md; 167 closed. Seven failures filed and fixed as release blockers (171, 172, 173, 175, 179, 180, 181; run files ~/mem/projects/khz-player/runs/2026-12-17-walkthrough-fixes-*). Deferred: 174, 176, 177, 178. 0.4.0 released as afeefc0, tag v0.4.0 pushed. Next: Part B (0.5.0).
 
+## 2026-12-20T10:26:36Z — Bronnikov Aleksandr
+
+Handoff: Part A done (0.4.0 tagged); Part B mostly closed by the 2026-12-09 no-hand batch (70, 71, 73, 118, 65, 67, 100). Remaining work moved to the new next-session task and plan generic-coalescing-comet (0.5.0 + 0.6.0).
+

@@ -1,9 +1,9 @@
-status: todo
+status: done
 tags:
 - plan
 assignee: claude
 created: 2026-11-15T09:45:17Z
-updated: 2026-12-17T02:22:59Z
+updated: 2026-12-20T10:26:36Z
 attachments: []
 links:
 - file:///home/bronnikov/.claude/plans/elegant-noodling-papert.md
@@ -22,3 +22,4 @@ related:
 - '111'
 - '100'
 type: feature
+closed: 2026-12-20T10:26:36Z
