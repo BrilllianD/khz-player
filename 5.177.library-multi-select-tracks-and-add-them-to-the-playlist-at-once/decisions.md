@@ -22,3 +22,11 @@ why: Matches enqueue_row and queue_refused; appending unqueued rows would surpri
 evidence: inferred: src/app/playlists.rs enqueue_row
 result: open
 
+## 2026-12-20T14:22:55Z — Bronnikov Aleksandr
+
+phase: -
+decision: Pin the tree double-click ordering with a headless egui test instead of hand check 8
+why: No display is available for the hand check; the test drives real pointer events through tree and goes red when clicked is checked before double_clicked
+evidence: measured: cargo test --lib ui::library_panel::tests::double_click_appends_the_collapsed_selection
+result: open
+
