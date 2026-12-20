@@ -625,6 +625,7 @@ pub fn tree(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::test_dir;
 
     fn track(artist: &str, album: &str, no: u32, title: &str) -> Track {
         Track {
@@ -651,6 +652,101 @@ mod tests {
                 Row::Track(_) => None,
             })
             .collect()
+    }
+
+    fn spec(view: LibraryView, roots: &[PathBuf]) -> Spec<'_> {
+        Spec {
+            view,
+            roots,
+            ..Spec::default()
+        }
+    }
+
+    /// A track with every field the view models read set explicitly.
+    fn mixed_track(
+        path: &str,
+        artist: Option<&str>,
+        album: Option<&str>,
+        genre: Option<&str>,
+        duration_ms: Option<u64>,
+        added_at: Option<i64>,
+    ) -> Track {
+        Track {
+            path: path.into(),
+            artist: artist.map(str::to_owned),
+            album: album.map(str::to_owned),
+            genre: genre.map(str::to_owned),
+            duration_ms,
+            added_at,
+            ..Default::default()
+        }
+    }
+
+    /// Two roots with a nested folder and a root-level file, an untagged
+    /// path-only track, one track outside every root, and mixed genre,
+    /// duration and added-time data (`None` included).
+    fn mixed() -> (Vec<Track>, Vec<PathBuf>) {
+        let lib = vec![
+            mixed_track(
+                "/m/Alpha/A1/1.mp3",
+                Some("Alpha"),
+                Some("A1"),
+                Some("Rock"),
+                Some(2000),
+                Some(100),
+            ),
+            mixed_track(
+                "/m/Alpha/A1/2.mp3",
+                Some("Alpha"),
+                Some("A1"),
+                Some("rock"),
+                None,
+                None,
+            ),
+            mixed_track(
+                "/m/Alpha/A2/1.mp3",
+                Some("Alpha"),
+                Some("A2"),
+                None,
+                Some(5000),
+                Some(300),
+            ),
+            mixed_track(
+                "/m/beta/B1/1.mp3",
+                Some("beta"),
+                Some("B1"),
+                Some("Pop"),
+                Some(1000),
+                None,
+            ),
+            mixed_track(
+                "/n/nested/deep/x.mp3",
+                Some("Кино"),
+                Some("Звезда"),
+                Some("  "),
+                Some(4000),
+                Some(400),
+            ),
+            Track::from_path("/m/plain.mp3".into()),
+            Track::from_path("/outside/loose.mp3".into()),
+            mixed_track(
+                "/n/root.mp3",
+                Some("Delta"),
+                Some("D1"),
+                Some("Rock"),
+                Some(3000),
+                None,
+            ),
+        ];
+        (lib, vec![PathBuf::from("/m"), PathBuf::from("/n")])
+    }
+
+    fn top_row(c: &Cache, label: &str) -> usize {
+        c.top
+            .iter()
+            .copied()
+            .find(|&i| c.groups[i].label == label)
+            .unwrap_or_else(|| panic!("no top group {label:?}"))
     }
 
     #[test]
@@ -949,5 +1045,179 @@ mod tests {
             next_sort((s, true), TrackSort::Duration),
             (TrackSort::Duration, false)
         );
+    }
+
+    #[test]
+    fn switching_views_keeps_search_and_every_track() {
+        let (lib, roots) = mixed();
+        let mut c = Cache::default();
+        let cases = vec![
+            (
+                "",
+                (0..lib.len()).collect::<Vec<_>>(),
+                vec![0, 1, 2, 3, 5, 4, 7, 6],
+            ),
+            ("rock", vec![0, 1, 7], vec![0, 1, 7]),
+        ];
+        for (query, keep, folder_order) in cases {
+            let mut first_labels: Option<Vec<String>> = None;
+            for view in LibraryView::ALL {
+                refresh(&mut c, &lib, 1, query, &spec(view, &roots));
+                assert_eq!(
+                    c.matches,
+                    keep.len(),
+                    "{view:?} loses matches for {query:?}"
+                );
+                let mut shown = c.shown();
+                assert_eq!(
+                    shown.len(),
+                    keep.len(),
+                    "{view:?} repeats a track for {query:?}"
+                );
+                let mut unique = shown.clone();
+                unique.sort_unstable();
+                unique.dedup();
+                assert_eq!(
+                    unique.len(),
+                    shown.len(),
+                    "{view:?} duplicates a track for {query:?}"
+                );
+                shown.sort_unstable();
+                assert_eq!(shown, keep, "{view:?} loses a track for {query:?}");
+                let lines = c.lines(false).to_vec();
+                let mut from_lines = Vec::new();
+                for line in &lines {
+                    if line.depth == 0 {
+                        from_lines.extend(c.row_tracks(line.row));
+                    }
+                }
+                assert_eq!(
+                    from_lines,
+                    c.shown(),
+                    "{view:?} depth-0 rows do not cover every shown track"
+                );
+                if view == LibraryView::FolderTree {
+                    assert_eq!(c.shown(), folder_order, "{query:?}: folder-tree order");
+                }
+                if view == LibraryView::ArtistAlbum {
+                    first_labels = Some(labels(&mut c, false));
+                }
+            }
+            refresh(
+                &mut c,
+                &lib,
+                1,
+                query,
+                &spec(LibraryView::ArtistAlbum, &roots),
+            );
+            assert_eq!(
+                labels(&mut c, false),
+                first_labels.expect("ArtistAlbum was built first"),
+                "{query:?}: switching back restores the Artist Album tree"
+            );
+        }
+    }
+
+    #[test]
+    fn open_state_is_per_node_id() {
+        let mut lib = vec![track("b", "B1", 1, "x"), track("c", "C1", 1, "y")];
+        let mut c = Cache::default();
+        refresh(&mut c, &lib, 1, "", &aa());
+        let b = top_row(&c, "b  (1)");
+        c.toggle(Row::Group(b), false);
+        assert!(c.is_open(&c.groups[b], false));
+
+        // A new generation puts a new artist first, shifting every arena index.
+        lib.push(track("a", "A1", 1, "z"));
+        refresh(&mut c, &lib, 2, "", &aa());
+        let tops: Vec<&str> = c.top.iter().map(|&i| c.groups[i].label.as_str()).collect();
+        assert_eq!(tops, ["a  (1)", "b  (1)", "c  (1)"]);
+        let a = top_row(&c, "a  (1)");
+        let b = top_row(&c, "b  (1)");
+        let cc = top_row(&c, "c  (1)");
+        assert!(
+            c.is_open(&c.groups[b], false),
+            "b stays open after the rebuild"
+        );
+        assert!(!c.is_open(&c.groups[a], false), "a was never opened");
+        assert!(!c.is_open(&c.groups[cc], false), "c was never opened");
+
+        // The genre level shifts the artist ids too; coming back restores b.
+        refresh(
+            &mut c,
+            &lib,
+            2,
+            "",
+            &spec(LibraryView::GenreArtistAlbum, &[]),
+        );
+        refresh(&mut c, &lib, 2, "", &aa());
+        let a = top_row(&c, "a  (1)");
+        let b = top_row(&c, "b  (1)");
+        let cc = top_row(&c, "c  (1)");
+        assert!(
+            c.is_open(&c.groups[b], false),
+            "b is open after the round trip"
+        );
+        assert!(!c.is_open(&c.groups[a], false));
+        assert!(!c.is_open(&c.groups[cc], false));
+        assert_eq!(c.open.len(), 1);
+
+        // A flat Track list has no groups; toggling a track row changes nothing.
+        let list = Spec {
+            view: LibraryView::TrackList,
+            sort: TrackSort::Duration,
+            desc: true,
+            ..Spec::default()
+        };
+        refresh(&mut c, &lib, 2, "", &list);
+        let before = c.lines(false).to_vec();
+        let open_before = c.open.clone();
+        c.toggle(Row::Track(0), false);
+        assert_eq!(c.lines(false).to_vec(), before);
+        assert_eq!(c.open, open_before);
+    }
+
+    #[test]
+    fn forced_open_still_uses_the_depth_zero_threshold() {
+        // 100 matches: the top group is forced open (<= 200) but the album is
+        // not (> 60). A depth-0 threshold of 60 would hide the album line.
+        let lib: Vec<Track> = (0..100).map(|n| track("a", "A1", n, "t")).collect();
+        let mut c = Cache::default();
+        refresh(&mut c, &lib, 1, "t", &aa());
+        assert_eq!(c.matches, 100);
+        assert_eq!(c.lines(true).len(), 2);
+    }
+
+    #[test]
+    fn view_and_sort_restore_from_config() {
+        let dir = test_dir("lib-view-restore");
+        let path = dir.join("config.toml");
+        let (lib, roots) = mixed();
+
+        std::fs::write(&path, "library_view = \"folder-tree\"\n").unwrap();
+        let (mut cfg, msg) = Config::load_from(&path);
+        assert_eq!(msg, None);
+        assert_eq!(cfg.library_view, LibraryView::FolderTree);
+        cfg.library_roots = roots.clone();
+        let mut c = Cache::default();
+        refresh(&mut c, &lib, 1, "", &Spec::from_cfg(&cfg));
+        assert_eq!(labels(&mut c, false), ["/m", "/n", "Other"]);
+
+        std::fs::write(
+            &path,
+            "library_view = \"track-list\"\nlibrary_sort = \"duration\"\nlibrary_sort_desc = true\n",
+        )
+        .unwrap();
+        let (mut cfg, msg) = Config::load_from(&path);
+        assert_eq!(msg, None);
+        assert_eq!(cfg.library_view, LibraryView::TrackList);
+        assert_eq!(cfg.library_sort, TrackSort::Duration);
+        assert!(cfg.library_sort_desc);
+        cfg.library_roots = roots;
+        let mut c = Cache::default();
+        refresh(&mut c, &lib, 1, "", &Spec::from_cfg(&cfg));
+        assert_eq!(c.shown(), [2, 4, 7, 0, 3, 1, 5, 6]);
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
