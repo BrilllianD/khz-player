@@ -30,3 +30,11 @@ why: it is a UI config write; leaving it direct would keep a second style and th
 evidence: measured: src/ui/settings.rs 'app.cfg.library_roots.remove(i);' followed by app.mark_cfg()
 result: open
 
+## 2026-12-20T12:40:06Z — Bronnikov Aleksandr
+
+phase: -
+decision: One cover lookup thread with per-slot generations serves both covers
+why: A single staleness rule; skipping tracks cannot drop an info request and vice versa; art::find keeps one call site
+evidence: inferred: slice-12 plan Task 1; git grep shows art::find only in start_cover_worker
+result: open
+
