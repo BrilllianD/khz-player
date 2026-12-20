@@ -14,3 +14,7 @@ Slice 7 task 2 (a4eaaf4): tests prove every view places each kept index exactly 
 
 Progress (slice 16 Task 1): the panel now builds all five views from app.cfg.library_view through views::build, the header combo saves the chosen view, Track list column buttons save library_sort/library_sort_desc, and open state is keyed by stable node id. Ported panel tests, bench and lib.rs updated; gates green. Task 2 still owns the key-check tests.
 
+## 2026-12-20T14:07:40Z — Bronnikov Aleksandr
+
+a728b5c: committed tests pin that every view keeps the search and all tracks, open state follows node ids across rebuilds and view switches, and the saved view/sort restore from config; all gates green. Visual hand checks still need a display.
+
