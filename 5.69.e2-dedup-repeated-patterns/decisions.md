@@ -14,3 +14,11 @@ why: src/playlist.rs has no egui dependency and is unit-tested without egui; a t
 evidence: measured: src/playlist.rs imports only std, rand, serde, crate::library::Track
 result: open
 
+## 2026-12-20T11:12:33Z — Bronnikov Aleksandr
+
+phase: -
+decision: Slice 9: open_prompt(PromptKind::Download, ..) also resets ui.prompt_keep_video from cfg.download.keep_video
+why: both Download prompt sites (App::dispatch DownloadUrl, playlist_panel add menu) do it right before opening; folding it in removes the last duplicate line and no Download prompt may open without it
+evidence: measured: grep prompt_keep_video shows the only two writers are src/app/mod.rs dispatch and src/ui/playlist_panel.rs add menu, both before Prompt{Download}
+result: open
+
