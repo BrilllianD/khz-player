@@ -293,10 +293,20 @@ pub(crate) mod tests {
         let db = dir.join("lib.db");
         let wav = music.join("a.wav");
         write_wav(&wav, 8000);
+        // An old file stamp so the rescan's `added_at` differs from the insert time.
+        let old = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000);
+        std::fs::File::options()
+            .write(true)
+            .open(&wav)
+            .unwrap()
+            .set_times(std::fs::FileTimes::new().set_modified(old))
+            .unwrap();
         db::write_v5_db(&db, &wav, tags::file_stamp(&wav).unwrap());
         assert_eq!(run(&music, &db), (1, 1, 0));
         let conn = db::open(&db).unwrap();
-        assert_eq!(db::load_tracks(&conn).unwrap()[0].display_title(), "a");
+        let t = &db::load_tracks(&conn).unwrap()[0];
+        assert_eq!(t.display_title(), "a");
+        assert_eq!(t.added_at, Some(tags::file_stamp(&wav).unwrap().0));
         drop(conn);
         assert_eq!(run(&music, &db), (1, 0, 0));
         std::fs::remove_dir_all(dir).unwrap();

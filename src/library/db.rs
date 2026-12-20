@@ -41,7 +41,7 @@ CREATE TABLE eq_auto (
 
 const TRACK_COLS: &str = "path, mtime, size, title, artist, album, album_artist, track_no, \
      disc_no, year, genre, duration_ms, bitrate, sample_rate, channels, \
-     rg_track_gain, rg_track_peak, rg_album_gain, rg_album_peak";
+     rg_track_gain, rg_track_peak, rg_album_gain, rg_album_peak, added_at";
 
 /// `path_expr` followed by every column of `TRACK_COLS` after the first, each prefixed
 /// `{alias}.`. The first column of `TRACK_COLS` must be `path`.
@@ -108,16 +108,17 @@ fn enable_wal(conn: &Connection) -> rusqlite::Result<()> {
     result
 }
 
-const SCHEMA_VERSION: i64 = 6;
+const SCHEMA_VERSION: i64 = 7;
 
 type StepBody = fn(&Connection) -> rusqlite::Result<()>;
 
 // Every step runs through `locked_step`.
-const STEPS: [(i64, StepBody); 4] = [
+const STEPS: [(i64, StepBody); 5] = [
     (1, migrate_v1),
     (4, migrate_v4),
     (5, migrate_v5),
     (6, migrate_v6),
+    (7, migrate_v7),
 ];
 
 fn migrate(conn: &Connection) -> rusqlite::Result<()> {
@@ -200,6 +201,16 @@ fn migrate_v6(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute_batch("UPDATE tracks SET mtime = -1;")
 }
 
+/// Body of the v7 step; runs inside `locked_step`. Adds `tracks.added_at` and backfills it from
+/// the file stamp for rows the last scan read. Rows already stale (`mtime = -1`) stay NULL; the
+/// next scan re-reads them and the upsert fills the value from the fresh file stamp.
+fn migrate_v7(conn: &Connection) -> rusqlite::Result<()> {
+    if !has_column(conn, "tracks", "added_at")? {
+        conn.execute_batch("ALTER TABLE tracks ADD COLUMN added_at INTEGER;")?;
+    }
+    conn.execute_batch("UPDATE tracks SET added_at = mtime WHERE added_at IS NULL AND mtime <> -1;")
+}
+
 fn has_column(conn: &Connection, table: &str, col: &str) -> rusqlite::Result<bool> {
     let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
     let names = stmt.query_map([], |r| r.get::<_, String>(1))?;
@@ -249,6 +260,7 @@ fn row_to_track(r: &Row<'_>) -> rusqlite::Result<Track> {
             album_gain_db: tags::limit_gain(r.get(17)?),
             album_peak: r.get(18)?,
         },
+        added_at: r.get(19)?,
     })
 }
 
@@ -282,7 +294,7 @@ pub fn upsert_track(tx: &Transaction<'_>, t: &Track) -> rusqlite::Result<()> {
     };
     tx.prepare_cached(&format!(
         "INSERT INTO tracks ({TRACK_COLS}, seen) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, 1) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, unixepoch(), 1) \
          ON CONFLICT(path) DO UPDATE SET mtime=excluded.mtime, size=excluded.size, \
          title=excluded.title, artist=excluded.artist, album=excluded.album, \
          album_artist=excluded.album_artist, track_no=excluded.track_no, \
@@ -290,7 +302,9 @@ pub fn upsert_track(tx: &Transaction<'_>, t: &Track) -> rusqlite::Result<()> {
          duration_ms=excluded.duration_ms, bitrate=excluded.bitrate, \
          sample_rate=excluded.sample_rate, channels=excluded.channels, \
          rg_track_gain=excluded.rg_track_gain, rg_track_peak=excluded.rg_track_peak, \
-         rg_album_gain=excluded.rg_album_gain, rg_album_peak=excluded.rg_album_peak, seen=1"
+         rg_album_gain=excluded.rg_album_gain, rg_album_peak=excluded.rg_album_peak, \
+         added_at=COALESCE(tracks.added_at, CASE WHEN excluded.mtime >= 0 THEN excluded.mtime END), \
+         seen=1"
     ))?
     .execute(params![
         path_bytes(&t.path),
@@ -578,6 +592,91 @@ mod tests {
     }
 
     #[test]
+    fn v6_migrates_to_v7_backfilling_added_at() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(SCHEMA_V1).unwrap();
+        conn.execute_batch(
+            "ALTER TABLE tracks ADD COLUMN rg_track_gain REAL; \
+             ALTER TABLE tracks ADD COLUMN rg_track_peak REAL; \
+             ALTER TABLE tracks ADD COLUMN rg_album_gain REAL; \
+             ALTER TABLE tracks ADD COLUMN rg_album_peak REAL; \
+             INSERT INTO tracks (path, mtime, size) VALUES (CAST('/m/a.mp3' AS BLOB), 1234, 2); \
+             INSERT INTO tracks (path, mtime, size) VALUES (CAST('/m/b.mp3' AS BLOB), -1, 2); \
+             PRAGMA user_version = 6;",
+        )
+        .unwrap();
+        migrate(&conn).unwrap();
+        let v: i64 = conn
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(v, SCHEMA_VERSION);
+        let a = get_track(&conn, Path::new("/m/a.mp3")).unwrap().unwrap();
+        assert_eq!(a.added_at, Some(1234));
+        let b = get_track(&conn, Path::new("/m/b.mp3")).unwrap().unwrap();
+        assert_eq!(b.added_at, None);
+        assert_eq!(b.meta, Meta::Stale);
+        let n: i64 = conn
+            .query_row("SELECT COUNT(*) FROM tracks", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 2);
+    }
+
+    #[test]
+    fn v7_migration_tolerates_a_column_added_by_another_instance() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(SCHEMA_V1).unwrap();
+        conn.execute_batch(
+            "ALTER TABLE tracks ADD COLUMN rg_track_gain REAL; \
+             ALTER TABLE tracks ADD COLUMN rg_track_peak REAL; \
+             ALTER TABLE tracks ADD COLUMN rg_album_gain REAL; \
+             ALTER TABLE tracks ADD COLUMN rg_album_peak REAL; \
+             ALTER TABLE tracks ADD COLUMN added_at INTEGER; \
+             INSERT INTO tracks (path, mtime, size, added_at) \
+             VALUES (CAST('/m/a.mp3' AS BLOB), 7, 2, 99); \
+             INSERT INTO tracks (path, mtime, size) VALUES (CAST('/m/b.mp3' AS BLOB), 7, 2); \
+             PRAGMA user_version = 6;",
+        )
+        .unwrap();
+        migrate(&conn).unwrap();
+        let v: i64 = conn
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(v, SCHEMA_VERSION);
+        let a = get_track(&conn, Path::new("/m/a.mp3")).unwrap().unwrap();
+        assert_eq!(a.added_at, Some(99));
+        let b = get_track(&conn, Path::new("/m/b.mp3")).unwrap().unwrap();
+        assert_eq!(b.added_at, Some(7));
+    }
+
+    #[test]
+    fn first_insert_sets_added_at_to_now() {
+        let now = || {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs() as i64
+        };
+        let conn = open_memory().unwrap();
+        let before = now();
+        let t = Track {
+            added_at: Some(5),
+            ..track("/m/n.mp3", "N")
+        };
+        upsert_one(&conn, &t).unwrap();
+        let after = now();
+        let added = get_track(&conn, Path::new("/m/n.mp3"))
+            .unwrap()
+            .unwrap()
+            .added_at
+            .unwrap();
+        assert!(
+            (before..=after).contains(&added),
+            "{added} not in [{before}, {after}]"
+        );
+        assert_ne!(added, 5, "the Track field must not be bound");
+    }
+
+    #[test]
     fn v6_step_skips_when_another_instance_finished_first() {
         // The caller read v5 before the lock; under the lock the DB is already v6.
         let conn = open_memory().unwrap();
@@ -618,7 +717,7 @@ mod tests {
         let v: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(v, 6);
+        assert_eq!(v, SCHEMA_VERSION);
         let mtime: i64 = conn
             .query_row("SELECT mtime FROM tracks", [], |r| r.get(0))
             .unwrap();
@@ -633,7 +732,7 @@ mod tests {
     #[test]
     fn concurrent_first_open_succeeds() {
         use std::sync::{Arc, Barrier};
-        for case in ["fresh", "v3"] {
+        for case in ["fresh", "v3", "v6"] {
             for i in 0..10 {
                 let dir = crate::config::test_dir(&format!("db-race-{case}-{i}"));
                 let path = dir.join("library.db");
@@ -649,6 +748,23 @@ mod tests {
                     )
                     .unwrap();
                 }
+                if case == "v6" {
+                    let conn = Connection::open(&path).unwrap();
+                    conn.execute_batch(SCHEMA_V1).unwrap();
+                    conn.execute_batch(
+                        "ALTER TABLE tracks ADD COLUMN rg_track_gain REAL; \
+                         ALTER TABLE tracks ADD COLUMN rg_track_peak REAL; \
+                         ALTER TABLE tracks ADD COLUMN rg_album_gain REAL; \
+                         ALTER TABLE tracks ADD COLUMN rg_album_peak REAL; \
+                         INSERT INTO tracks (path, mtime, size) \
+                         VALUES (CAST('/m/a.mp3' AS BLOB), 1, 2); \
+                         INSERT INTO playlists (id, name, position) VALUES (1, 'P', 0); \
+                         INSERT INTO playlist_items (playlist_id, position, path) \
+                         VALUES (1, 0, CAST('/m/a.mp3' AS BLOB)); \
+                         PRAGMA user_version = 6;",
+                    )
+                    .unwrap();
+                }
                 let barrier = Arc::new(Barrier::new(2));
                 let handles: Vec<_> = (0..2)
                     .map(|_| {
@@ -661,13 +777,17 @@ mod tests {
                     })
                     .collect();
                 for h in handles {
-                    assert_eq!(h.join().unwrap().unwrap(), 6, "{case} round {i}");
+                    assert_eq!(
+                        h.join().unwrap().unwrap(),
+                        SCHEMA_VERSION,
+                        "{case} round {i}"
+                    );
                 }
                 let conn = open(&path).unwrap();
                 let v: i64 = conn
                     .pragma_query_value(None, "user_version", |r| r.get(0))
                     .unwrap();
-                assert_eq!(v, 6, "{case} round {i}");
+                assert_eq!(v, SCHEMA_VERSION, "{case} round {i}");
                 if case == "v3" {
                     let items: i64 = conn
                         .query_row("SELECT COUNT(*) FROM playlist_items", [], |r| r.get(0))
@@ -676,6 +796,14 @@ mod tests {
                         .query_row("SELECT COUNT(*) FROM tracks", [], |r| r.get(0))
                         .unwrap();
                     assert_eq!((items, tracks), (1, 0), "{case} round {i}");
+                }
+                if case == "v6" {
+                    let t = get_track(&conn, Path::new("/m/a.mp3")).unwrap().unwrap();
+                    assert_eq!(t.added_at, Some(1), "{case} round {i}");
+                    let items: i64 = conn
+                        .query_row("SELECT COUNT(*) FROM playlist_items", [], |r| r.get(0))
+                        .unwrap();
+                    assert_eq!(items, 1, "{case} round {i}");
                 }
                 drop(conn);
                 let _ = std::fs::remove_dir_all(&dir);
@@ -859,12 +987,13 @@ mod tests {
     #[test]
     fn refuses_newer_schema() {
         let conn = Connection::open_in_memory().unwrap();
-        conn.pragma_update(None, "user_version", 7).unwrap();
+        conn.pragma_update(None, "user_version", SCHEMA_VERSION + 1)
+            .unwrap();
         assert!(migrate(&conn).is_err());
         let v: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(v, 7);
+        assert_eq!(v, SCHEMA_VERSION + 1);
     }
 
     #[test]
@@ -883,7 +1012,7 @@ mod tests {
         let v: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(v, 6);
+        assert_eq!(v, SCHEMA_VERSION);
         let t = get_track(&conn, Path::new("/m/a.mp3")).unwrap().unwrap();
         assert_eq!(t.title.as_deref(), Some("Known"));
         assert_eq!(t.meta, Meta::Stale);
@@ -1093,7 +1222,7 @@ mod tests {
         assert!(TRACK_COLS.starts_with("path,"));
         let cols = track_cols_as("i.path", "t");
         assert!(cols.starts_with("i.path, t.mtime, t.size,"));
-        assert!(cols.ends_with("t.rg_album_peak"));
+        assert!(cols.ends_with("t.rg_album_peak, t.added_at"));
         assert_eq!(cols.matches(',').count(), TRACK_COLS.matches(',').count());
     }
 
@@ -1236,7 +1365,7 @@ mod tests {
         let v: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(v, 6);
+        assert_eq!(v, SCHEMA_VERSION);
         let n: i64 = conn
             .query_row("SELECT COUNT(*) FROM tracks", [], |r| r.get(0))
             .unwrap();
@@ -1269,9 +1398,20 @@ mod tests {
             upsert_track(&tx, t).unwrap();
         }
         tx.commit().unwrap();
-        assert_eq!(load_tracks(&conn).unwrap(), [a.clone(), b.clone()]);
-        assert_eq!(get_track(&conn, &a.path).unwrap(), Some(a.clone()));
-        assert_eq!(get_track(&conn, &b.path).unwrap(), Some(b.clone()));
+        let strip = |mut t: Track| {
+            t.added_at = None;
+            t
+        };
+        let loaded = load_tracks(&conn).unwrap();
+        assert!(loaded.iter().all(|t| t.added_at.is_some()));
+        let loaded: Vec<Track> = loaded.into_iter().map(strip).collect();
+        assert_eq!(loaded, [a.clone(), b.clone()]);
+        let ra = get_track(&conn, &a.path).unwrap().unwrap();
+        assert!(ra.added_at.is_some());
+        assert_eq!(Some(strip(ra)), Some(a.clone()));
+        let rb = get_track(&conn, &b.path).unwrap().unwrap();
+        assert!(rb.added_at.is_some());
+        assert_eq!(Some(strip(rb)), Some(b.clone()));
         assert_eq!(get_track(&conn, &c.path).unwrap(), None);
         assert_eq!(get_track(&conn, &d.path).unwrap(), None);
         let raw = |t: &Track| -> i64 {

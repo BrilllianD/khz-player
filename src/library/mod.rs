@@ -67,6 +67,9 @@ pub struct Track {
     pub sample_rate: Option<u32>,
     pub channels: Option<u8>,
     pub replay_gain: ReplayGain,
+    /// Unix seconds when the track first entered the library; `None` for tracks not in the
+    /// library and for library rows not re-read since the v7 migration.
+    pub added_at: Option<i64>,
 }
 
 impl Track {
