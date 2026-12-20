@@ -14,3 +14,7 @@ Slice 17a Task 2 landed (763f998): tests pin that a mixed selection adds in disp
 
 Fix wave from slice 17a review: F1 group selection keys now carry the LibraryView, so identical C7 ids in another view do not select the wrong node (92f2a0a). F2 multi labels and the double-click decision count only keys that resolve in the current tree, so a lone visible selected track plays instead of appending. Slice 17b interfaces (line_keys, set_cursor, select_all, tracks, Selection::len) unchanged; Key::Group gained the view tag.
 
+## 2026-12-20T14:44:33Z — Bronnikov Aleksandr
+
+Slice 17b task 1: the library selection now adds with Enter and enqueues with Q from the tree, Ctrl+A selects every visible line; Task 2 adds the routing tests and closes both tasks.
+
