@@ -18,3 +18,7 @@ Progress (slice 16 Task 1): the panel now builds all five views from app.cfg.lib
 
 a728b5c: committed tests pin that every view keeps the search and all tracks, open state follows node ids across rebuilds and view switches, and the saved view/sort restore from config; all gates green. Visual hand checks still need a display.
 
+## 2026-12-20T14:09:00Z — Bronnikov Aleksandr
+
+Amended the task commit to 0ece72f: it adds forced_open_still_uses_the_depth_zero_threshold so the committed tests go red on Task 1 step 9's threshold defect too. Gates rerun green: cargo test 664 passed, 3 ignored; both clippy runs clean; fmt check clean.
+
