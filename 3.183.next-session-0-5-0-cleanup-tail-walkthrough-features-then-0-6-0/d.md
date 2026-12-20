@@ -18,3 +18,7 @@ Release walkthrough must also cover slice 15 Task 1 Step 11 hand check (skipped:
 
 0.5.0 walkthrough also needs the slice 17a hand checks: Ctrl+click two albums and a track, right click one, 'Add selection to playlist' appends in tree order; double click a selected row appends the selection; double click a lone track plays it; Shift+click across an open artist selects the visible lines between; 'Enqueue selection' while another playlist plays shows the toast and adds nothing; both Track list and Folder tree views; selection colour and cursor stroke look right.
 
+## 2026-12-20T14:46:27Z — Bronnikov Aleksandr
+
+0.5.0 walkthrough also needs the slice 17b hand checks: click the library tree, its border turns accent; Down, Down, Shift+Down, Enter appends three rows' tracks in tree order and nothing plays; End scrolls to the last line; Delete and Ctrl+Down leave the playlist as is; Up does not change the volume; Space pauses; click the playlist, Up moves the playlist cursor again; Ctrl+F, type, Esc, Down moves the tree cursor.
+
