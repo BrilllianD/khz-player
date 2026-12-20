@@ -397,7 +397,6 @@ fn sort_entries<V: Ord>(mut entries: Vec<(Option<V>, TreeKey, usize)>, desc: boo
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ui::library_panel::{Cache, refresh};
 
     fn t(
         path: &str,
@@ -943,26 +942,6 @@ mod tests {
                         "{by:?} with desc={desc} loses or invents tracks for keep {keep:?}"
                     );
                 }
-            }
-        }
-    }
-
-    /// Slice 16 ports or deletes this test together with `refresh`.
-    #[test]
-    fn artist_album_equals_panel_refresh() {
-        let (lib, roots) = mixed();
-        let keep = all(&lib);
-        let mut cache = Cache::default();
-        refresh(&mut cache, &lib, 1, "");
-        let tree = build(LibraryView::ArtistAlbum, &lib, &keep, &roots);
-        assert!(tree.loose.is_empty());
-        assert_eq!(tree.nodes.len(), cache.artists.len());
-        for (node, artist) in tree.nodes.iter().zip(&cache.artists) {
-            assert_eq!(node.label, artist.label);
-            assert_eq!(node.children.len(), artist.albums.len());
-            for (album_node, album) in node.children.iter().zip(&artist.albums) {
-                assert_eq!(album_node.label, album.label);
-                assert_eq!(album_node.tracks, album.tracks);
             }
         }
     }

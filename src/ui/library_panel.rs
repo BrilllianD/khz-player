@@ -1,59 +1,79 @@
-//! Library browser: search, rescan, Artist > Album > Track tree.
+//! Library browser: search, rescan, and the five view trees.
 
 use std::collections::HashSet;
+use std::path::PathBuf;
 
 use egui::{Align2, FontId, Rect, RichText, Sense, Ui, pos2, vec2};
 
 use crate::app::App;
-use crate::library::{Track, format_duration, group_key};
+use crate::config::{Config, LibraryView, TrackSort};
+use crate::library::views::{self, Node};
+use crate::library::{Track, format_duration};
 use crate::theme::Theme;
 use crate::ui::search;
 
-pub struct Album {
-    pub name: String,
-    /// Header text, "Name [year]".
-    pub label: String,
-    pub tracks: Vec<usize>,
+/// One node of the flattened view tree.
+struct Group {
+    id: String,
+    label: String,
+    depth: usize,
+    /// Child groups, as indices into `Cache::groups`, in display order.
+    children: Vec<usize>,
+    tracks: Vec<usize>,
 }
 
-pub struct Artist {
-    pub name: String,
-    /// Header text, "Name  (count)".
-    pub label: String,
-    pub albums: Vec<Album>,
-    pub count: usize,
-}
-
-impl Artist {
-    pub fn tracks(&self) -> Vec<usize> {
-        self.albums
-            .iter()
-            .flat_map(|a| a.tracks.iter().copied())
-            .collect()
-    }
+/// What `refresh` built the cache from; equal key means nothing to do.
+#[derive(Debug, PartialEq, Eq)]
+struct Built {
+    generation: u64,
+    query: String,
+    view: LibraryView,
+    sort: TrackSort,
+    desc: bool,
+    roots: Vec<PathBuf>,
 }
 
 #[derive(Default)]
 pub struct Cache {
-    /// Library generation `order` and `hay` were built for.
+    /// Library generation `hay` was built for.
     generation: Option<u64>,
-    /// Every track index in tree order (artist, album, disc, track, path).
-    order: Vec<usize>,
-    /// Group keys (`group_key`) of (artist, album) per track index.
-    keys: Vec<(String, String)>,
     /// Lowercased search text per track index; built on the first search.
     hay: Vec<String>,
-    query: String,
-    pub artists: Vec<Artist>,
+    /// Key of the tree currently in `groups`/`top`/`loose`.
+    built: Option<Built>,
     pub matches: usize,
-    /// Expanded artist headers, by artist name.
-    open_artists: HashSet<String>,
-    /// Expanded album headers, by (artist, album) name.
-    open_albums: HashSet<(String, String)>,
-    /// Visible lines as of the last build; valid while `rows_for` is `Some`.
-    rows: Vec<Row>,
-    /// `searching` flag `rows` was built for; `None` = stale.
-    rows_for: Option<bool>,
+    groups: Vec<Group>,
+    /// Top-level groups, as indices into `groups`.
+    top: Vec<usize>,
+    /// Tracks listed outside every group (Track list), library indices.
+    loose: Vec<usize>,
+    /// Expanded group headers, by node id.
+    open: HashSet<String>,
+    /// Visible lines as of the last build; valid while `lines_for` is `Some`.
+    lines: Vec<Line>,
+    /// `searching` flag `lines` was built for; `None` = stale.
+    lines_for: Option<bool>,
+}
+
+/// What the view is built from besides library and query; read from config every frame.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Spec<'a> {
+    pub view: LibraryView,
+    pub sort: TrackSort,
+    pub desc: bool,
+    /// Raw `cfg.library_roots`, not expanded.
+    pub roots: &'a [PathBuf],
+}
+
+impl<'a> Spec<'a> {
+    pub fn from_cfg(cfg: &'a Config) -> Self {
+        Self {
+            view: cfg.library_view,
+            sort: cfg.library_sort,
+            desc: cfg.library_sort_desc,
+            roots: &cfg.library_roots,
+        }
+    }
 }
 
 fn haystack(t: &Track) -> String {
@@ -68,72 +88,70 @@ fn haystack(t: &Track) -> String {
     .to_lowercase()
 }
 
-/// Rebuilds the grouped view when the library or the query changes. Sorting and
-/// search text depend only on the library, so a new query just filters.
-pub fn refresh(cache: &mut Cache, library: &[Track], generation: u64, query: &str) {
-    let fresh_lib = cache.generation != Some(generation);
-    if !fresh_lib && cache.query == query {
+/// Rebuilds the view when the library, the query or any `Spec` field changes.
+pub fn refresh(cache: &mut Cache, library: &[Track], generation: u64, query: &str, spec: &Spec) {
+    let key = Built {
+        generation,
+        query: query.to_string(),
+        view: spec.view,
+        sort: spec.sort,
+        desc: spec.desc,
+        roots: spec.roots.to_vec(),
+    };
+    if cache.built.as_ref() == Some(&key) {
         return;
     }
-    if fresh_lib {
-        let names: Vec<(String, String)> = library
-            .iter()
-            .map(|t| (group_key(t.group_artist()), group_key(t.group_album())))
-            .collect();
-        let key = |i: usize| {
-            let t = &library[i];
-            (&names[i].0, &names[i].1, t.disc_no, t.track_no, &t.path)
-        };
-        let mut order: Vec<usize> = (0..library.len()).collect();
-        order.sort_by(|&a, &b| key(a).cmp(&key(b)));
-        cache.order = order;
-        cache.keys = names;
-        cache.hay.clear();
+    if cache.generation != Some(generation) {
         cache.generation = Some(generation);
+        cache.hay.clear();
     }
-    cache.query = query.to_string();
     let terms = search::terms(query);
     if !terms.is_empty() && cache.hay.is_empty() {
         cache.hay = library.iter().map(haystack).collect();
     }
-    let mut artists: Vec<Artist> = Vec::new();
-    let mut matches = 0;
-    let mut prev: Option<usize> = None;
-    for i in cache.order.iter().copied() {
-        if !terms.is_empty() && !search::matches(&terms, &cache.hay[i]) {
-            continue;
-        }
-        matches += 1;
-        let t = &library[i];
-        let (ar, al) = (t.group_artist(), t.group_album());
-        let new_artist = prev.is_none_or(|p| cache.keys[p].0 != cache.keys[i].0);
-        if new_artist {
-            artists.push(Artist {
-                name: ar.to_string(),
-                label: String::new(),
-                albums: Vec::new(),
-                count: 0,
-            });
-        }
-        let artist = artists.last_mut().expect("artist");
-        artist.count += 1;
-        if new_artist || prev.is_some_and(|p| cache.keys[p].1 != cache.keys[i].1) {
-            let year = t.year.map(|y| format!(" [{y}]")).unwrap_or_default();
-            artist.albums.push(Album {
-                name: al.to_string(),
-                label: format!("{al}{year}"),
-                tracks: Vec::new(),
-            });
-        }
-        artist.albums.last_mut().expect("album").tracks.push(i);
-        prev = Some(i);
+    let keep: Vec<usize> = if terms.is_empty() {
+        (0..library.len()).collect()
+    } else {
+        (0..library.len())
+            .filter(|&i| search::matches(&terms, &cache.hay[i]))
+            .collect()
+    };
+    cache.matches = keep.len();
+    let roots: Vec<PathBuf> = spec
+        .roots
+        .iter()
+        .map(|p| crate::app::expand_tilde(p))
+        .collect();
+    let mut tree = views::build(spec.view, library, &keep, &roots);
+    if spec.view == LibraryView::TrackList {
+        tree.loose = views::sort_tracks(library, &keep, spec.sort, spec.desc);
     }
-    for a in &mut artists {
-        a.label = format!("{}  ({})", a.name, a.count);
+    let mut groups = Vec::new();
+    let mut top = Vec::new();
+    flatten(&tree.nodes, 0, &mut groups, &mut top);
+    cache.groups = groups;
+    cache.top = top;
+    cache.loose = tree.loose;
+    cache.built = Some(key);
+    cache.lines_for = None;
+}
+
+/// Pushes `nodes` into the arena in pre-order, filling `out` with their indices.
+fn flatten(nodes: &[Node], depth: usize, groups: &mut Vec<Group>, out: &mut Vec<usize>) {
+    for node in nodes {
+        let i = groups.len();
+        groups.push(Group {
+            id: node.id.clone(),
+            label: node.label.clone(),
+            depth,
+            children: Vec::new(),
+            tracks: node.tracks.clone(),
+        });
+        out.push(i);
+        let mut children = Vec::new();
+        flatten(&node.children, depth + 1, groups, &mut children);
+        groups[i].children = children;
     }
-    cache.matches = matches;
-    cache.artists = artists;
-    cache.rows_for = None;
 }
 
 pub enum Act {
@@ -145,12 +163,16 @@ pub enum Act {
 
 pub fn show(app: &mut App, ui: &mut Ui) {
     let theme = app.theme.clone();
+    let mut new_view: Option<LibraryView> = None;
     ui.horizontal(|ui| {
         ui.label(
             RichText::new("LIBRARY")
                 .monospace()
                 .color(theme.text_bright),
         );
+        if let Some(v) = view_combo(ui, app.cfg.library_view) {
+            new_view = Some(v);
+        }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let scanning = app.scan_progress.is_some();
             if ui
@@ -167,13 +189,11 @@ pub fn show(app: &mut App, ui: &mut Ui) {
             {
                 app.rescan();
             }
-            ui.label(
-                RichText::new(format!("{} tracks", app.library.len()))
-                    .monospace()
-                    .color(theme.text_dim),
-            );
         });
     });
+    if let Some(v) = new_view {
+        app.update_cfg(|c| c.library_view = v);
+    }
     if let Some((done, total)) = app.scan_progress {
         let f = if total == 0 {
             0.0
@@ -200,6 +220,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
         &app.library,
         app.library_gen,
         &app.ui.library_search,
+        &Spec::from_cfg(&app.cfg),
     );
     let searching = !app.ui.library_search.trim().is_empty();
     let mut act: Option<Act> = None;
@@ -210,29 +231,59 @@ pub fn show(app: &mut App, ui: &mut Ui) {
         vec2(ui.available_width(), STATUS_H),
         egui::Layout::left_to_right(egui::Align::Center),
         |ui| {
+            let total = app.library.len();
             let n = app.ui.library_cache.matches;
-            ui.label(
-                RichText::new(format!("{n} shown"))
-                    .small()
-                    .color(theme.text_dim),
-            );
+            let text = if searching {
+                format!("{n} of {total} shown")
+            } else {
+                format!("{total} tracks")
+            };
+            ui.label(RichText::new(text).small().color(theme.text_dim));
             let can_add = searching && n > 0;
             if ui
                 .add_enabled(can_add, egui::Button::new("Add all shown").small())
                 .clicked()
             {
-                act = Some(Act::Add(
-                    app.ui
-                        .library_cache
-                        .artists
-                        .iter()
-                        .flat_map(|a| a.albums.iter().flat_map(|al| al.tracks.iter().copied()))
-                        .collect(),
-                ));
+                act = Some(Act::Add(app.ui.library_cache.shown()));
             }
         },
     );
     ui.separator();
+
+    if app.cfg.library_view == LibraryView::TrackList {
+        let mut clicked: Option<TrackSort> = None;
+        ui.horizontal_wrapped(|ui| {
+            for s in TrackSort::ALL {
+                let active = app.cfg.library_sort == s;
+                let text = if active {
+                    format!(
+                        "{} {}",
+                        s.label(),
+                        if app.cfg.library_sort_desc {
+                            "↓"
+                        } else {
+                            "↑"
+                        }
+                    )
+                } else {
+                    s.label().to_string()
+                };
+                if ui
+                    .selectable_label(active, RichText::new(text).small())
+                    .clicked()
+                {
+                    clicked = Some(s);
+                }
+            }
+        });
+        if let Some(s) = clicked {
+            let (sort, desc) = next_sort((app.cfg.library_sort, app.cfg.library_sort_desc), s);
+            app.update_cfg(|c| {
+                c.library_sort = sort;
+                c.library_sort_desc = desc;
+            });
+        }
+    }
 
     let h = ui.available_height();
     ui.allocate_ui(vec2(ui.available_width(), h), |ui| {
@@ -259,13 +310,41 @@ pub fn show(app: &mut App, ui: &mut Ui) {
     }
 }
 
-/// One line of the tree as drawn.
+/// View picker; returns the view when another one was clicked.
+fn view_combo(ui: &mut Ui, current: LibraryView) -> Option<LibraryView> {
+    let mut picked = None;
+    egui::ComboBox::from_id_salt("library-view")
+        .selected_text(current.label())
+        .show_ui(ui, |ui| {
+            for view in LibraryView::ALL {
+                if ui.selectable_label(view == current, view.label()).clicked() && view != current {
+                    picked = Some(view);
+                }
+            }
+        });
+    picked
+}
+
+/// Same column flips the direction; another column starts ascending.
+fn next_sort(cur: (TrackSort, bool), clicked: TrackSort) -> (TrackSort, bool) {
+    if cur.0 == clicked {
+        (clicked, !cur.1)
+    } else {
+        (clicked, false)
+    }
+}
+
+/// One drawn line: a row and its indent level (0 = top level).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Line {
+    pub row: Row,
+    pub depth: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Row {
-    /// Index into `Cache::artists`.
-    Artist(usize),
-    /// Artist index, album index within it.
-    Album(usize, usize),
+    /// Index into the cache's group arena (pre-order flattening of the view tree).
+    Group(usize),
     /// Library track index.
     Track(usize),
 }
@@ -274,71 +353,111 @@ const ROW_H: f32 = 18.0;
 const INDENT: f32 = 14.0;
 
 impl Cache {
-    /// A search with few enough matches holds every artist header open.
-    fn artist_forced(&self, searching: bool) -> bool {
-        searching && self.matches <= 200
+    /// Searches small enough hold groups at `depth` open regardless of the sets.
+    fn forced(&self, depth: usize, searching: bool) -> bool {
+        if !searching {
+            return false;
+        }
+        if depth == 0 {
+            self.matches <= 200
+        } else {
+            self.matches <= 60
+        }
     }
 
-    fn album_forced(&self, searching: bool) -> bool {
-        searching && self.matches <= 60
+    fn is_open(&self, group: &Group, searching: bool) -> bool {
+        self.forced(group.depth, searching) || self.open.contains(&group.id)
     }
 
-    fn artist_open(&self, a: &Artist, searching: bool) -> bool {
-        self.artist_forced(searching) || self.open_artists.contains(&a.name)
-    }
-
-    fn album_open(&self, a: &Artist, al: &Album, searching: bool) -> bool {
-        self.album_forced(searching)
-            || self
-                .open_albums
-                .contains(&(a.name.clone(), al.name.clone()))
-    }
-
-    /// Opens or closes a header; no change while a search holds it open.
+    /// Opens or closes a group; no change while a search holds it open.
     pub fn toggle(&mut self, row: Row, searching: bool) {
+        let Row::Group(i) = row else {
+            return;
+        };
+        let (id, depth) = {
+            let group = &self.groups[i];
+            (group.id.clone(), group.depth)
+        };
+        if self.forced(depth, searching) {
+            return;
+        }
+        if !self.open.remove(&id) {
+            self.open.insert(id);
+        }
+        self.lines_for = None;
+    }
+
+    /// Visible lines, rebuilt when stale.
+    pub fn lines(&mut self, searching: bool) -> &[Line] {
+        if self.lines_for != Some(searching) {
+            self.lines = self.build_lines(searching);
+            self.lines_for = Some(searching);
+        }
+        &self.lines
+    }
+
+    fn build_lines(&self, searching: bool) -> Vec<Line> {
+        let mut lines = Vec::new();
+        for &i in &self.top {
+            self.group_lines(i, searching, &mut lines);
+        }
+        for &i in &self.loose {
+            lines.push(Line {
+                row: Row::Track(i),
+                depth: 0,
+            });
+        }
+        lines
+    }
+
+    fn group_lines(&self, i: usize, searching: bool, lines: &mut Vec<Line>) {
+        let group = &self.groups[i];
+        lines.push(Line {
+            row: Row::Group(i),
+            depth: group.depth,
+        });
+        if !self.is_open(group, searching) {
+            return;
+        }
+        for &child in &group.children {
+            self.group_lines(child, searching, lines);
+        }
+        for &t in &group.tracks {
+            lines.push(Line {
+                row: Row::Track(t),
+                depth: group.depth + 1,
+            });
+        }
+    }
+
+    /// Every track under `row` in display order, regardless of open state.
+    pub fn row_tracks(&self, row: Row) -> Vec<usize> {
         match row {
-            Row::Artist(ai) if !self.artist_forced(searching) => {
-                let name = self.artists[ai].name.clone();
-                if !self.open_artists.remove(&name) {
-                    self.open_artists.insert(name);
-                }
+            Row::Track(t) => vec![t],
+            Row::Group(i) => {
+                let mut out = Vec::new();
+                self.collect_group(i, &mut out);
+                out
             }
-            Row::Album(ai, bi) if !self.album_forced(searching) => {
-                let a = &self.artists[ai];
-                let key = (a.name.clone(), a.albums[bi].name.clone());
-                if !self.open_albums.remove(&key) {
-                    self.open_albums.insert(key);
-                }
-            }
-            _ => return,
-        }
-        self.rows_for = None;
-    }
-
-    /// Rebuilds `rows` when stale.
-    fn ensure_rows(&mut self, searching: bool) {
-        if self.rows_for != Some(searching) {
-            self.rows = self.visible_rows(searching);
-            self.rows_for = Some(searching);
         }
     }
 
-    /// Lines under the open headers, in tree order.
-    pub fn visible_rows(&self, searching: bool) -> Vec<Row> {
-        let mut rows = Vec::new();
-        for (ai, a) in self.artists.iter().enumerate() {
-            rows.push(Row::Artist(ai));
-            if !self.artist_open(a, searching) {
-                continue;
-            }
-            for (bi, al) in a.albums.iter().enumerate() {
-                rows.push(Row::Album(ai, bi));
-                if self.album_open(a, al, searching) {
-                    rows.extend(al.tracks.iter().map(|&i| Row::Track(i)));
-                }
-            }
+    fn collect_group(&self, i: usize, out: &mut Vec<usize>) {
+        let group = &self.groups[i];
+        for &child in &group.children {
+            self.collect_group(child, out);
         }
-        rows
+        out.extend_from_slice(&group.tracks);
+    }
+
+    /// Every kept track in display order, regardless of open state.
+    pub fn shown(&self) -> Vec<usize> {
+        let mut out = Vec::new();
+        for &i in &self.top {
+            self.collect_group(i, &mut out);
+        }
+        out.extend_from_slice(&self.loose);
+        out
     }
 }
 
@@ -361,7 +480,7 @@ fn arrow(p: &egui::Painter, at: egui::Pos2, open: bool, color: egui::Color32) {
     p.add(egui::Shape::convex_polygon(pts, color, egui::Stroke::NONE));
 }
 
-/// Artist > Album > Track tree for the cached view; returns the requested action.
+/// The view tree for the cached rows; returns the requested action.
 /// Only the rows in view are laid out, so a big library costs nothing per frame.
 pub fn tree(
     ui: &mut Ui,
@@ -372,7 +491,7 @@ pub fn tree(
 ) -> Option<Act> {
     let mut act: Option<Act> = None;
     let mut toggle: Option<Row> = None;
-    cache.ensure_rows(searching);
+    let count = cache.lines(searching).len();
     let header_font = egui::TextStyle::Body.resolve(ui.style());
     let track_font = FontId::monospace(11.0);
     // show_rows takes its row stride from this ui's spacing, so zero it
@@ -382,16 +501,12 @@ pub fn tree(
         egui::ScrollArea::vertical()
             .id_salt("library-tree")
             .auto_shrink([false, false])
-            .show_rows(ui, ROW_H, cache.rows.len(), |ui, range| {
-                for &row in &cache.rows[range] {
+            .show_rows(ui, ROW_H, count, |ui, range| {
+                let visible: Vec<Line> = cache.lines(searching)[range].to_vec();
+                for line in visible {
                     let (_, rect) = ui.allocate_space(vec2(ui.available_width(), ROW_H));
-                    let id = match row {
-                        Row::Artist(ai) => egui::Id::new(("lib-artist", &cache.artists[ai].name)),
-                        Row::Album(ai, bi) => egui::Id::new((
-                            "lib-album",
-                            &cache.artists[ai].name,
-                            &cache.artists[ai].albums[bi].name,
-                        )),
+                    let id = match line.row {
+                        Row::Group(i) => egui::Id::new(("lib-group", &cache.groups[i].id)),
                         Row::Track(i) => egui::Id::new(("lib-track", &lib[i].path)),
                     };
                     let resp = ui.interact(rect, id, Sense::click());
@@ -400,64 +515,38 @@ pub fn tree(
                         p.rect_filled(rect, 0.0, theme.bg_dark);
                     }
                     let y = rect.center().y;
-                    match row {
-                        Row::Artist(ai) => {
-                            let a = &cache.artists[ai];
-                            let x = rect.left() + 6.0;
+                    match line.row {
+                        Row::Group(i) => {
+                            let group = &cache.groups[i];
+                            let x = rect.left() + 6.0 + line.depth as f32 * INDENT;
                             arrow(
                                 &p,
                                 pos2(x, y),
-                                cache.artist_open(a, searching),
+                                cache.is_open(group, searching),
                                 theme.text_dim,
                             );
+                            let color = if line.depth == 0 {
+                                theme.text_bright
+                            } else {
+                                theme.text
+                            };
                             p.text(
                                 pos2(x + 10.0, y),
                                 Align2::LEFT_CENTER,
-                                &a.label,
+                                &group.label,
                                 header_font.clone(),
-                                theme.text_bright,
+                                color,
                             );
                             if resp.clicked() {
-                                toggle = Some(row);
+                                toggle = Some(line.row);
                             }
                             resp.context_menu(|ui| {
-                                if ui.button("Add artist to playlist").clicked() {
-                                    act = Some(Act::Add(a.tracks()));
+                                if ui.button("Add to playlist").clicked() {
+                                    act = Some(Act::Add(cache.row_tracks(line.row)));
                                     ui.close();
                                 }
-                                if ui.button("Play artist (replace playlist)").clicked() {
-                                    act = Some(Act::Replace(a.tracks()));
-                                    ui.close();
-                                }
-                            });
-                        }
-                        Row::Album(ai, bi) => {
-                            let a = &cache.artists[ai];
-                            let al = &a.albums[bi];
-                            let x = rect.left() + 6.0 + INDENT;
-                            arrow(
-                                &p,
-                                pos2(x, y),
-                                cache.album_open(a, al, searching),
-                                theme.text_dim,
-                            );
-                            p.text(
-                                pos2(x + 10.0, y),
-                                Align2::LEFT_CENTER,
-                                &al.label,
-                                header_font.clone(),
-                                theme.text,
-                            );
-                            if resp.clicked() {
-                                toggle = Some(row);
-                            }
-                            resp.context_menu(|ui| {
-                                if ui.button("Add album to playlist").clicked() {
-                                    act = Some(Act::Add(al.tracks.clone()));
-                                    ui.close();
-                                }
-                                if ui.button("Play album (replace playlist)").clicked() {
-                                    act = Some(Act::Replace(al.tracks.clone()));
+                                if ui.button("Play (replace playlist)").clicked() {
+                                    act = Some(Act::Replace(cache.row_tracks(line.row)));
                                     ui.close();
                                 }
                             });
@@ -472,15 +561,27 @@ pub fn tree(
                                 track_font.clone(),
                                 theme.text_dim,
                             );
-                            let no = t.track_no.map(|n| format!("{n:02}. ")).unwrap_or_default();
+                            let text = if line.depth == 0 {
+                                let artist = t
+                                    .artist
+                                    .as_deref()
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .unwrap_or_else(|| t.group_artist());
+                                format!("{artist} - {}", t.display_title())
+                            } else {
+                                let no =
+                                    t.track_no.map(|n| format!("{n:02}. ")).unwrap_or_default();
+                                format!("{no}{}", t.display_title())
+                            };
                             let name_clip = Rect::from_min_max(
                                 pos2(rect.left(), rect.top()),
                                 pos2(dur_rect.left() - 8.0, rect.bottom()),
                             );
                             p.with_clip_rect(name_clip.intersect(p.clip_rect())).text(
-                                pos2(rect.left() + 6.0 + 2.0 * INDENT, y),
+                                pos2(rect.left() + 6.0 + line.depth as f32 * INDENT, y),
                                 Align2::LEFT_CENTER,
-                                format!("{no}{}", t.display_title()),
+                                text,
                                 track_font.clone(),
                                 theme.text,
                             );
@@ -501,7 +602,15 @@ pub fn tree(
                                     ui.close();
                                 }
                             });
-                            resp.on_hover_text(t.path.to_string_lossy());
+                            if line.depth == 0 {
+                                resp.on_hover_text(format!(
+                                    "{}\n{}",
+                                    t.group_album(),
+                                    t.path.display()
+                                ));
+                            } else {
+                                resp.on_hover_text(t.path.to_string_lossy());
+                            }
                         }
                     }
                 }
@@ -529,6 +638,21 @@ mod tests {
         }
     }
 
+    fn aa() -> Spec<'static> {
+        Spec::default()
+    }
+
+    /// Labels of the group lines visible with `searching`.
+    fn labels(c: &mut Cache, searching: bool) -> Vec<String> {
+        let rows: Vec<Row> = c.lines(searching).iter().map(|line| line.row).collect();
+        rows.into_iter()
+            .filter_map(|row| match row {
+                Row::Group(i) => Some(c.groups[i].label.clone()),
+                Row::Track(_) => None,
+            })
+            .collect()
+    }
+
     #[test]
     fn groups_sorts_and_filters() {
         let lib = vec![
@@ -538,23 +662,29 @@ mod tests {
             track("alpha", "A2", 1, "Other"),
         ];
         let mut c = Cache::default();
-        refresh(&mut c, &lib, 1, "");
-        let names: Vec<&str> = c.artists.iter().map(|a| a.label.as_str()).collect();
-        assert_eq!(names, ["Alpha  (2)", "beta  (2)"]);
-        assert_eq!(c.artists[0].albums[0].label, "A1 [2000]");
-        assert_eq!(c.artists[1].tracks(), [2, 0]);
+        refresh(&mut c, &lib, 1, "", &aa());
+        assert_eq!(labels(&mut c, false), ["Alpha  (2)", "beta  (2)"]);
+        let alpha = c.top[0];
+        let beta = c.top[1];
+        c.toggle(Row::Group(alpha), false);
+        assert_eq!(
+            labels(&mut c, false),
+            ["Alpha  (2)", "A1 [2000]", "A2 [2000]", "beta  (2)"]
+        );
+        assert_eq!(c.row_tracks(Row::Group(beta)), [2, 0]);
         assert_eq!(c.matches, 4);
 
-        // New query, same library: filters the cached order.
-        refresh(&mut c, &lib, 1, "BETA  fir");
+        // New query, same library: filters the cached library.
+        refresh(&mut c, &lib, 1, "BETA  fir", &aa());
         assert_eq!(c.matches, 1);
-        assert_eq!(c.artists[0].tracks(), [2]);
+        assert_eq!(c.top.len(), 1);
+        assert_eq!(c.row_tracks(Row::Group(c.top[0])), [2]);
 
-        // New library generation rebuilds the order.
+        // New library generation rebuilds the tree.
         let mut lib2 = lib.clone();
         lib2.push(track("aardvark", "Z", 1, "Zed"));
-        refresh(&mut c, &lib2, 2, "");
-        assert_eq!(c.artists[0].name, "aardvark");
+        refresh(&mut c, &lib2, 2, "", &aa());
+        assert_eq!(labels(&mut c, false)[0], "aardvark  (1)");
         assert_eq!(c.matches, 5);
     }
 
@@ -567,28 +697,77 @@ mod tests {
             track("b", "B1", 1, "Bee"),
         ];
         let mut c = Cache::default();
-        refresh(&mut c, &lib, 1, "");
-        assert_eq!(c.visible_rows(false), [Row::Artist(0), Row::Artist(1)]);
-
-        c.open_artists.insert("a".into());
-        c.open_albums.insert(("a".into(), "A1".into()));
+        refresh(&mut c, &lib, 1, "", &aa());
+        let a = c.top[0];
+        let b = c.top[1];
+        let a1 = c.groups[a].children[0];
+        let a2 = c.groups[a].children[1];
         assert_eq!(
-            c.visible_rows(false),
+            c.lines(false),
             [
-                Row::Artist(0),
-                Row::Album(0, 0),
-                Row::Track(0),
-                Row::Track(1),
-                Row::Album(0, 1),
-                Row::Artist(1),
+                Line {
+                    row: Row::Group(a),
+                    depth: 0
+                },
+                Line {
+                    row: Row::Group(b),
+                    depth: 0
+                },
+            ]
+        );
+
+        c.toggle(Row::Group(a), false);
+        c.toggle(Row::Group(a1), false);
+        assert_eq!(
+            c.lines(false),
+            [
+                Line {
+                    row: Row::Group(a),
+                    depth: 0
+                },
+                Line {
+                    row: Row::Group(a1),
+                    depth: 1
+                },
+                Line {
+                    row: Row::Track(0),
+                    depth: 2
+                },
+                Line {
+                    row: Row::Track(1),
+                    depth: 2
+                },
+                Line {
+                    row: Row::Group(a2),
+                    depth: 1
+                },
+                Line {
+                    row: Row::Group(b),
+                    depth: 0
+                },
             ]
         );
 
         // A small search result opens everything regardless of the sets.
-        refresh(&mut c, &lib, 1, "bee");
+        refresh(&mut c, &lib, 1, "bee", &aa());
+        let bee = c.top[0];
+        let b1 = c.groups[bee].children[0];
         assert_eq!(
-            c.visible_rows(true),
-            [Row::Artist(0), Row::Album(0, 0), Row::Track(3)]
+            c.lines(true),
+            [
+                Line {
+                    row: Row::Group(bee),
+                    depth: 0
+                },
+                Line {
+                    row: Row::Group(b1),
+                    depth: 1
+                },
+                Line {
+                    row: Row::Track(3),
+                    depth: 2
+                },
+            ]
         );
     }
 
@@ -600,15 +779,19 @@ mod tests {
             track("кино", "Другой", 1, "c"),
         ];
         let mut c = Cache::default();
-        refresh(&mut c, &lib, 1, "");
-        assert_eq!(c.artists.len(), 1);
-        assert_eq!(c.artists[0].count, 3);
-        assert_eq!(c.artists[0].albums.len(), 2);
-        let star = c.artists[0]
-            .albums
+        refresh(&mut c, &lib, 1, "", &aa());
+        assert_eq!(c.top.len(), 1);
+        let artist = c.top[0];
+        // Tree order puts "Другой" before "Звезда", so its artist spelling wins.
+        assert_eq!(c.groups[artist].label, "кино  (3)");
+        assert_eq!(c.groups[artist].children.len(), 2);
+        let star = c.groups[artist]
+            .children
             .iter()
-            .find(|al| al.name.to_lowercase() == "звезда");
-        assert_eq!(star.expect("album").tracks, [0, 1]);
+            .copied()
+            .find(|&i| c.groups[i].label.to_lowercase().contains("звезда"))
+            .expect("Звезда album");
+        assert_eq!(c.row_tracks(Row::Group(star)), [0, 1]);
     }
 
     #[test]
@@ -619,41 +802,50 @@ mod tests {
             track("Аквариум", "Равноденствие", 1, "Звезда"),
         ];
         let mut c = Cache::default();
-        refresh(&mut c, &lib, 1, "КИНО звез");
+        refresh(&mut c, &lib, 1, "КИНО звез", &aa());
         assert_eq!(c.matches, 1);
-        assert_eq!(c.artists[0].tracks(), [0]);
+        assert_eq!(c.row_tracks(Row::Group(c.top[0])), [0]);
     }
 
     #[test]
     fn header_click_ignored_while_search_forces_open() {
         let lib = vec![track("a", "A1", 1, "x"), track("b", "B1", 1, "y")];
         let mut c = Cache::default();
-        refresh(&mut c, &lib, 1, "x");
-        c.toggle(Row::Artist(0), true);
-        assert!(c.open_artists.is_empty());
-        c.toggle(Row::Album(0, 0), true);
-        assert!(c.open_albums.is_empty());
-        c.toggle(Row::Artist(0), false);
-        assert!(c.open_artists.contains("a"));
-        c.toggle(Row::Album(0, 0), false);
-        assert!(c.open_albums.contains(&("a".to_string(), "A1".to_string())));
+        refresh(&mut c, &lib, 1, "x", &aa());
+        let a = c.top[0];
+        let a1 = c.groups[a].children[0];
+        c.toggle(Row::Group(a), true);
+        assert!(c.open.is_empty());
+        c.toggle(Row::Group(a1), true);
+        assert!(c.open.is_empty());
+        c.toggle(Row::Group(a), false);
+        assert!(c.open.contains(&c.groups[a].id));
+        c.toggle(Row::Group(a1), false);
+        assert!(c.open.contains(&c.groups[a1].id));
+        assert_eq!(c.open.len(), 2);
     }
 
     #[test]
     fn cached_rows_follow_toggle_and_refresh() {
         let lib = vec![track("a", "A1", 1, "x"), track("b", "B1", 1, "y")];
         let mut c = Cache::default();
-        refresh(&mut c, &lib, 1, "");
-        c.ensure_rows(false);
-        assert_eq!(c.rows, c.visible_rows(false));
-        c.toggle(Row::Artist(0), false);
-        c.ensure_rows(false);
-        assert_eq!(c.rows, c.visible_rows(false));
-        assert!(c.rows.len() > 2);
-        refresh(&mut c, &lib, 1, "y");
-        c.ensure_rows(false);
-        assert_eq!(c.rows, c.visible_rows(false));
-        assert_eq!(c.rows, [Row::Artist(0)]);
+        refresh(&mut c, &lib, 1, "", &aa());
+        assert_eq!(c.lines(false).len(), 2);
+        let a = c.top[0];
+        c.toggle(Row::Group(a), false);
+        assert_eq!(c.lines(false).len(), 3);
+        let a1 = c.groups[a].children[0];
+        c.toggle(Row::Group(a1), false);
+        assert_eq!(c.lines(false).len(), 4);
+        refresh(&mut c, &lib, 1, "y", &aa());
+        let top = c.top[0];
+        assert_eq!(
+            c.lines(false),
+            [Line {
+                row: Row::Group(top),
+                depth: 0
+            }]
+        );
     }
 
     #[test]
@@ -664,17 +856,30 @@ mod tests {
             track("кино", "Другой", 1, "c"),
         ];
         let mut c = Cache::default();
-        refresh(&mut c, &lib, 1, "кино");
+        refresh(&mut c, &lib, 1, "кино", &aa());
         assert_eq!(c.matches, 3);
         // 1 artist + 2 albums + 3 tracks.
-        assert_eq!(c.visible_rows(true).len(), 6);
-        refresh(&mut c, &lib, 1, "");
-        assert_eq!(c.visible_rows(false), [Row::Artist(0)]);
+        assert_eq!(c.lines(true).len(), 6);
+        refresh(&mut c, &lib, 1, "", &aa());
+        assert_eq!(c.lines(false).len(), 1);
 
         let big: Vec<Track> = (0..201).map(|n| track("a", "A1", n, "t")).collect();
-        refresh(&mut c, &big, 2, "t");
+        refresh(&mut c, &big, 2, "t", &aa());
         assert_eq!(c.matches, 201);
-        assert_eq!(c.visible_rows(true), [Row::Artist(0)]);
+        let top = c.top[0];
+        assert_eq!(
+            c.lines(true),
+            [Line {
+                row: Row::Group(top),
+                depth: 0
+            }]
+        );
+
+        // 100 matches: the top-level group stays forced open, its album does not.
+        let mid: Vec<Track> = (0..100).map(|n| track("a", "A1", n, "t")).collect();
+        refresh(&mut c, &mid, 3, "t", &aa());
+        assert_eq!(c.matches, 100);
+        assert_eq!(c.lines(true).len(), 2);
     }
 
     #[test]
@@ -684,12 +889,65 @@ mod tests {
             track("Кино ", "Звезда", 2, "b"),
             track(" кино", "Звезда ", 3, "c"),
         ];
-        let mut cache = Cache::default();
-        refresh(&mut cache, &lib, 1, "");
-        assert_eq!(cache.artists.len(), 1);
-        assert_eq!(cache.artists[0].count, 3);
-        assert_eq!(cache.artists[0].albums.len(), 1);
-        let name = &cache.artists[0].name;
-        assert_eq!(name, name.trim());
+        let mut c = Cache::default();
+        refresh(&mut c, &lib, 1, "", &aa());
+        assert_eq!(c.top.len(), 1);
+        let artist = c.top[0];
+        assert_eq!(c.groups[artist].label, "Кино  (3)");
+        assert_eq!(c.groups[artist].children.len(), 1);
+    }
+
+    #[test]
+    fn row_tracks_puts_child_groups_before_own_tracks() {
+        let lib = vec![
+            Track::from_path("/m/x.mp3".into()),
+            Track::from_path("/m/sub/y.mp3".into()),
+        ];
+        let roots = [PathBuf::from("/m")];
+        let spec = Spec {
+            view: LibraryView::FolderTree,
+            roots: &roots,
+            ..Spec::default()
+        };
+        let mut c = Cache::default();
+        refresh(&mut c, &lib, 1, "", &spec);
+        let root = c.top[0];
+        let sub = c.groups[root].children[0];
+        assert_eq!(c.groups[root].tracks, [0]);
+        assert_eq!(c.groups[sub].tracks, [1]);
+        // The subfolder and its track are drawn first, the root's own file last.
+        assert_eq!(c.row_tracks(Row::Group(root)), [1, 0]);
+        assert_eq!(
+            c.lines(true),
+            [
+                Line {
+                    row: Row::Group(root),
+                    depth: 0
+                },
+                Line {
+                    row: Row::Group(sub),
+                    depth: 1
+                },
+                Line {
+                    row: Row::Track(1),
+                    depth: 2
+                },
+                Line {
+                    row: Row::Track(0),
+                    depth: 1
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn next_sort_flips_same_column() {
+        let (s, d) = (TrackSort::Artist, false);
+        assert_eq!(next_sort((s, d), TrackSort::Artist), (s, true));
+        assert_eq!(next_sort((s, true), TrackSort::Artist), (s, false));
+        assert_eq!(
+            next_sort((s, true), TrackSort::Duration),
+            (TrackSort::Duration, false)
+        );
     }
 }

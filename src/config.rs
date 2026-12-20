@@ -69,7 +69,6 @@ pub enum LibraryView {
     GenreArtistAlbum,
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 impl LibraryView {
     pub const ALL: [Self; 5] = [
         Self::ArtistAlbum,
@@ -101,7 +100,6 @@ pub enum TrackSort {
     Added,
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 impl TrackSort {
     pub const ALL: [Self; 5] = [
         Self::Artist,

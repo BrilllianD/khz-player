@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use criterion::{BatchSize, Criterion, criterion_group, criterion_main};
 use khz_player::{
     Decoder, EqParams, Equalizer, Resampler, Spectrum, Theme, Track,
-    library_panel::{self, Cache},
+    library_panel::{self, Cache, Spec},
 };
 
 const RATE: u32 = 48000;
@@ -158,7 +158,7 @@ fn library_panel(c: &mut Criterion) {
         g.bench_function(name, |b| {
             b.iter(|| {
                 generation += 1;
-                library_panel::refresh(&mut cache, &lib, generation, query);
+                library_panel::refresh(&mut cache, &lib, generation, query, &Spec::default());
                 black_box(cache.matches)
             })
         });
@@ -171,7 +171,7 @@ fn library_panel(c: &mut Criterion) {
         b.iter(|| {
             flip = !flip;
             let q = if flip { "artist 12" } else { "artist 1" };
-            library_panel::refresh(&mut cache, &lib, 1, q);
+            library_panel::refresh(&mut cache, &lib, 1, q, &Spec::default());
             black_box(cache.matches)
         })
     });
@@ -179,7 +179,7 @@ fn library_panel(c: &mut Criterion) {
     let theme = Theme::winamp();
     for (name, query) in [("tree_frame_all", ""), ("tree_frame_query", "artist 12")] {
         let mut cache = Cache::default();
-        library_panel::refresh(&mut cache, &lib, 1, query);
+        library_panel::refresh(&mut cache, &lib, 1, query, &Spec::default());
         let searching = !query.is_empty();
         let ctx = egui::Context::default();
         let input = || egui::RawInput {
