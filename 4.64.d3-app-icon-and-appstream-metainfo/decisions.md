@@ -22,3 +22,11 @@ why: package.sh now has a mandatory install of khz-player.metainfo.xml, so the e
 evidence: measured: scripts/package-guard-test.sh printed FAIL: flag-no-arch exit 1, want 0 before the line and package-guard-test: all cases passed after it
 result: open
 
+## 2026-12-20T11:25:06Z — Bronnikov Aleksandr
+
+phase: -
+decision: Expanded the first <p> in the metainfo description beyond the plan's wording.
+why: appstreamcli 1.2.3 --strict fails on the info hint description-first-para-too-short when the first paragraph is under 80 characters.
+evidence: measured: appstreamcli validate --no-net --strict exit 3 with an info hint before, exit 0 after
+result: open
+
