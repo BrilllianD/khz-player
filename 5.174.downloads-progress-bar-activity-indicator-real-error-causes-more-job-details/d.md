@@ -2,3 +2,7 @@
 
 User decision 2026-12-17: after 0.4.0 (first feature of 0.5.0).
 
+## 2026-12-20T11:33:48Z — Bronnikov Aleksandr
+
+on it
+
