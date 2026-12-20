@@ -54,3 +54,11 @@ why: App cannot be built in tests (needs CreationContext); DownloadQueue is pub(
 evidence: inferred: src/app/downloads.rs DownloadQueue visibility, slice-02 plan note on App construction
 result: open
 
+## 2026-12-20T11:38:00Z — Bronnikov Aleksandr
+
+phase: -
+decision: Add a 0.2s sleep before the trailing stdout line in fake_failure_mise_line
+why: Without it the stdout and stderr pump threads race, so the check stayed green on the planted stdout-feeds-last_stderr defect; the sleep makes the intended check deterministic
+evidence: measured: test failed with Failed("garbage") on the defect, passed with the fix
+result: open
+
