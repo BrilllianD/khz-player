@@ -27,6 +27,14 @@ pub(super) struct AddJob {
 
 pub(super) const QUEUE_REFUSED: &str = "Queue works on the playing playlist only";
 
+/// The empty "Default" list App starts with and falls back to after a delete;
+/// dirty, so the next save persists it like any user-created list.
+pub(super) fn default_playlist() -> Playlist {
+    let mut p = Playlist::new("Default");
+    p.dirty = true;
+    p
+}
+
 /// True when adding rows to `active`'s queue must be refused: only the
 /// playing list's queue is popped by `next()` and `TrackEnded`.
 fn queue_refused(active: usize, playing_list: usize, loaded: bool, unqueue: bool) -> bool {
@@ -259,9 +267,7 @@ impl App {
             self.toast(format!("Could not delete playlist {}: {e}", p.name));
         }
         if self.playlists.is_empty() {
-            let mut d = Playlist::new("Default");
-            d.dirty = true;
-            self.playlists.push(d);
+            self.playlists.push(default_playlist());
         }
         if let Some(j) = &mut self.add_job {
             j.target = retarget(j.target, idx);
@@ -498,6 +504,15 @@ fn lists_after_delete(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn default_playlist_is_dirty_and_empty() {
+        let p = default_playlist();
+        assert_eq!(p.name, "Default");
+        assert!(p.dirty);
+        assert!(p.is_empty());
+        assert!(p.id.is_none());
+    }
 
     #[test]
     fn import_problem_names_the_bad_path() {

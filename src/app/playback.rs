@@ -174,8 +174,13 @@ impl App {
         &mut self.playlists[self.playing_list]
     }
 
+    /// Play order the next/prev and prefetch decisions read.
+    pub(super) fn play_order(&self) -> (Repeat, bool) {
+        (self.cfg.repeat, self.cfg.shuffle)
+    }
+
     pub fn next(&mut self) {
-        let (repeat, shuffle) = (self.cfg.repeat, self.cfg.shuffle);
+        let (repeat, shuffle) = self.play_order();
         if let Some(i) = self.playing().next(repeat, shuffle, false) {
             self.play_index(self.playing_list, i);
         }
@@ -187,7 +192,7 @@ impl App {
             self.t_seek(Duration::ZERO);
             return;
         }
-        let (repeat, shuffle) = (self.cfg.repeat, self.cfg.shuffle);
+        let (repeat, shuffle) = self.play_order();
         if let Some(i) = self.playing().prev(repeat, shuffle) {
             self.play_index(self.playing_list, i);
         }
@@ -220,7 +225,7 @@ impl App {
             self.t_prefetch(None);
             return;
         }
-        let (repeat, shuffle) = (self.cfg.repeat, self.cfg.shuffle);
+        let (repeat, shuffle) = self.play_order();
         let pl = self.playing();
         let next = pl
             .peek_next(repeat, shuffle, true)

@@ -249,9 +249,7 @@ impl App {
             .and_then(|c| db::load_playlists(c).ok())
             .unwrap_or_default();
         if playlists.is_empty() {
-            let mut p = Playlist::new("Default");
-            p.dirty = true;
-            playlists.push(p);
+            playlists.push(playlists::default_playlist());
         }
         let (active, current) = persist::restore_point(
             &playlists,

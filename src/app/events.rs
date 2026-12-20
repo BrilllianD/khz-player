@@ -90,7 +90,7 @@ impl App {
 
     /// The current track ended: stop as asked, or play the next one.
     pub(super) fn on_track_end(&mut self) {
-        let (repeat, shuffle) = (self.cfg.repeat, self.cfg.shuffle);
+        let (repeat, shuffle) = self.play_order();
         self.playing();
         let next = playback::advance_after_end(
             &mut self.stop_after,
@@ -291,7 +291,7 @@ impl App {
         self.load_failures = 0;
         self.failed.remove(&info.path);
         if gapless && self.playing_list < self.playlists.len() {
-            let (repeat, shuffle) = (self.cfg.repeat, self.cfg.shuffle);
+            let (repeat, shuffle) = self.play_order();
             sync_gapless(
                 &mut self.playlists[self.playing_list],
                 repeat,
