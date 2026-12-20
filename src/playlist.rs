@@ -660,6 +660,79 @@ mod tests {
     }
 
     #[test]
+    fn click_table() {
+        type Case = (
+            &'static str,
+            &'static [usize],
+            Option<usize>,
+            usize,
+            ClickMods,
+            &'static [usize],
+            Option<usize>,
+        );
+        let ctrl = ClickMods {
+            ctrl: true,
+            shift: false,
+        };
+        let shift = ClickMods {
+            ctrl: false,
+            shift: true,
+        };
+        let both = ClickMods {
+            ctrl: true,
+            shift: true,
+        };
+        let cases: [Case; 9] = [
+            (
+                "plain",
+                &[1, 4],
+                Some(4),
+                6,
+                ClickMods::default(),
+                &[6],
+                Some(6),
+            ),
+            ("ctrl add", &[1], Some(1), 4, ctrl, &[1, 4], Some(4)),
+            ("ctrl remove", &[1, 4], Some(4), 1, ctrl, &[4], Some(1)),
+            (
+                "shift down",
+                &[2],
+                Some(2),
+                5,
+                shift,
+                &[2, 3, 4, 5],
+                Some(2),
+            ),
+            ("shift up", &[2, 7], Some(2), 0, shift, &[0, 1, 2], Some(2)),
+            ("shift on anchor", &[2, 5], Some(2), 2, shift, &[2], Some(2)),
+            ("ctrl+shift", &[7], Some(2), 4, both, &[2, 3, 4, 7], Some(2)),
+            ("shift, no anchor", &[3], None, 5, shift, &[5], Some(5)),
+            (
+                "ctrl+shift, no anchor",
+                &[3],
+                None,
+                5,
+                both,
+                &[3, 5],
+                Some(5),
+            ),
+        ];
+        for (label, selected, anchor, i, mods, want_selected, want_anchor) in cases {
+            let mut p = pl(8);
+            p.selected = selected.iter().copied().collect();
+            p.anchor = anchor;
+            p.click(i, mods);
+            assert_eq!(p.cursor, Some(i), "{label}");
+            assert_eq!(
+                p.selected,
+                want_selected.iter().copied().collect(),
+                "{label}"
+            );
+            assert_eq!(p.anchor, want_anchor, "{label}");
+        }
+    }
+
+    #[test]
     fn target_row_rule() {
         let mut p = pl(6);
         p.selected = [2].into();
