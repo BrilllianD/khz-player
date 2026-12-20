@@ -146,14 +146,14 @@ only the Arch package, with no Docker, from a dirty or untagged tree.
 | `Tab` `Shift+Tab` | Move keyboard focus through the buttons, EQ sliders and presets; `↑` `↓` move a focused slider, `Space` `Enter` press a focused button; `Esc` or a click returns the keys to the player |
 | `J` | Jump to a track by name |
 | `↑` `↓` `PgUp` `PgDn` `Ctrl+Home` `Ctrl+End` (jump dialog) | Select a track, move by a page, go to the first / last hit |
-| `Q` (playlist focused) | Queue / unqueue the selected tracks, or the cursor track when none is selected (played next, in order; Ctrl+Enter in the jump dialog) |
-| `↑` `↓` (playlist focused) | Move the cursor |
-| `Shift+↑` `Shift+↓` | Extend the selection |
-| `PgUp` `PgDn` `Home` `End` | Move the cursor by a page / to the ends; with `Shift`, extend the selection |
-| `Ctrl+↑` `Ctrl+↓` | Move the selected tracks up / down |
-| `Enter` (playlist focused) | Play the track under the cursor (or the first selected) |
-| `Del` (playlist focused) | Remove selected tracks |
-| `Ctrl+A` (playlist focused) | Select all |
+| `Q` (playlist or library focused) | Queue / unqueue the selected tracks, or the cursor track when none is selected (played next, in order; Ctrl+Enter in the jump dialog); in the library tree, enqueue the selection |
+| `↑` `↓` (playlist or library focused) | Move the cursor (in the library tree, through the visible lines) |
+| `Shift+↑` `Shift+↓` | Extend the selection (in the library tree, from the cursor's anchor) |
+| `PgUp` `PgDn` `Home` `End` (playlist or library focused) | Move the cursor by a page / to the ends; with `Shift`, extend the selection |
+| `Ctrl+↑` `Ctrl+↓` (playlist focused) | Move the selected tracks up / down (nothing in the library tree) |
+| `Enter` (playlist or library focused) | Playlist: play the track under the cursor (or the first selected); library tree: append the selection to the playlist (does not play) |
+| `Del` (playlist focused) | Remove selected tracks (nothing in the library tree) |
+| `Ctrl+A` (playlist or library focused) | Select all; in the library tree, every visible line |
 | `Ctrl+T` | Switch elapsed / remaining time |
 | `Ctrl+V` | Stop after the current track (toggle; Ctrl may be released first) |
 | `Ctrl+S` | Start / cancel the sleep timer (fades out over 10 s, then pauses) |
@@ -163,8 +163,12 @@ only the Arch package, with no Docker, from a dirty or untagged tree.
 | `Alt+3` | File info of the cursor track (or the playing one) |
 
 Clicking the playlist gives it keyboard focus (its border turns the accent
-color); clicking anywhere else or hiding it returns the arrows to volume. Holding a key repeats only seek, volume and
-cursor or block moves; toggles and one-shot keys fire once per press.
+color); clicking the library gives the tree focus the same way (its border turns
+the accent color and the playlist loses it). Ctrl+F also focuses the library tree,
+so after Esc leaves the search field the arrows drive the tree. Clicking anywhere
+else or hiding the panel returns the arrows to volume. Holding a key repeats only
+seek, volume and cursor or block moves; toggles and one-shot keys fire once per
+press.
 
 `Tab` / `Shift+Tab` move keyboard focus through the widgets. While a widget reached this way
 holds focus, the global keys wait, so arrows move a focused slider and `Space` / `Enter` press a

@@ -98,6 +98,7 @@ fn library_size(panel: Panel, saved: f32, pinned: bool) -> Panel {
 pub fn show(app: &mut App, ui: &mut egui::Ui) {
     let ctx = ui.ctx().clone();
 
+    let mut library_rect = None;
     if app.cfg.show_library {
         let settling_id = Id::new("khz.library.settling");
         let was_settling = ctx
@@ -107,11 +108,21 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         ctx.data_mut(|d| d.insert_temp(settling_id, settling));
         let pinned = library_pinned(settling, was_settling);
         let saved = app.cfg.window.library_w.unwrap_or(LIBRARY_W);
+        let border = if app.ui.library_focus {
+            app.theme.accent
+        } else {
+            app.theme.frame
+        };
         let panel = Panel::right("library")
             .resizable(true)
             .min_size(260.0)
-            .frame(section_frame(app).inner_margin(Margin::same(4)));
+            .frame(
+                section_frame(app)
+                    .inner_margin(Margin::same(4))
+                    .stroke(egui::Stroke::new(1.0, border)),
+            );
         let resp = library_size(panel, saved, pinned).show(ui, |ui| library_panel::show(app, ui));
+        library_rect = Some(resp.response.rect);
         let w = resp.response.rect.width().round();
         if let Some(w) = library_w_to_save(w, app.cfg.window.library_w, pinned) {
             app.update_cfg(|c| c.window.library_w = Some(w));
@@ -154,9 +165,13 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     });
     if let Some(pos) = press {
         app.ui.playlist_focus = app.cfg.show_playlist && central.response.rect.contains(pos);
+        app.ui.library_focus = library_rect.is_some_and(|r| r.contains(pos));
     }
     if !app.cfg.show_playlist {
         app.ui.playlist_focus = false;
+    }
+    if !app.cfg.show_library {
+        app.ui.library_focus = false;
     }
 
     prompt_modal(app, &ctx);

@@ -27,6 +27,8 @@ pub struct UiState {
     pub scroll_to: Option<(usize, crate::ui::playlist_panel::ScrollMode)>,
     /// The playlist has keyboard focus (set by clicks in its panel).
     pub playlist_focus: bool,
+    /// The library tree has keyboard focus (set by clicks in its panel).
+    pub library_focus: bool,
     /// Ctrl+F: the library panel focuses its search field on its next draw.
     pub library_search_focus: bool,
     /// Keyboard focus came from Tab: global keys wait until a click, Esc or focus loss.
@@ -55,10 +57,18 @@ impl Default for UiState {
             toasts: Vec::new(),
             scroll_to: None,
             playlist_focus: false,
+            library_focus: false,
             library_search_focus: false,
             key_nav: false,
             playlist_page_rows: 1,
         }
+    }
+}
+
+impl UiState {
+    /// `frame_actions`' focus flag: the playlist or the library tree takes the row keys.
+    pub fn rows_focus(&self) -> bool {
+        self.playlist_focus || self.library_focus
     }
 }
 
@@ -83,6 +93,8 @@ mod tests {
         assert!(!ui.jobs_open);
         assert!(!ui.prompt_keep_video);
         assert!(!ui.playlist_focus);
+        assert!(!ui.library_focus);
+        assert!(!ui.rows_focus());
         assert!(!ui.library_search_focus);
         assert!(!ui.key_nav);
     }

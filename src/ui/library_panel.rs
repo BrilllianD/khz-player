@@ -9,7 +9,8 @@ use crate::app::App;
 use crate::config::{Config, LibraryView, TrackSort};
 use crate::library::views::{self, Node};
 use crate::library::{Track, format_duration};
-use crate::playlist::ClickMods;
+use crate::playlist::{ClickMods, Move};
+use crate::shortcuts::Action;
 use crate::theme::Theme;
 use crate::ui::library_select::{Key, Selection};
 use crate::ui::search;
@@ -71,6 +72,12 @@ pub struct Cache {
     lines_for: Option<bool>,
     /// Selected rows; cleared when the library generation changes.
     pub sel: Selection,
+    /// Rows that fit in the tree view; written by `tree` each frame.
+    pub page_rows: usize,
+    /// Scroll the tree to this line on the next frame.
+    scroll_to: Option<usize>,
+    /// Scroll offset and height of the tree as last shown.
+    view: Option<(f32, f32)>,
 }
 
 /// What the view is built from besides library and query; read from config every frame.
@@ -177,6 +184,7 @@ fn flatten(nodes: &[Node], depth: usize, groups: &mut Vec<Group>, out: &mut Vec<
     }
 }
 
+#[derive(Debug, PartialEq)]
 pub enum Act {
     Add(Vec<usize>),
     Replace(Vec<usize>),
@@ -184,6 +192,61 @@ pub enum Act {
     Enqueue(Vec<usize>),
     /// Open the file info dialog for one track (library index).
     Info(usize),
+}
+
+/// What a row key means in the library tree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TreeKey {
+    Cursor(Move, bool),
+    SelectAll,
+    Add,
+    Enqueue,
+    Ignore,
+}
+
+/// None: not a tree key (or no tree focus); dispatch the action as usual.
+pub fn tree_key(a: Action, library_focus: bool) -> Option<TreeKey> {
+    if !library_focus {
+        return None;
+    }
+    Some(match a {
+        Action::Cursor(mv, extend) => TreeKey::Cursor(mv, extend),
+        Action::SelectAll => TreeKey::SelectAll,
+        Action::PlaySelected => TreeKey::Add,
+        Action::EnqueueSelected => TreeKey::Enqueue,
+        Action::RemoveSelected | Action::MoveSelected(_) => TreeKey::Ignore,
+        _ => return None,
+    })
+}
+
+/// Applies one tree key to the cache; Add/Enqueue return the selection's tracks (C8 order).
+pub fn key(cache: &mut Cache, searching: bool, k: TreeKey) -> Option<Act> {
+    match k {
+        TreeKey::Cursor(mv, extend) => {
+            let keys = cache.line_keys(searching);
+            if let Some(t) = step(cache.sel.cursor_pos(&keys), keys.len(), mv, cache.page_rows) {
+                cache.sel.set_cursor(&keys, t, extend);
+                cache.scroll_to = Some(t);
+            }
+            None
+        }
+        TreeKey::SelectAll => {
+            let keys = cache.line_keys(searching);
+            cache.sel.select_all(&keys);
+            None
+        }
+        TreeKey::Add | TreeKey::Enqueue => {
+            let v = cache.sel.tracks(cache);
+            if v.is_empty() {
+                None
+            } else if matches!(k, TreeKey::Add) {
+                Some(Act::Add(v))
+            } else {
+                Some(Act::Enqueue(v))
+            }
+        }
+        TreeKey::Ignore => None,
+    }
 }
 
 pub fn show(app: &mut App, ui: &mut Ui) {
@@ -323,16 +386,22 @@ pub fn show(app: &mut App, ui: &mut Ui) {
         }
     });
 
+    if let Some(a) = act {
+        apply(app, a);
+    }
+}
+
+/// Executes a requested library action; the `show` match, shared with `App::logic`.
+pub fn apply(app: &mut App, act: Act) {
     match act {
-        Some(Act::Add(v)) => app.add_library_tracks(&v, false),
-        Some(Act::Replace(v)) => app.add_library_tracks(&v, true),
-        Some(Act::Enqueue(v)) => app.enqueue_library_tracks(&v),
-        Some(Act::Info(i)) => {
+        Act::Add(v) => app.add_library_tracks(&v, false),
+        Act::Replace(v) => app.add_library_tracks(&v, true),
+        Act::Enqueue(v) => app.enqueue_library_tracks(&v),
+        Act::Info(i) => {
             if let Some(t) = app.library.get(i).cloned() {
                 app.open_info(t)
             }
         }
-        None => {}
     }
 }
 
@@ -487,7 +556,7 @@ impl Cache {
     }
 
     /// The view the current tree was built for.
-    fn view(&self) -> LibraryView {
+    fn built_view(&self) -> LibraryView {
         self.built.as_ref().map(|b| b.view).unwrap_or_default()
     }
 
@@ -496,7 +565,7 @@ impl Cache {
     /// views, and a selection survives a view switch.
     pub fn key(&self, row: Row) -> Key {
         match row {
-            Row::Group(i) => Key::Group(self.view(), self.groups[i].id.clone()),
+            Row::Group(i) => Key::Group(self.built_view(), self.groups[i].id.clone()),
             Row::Track(i) => Key::Track(i),
         }
     }
@@ -505,7 +574,9 @@ impl Cache {
     /// or one hidden by the search, does not resolve.
     pub(crate) fn resolves(&self, k: &Key) -> bool {
         match k {
-            Key::Group(view, id) => *view == self.view() && self.groups.iter().any(|g| &g.id == id),
+            Key::Group(view, id) => {
+                *view == self.built_view() && self.groups.iter().any(|g| &g.id == id)
+            }
             Key::Track(i) => self.keep.binary_search(i).is_ok(),
         }
     }
@@ -533,6 +604,42 @@ impl Cache {
     pub fn line_keys(&mut self, searching: bool) -> Vec<Key> {
         let rows: Vec<Row> = self.lines(searching).iter().map(|line| line.row).collect();
         rows.into_iter().map(|row| self.key(row)).collect()
+    }
+}
+
+/// Target line of one cursor move over `n` lines; `page` is the visible row count.
+fn step(from: Option<usize>, n: usize, mv: Move, page: usize) -> Option<usize> {
+    if n == 0 {
+        return None;
+    }
+    let Some(f) = from else {
+        return Some(if mv == Move::Last { n - 1 } else { 0 });
+    };
+    let f = f.min(n - 1);
+    let clamp = |v: isize| v.clamp(0, n as isize - 1) as usize;
+    Some(match mv {
+        Move::By(d) => clamp(f as isize + d),
+        Move::Page(d) => {
+            let p = page.saturating_sub(1).max(1) as isize;
+            clamp(f as isize + d * p)
+        }
+        Move::First => 0,
+        Move::Last => n - 1,
+    })
+}
+
+/// Scroll offset that brings `line` into a view of `(offset, height)`: the
+/// nearest edge, so stepping row by row does not jump. `None` when it is
+/// already fully visible; a NaN offset (no view stored yet) always scrolls.
+fn nearest_offset(line: usize, (top, h): (f32, f32)) -> Option<f32> {
+    let y = line as f32 * ROW_H;
+    if y >= top && y + ROW_H <= top + h {
+        return None;
+    }
+    if y < top {
+        Some(y)
+    } else {
+        Some((y + ROW_H - h).max(0.0))
     }
 }
 
@@ -569,147 +676,157 @@ pub fn tree(
     let mut click: Option<(usize, ClickMods)> = None;
     let mut double: Option<(usize, Row)> = None;
     let count = cache.lines(searching).len();
+    cache.page_rows = ((ui.available_height() / ROW_H).floor() as usize).max(1);
+    let scroll = cache.scroll_to.take().filter(|&line| line < count);
+    let view = cache.view.unwrap_or((f32::NAN, ui.available_height()));
+    let scroll_y = scroll.and_then(|line| nearest_offset(line, view));
     let multi_sel = cache.sel.multi(cache);
     let header_font = egui::TextStyle::Body.resolve(ui.style());
     let track_font = FontId::monospace(11.0);
     // show_rows takes its row stride from this ui's spacing, so zero it
     // here, not inside the closure, or rows drift from where egui puts them.
+    let mut out_view: Option<(f32, f32)> = None;
     ui.scope(|ui| {
         ui.spacing_mut().item_spacing.y = 0.0;
-        egui::ScrollArea::vertical()
+        let mut area = egui::ScrollArea::vertical()
             .id_salt("library-tree")
-            .auto_shrink([false, false])
-            .show_rows(ui, ROW_H, count, |ui, range| {
-                let start = range.start;
-                let visible: Vec<Line> = cache.lines(searching)[range].to_vec();
-                let mods = ui.input(|i| i.modifiers);
-                for (offset, line) in visible.into_iter().enumerate() {
-                    let pos = start + offset;
-                    let (_, rect) = ui.allocate_space(vec2(ui.available_width(), ROW_H));
-                    let id = match line.row {
-                        Row::Group(i) => egui::Id::new(("lib-group", &cache.groups[i].id)),
-                        Row::Track(i) => egui::Id::new(("lib-track", &lib[i].path)),
-                    };
-                    let resp = ui.interact(rect, id, Sense::click());
-                    let p = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
-                    let key = cache.key(line.row);
-                    let selected = cache.sel.contains(&key);
-                    if selected {
-                        p.rect_filled(rect, 0.0, theme.selection);
-                    } else if resp.hovered() {
-                        p.rect_filled(rect, 0.0, theme.bg_dark);
-                    }
-                    if cache.sel.cursor() == Some(&key) {
-                        p.rect_stroke(
-                            rect,
-                            0.0,
-                            egui::Stroke::new(1.0, theme.text_dim),
-                            egui::StrokeKind::Inside,
+            .auto_shrink([false, false]);
+        if let Some(y) = scroll_y {
+            area = area.vertical_scroll_offset(y);
+        }
+        let out = area.show_rows(ui, ROW_H, count, |ui, range| {
+            let start = range.start;
+            let visible: Vec<Line> = cache.lines(searching)[range].to_vec();
+            let mods = ui.input(|i| i.modifiers);
+            for (offset, line) in visible.into_iter().enumerate() {
+                let pos = start + offset;
+                let (_, rect) = ui.allocate_space(vec2(ui.available_width(), ROW_H));
+                let id = match line.row {
+                    Row::Group(i) => egui::Id::new(("lib-group", &cache.groups[i].id)),
+                    Row::Track(i) => egui::Id::new(("lib-track", &lib[i].path)),
+                };
+                let resp = ui.interact(rect, id, Sense::click());
+                let p = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
+                let key = cache.key(line.row);
+                let selected = cache.sel.contains(&key);
+                if selected {
+                    p.rect_filled(rect, 0.0, theme.selection);
+                } else if resp.hovered() {
+                    p.rect_filled(rect, 0.0, theme.bg_dark);
+                }
+                if cache.sel.cursor() == Some(&key) {
+                    p.rect_stroke(
+                        rect,
+                        0.0,
+                        egui::Stroke::new(1.0, theme.text_dim),
+                        egui::StrokeKind::Inside,
+                    );
+                }
+                let multi = selected && multi_sel;
+                let y = rect.center().y;
+                // A double click contains a click; handle it first so the
+                // click it would record cannot undo the selection restore.
+                if resp.double_clicked() {
+                    double = Some((pos, line.row));
+                } else if resp.clicked() {
+                    click = Some((
+                        pos,
+                        ClickMods {
+                            ctrl: mods.ctrl,
+                            shift: mods.shift,
+                        },
+                    ));
+                }
+                if resp.secondary_clicked() && !selected {
+                    click = Some((pos, ClickMods::default()));
+                }
+                match line.row {
+                    Row::Group(i) => {
+                        let group = &cache.groups[i];
+                        let x = rect.left() + 6.0 + line.depth as f32 * INDENT;
+                        arrow(
+                            &p,
+                            pos2(x, y),
+                            cache.is_open(group, searching),
+                            theme.text_dim,
                         );
-                    }
-                    let multi = selected && multi_sel;
-                    let y = rect.center().y;
-                    // A double click contains a click; handle it first so the
-                    // click it would record cannot undo the selection restore.
-                    if resp.double_clicked() {
-                        double = Some((pos, line.row));
-                    } else if resp.clicked() {
-                        click = Some((
-                            pos,
-                            ClickMods {
-                                ctrl: mods.ctrl,
-                                shift: mods.shift,
-                            },
-                        ));
-                    }
-                    if resp.secondary_clicked() && !selected {
-                        click = Some((pos, ClickMods::default()));
-                    }
-                    match line.row {
-                        Row::Group(i) => {
-                            let group = &cache.groups[i];
-                            let x = rect.left() + 6.0 + line.depth as f32 * INDENT;
-                            arrow(
-                                &p,
-                                pos2(x, y),
-                                cache.is_open(group, searching),
-                                theme.text_dim,
-                            );
-                            let color = if line.depth == 0 {
-                                theme.text_bright
-                            } else {
-                                theme.text
-                            };
-                            p.text(
-                                pos2(x + 10.0, y),
-                                Align2::LEFT_CENTER,
-                                &group.label,
-                                header_font.clone(),
-                                color,
-                            );
-                            if resp.clicked() && !resp.double_clicked() && !mods.ctrl && !mods.shift
-                            {
-                                toggle = Some(line.row);
-                            }
-                            resp.context_menu(|ui| {
-                                selection_menu(ui, cache, line.row, multi, &mut act);
-                            });
+                        let color = if line.depth == 0 {
+                            theme.text_bright
+                        } else {
+                            theme.text
+                        };
+                        p.text(
+                            pos2(x + 10.0, y),
+                            Align2::LEFT_CENTER,
+                            &group.label,
+                            header_font.clone(),
+                            color,
+                        );
+                        if resp.clicked() && !resp.double_clicked() && !mods.ctrl && !mods.shift {
+                            toggle = Some(line.row);
                         }
-                        Row::Track(i) => {
-                            let t = &lib[i];
-                            let dur = t.duration().map(format_duration).unwrap_or_default();
-                            let dur_rect = p.text(
-                                pos2(rect.right() - 6.0, y),
-                                Align2::RIGHT_CENTER,
-                                &dur,
-                                track_font.clone(),
-                                theme.text_dim,
-                            );
-                            let text = if line.depth == 0 {
-                                let artist = t
-                                    .artist
-                                    .as_deref()
-                                    .map(str::trim)
-                                    .filter(|s| !s.is_empty())
-                                    .unwrap_or_else(|| t.group_artist());
-                                format!("{artist} - {}", t.display_title())
-                            } else {
-                                let no =
-                                    t.track_no.map(|n| format!("{n:02}. ")).unwrap_or_default();
-                                format!("{no}{}", t.display_title())
-                            };
-                            let name_clip = Rect::from_min_max(
-                                pos2(rect.left(), rect.top()),
-                                pos2(dur_rect.left() - 8.0, rect.bottom()),
-                            );
-                            p.with_clip_rect(name_clip.intersect(p.clip_rect())).text(
-                                pos2(rect.left() + 6.0 + line.depth as f32 * INDENT, y),
-                                Align2::LEFT_CENTER,
-                                text,
-                                track_font.clone(),
-                                theme.text,
-                            );
-                            resp.context_menu(|ui| {
-                                selection_menu(ui, cache, line.row, multi, &mut act);
-                                if !multi && ui.button("File info (Alt+3)").clicked() {
-                                    act = Some(Act::Info(i));
-                                    ui.close();
-                                }
-                            });
-                            if line.depth == 0 {
-                                resp.on_hover_text(format!(
-                                    "{}\n{}",
-                                    t.group_album(),
-                                    t.path.display()
-                                ));
-                            } else {
-                                resp.on_hover_text(t.path.to_string_lossy());
+                        resp.context_menu(|ui| {
+                            selection_menu(ui, cache, line.row, multi, &mut act);
+                        });
+                    }
+                    Row::Track(i) => {
+                        let t = &lib[i];
+                        let dur = t.duration().map(format_duration).unwrap_or_default();
+                        let dur_rect = p.text(
+                            pos2(rect.right() - 6.0, y),
+                            Align2::RIGHT_CENTER,
+                            &dur,
+                            track_font.clone(),
+                            theme.text_dim,
+                        );
+                        let text = if line.depth == 0 {
+                            let artist = t
+                                .artist
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or_else(|| t.group_artist());
+                            format!("{artist} - {}", t.display_title())
+                        } else {
+                            let no = t.track_no.map(|n| format!("{n:02}. ")).unwrap_or_default();
+                            format!("{no}{}", t.display_title())
+                        };
+                        let name_clip = Rect::from_min_max(
+                            pos2(rect.left(), rect.top()),
+                            pos2(dur_rect.left() - 8.0, rect.bottom()),
+                        );
+                        p.with_clip_rect(name_clip.intersect(p.clip_rect())).text(
+                            pos2(rect.left() + 6.0 + line.depth as f32 * INDENT, y),
+                            Align2::LEFT_CENTER,
+                            text,
+                            track_font.clone(),
+                            theme.text,
+                        );
+                        resp.context_menu(|ui| {
+                            selection_menu(ui, cache, line.row, multi, &mut act);
+                            if !multi && ui.button("File info (Alt+3)").clicked() {
+                                act = Some(Act::Info(i));
+                                ui.close();
                             }
+                        });
+                        if line.depth == 0 {
+                            resp.on_hover_text(format!(
+                                "{}\n{}",
+                                t.group_album(),
+                                t.path.display()
+                            ));
+                        } else {
+                            resp.on_hover_text(t.path.to_string_lossy());
                         }
                     }
                 }
-            });
+            }
+        });
+        out_view = Some((out.state.offset.y, out.inner_rect.height()));
     });
+    if let Some(v) = out_view {
+        cache.view = Some(v);
+    }
     if let Some(row) = toggle {
         cache.toggle(row, searching);
     }
@@ -1724,5 +1841,136 @@ mod tests {
             panic!("a double click on the only visible selected track must play it");
         };
         assert_eq!(v, [1]);
+    }
+
+    #[test]
+    fn step_moves_and_clamps() {
+        assert_eq!(step(None, 5, Move::By(1), 3), Some(0));
+        assert_eq!(step(None, 5, Move::Last, 3), Some(4));
+        assert_eq!(step(Some(0), 5, Move::By(-1), 3), Some(0));
+        assert_eq!(step(Some(4), 5, Move::By(1), 3), Some(4));
+        assert_eq!(step(Some(1), 20, Move::Page(1), 10), Some(10));
+        assert_eq!(step(Some(1), 20, Move::Page(-1), 10), Some(0));
+        assert_eq!(step(Some(9), 5, Move::By(0), 3), Some(4));
+        assert_eq!(step(Some(2), 0, Move::First, 3), None);
+        assert_eq!(step(Some(2), 20, Move::Page(1), 0), Some(3));
+    }
+
+    #[test]
+    fn tree_key_maps_row_keys() {
+        let cases = [
+            (
+                Action::Cursor(Move::By(1), false),
+                TreeKey::Cursor(Move::By(1), false),
+            ),
+            (
+                Action::Cursor(Move::Last, true),
+                TreeKey::Cursor(Move::Last, true),
+            ),
+            (Action::SelectAll, TreeKey::SelectAll),
+            (Action::PlaySelected, TreeKey::Add),
+            (Action::EnqueueSelected, TreeKey::Enqueue),
+            (Action::RemoveSelected, TreeKey::Ignore),
+            (Action::MoveSelected(-1), TreeKey::Ignore),
+            (Action::MoveSelected(1), TreeKey::Ignore),
+        ];
+        for (a, k) in cases {
+            assert_eq!(tree_key(a, true), Some(k), "{a:?}");
+        }
+        for a in [
+            Action::TogglePlay,
+            Action::SeekRel(5000),
+            Action::VolumeDelta(0.02),
+            Action::FocusLibrarySearch,
+        ] {
+            assert_eq!(tree_key(a, true), None, "{a:?}");
+        }
+        assert_eq!(tree_key(Action::RemoveSelected, false), None);
+    }
+
+    #[test]
+    fn keys_move_select_and_add() {
+        let lib = vec![
+            track("beta", "B1", 2, "Two"),
+            track("Alpha", "A1", 1, "One"),
+            track("beta", "B1", 1, "First"),
+            track("alpha", "A2", 1, "Other"),
+        ];
+        let mut c = Cache::default();
+        refresh(&mut c, &lib, 1, "", &aa());
+        for i in 0..c.groups.len() {
+            c.toggle(Row::Group(i), false);
+        }
+        c.page_rows = 3;
+        assert_eq!(c.lines(false).len(), 9);
+
+        assert_eq!(
+            key(&mut c, false, TreeKey::Add),
+            None,
+            "an empty selection adds nothing"
+        );
+
+        assert_eq!(
+            key(&mut c, false, TreeKey::Cursor(Move::By(1), false)),
+            None
+        );
+        let keys = c.line_keys(false);
+        assert_eq!(
+            c.sel.cursor_pos(&keys),
+            Some(0),
+            "Down starts at the first line"
+        );
+        assert_eq!(c.scroll_to, Some(0));
+
+        assert_eq!(key(&mut c, false, TreeKey::Cursor(Move::Last, false)), None);
+        let keys = c.line_keys(false);
+        assert_eq!(
+            c.sel.cursor_pos(&keys),
+            Some(8),
+            "End reaches the last line"
+        );
+
+        assert_eq!(
+            key(&mut c, false, TreeKey::Cursor(Move::First, false)),
+            None
+        );
+        key(&mut c, false, TreeKey::Cursor(Move::By(1), true));
+        key(&mut c, false, TreeKey::Cursor(Move::By(1), true));
+        assert_eq!(c.sel.len(), 3, "Shift+Down extends the range");
+
+        let expected = c.sel.tracks(&c);
+        assert_eq!(expected, [1, 3], "the range covers both Alpha albums");
+        assert_eq!(
+            key(&mut c, false, TreeKey::Add),
+            Some(Act::Add(expected.clone())),
+            "Enter adds the whole selection"
+        );
+        assert_eq!(
+            key(&mut c, false, TreeKey::Enqueue),
+            Some(Act::Enqueue(expected))
+        );
+
+        let before = c.sel.len();
+        assert_eq!(key(&mut c, false, TreeKey::Ignore), None);
+        assert_eq!(c.sel.len(), before, "Ignore leaves the selection alone");
+
+        assert_eq!(key(&mut c, false, TreeKey::SelectAll), None);
+        let keys = c.line_keys(false);
+        assert_eq!(c.sel.len(), keys.len(), "Ctrl+A selects every visible line");
+    }
+
+    #[test]
+    fn nearest_offset_cases() {
+        let view = (36.0, 54.0);
+        assert_eq!(nearest_offset(2, view), None);
+        assert_eq!(nearest_offset(4, view), None);
+        assert_eq!(nearest_offset(1, view), Some(18.0));
+        assert_eq!(nearest_offset(5, view), Some(54.0));
+        assert_eq!(nearest_offset(0, (f32::NAN, 54.0)), Some(0.0));
+        assert_eq!(
+            nearest_offset(5, (36.0, 63.0)),
+            Some(45.0),
+            "a half-hidden last line scrolls"
+        );
     }
 }

@@ -546,6 +546,7 @@ impl App {
                     self.resize_window(ctx);
                 }
                 self.ui.playlist_focus = false;
+                self.ui.library_focus = true;
                 self.ui.library_search_focus = true;
             }
             Action::NextPlaylist | Action::PrevPlaylist => {
@@ -613,9 +614,19 @@ impl eframe::App for App {
         self.handle_drops(ctx);
 
         let modal = self.modal_open();
-        let playlist_focus = self.ui.playlist_focus;
-        for a in shortcuts::frame_actions(ctx, modal, &mut self.ui.key_nav, playlist_focus) {
-            self.dispatch(ctx, a);
+        let focus = self.ui.rows_focus();
+        for a in shortcuts::frame_actions(ctx, modal, &mut self.ui.key_nav, focus) {
+            match ui::library_panel::tree_key(a, self.ui.library_focus) {
+                Some(k) => {
+                    let searching = !self.ui.library_search.trim().is_empty();
+                    if let Some(act) =
+                        ui::library_panel::key(&mut self.ui.library_cache, searching, k)
+                    {
+                        ui::library_panel::apply(self, act);
+                    }
+                }
+                None => self.dispatch(ctx, a),
+            }
         }
 
         let playing = self.state == PlayerState::Playing;
