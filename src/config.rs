@@ -58,6 +58,70 @@ impl Visualization {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum LibraryView {
+    #[default]
+    ArtistAlbum,
+    AlbumList,
+    FolderTree,
+    TrackList,
+    GenreArtistAlbum,
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+impl LibraryView {
+    pub const ALL: [Self; 5] = [
+        Self::ArtistAlbum,
+        Self::AlbumList,
+        Self::FolderTree,
+        Self::TrackList,
+        Self::GenreArtistAlbum,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::ArtistAlbum => "Artist / Album",
+            Self::AlbumList => "Albums",
+            Self::FolderTree => "Folders",
+            Self::TrackList => "Tracks",
+            Self::GenreArtistAlbum => "Genre / Artist / Album",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum TrackSort {
+    #[default]
+    Artist,
+    Title,
+    Album,
+    Duration,
+    Added,
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+impl TrackSort {
+    pub const ALL: [Self; 5] = [
+        Self::Artist,
+        Self::Title,
+        Self::Album,
+        Self::Duration,
+        Self::Added,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Artist => "Artist",
+            Self::Title => "Title",
+            Self::Album => "Album",
+            Self::Duration => "Duration",
+            Self::Added => "Added",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ReplayGainConfig {
@@ -149,6 +213,12 @@ pub struct Config {
     pub show_cover: bool,
     /// Spectrum row: bars, scope or off; click the row to cycle.
     pub visualization: Visualization,
+    /// Library panel view (header switch).
+    pub library_view: LibraryView,
+    /// Track list sort column.
+    pub library_sort: TrackSort,
+    /// Track list sorts descending.
+    pub library_sort_desc: bool,
     /// UI at zoom 2.0 (Ctrl+D); window sizes stay saved at 1x.
     pub double_size: bool,
     /// Output device as a cpal `DeviceId` string (`pulseaudio:<sink>`); None = system default.
@@ -189,6 +259,9 @@ impl Default for Config {
             notify_track_change: false,
             show_cover: false,
             visualization: Visualization::Bars,
+            library_view: LibraryView::ArtistAlbum,
+            library_sort: TrackSort::Artist,
+            library_sort_desc: false,
             double_size: false,
             output_device: None,
             eq: EqConfig::default(),
@@ -696,6 +769,9 @@ mod tests {
             "last_position_ms",
             "last_track_index",
             "library_roots",
+            "library_sort",
+            "library_sort_desc",
+            "library_view",
             "notify_track_change",
             "output_device",
             "repeat",
@@ -762,6 +838,9 @@ mod tests {
             notify_track_change: true,
             show_cover: false,
             visualization: Visualization::Off,
+            library_view: LibraryView::FolderTree,
+            library_sort: TrackSort::Added,
+            library_sort_desc: true,
             double_size: true,
             output_device: Some("pulseaudio:x".into()),
             eq: EqConfig {
@@ -954,6 +1033,33 @@ mod tests {
             Visualization::Bars.next().next().next(),
             Visualization::Bars
         );
+    }
+
+    #[test]
+    fn library_view_keys_load_and_bad_value_defaults() {
+        let c: Config = toml::from_str(
+            "library_view = \"genre-artist-album\"\nlibrary_sort = \"duration\"\nlibrary_sort_desc = true\n",
+        )
+        .unwrap();
+        assert_eq!(c.library_view, LibraryView::GenreArtistAlbum);
+        assert_eq!(c.library_sort, TrackSort::Duration);
+        assert!(c.library_sort_desc);
+
+        let dir = test_dir("config-library-view");
+        let path = dir.join("config.toml");
+        std::fs::write(&path, "library_view = \"nope\"\nshuffle = true\n").unwrap();
+        let (c, msg) = Config::load_from(&path);
+        assert_eq!(c.library_view, LibraryView::ArtistAlbum);
+        assert!(c.shuffle);
+        assert!(msg.is_some_and(|m| m.contains("library_view")));
+
+        assert_eq!(LibraryView::ALL.len(), 5);
+        let labels: Vec<&str> = LibraryView::ALL.iter().map(|v| v.label()).collect();
+        assert!(labels.iter().all(|l| !l.is_empty()));
+        let mut sorted = labels.clone();
+        sorted.sort_unstable();
+        sorted.dedup();
+        assert_eq!(sorted.len(), labels.len());
     }
 
     #[test]

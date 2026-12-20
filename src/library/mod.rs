@@ -3,6 +3,8 @@ pub mod art;
 pub mod db;
 pub mod scanner;
 pub mod tags;
+#[cfg_attr(not(test), allow(dead_code))] // used by the library panel from Slice 16 on
+pub mod views;
 
 use std::path::PathBuf;
 use std::time::Duration;
