@@ -1,8 +1,10 @@
 //! Global keyboard shortcuts (Winamp layout).
 
+use std::time::Duration;
+
 use egui::{Key, Modifiers};
 
-use crate::playlist::Move;
+use crate::playlist::{Move, Repeat};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Action {
@@ -46,6 +48,20 @@ pub enum Action {
     Cursor(Move, bool),
     /// Move the selected block one row: -1 up, +1 down.
     MoveSelected(isize),
+    /// MPRIS Play: start or resume; never restarts a playing track.
+    Resume,
+    /// MPRIS Pause: pause only, never resumes.
+    Pause,
+    /// MPRIS Seek: relative offset in microseconds; past the end of the track skips to the next.
+    SeekOrNext(i64),
+    /// MPRIS SetPosition: absolute position.
+    SeekTo(Duration),
+    /// MPRIS Volume: absolute volume.
+    SetVolume(f32),
+    /// MPRIS Shuffle.
+    SetShuffle(bool),
+    /// MPRIS LoopStatus.
+    SetRepeat(Repeat),
 }
 
 /// Matching is exact on Alt and Shift (see `binding_matches`), so no two rows of a table match

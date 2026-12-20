@@ -409,37 +409,6 @@ impl App {
     pub(super) fn handle_mpris(&mut self, ctx: &egui::Context) {
         while let Ok(a) = self.mpris.actions.try_recv() {
             match a {
-                MprisAction::PlayPause => {
-                    if self.state == PlayerState::Playing {
-                        self.t_pause();
-                    } else {
-                        self.play();
-                    }
-                }
-                // Unlike the X key, MPRIS Play must not restart a playing track.
-                MprisAction::Play => {
-                    if self.state != PlayerState::Playing {
-                        self.play();
-                    }
-                }
-                MprisAction::Pause => self.t_pause(),
-                MprisAction::Stop => self.t_stop(),
-                MprisAction::Next => self.next(),
-                MprisAction::Previous => self.prev(),
-                MprisAction::Seek(us) => {
-                    let len = self.now.as_ref().and_then(|n| n.duration);
-                    if mpris::seek_past_end(self.position(), us, len) {
-                        self.next();
-                    } else {
-                        self.t_seek_rel(us / 1000);
-                    }
-                }
-                MprisAction::SetPosition(us) => {
-                    self.t_seek(Duration::from_micros(us.max(0) as u64))
-                }
-                MprisAction::Volume(v) => self.set_volume(v as f32),
-                MprisAction::Shuffle(v) => self.set_shuffle(v),
-                MprisAction::Repeat(r) => self.set_repeat(r),
                 MprisAction::Raise => ctx.send_viewport_cmd(egui::ViewportCommand::Focus),
                 MprisAction::Quit => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
                 MprisAction::OpenUri(uri) => match mpris::path_from_file_url(&uri) {
@@ -460,6 +429,11 @@ impl App {
                     }
                     for (paths, play) in requests {
                         self.add_paths(paths, play);
+                    }
+                }
+                other => {
+                    if let Some(act) = mpris_to_action(&other) {
+                        self.dispatch(ctx, act);
                     }
                 }
             }
@@ -692,6 +666,29 @@ fn forward_requests(
         vec![(paths, open_plays(Opener::SecondLaunch, state, play_pending))]
     };
     (requests, bad)
+}
+
+/// The `dispatch` action of an MPRIS request; `None` for requests handled in `handle_mpris`.
+fn mpris_to_action(a: &MprisAction) -> Option<Action> {
+    match a {
+        MprisAction::PlayPause => Some(Action::TogglePlay),
+        MprisAction::Play => Some(Action::Resume),
+        MprisAction::Pause => Some(Action::Pause),
+        MprisAction::Stop => Some(Action::Stop),
+        MprisAction::Next => Some(Action::Next),
+        MprisAction::Previous => Some(Action::Prev),
+        MprisAction::Seek(us) => Some(Action::SeekOrNext(*us)),
+        MprisAction::SetPosition(us) => {
+            Some(Action::SeekTo(Duration::from_micros((*us).max(0) as u64)))
+        }
+        MprisAction::Volume(v) => Some(Action::SetVolume(*v as f32)),
+        MprisAction::Shuffle(b) => Some(Action::SetShuffle(*b)),
+        MprisAction::Repeat(r) => Some(Action::SetRepeat(*r)),
+        MprisAction::Raise
+        | MprisAction::Quit
+        | MprisAction::OpenUri(_)
+        | MprisAction::Forward(_) => None,
+    }
 }
 
 /// The engine moved on by itself; advance the playlist pointer to match.

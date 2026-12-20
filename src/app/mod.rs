@@ -520,6 +520,24 @@ impl App {
                 self.cfg.double_size = !self.cfg.double_size;
                 self.mark_cfg();
             }
+            Action::Resume => {
+                if self.state != PlayerState::Playing {
+                    self.play();
+                }
+            }
+            Action::Pause => self.t_pause(),
+            Action::SeekOrNext(us) => {
+                let len = self.now.as_ref().and_then(|n| n.duration);
+                if mpris::seek_past_end(self.position(), us, len) {
+                    self.next();
+                } else {
+                    self.t_seek_rel(us / 1000);
+                }
+            }
+            Action::SeekTo(d) => self.t_seek(d),
+            Action::SetVolume(v) => self.set_volume(v),
+            Action::SetShuffle(on) => self.set_shuffle(on),
+            Action::SetRepeat(r) => self.set_repeat(r),
         }
     }
 
