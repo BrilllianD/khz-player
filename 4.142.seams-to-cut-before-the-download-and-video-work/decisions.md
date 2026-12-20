@@ -38,3 +38,11 @@ why: A single staleness rule; skipping tracks cannot drop an info request and vi
 evidence: inferred: slice-12 plan Task 1; git grep shows art::find only in start_cover_worker
 result: open
 
+## 2026-12-20T12:45:17Z — Bronnikov Aleksandr
+
+phase: -
+decision: Committed key-check tests assert that a cover answer newer than every request is not current, beyond the plan's older-answer cases
+why: Plan Task 1's is_current planted defect includes 'generation >= stored'; older-answer cases cannot distinguish that from equality, so a future-generation assertion is needed for the committed test to go red on it
+evidence: measured: with is_current using >=, stale_cover_answer_is_dropped fails at 'an answer newer than every request is not current'; with == it passes
+result: open
+
