@@ -78,3 +78,11 @@ why: Stat-ing every file under the write lock could exceed the 5 s BUSY_TIMEOUT 
 evidence: measured: 5d928dc src/library/db.rs migrate_v7; v6_migrates_to_v7_backfilling_added_at
 result: keep
 
+## 2026-12-20T13:52:05Z — Bronnikov Aleksandr
+
+phase: -
+decision: Slice 7 fix wave proved F1 with an album-merge defect, not the brief's folder-case example
+why: A case-folded FolderTree id is already caught by the fixture's A1/a1 pair; only the restored explicit Unknown Album row exposes splitting by raw album tag, so that defect alone is restored-row-specific
+evidence: measured: ids_unique_per_view went 10 unique vs 13 placed and passed after revert
+result: open
+
