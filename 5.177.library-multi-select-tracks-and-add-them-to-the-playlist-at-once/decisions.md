@@ -6,3 +6,11 @@ why: Arena indices change on every rebuild; walking the tree gives display order
 evidence: inferred: slice-16 plan fixes Row::Group(arena idx) and C7 stable ids
 result: open
 
+## 2026-12-20T11:29:06Z — Bronnikov Aleksandr
+
+phase: -
+decision: Plain click on a row of a multi-selection keeps the replaced set; a following double click restores it and appends the whole selection
+why: The first click of a double click would otherwise collapse the selection before the double click is seen
+evidence: inferred: egui reports clicked() on the first click, double_clicked() on the second; playlist_panel rows uses the same order
+result: open
+
