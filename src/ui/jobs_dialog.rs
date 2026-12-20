@@ -243,6 +243,32 @@ fn row_ui(ui: &mut egui::Ui, r: &DownloadRow, theme: &crate::theme::Theme) -> Op
     action
 }
 
+/// One Details line: the key in `dim`, the value in the theme's normal text colour.
+/// `PLACEHOLDER` makes the `Label` paint the value with `visuals.text_color()`
+/// (`theme.text`), so the value never falls back to epaint's fixed `GRAY`.
+fn detail_line(k: &str, v: &str, font: &egui::FontId, dim: egui::Color32) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob::default();
+    job.append(
+        &format!("{k}: "),
+        0.0,
+        egui::TextFormat {
+            font_id: font.clone(),
+            color: dim,
+            ..Default::default()
+        },
+    );
+    job.append(
+        v,
+        0.0,
+        egui::TextFormat {
+            font_id: font.clone(),
+            color: egui::Color32::PLACEHOLDER,
+            ..Default::default()
+        },
+    );
+    job
+}
+
 /// The Details block: one wrapping line per pair, the label dimmed.
 fn details_ui(ui: &mut egui::Ui, r: &DownloadRow, theme: &crate::theme::Theme) {
     let font = ui
@@ -252,25 +278,7 @@ fn details_ui(ui: &mut egui::Ui, r: &DownloadRow, theme: &crate::theme::Theme) {
         .cloned()
         .unwrap_or_default();
     for (k, v) in details(r) {
-        let mut job = egui::text::LayoutJob::default();
-        job.append(
-            &format!("{k}: "),
-            0.0,
-            egui::TextFormat {
-                font_id: font.clone(),
-                color: theme.text_dim,
-                ..Default::default()
-            },
-        );
-        job.append(
-            &v,
-            0.0,
-            egui::TextFormat {
-                font_id: font.clone(),
-                ..Default::default()
-            },
-        );
-        ui.label(job);
+        ui.label(detail_line(k, &v, &font, theme.text_dim));
     }
 }
 
@@ -406,6 +414,26 @@ mod tests {
                 ("Keep video", "no".to_string()),
                 ("Error", "boom".to_string()),
             ]
+        );
+    }
+
+    #[test]
+    fn details_value_uses_theme_text_not_gray() {
+        let font = egui::FontId::proportional(12.0);
+        let dim = egui::Color32::from_rgb(1, 2, 3);
+        let job = detail_line("URL", "https://x/y", &font, dim);
+        assert_eq!(job.sections.len(), 2);
+        assert_eq!(job.sections[0].format.color, dim, "key is dimmed");
+        let value = job.sections[1].format.color;
+        assert_eq!(
+            value,
+            egui::Color32::PLACEHOLDER,
+            "value lets the Label use the theme text colour"
+        );
+        assert_ne!(
+            value,
+            egui::Color32::GRAY,
+            "value must not use the GRAY default"
         );
     }
 
