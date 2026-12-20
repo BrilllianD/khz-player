@@ -46,3 +46,11 @@ why: Plan Task 1's is_current planted defect includes 'generation >= stored'; ol
 evidence: measured: with is_current using >=, stale_cover_answer_is_dropped fails at 'an answer newer than every request is not current'; with == it passes
 result: open
 
+## 2026-12-20T12:49:37Z — Bronnikov Aleksandr
+
+phase: -
+decision: Convert app.cfg.library_roots.remove(i) to app.update_cfg too
+why: The C3 grep does not see this in-place mutation, but it is a config write from the UI and the slice goal is every UI config write through one setter
+evidence: measured: grep -nE 'app\.cfg\.[a-z_.]*\.(remove|push|insert|clear|retain|truncate|extend|sort|pop)\(' src/ui/*.rs prints nothing after the change
+result: open
+
