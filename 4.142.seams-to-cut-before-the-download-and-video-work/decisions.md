@@ -14,3 +14,11 @@ why: the now-playing cover path is needed by MPRIS, notifications and clear_cach
 evidence: inferred: src/app/events.rs request_cover/handle_cover_events/on_cover_ready, src/ui/cover.rs sync_with, src/ui/settings.rs clear_cache(app.cover)
 result: open
 
+## 2026-12-20T11:13:37Z — Bronnikov Aleksandr
+
+phase: -
+decision: Slice 13 key check is a source-scan test in src/app/persist.rs: it reads every src/ui/*.rs at test time, bans direct app.cfg writes (assignment, compound assignment, &mut, in-place mutating methods, also across line breaks), and asserts update_cfg's body calls self.mark_cfg()
+why: App::new needs an eframe CreationContext, audio, database and MPRIS, so no unit test can build an App and drive a settings widget; the scan plus the one-setter body check covers every UI write path
+evidence: measured: src/app/mod.rs App::new(cc: &eframe::CreationContext, ...) starts AudioHandle, db::open, mpris::start; no test constructs App; precedent include_str! source test in src/mpris.rs serve_claims_instance_name_before_player
+result: open
+
