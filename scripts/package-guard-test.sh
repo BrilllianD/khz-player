@@ -176,18 +176,20 @@ if ! appstreamcli validate --no-net "$stage/share/metainfo/$id.metainfo.xml" >"$
     exit 1
 fi
 mkdir -p "$stage/share/icons/hicolor"
-PREFIX="$root/prefix" "$stage/install.sh" >/dev/null 2>&1 || {
+if ! PREFIX="$root/prefix" "$stage/install.sh" >"$root/install.log" 2>&1; then
+    cat "$root/install.log" >&2
     echo "FAIL: install.sh failed" >&2
     exit 1
-}
+fi
 [ -f "$root/prefix/share/metainfo/$id.metainfo.xml" ] || {
     echo "FAIL: install.sh does not install the metainfo" >&2
     exit 1
 }
-PREFIX="$root/prefix" "$stage/install.sh" --uninstall >/dev/null 2>&1 || {
+if ! PREFIX="$root/prefix" "$stage/install.sh" --uninstall >"$root/uninstall.log" 2>&1; then
+    cat "$root/uninstall.log" >&2
     echo "FAIL: install.sh --uninstall failed" >&2
     exit 1
-}
+fi
 [ ! -e "$root/prefix/share/metainfo/$id.metainfo.xml" ] || {
     echo "FAIL: install.sh --uninstall leaves the metainfo" >&2
     exit 1
