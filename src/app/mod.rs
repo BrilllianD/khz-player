@@ -756,6 +756,138 @@ pub(crate) fn expand_tilde(p: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::playlist::Move;
+    use crate::ui::library_panel::{TreeKey, tree_key};
+    use egui::{Key, Modifiers};
+
+    /// One key press through the chain `App::logic` uses: `frame_actions`' focus flag,
+    /// `shortcuts::collect`, then `library_panel::tree_key` splitting tree keys from actions
+    /// that would reach `App::dispatch`.
+    fn route(ui_state: &UiState, mods: Modifiers, key: Key) -> (Vec<TreeKey>, Vec<Action>) {
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            events: vec![
+                egui::Event::ModifiersChanged(mods),
+                egui::Event::Key {
+                    key,
+                    physical_key: Some(key),
+                    pressed: true,
+                    repeat: false,
+                    modifiers: mods,
+                },
+            ],
+            ..Default::default()
+        };
+        let mut actions = Vec::new();
+        ctx.run_ui(input, |ui| {
+            actions = shortcuts::collect(ui.ctx(), ui_state.rows_focus());
+        })
+        .drop_without_applying_deltas();
+        let mut keys = Vec::new();
+        let mut dispatched = Vec::new();
+        for a in actions {
+            match tree_key(a, ui_state.library_focus) {
+                Some(k) => keys.push(k),
+                None => dispatched.push(a),
+            }
+        }
+        (keys, dispatched)
+    }
+
+    /// Asserts one press's route and that nothing reaching `dispatch` edits the playlist or
+    /// changes the volume while the tree has focus.
+    fn assert_route(
+        ui: &UiState,
+        mods: Modifiers,
+        key: Key,
+        keys: &[TreeKey],
+        dispatched: &[Action],
+    ) {
+        let (got_keys, got_actions) = route(ui, mods, key);
+        assert_eq!(got_actions, dispatched, "{key:?}: dispatched actions");
+        assert_eq!(got_keys, keys, "{key:?}: tree keys");
+        assert!(
+            !got_actions.iter().any(|a| matches!(
+                a,
+                Action::RemoveSelected | Action::MoveSelected(_) | Action::VolumeDelta(_)
+            )),
+            "{key:?}: playlist edit or volume escaped to dispatch: {got_actions:?}"
+        );
+    }
+
+    #[test]
+    fn tree_focus_blocks_playlist_edits_and_volume() {
+        let ui = UiState {
+            library_focus: true,
+            ..UiState::default()
+        };
+
+        // The volume keys come first: a routing failure shows up here as `VolumeDelta`.
+        assert_route(
+            &ui,
+            Modifiers::NONE,
+            Key::ArrowUp,
+            &[TreeKey::Cursor(Move::By(-1), false)],
+            &[],
+        );
+        assert_route(
+            &ui,
+            Modifiers::NONE,
+            Key::ArrowDown,
+            &[TreeKey::Cursor(Move::By(1), false)],
+            &[],
+        );
+        assert_route(&ui, Modifiers::NONE, Key::Delete, &[TreeKey::Ignore], &[]);
+        assert_route(&ui, Modifiers::CTRL, Key::ArrowUp, &[TreeKey::Ignore], &[]);
+        assert_route(
+            &ui,
+            Modifiers::CTRL,
+            Key::ArrowDown,
+            &[TreeKey::Ignore],
+            &[],
+        );
+        assert_route(
+            &ui,
+            Modifiers::SHIFT,
+            Key::End,
+            &[TreeKey::Cursor(Move::Last, true)],
+            &[],
+        );
+        assert_route(&ui, Modifiers::NONE, Key::Enter, &[TreeKey::Add], &[]);
+        assert_route(&ui, Modifiers::NONE, Key::Q, &[TreeKey::Enqueue], &[]);
+        assert_route(&ui, Modifiers::CTRL, Key::A, &[TreeKey::SelectAll], &[]);
+        assert_route(&ui, Modifiers::NONE, Key::Space, &[], &[Action::TogglePlay]);
+        assert_route(
+            &ui,
+            Modifiers::NONE,
+            Key::ArrowLeft,
+            &[],
+            &[Action::SeekRel(-5000)],
+        );
+    }
+
+    #[test]
+    fn controls_without_tree_focus() {
+        let ui = UiState {
+            playlist_focus: true,
+            ..UiState::default()
+        };
+        assert_eq!(
+            route(&ui, Modifiers::NONE, Key::Delete),
+            (vec![], vec![Action::RemoveSelected])
+        );
+        assert_eq!(
+            route(&ui, Modifiers::CTRL, Key::ArrowUp),
+            (vec![], vec![Action::MoveSelected(-1)])
+        );
+
+        let ui = UiState::default();
+        assert!(!ui.rows_focus());
+        assert_eq!(
+            route(&ui, Modifiers::NONE, Key::ArrowUp),
+            (vec![], vec![Action::VolumeDelta(0.02)])
+        );
+    }
 
     fn lit_spectrum() -> (Spectrum, rtrb::Producer<f32>, rtrb::Consumer<f32>) {
         let mut s = Spectrum::new(48000);
