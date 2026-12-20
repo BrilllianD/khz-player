@@ -23,7 +23,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         }
     };
     let rows = rows(t, source.as_deref());
-    app.ui.info_cover.sync_track(ctx, Some(&path));
+    app.ui.info_cover.sync(ctx, app.ui.info_art.as_deref());
     let theme = app.theme.clone();
     let tex = app.ui.info_cover.texture().map(|h| (h.id(), h.size_vec2()));
 
@@ -47,9 +47,9 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         }
     });
     if close || resp.should_close() {
-        app.ui.info = None;
+        app.close_info();
         ctx.data_mut(|d| d.remove::<(PathBuf, Option<String>)>(src_id));
-        app.ui.info_cover.sync_track(ctx, None);
+        app.ui.info_cover.sync(ctx, None);
     }
 }
 

@@ -1,3 +1,4 @@
+use std::path::PathBuf;
 use std::time::Instant;
 
 use super::{Confirm, JumpState, Prompt};
@@ -19,6 +20,8 @@ pub struct UiState {
     pub settings_open: bool,
     pub jump: Option<JumpState>,
     pub info: Option<Track>,
+    /// Cover image of the track in the info dialog; set by the cover thread.
+    pub info_art: Option<PathBuf>,
     pub toasts: Vec<(String, Instant)>,
     /// Scroll the playlist to this row on the next frame.
     pub scroll_to: Option<(usize, crate::ui::playlist_panel::ScrollMode)>,
@@ -44,6 +47,7 @@ impl Default for UiState {
             settings_open: false,
             jump: None,
             info: None,
+            info_art: None,
             toasts: Vec::new(),
             scroll_to: None,
             playlist_focus: false,
@@ -64,6 +68,7 @@ mod tests {
         assert!(ui.confirm.is_none());
         assert!(ui.jump.is_none());
         assert!(ui.info.is_none());
+        assert!(ui.info_art.is_none());
         assert!(ui.scroll_to.is_none());
         assert!(ui.seek_drag.is_none());
         assert!(ui.toasts.is_empty());

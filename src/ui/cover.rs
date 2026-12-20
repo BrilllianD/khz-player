@@ -5,8 +5,6 @@ use std::path::{Path, PathBuf};
 use crossbeam_channel::{Receiver, Sender};
 use egui::{ColorImage, TextureHandle, TextureOptions};
 
-use crate::library::art;
-
 /// Maximum side of a decoded cover, in pixels.
 pub const COVER_PX: u32 = 256;
 
@@ -83,8 +81,8 @@ impl Drop for ResultGuard {
     }
 }
 
-/// One egui texture that follows a wanted picture. Decoding runs on a
-/// short-lived thread; stale results are dropped by key.
+/// One egui texture that follows a wanted picture. Decoding runs off the UI
+/// thread; stale results are dropped by key; the lookup happens in the app's cover thread.
 pub struct CoverTexture {
     name: &'static str,
     want: Option<PathBuf>,
@@ -111,24 +109,14 @@ impl CoverTexture {
         }
     }
 
-    /// `image` is an image file. Call every frame while the picture is wanted.
-    pub fn sync(&mut self, ctx: &egui::Context, image: Option<&Path>) {
-        self.sync_with(ctx, image, false);
-    }
-
-    /// `track` is an audio file; the worker looks its cover up first.
-    /// Call every frame while the picture is wanted.
-    pub fn sync_track(&mut self, ctx: &egui::Context, track: Option<&Path>) {
-        self.sync_with(ctx, track, true);
-    }
-
     pub fn texture(&self) -> Option<&TextureHandle> {
         self.tex.as_ref()
     }
 
-    fn sync_with(&mut self, ctx: &egui::Context, key: Option<&Path>, find: bool) {
-        if key != self.want.as_deref() {
-            self.want = key.map(Path::to_path_buf);
+    /// `image` is a cover image file. Call every frame while the picture is wanted.
+    pub fn sync(&mut self, ctx: &egui::Context, image: Option<&Path>) {
+        if image != self.want.as_deref() {
+            self.want = image.map(Path::to_path_buf);
             self.loaded = None;
             self.tex = None;
         }
@@ -156,11 +144,7 @@ impl CoverTexture {
                 .name("cover-decode".into())
                 .spawn(move || {
                     let guard = guard;
-                    let img = if find {
-                        art::find(&p).and_then(|c| decode(&c, COVER_PX))
-                    } else {
-                        decode(&p, COVER_PX)
-                    };
+                    let img = decode(&p, COVER_PX);
                     guard.send(img);
                     ctx.request_repaint();
                 });

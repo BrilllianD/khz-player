@@ -129,10 +129,11 @@ pub struct App {
     track_counter: u64,
     /// Cover of the current track (C7); None until its lookup answers.
     pub cover: Option<PathBuf>,
-    cover_tx: crossbeam_channel::Sender<(u64, PathBuf, Option<PathBuf>)>,
-    cover_rx: Receiver<(u64, PathBuf, Option<PathBuf>)>,
+    cover_tx: crossbeam_channel::Sender<events::CoverAnswer>,
+    cover_rx: Receiver<events::CoverAnswer>,
     /// Requests to the one cover-lookup thread; `None` when it could not be started.
-    cover_req: Option<crossbeam_channel::Sender<(u64, PathBuf)>>,
+    cover_req: Option<crossbeam_channel::Sender<events::CoverRequest>>,
+    cover_gens: events::CoverGens,
 
     db: Option<Connection>,
     pub playlists: Vec<Playlist>,
@@ -295,6 +296,7 @@ impl App {
             cover_tx,
             cover_rx,
             cover_req,
+            cover_gens: events::CoverGens::default(),
             db,
             playlists,
             active,
@@ -542,7 +544,17 @@ impl App {
     }
 
     pub fn open_info(&mut self, t: Track) {
+        self.ui.info_art = None;
+        let p = t.path.clone();
         self.ui.info = Some(t);
+        self.request_cover(events::CoverSlot::Info, p);
+    }
+
+    /// Closes the info dialog; a pending cover answer for it is dropped.
+    pub fn close_info(&mut self) {
+        self.ui.info = None;
+        self.ui.info_art = None;
+        self.cover_gens.bump(events::CoverSlot::Info);
     }
 
     pub fn cycle_visualization(&mut self) {

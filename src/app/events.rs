@@ -248,22 +248,29 @@ impl App {
         }
     }
 
-    /// Asks the cover thread for the art of `path`; no thread means no art, answered at once.
-    fn request_cover(&self, id: u64, path: PathBuf) {
+    /// Asks the cover thread for the art of `path` in `slot`; no thread means no art, answered
+    /// at once.
+    pub(super) fn request_cover(&mut self, slot: CoverSlot, path: PathBuf) {
+        let generation = self.cover_gens.bump(slot);
         let sent = match &self.cover_req {
-            Some(tx) => tx.send((id, path.clone())).is_ok(),
+            Some(tx) => tx.send((slot, generation, path.clone())).is_ok(),
             None => false,
         };
         if !sent {
-            let _ = self.cover_tx.send((id, path, None));
+            let _ = self.cover_tx.send((slot, generation, path, None));
         }
     }
 
     pub(super) fn handle_cover_events(&mut self) {
-        let done: Vec<_> = self.cover_rx.try_iter().collect();
-        for (id, path, cover) in done {
-            if id == self.track_counter {
-                self.on_cover_ready(&path, cover);
+        let done = fresh_answers(&self.cover_gens, self.cover_rx.try_iter().collect());
+        for (slot, _gen, path, cover) in done {
+            match slot {
+                CoverSlot::Now => self.on_cover_ready(&path, cover),
+                CoverSlot::Info => {
+                    if self.ui.info.as_ref().is_some_and(|t| t.path == path) {
+                        self.ui.info_art = cover;
+                    }
+                }
             }
         }
     }
@@ -315,7 +322,7 @@ impl App {
             length: info.duration.or(track.duration()),
             path: info.path.clone(),
         });
-        self.request_cover(self.track_counter, info.path.clone());
+        self.request_cover(CoverSlot::Now, info.path.clone());
         self.auto_eq_for(&info.path);
         self.now_track = Some(track);
         self.now = Some(info);
@@ -549,25 +556,74 @@ fn rescan_after(
     queued.or((done && started != now).then_some(false))
 }
 
-type CoverRequest = (u64, PathBuf);
-type CoverAnswer = (u64, PathBuf, Option<PathBuf>);
+/// What a cover answer is for: the now-playing display or the open info dialog.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum CoverSlot {
+    Now,
+    Info,
+}
 
-/// Answers cover requests one at a time. Of the requests waiting, only the last one is looked
-/// up: skipping through tracks leaves a single lookup. Returns when `rx` closes.
+/// Slot, generation, track path.
+pub(super) type CoverRequest = (CoverSlot, u64, PathBuf);
+/// Slot, generation, track path, cover image path.
+pub(super) type CoverAnswer = (CoverSlot, u64, PathBuf, Option<PathBuf>);
+
+/// Newest request generation of each slot; an answer applies only when its generation is current.
+#[derive(Debug, Default)]
+pub(super) struct CoverGens {
+    now: u64,
+    info: u64,
+}
+
+impl CoverGens {
+    /// Starts a new request for `slot`; returns its generation (previous + 1).
+    pub(super) fn bump(&mut self, slot: CoverSlot) -> u64 {
+        let g = match slot {
+            CoverSlot::Now => &mut self.now,
+            CoverSlot::Info => &mut self.info,
+        };
+        *g += 1;
+        *g
+    }
+
+    /// The one staleness rule: an answer applies only if `gen` is its slot's newest.
+    pub(super) fn is_current(&self, slot: CoverSlot, generation: u64) -> bool {
+        generation
+            == match slot {
+                CoverSlot::Now => self.now,
+                CoverSlot::Info => self.info,
+            }
+    }
+}
+
+/// Keeps, in input order, only the answers `gens` holds current.
+fn fresh_answers(gens: &CoverGens, answers: Vec<CoverAnswer>) -> Vec<CoverAnswer> {
+    answers
+        .into_iter()
+        .filter(|(s, g, ..)| gens.is_current(*s, *g))
+        .collect()
+}
+
+/// Answers cover requests one at a time. Of the requests waiting, only the last one of each
+/// slot is looked up: skipping through tracks leaves a single lookup for the now-playing cover
+/// without dropping an info request. Now is served first. Returns when `rx` closes.
 fn cover_worker(
     rx: Receiver<CoverRequest>,
     out: crossbeam_channel::Sender<CoverAnswer>,
     find: impl Fn(&Path) -> Option<PathBuf>,
     wake: impl Fn(),
 ) {
-    while let Ok(mut req) = rx.recv() {
-        if let Some(last) = rx.try_iter().last() {
-            req = last;
+    while let Ok(req) = rx.recv() {
+        let mut batch = vec![req];
+        batch.extend(rx.try_iter());
+        for slot in [CoverSlot::Now, CoverSlot::Info] {
+            let Some((_, generation, path)) = batch.iter().rev().find(|(s, ..)| *s == slot) else {
+                continue;
+            };
+            let cover = find(path);
+            let _ = out.send((slot, *generation, path.clone(), cover));
+            wake();
         }
-        let (id, path) = req;
-        let cover = find(&path);
-        let _ = out.send((id, path, cover));
-        wake();
     }
 }
 
@@ -1000,7 +1056,7 @@ mod tests {
         let (tx, rx) = crossbeam_channel::unbounded();
         let (out_tx, out_rx) = crossbeam_channel::unbounded();
         for id in 1..=3 {
-            tx.send((id, PathBuf::from(format!("/m/{id}.mp3"))))
+            tx.send((CoverSlot::Now, id, PathBuf::from(format!("/m/{id}.mp3"))))
                 .unwrap();
         }
         drop(tx);
@@ -1015,7 +1071,10 @@ mod tests {
             || {},
         );
         let got: Vec<_> = out_rx.try_iter().collect();
-        assert_eq!(got, vec![(3, PathBuf::from("/m/3.mp3"), None)]);
+        assert_eq!(
+            got,
+            vec![(CoverSlot::Now, 3, PathBuf::from("/m/3.mp3"), None)]
+        );
         assert_eq!(looked.borrow().len(), 1);
     }
 
