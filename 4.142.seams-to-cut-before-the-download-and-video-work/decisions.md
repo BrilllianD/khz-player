@@ -54,3 +54,11 @@ why: The C3 grep does not see this in-place mutation, but it is a config write f
 evidence: measured: grep -nE 'app\.cfg\.[a-z_.]*\.(remove|push|insert|clear|retain|truncate|extend|sort|pop)\(' src/ui/*.rs prints nothing after the change
 result: open
 
+## 2026-12-20T12:58:53Z — Bronnikov Aleksandr
+
+phase: -
+decision: The UI config source scan matches any app followed by whitespace and .cfg, and skips balanced [...] groups in the path
+why: rustfmt splits chains before .cfg and indexed writes put [i] in the path; matching the bare app is conservative (myapp.cfg would also count) and keeps the real src/ui scan at 0 hits
+evidence: measured: cargo test persist::tests, 11 passed, ui_never_writes_cfg_directly green
+result: open
+
