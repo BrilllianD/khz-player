@@ -38,3 +38,11 @@ why: MPRIS Play/Pause/Seek semantics differ from existing key actions (X restart
 evidence: inferred: src/app/events.rs handle_mpris arms vs src/app/mod.rs dispatch arms
 result: open
 
+## 2026-12-20T12:13:29Z — Bronnikov Aleksandr
+
+phase: -
+decision: Step 2's two planted defects were checked with a temporary source-text script, not a committed test
+why: The plan offers no App test harness, so the dispatch arm bodies (Resume guard, SeekOrNext length expression) have no unit coverage; a throwaway script asserting those exact lines was the only cheap check that can go red. Committing it would add a source-text test neither task asks for.
+evidence: measured: /tmp/khz-step2-check.sh printed FAIL on both plants and PASS after each revert; output is in slice-10-task-1 report
+result: open
+
