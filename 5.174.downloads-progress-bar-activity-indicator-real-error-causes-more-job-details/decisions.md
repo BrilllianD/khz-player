@@ -46,3 +46,11 @@ why: a Grid cannot interleave a progress line and per-row details; fixed cells k
 evidence: inferred: src/ui/jobs_dialog.rs capped/Grid, yman 163 note on egui 0.36 Grid widths
 result: open
 
+## 2026-12-20T11:14:26Z — Bronnikov Aleksandr
+
+phase: -
+decision: Slice 14 key check lives in src/app/downloads.rs tests: fake yt-dlp fails, events applied to DownloadQueue, jobs_dialog text shows the ERROR cause, retry requeues the identical Request on the same id
+why: App cannot be built in tests (needs CreationContext); DownloadQueue is pub(super) to app, jobs_dialog helpers are pub(crate), so only app tests reach both
+evidence: inferred: src/app/downloads.rs DownloadQueue visibility, slice-02 plan note on App construction
+result: open
+
