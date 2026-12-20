@@ -113,6 +113,26 @@ fn handover(state: PlayerState, loaded: bool) -> Handover {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum Reopen {
+    /// Leave the engine playing the track.
+    Stay,
+    /// Hand to mpv: `play` false keeps it paused; `at` is the engine position.
+    Resume { at: Duration, play: bool },
+    /// Hand to mpv stopped at 0 (engine was stopped).
+    Load,
+}
+
+/// How a track moves from the engine to mpv when video is switched on.
+fn reopen(state: PlayerState, as_video: bool, at: Duration) -> Reopen {
+    match (as_video, state) {
+        (false, _) => Reopen::Stay,
+        (true, PlayerState::Playing) => Reopen::Resume { at, play: true },
+        (true, PlayerState::Paused) => Reopen::Resume { at, play: false },
+        (true, PlayerState::Stopped) => Reopen::Load,
+    }
+}
+
 impl App {
     /// Raises the mpv window while a video track is current.
     pub fn show_video(&self) {
@@ -123,15 +143,20 @@ impl App {
         }
     }
 
-    /// Settings toggle for video playback. Off while mpv owns the track: the engine takes the
-    /// same track over at the same position and state.
+    /// Settings toggle for video playback. On while the engine owns the track: the current
+    /// video track moves to mpv at the same position and state. Off while mpv owns it: the
+    /// engine takes the same track over at the same position and state.
     pub fn set_video_enabled(&mut self, on: bool) {
         if self.cfg.video.enabled == on {
             return;
         }
         self.cfg.video.enabled = on;
         self.mark_cfg();
-        if on || self.backend != Backend::Video {
+        if on {
+            self.reenable_video();
+            return;
+        }
+        if self.backend != Backend::Video {
             return;
         }
         let Some(cur) = &self.video_cur else {
@@ -148,6 +173,43 @@ impl App {
                 }
             }
             Handover::Load => self.t_load(path, false, gain),
+        }
+    }
+
+    /// Hands the engine's current video track to mpv at the engine position, keeping the
+    /// playing or paused state. A stopped track loads into mpv stopped at 0.
+    fn reenable_video(&mut self) {
+        if self.backend != Backend::Engine {
+            return;
+        }
+        let Some((path, gain)) = self
+            .now_track
+            .as_ref()
+            .map(|t| (t.path.clone(), t.replay_gain))
+        else {
+            return;
+        };
+        match reopen(self.state, self.plays_as_video(&path), self.position()) {
+            Reopen::Stay => {}
+            Reopen::Resume { at, play } => {
+                if !self.ensure_video() {
+                    return;
+                }
+                self.tokens.begin();
+                let initial = if play {
+                    PlayerState::Playing
+                } else {
+                    PlayerState::Paused
+                };
+                self.load_video(path, play, at, gain, initial);
+            }
+            Reopen::Load => {
+                if !self.ensure_video() {
+                    return;
+                }
+                self.tokens.begin();
+                self.load_video(path, false, Duration::ZERO, gain, PlayerState::Stopped);
+            }
         }
     }
 
