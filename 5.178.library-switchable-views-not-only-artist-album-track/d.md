@@ -10,3 +10,7 @@ Slice 7 task 1 done in a97e2da: pure view model src/library/views.rs (Artist/Alb
 
 Slice 7 task 2 (a4eaaf4): tests prove every view places each kept index exactly once (all/subset/empty keep), every TrackSort both directions, and ArtistAlbum equals ui::library_panel::refresh. Task 1 planted-defect reds were already from committed tests. Task 2 keeps 178 open; slice 16 finishes the wiring.
 
+## 2026-12-20T13:58:43Z — Bronnikov Aleksandr
+
+Progress (slice 16 Task 1): the panel now builds all five views from app.cfg.library_view through views::build, the header combo saves the chosen view, Track list column buttons save library_sort/library_sort_desc, and open state is keyed by stable node id. Ported panel tests, bench and lib.rs updated; gates green. Task 2 still owns the key-check tests.
+
