@@ -38,3 +38,11 @@ why: user answer Q12: Enter on a multi-selection appends only; one rule for one 
 evidence: inferred: outline User answers 2026-12-20
 result: open
 
+## 2026-12-20T11:31:48Z — Bronnikov Aleksandr
+
+phase: -
+decision: Library tree focus: UiState.library_focus set by a press inside the library panel rect, mutually exclusive with playlist_focus; UiState::rows_focus() = playlist_focus || library_focus feeds frame_actions
+why: reuses PLAYLIST_BINDINGS without touching shortcuts.rs (C5)
+evidence: inferred: src/ui/mod.rs playlist_focus press handling
+result: open
+
