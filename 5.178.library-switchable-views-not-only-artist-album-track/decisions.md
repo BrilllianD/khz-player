@@ -22,3 +22,11 @@ why: User answer Q2 is file mtime; the stored mtime column is the file stamp fro
 evidence: measured: migrate_v6 sets mtime = -1 for all rows, BUSY_TIMEOUT is 5 s in src/library/db.rs
 result: open
 
+## 2026-12-20T11:09:54Z — Bronnikov Aleksandr
+
+phase: -
+decision: views::build FolderTree: nodes keyed by raw path component (no case fold), deepest matching root wins, tracks outside every root under a last 'Other' node grouped by parent directory; node id segment is the raw component, not group_key
+why: Folder names are case-sensitive on Linux, so group_key would merge distinct folders and break id uniqueness required by C7; deepest root keeps each track exactly once with nested roots
+evidence: inferred: C7 id rule plus Track.path is absolute (src/library/mod.rs Track)
+result: open
+
