@@ -14,3 +14,11 @@ why: leaving it on the engine makes Play continue as audio, the bug of 176; symm
 evidence: inferred: App::play calls t_play when now is Some, engine Command::Play
 result: open
 
+## 2026-12-20T12:00:26Z — Bronnikov Aleksandr
+
+phase: -
+decision: Planted-defect check used a source check on reenable_video (no t_play/t_resume call), not only the plan's cargo build && cargo clippy
+why: The plan's stated build/clippy proof compiles the planted defect and stays green, so it cannot distinguish the behavioral regression; Task 2 adds no App-wiring test.
+evidence: measured: cargo build && cargo clippy --all-targets -- -D warnings stayed green with the defect; the source check printed FAIL: reenable_video calls t_play/t_resume on it and OK after revert
+result: open
+
