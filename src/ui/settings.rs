@@ -329,8 +329,9 @@ fn library(app: &mut App, ui: &mut egui::Ui) {
     });
 
     if let Some(i) = remove {
-        app.cfg.library_roots.remove(i);
-        app.mark_cfg();
+        app.update_cfg(|c| {
+            c.library_roots.remove(i);
+        });
     }
     if add_folder {
         app.open_dialog(Purpose::LibraryRoot);
@@ -357,8 +358,9 @@ fn playback(app: &mut App, ui: &mut egui::Ui) {
     };
     let mut toggle = false;
     form(ui, "settings-playback", |ui| {
-        if row_check(ui, "Gapless playback", &mut app.cfg.gapless) {
-            app.mark_cfg();
+        let mut gapless = app.cfg.gapless;
+        if row_check(ui, "Gapless playback", &mut gapless) {
+            app.update_cfg(|c| c.gapless = gapless);
             app.refresh_prefetch();
         }
         let mut video_on = app.cfg.video.enabled;
@@ -372,8 +374,7 @@ fn playback(app: &mut App, ui: &mut egui::Ui) {
                 .add(egui::DragValue::new(&mut m).range(1..=480).suffix(" min"))
                 .changed()
             {
-                app.cfg.sleep_minutes = m;
-                app.mark_cfg();
+                app.update_cfg(|c| c.sleep_minutes = m);
             }
             let label = if app.sleep_running() {
                 "Cancel"
@@ -387,8 +388,9 @@ fn playback(app: &mut App, ui: &mut egui::Ui) {
             "Ctrl+S starts or cancels. Fades out over 10 s, then pauses.",
             dim,
         );
-        if row_check(ui, "Notifications", &mut app.cfg.notify_track_change) {
-            app.mark_cfg();
+        let mut notify = app.cfg.notify_track_change;
+        if row_check(ui, "Notifications", &mut notify) {
+            app.update_cfg(|c| c.notify_track_change = notify);
         }
         hint(
             ui,
@@ -476,19 +478,18 @@ fn audio(app: &mut App, ui: &mut egui::Ui) {
     });
 
     if mode != app.cfg.replaygain.mode {
-        app.cfg.replaygain.mode = mode;
-        app.mark_cfg();
+        app.update_cfg(|c| c.replaygain.mode = mode);
         app.publish_replay_gain();
     }
     if gain_changed {
-        app.cfg.replaygain.preamp_db = preamp;
-        app.cfg.replaygain.untagged_db = untagged;
-        app.mark_cfg();
+        app.update_cfg(|c| {
+            c.replaygain.preamp_db = preamp;
+            c.replaygain.untagged_db = untagged;
+        });
         app.publish_replay_gain();
     }
     if sel != app.cfg.output_device {
-        app.cfg.output_device = sel;
-        app.mark_cfg();
+        app.update_cfg(|c| c.output_device = sel);
         app.switch_output();
     }
 }
@@ -518,30 +519,31 @@ fn appearance(app: &mut App, ui: &mut egui::Ui) {
                 dim,
             );
         }
-        if row_check_with(ui, "Double size", &mut app.cfg.double_size, |ui| {
+        let mut double = app.cfg.double_size;
+        if row_check_with(ui, "Double size", &mut double, |ui| {
             ui.label(RichText::new("Ctrl+D").color(dim));
         }) {
-            app.mark_cfg();
+            app.update_cfg(|c| c.double_size = double);
         }
         row(ui, "Frame rate", |ui| {
             let mut fps = app.cfg.animation_fps;
             if ui.add(egui::Slider::new(&mut fps, 10..=60)).changed() {
-                app.cfg.animation_fps = fps;
-                app.mark_cfg();
+                app.update_cfg(|c| c.animation_fps = fps);
             }
         });
-        if row_check(ui, "Remaining time", &mut app.cfg.time_remaining) {
-            app.mark_cfg();
+        let mut remaining = app.cfg.time_remaining;
+        if row_check(ui, "Remaining time", &mut remaining) {
+            app.update_cfg(|c| c.time_remaining = remaining);
         }
-        if row_check(ui, "Cover", &mut app.cfg.show_cover) {
-            app.mark_cfg();
+        let mut cover = app.cfg.show_cover;
+        if row_check(ui, "Cover", &mut cover) {
+            app.update_cfg(|c| c.show_cover = cover);
         }
         row(ui, "Visualization", |ui| {
             let mut v = app.cfg.visualization;
             visualization_row(ui, &mut v);
             if v != app.cfg.visualization {
-                app.cfg.visualization = v;
-                app.mark_cfg();
+                app.update_cfg(|c| c.visualization = v);
             }
         });
         row(ui, "Font file", |ui| {
@@ -550,8 +552,7 @@ fn appearance(app: &mut App, ui: &mut egui::Ui) {
             );
             if te.changed() {
                 let t = font_text.trim();
-                app.cfg.font_path = (!t.is_empty()).then(|| PathBuf::from(t));
-                app.mark_cfg();
+                app.update_cfg(|c| c.font_path = (!t.is_empty()).then(|| PathBuf::from(t)));
             }
         });
         hint(
@@ -602,14 +603,14 @@ fn downloads(app: &mut App, ui: &mut egui::Ui) {
             );
             if te.changed() {
                 let t = folder.trim();
-                app.cfg.download.folder = (!t.is_empty()).then(|| PathBuf::from(t));
-                app.mark_cfg();
+                app.update_cfg(|c| c.download.folder = (!t.is_empty()).then(|| PathBuf::from(t)));
             }
         });
-        if row_check_with(ui, "Keep video", &mut app.cfg.download.keep_video, |ui| {
+        let mut keep_video = app.cfg.download.keep_video;
+        if row_check_with(ui, "Keep video", &mut keep_video, |ui| {
             ui.label(RichText::new("default of the download prompt").color(dim));
         }) {
-            app.mark_cfg();
+            app.update_cfg(|c| c.download.keep_video = keep_video);
         }
         row(ui, "Highest video height", |ui| {
             let mut h = app.cfg.download.max_height;
@@ -617,12 +618,12 @@ fn downloads(app: &mut App, ui: &mut egui::Ui) {
                 .add(egui::DragValue::new(&mut h).range(144..=4320).suffix("p"))
                 .changed()
             {
-                app.cfg.download.max_height = h;
-                app.mark_cfg();
+                app.update_cfg(|c| c.download.max_height = h);
             }
         });
-        if row_check(ui, "Whole playlists", &mut app.cfg.download.playlist) {
-            app.mark_cfg();
+        let mut playlist = app.cfg.download.playlist;
+        if row_check(ui, "Whole playlists", &mut playlist) {
+            app.update_cfg(|c| c.download.playlist = playlist);
         }
         hint(
             ui,

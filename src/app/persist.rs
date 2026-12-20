@@ -5,6 +5,12 @@ const SAVE_DEBOUNCE: Duration = Duration::from_secs(1);
 const SAVE_CAP: Duration = Duration::from_secs(10);
 
 impl App {
+    /// Applies a config change and marks it dirty, so the debounced save writes it.
+    pub fn update_cfg(&mut self, f: impl FnOnce(&mut Config)) {
+        f(&mut self.cfg);
+        self.mark_cfg();
+    }
+
     pub(super) fn save_now(&mut self) {
         let (saved, error) = match &mut self.db {
             Some(db) => save_dirty(&mut self.playlists, |p, i| db::save_playlist(db, p, i)),

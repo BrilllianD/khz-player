@@ -20,16 +20,14 @@ pub fn show(app: &mut App, ui: &mut Ui) {
             .layout(egui::Layout::left_to_right(egui::Align::Center)),
         |ui| {
             if widgets::led_toggle(ui, app.cfg.eq.enabled, "ON", &theme).clicked() {
-                app.cfg.eq.enabled = !app.cfg.eq.enabled;
+                app.update_cfg(|c| c.eq.enabled = !c.eq.enabled);
                 app.push_eq();
-                app.mark_cfg();
             }
             if widgets::led_toggle(ui, app.cfg.eq.auto, "AUTO", &theme)
                 .on_hover_text("Remember the chosen preset per track")
                 .clicked()
             {
-                app.cfg.eq.auto = !app.cfg.eq.auto;
-                app.mark_cfg();
+                app.update_cfg(|c| c.eq.auto = !c.eq.auto);
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let user = app.user_presets.iter().any(|p| p.name == app.cfg.eq.preset);

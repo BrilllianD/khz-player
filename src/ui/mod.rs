@@ -113,8 +113,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         let resp = library_size(panel, saved, pinned).show(ui, |ui| library_panel::show(app, ui));
         let w = resp.response.rect.width().round();
         if let Some(w) = library_w_to_save(w, app.cfg.window.library_w, pinned) {
-            app.cfg.window.library_w = Some(w);
-            app.mark_cfg();
+            app.update_cfg(|c| c.window.library_w = Some(w));
         }
     }
 
