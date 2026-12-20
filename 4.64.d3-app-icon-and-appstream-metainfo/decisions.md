@@ -14,3 +14,11 @@ why: without --strict the check tolerates warning drift between local AppStream 
 evidence: measured: appstreamcli 1.2.3 --no-net exits 3 on a component without <launchable>, exits 0 with --strict on the planned skeleton
 result: open
 
+## 2026-12-20T11:25:06Z — Bronnikov Aleksandr
+
+phase: -
+decision: Added a khz-player.metainfo.xml stand-in to make_full_repo in scripts/package-guard-test.sh, though Task 2 lists the guard test as unchanged.
+why: package.sh now has a mandatory install of khz-player.metainfo.xml, so the existing tarball flag cases exited 1 in the scratch repo without the file; Task 3 will replace the stand-in with a copy of the real file.
+evidence: measured: scripts/package-guard-test.sh printed FAIL: flag-no-arch exit 1, want 0 before the line and package-guard-test: all cases passed after it
+result: open
+
