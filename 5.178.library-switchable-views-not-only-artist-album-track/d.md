@@ -6,3 +6,7 @@ on it (slice 6 task 1: schema v7 added_at)
 
 Slice 7 task 1 done in a97e2da: pure view model src/library/views.rs (Artist/Album, Album list, Folder tree, Track list, Genre/Artist/Album) plus sort_tracks, and the library_view/library_sort/library_sort_desc config keys with their tests. Panel untouched; Slice 16 wires it in.
 
+## 2026-12-20T13:46:33Z — Bronnikov Aleksandr
+
+Slice 7 task 2 (a4eaaf4): tests prove every view places each kept index exactly once (all/subset/empty keep), every TrackSort both directions, and ArtistAlbum equals ui::library_panel::refresh. Task 1 planted-defect reds were already from committed tests. Task 2 keeps 178 open; slice 16 finishes the wiring.
+
