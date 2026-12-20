@@ -18,3 +18,7 @@ Fix wave from slice 17a review: F1 group selection keys now carry the LibraryVie
 
 Slice 17b task 1: the library selection now adds with Enter and enqueues with Q from the tree, Ctrl+A selects every visible line; Task 2 adds the routing tests and closes both tasks.
 
+## 2026-12-20T14:50:47Z — Bronnikov Aleksandr
+
+6334756: keyboard half of multi-select finished in 05500df and pinned by the tree-focus routing tests; clicks and add/enqueue landed in slice 17a
+
