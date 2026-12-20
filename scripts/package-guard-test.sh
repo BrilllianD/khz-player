@@ -66,7 +66,7 @@ make_full_repo() {
     make_repo "$1"
     (
         cd "$1"
-        : > khz-player.desktop; : > khz-player.1; : > LICENSE; : > README.md; : > CHANGELOG.md
+        : > khz-player.desktop; : > khz-player.metainfo.xml; : > khz-player.1; : > LICENSE; : > README.md; : > CHANGELOG.md
         printf '#!/bin/sh\n' > scripts/install.sh
         printf '#!/bin/sh\nexit 0\n' > scripts/install-icons.sh
         chmod +x scripts/install.sh scripts/install-icons.sh

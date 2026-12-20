@@ -120,6 +120,7 @@ EOF
     rm -rf "$stage" && mkdir -p "$stage"
     install -Dm755 target/package/release/khz-player "$stage/bin/khz-player"
     install -Dm644 khz-player.desktop "$stage/share/applications/khz-player.desktop"
+    install -Dm644 khz-player.metainfo.xml "$stage/share/metainfo/io.github.brillliand.khz_player.metainfo.xml"
     scripts/install-icons.sh "$stage/share/icons/hicolor"
     install -Dm644 khz-player.1 "$stage/share/man/man1/khz-player.1"
     install -Dm755 scripts/install.sh "$stage/install.sh"

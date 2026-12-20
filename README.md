@@ -108,6 +108,7 @@ To install for your user:
 ```sh
 cargo install --path . --root ~/.local --locked
 install -Dm644 khz-player.desktop ~/.local/share/applications/khz-player.desktop
+install -Dm644 khz-player.metainfo.xml ~/.local/share/metainfo/io.github.brillliand.khz_player.metainfo.xml
 scripts/install-icons.sh ~/.local/share/icons/hicolor
 install -Dm644 khz-player.1 ~/.local/share/man/man1/khz-player.1
 update-desktop-database ~/.local/share/applications

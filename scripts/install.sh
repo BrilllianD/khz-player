@@ -17,7 +17,7 @@ esac
 
 cd "$(dirname "$0")"
 prefix="${PREFIX:-$HOME/.local}"
-files=(bin/khz-player share/applications/khz-player.desktop share/man/man1/khz-player.1)
+files=(bin/khz-player share/applications/khz-player.desktop share/metainfo/io.github.brillliand.khz_player.metainfo.xml share/man/man1/khz-player.1)
 while IFS= read -r f; do files+=("$f"); done < <(find share/icons -type f | sort)
 
 if [[ "$mode" == uninstall ]]; then

@@ -1,0 +1,55 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.brillliand.khz_player</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>GPL-3.0-or-later</project_license>
+  <name>khz-player</name>
+  <summary>Winamp-classic style music player</summary>
+  <description>
+    <p>A Winamp-classic style music player for Linux, written in Rust, with the classic skin feel and a ten-band equalizer.</p>
+    <p>It plays your local music with a time display, a spectrum analyzer, a media library and a play queue.</p>
+    <ul>
+      <li>10-band equalizer with built-in and custom presets, plus AUTO mode that remembers the preset chosen for each track.</li>
+      <li>Several playlists stored in SQLite, M3U import and export, and a play queue.</li>
+      <li>Media library scanned from your music folders, with a search box.</li>
+      <li>Gapless playback of MP3, FLAC, Ogg Vorbis, Opus, AAC, ALAC, WAV and AIFF files.</li>
+      <li>Downloads from YouTube and other sites through yt-dlp, kept as audio or as video.</li>
+      <li>Video files play in a separate mpv window.</li>
+      <li>MPRIS, so media keys and desktop widgets can control it, with cover art.</li>
+    </ul>
+  </description>
+  <developer id="io.github.brillliand">
+    <name>Bronnikov Aleksandr</name>
+  </developer>
+  <launchable type="desktop-id">khz-player.desktop</launchable>
+  <url type="homepage">https://github.com/BrilllianD/khz-player</url>
+  <url type="bugtracker">https://github.com/BrilllianD/khz-player/issues</url>
+  <categories>
+    <category>AudioVideo</category>
+    <category>Audio</category>
+    <category>Player</category>
+  </categories>
+  <provides>
+    <binary>khz-player</binary>
+  </provides>
+  <screenshots>
+    <screenshot type="default">
+      <image>https://raw.githubusercontent.com/BrilllianD/khz-player/main/assets/screenshots/khz-player.png</image>
+      <caption>khz-player with the equalizer and playlist open</caption>
+    </screenshot>
+  </screenshots>
+  <content_rating type="oars-1.1"/>
+  <releases>
+    <release version="0.4.0" date="2026-12-17"/>
+    <release version="0.3.1" date="2026-11-15"/>
+    <release version="0.3.0" date="2026-10-14"/>
+    <release version="0.2.2" date="2026-10-13"/>
+    <release version="0.2.1" date="2026-10-05"/>
+    <release version="0.2.0" date="2026-10-05"/>
+    <release version="0.1.4" date="2026-10-05"/>
+    <release version="0.1.3" date="2026-10-05"/>
+    <release version="0.1.2" date="2026-10-04"/>
+    <release version="0.1.1" date="2026-10-03"/>
+    <release version="0.1.0" date="2026-10-03"/>
+  </releases>
+</component>

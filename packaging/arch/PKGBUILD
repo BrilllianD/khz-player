@@ -50,6 +50,7 @@ package() {
     cd khz-player
     install -Dm755 target/release/khz-player "$pkgdir/usr/bin/khz-player"
     install -Dm644 khz-player.desktop "$pkgdir/usr/share/applications/khz-player.desktop"
+    install -Dm644 khz-player.metainfo.xml "$pkgdir/usr/share/metainfo/io.github.brillliand.khz_player.metainfo.xml"
     bash scripts/install-icons.sh "$pkgdir/usr/share/icons/hicolor"
     install -Dm644 khz-player.1 "$pkgdir/usr/share/man/man1/khz-player.1"
     install -Dm644 README.md CHANGELOG.md -t "$pkgdir/usr/share/doc/khz-player"
