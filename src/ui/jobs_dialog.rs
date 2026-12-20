@@ -1,9 +1,13 @@
-//! "Downloads" modal: this session's download rows with Cancel, plus the yt-dlp/ffmpeg probe.
+//! "Downloads" modal: this session's download rows with Cancel or Retry, plus the yt-dlp/ffmpeg
+//! probe.
+
+use std::time::Duration;
 
 use egui::{Id, Modal, RichText};
 
 use crate::app::{App, DownloadRow, DownloadState};
 use crate::download::ToolStatus;
+use crate::library::format_duration;
 
 const PENDING: &str = "Checking yt-dlp and ffmpeg…";
 const TITLE_W: f32 = 280.0;
@@ -18,7 +22,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     let rows: Vec<DownloadRow> = app.downloads().to_vec();
 
     let mut close = false;
-    let mut cancel: Option<u64> = None;
+    let mut action: Option<(u64, RowButton)> = None;
     let resp = Modal::new(Id::new("jobs")).show(ctx, |ui| {
         ui.set_width(520.0);
         ui.label(RichText::new("Downloads").strong());
@@ -30,44 +34,37 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
             egui::ScrollArea::vertical()
                 .max_height(300.0)
                 .show(ui, |ui| {
-                    egui::Grid::new("jobs-grid").num_columns(3).show(ui, |ui| {
-                        for r in &rows {
-                            capped(ui, TITLE_W, egui::Label::new(row_label(r)).truncate())
-                                .on_hover_text(&r.url);
-                            let mut text = RichText::new(state_text(&r.state));
-                            if matches!(r.state, DownloadState::Failed(_)) {
-                                text = text.color(theme.warn);
-                            }
-                            capped(ui, STATE_W, egui::Label::new(text).truncate());
-                            if cancellable(&r.state) {
-                                if ui.small_button("Cancel").clicked() {
-                                    cancel = Some(r.id);
-                                }
-                            } else {
-                                ui.label("");
-                            }
-                            ui.end_row();
+                    for (i, r) in rows.iter().enumerate() {
+                        if i > 0 {
+                            ui.separator();
                         }
-                    });
+                        if let Some(button) = row_ui(ui, r, &theme) {
+                            action = Some((r.id, button));
+                        }
+                    }
                 });
         }
         if ui.button("Close").clicked() {
             close = true;
         }
     });
-    if let Some(id) = cancel {
-        app.cancel_download(id);
+    if let Some((id, button)) = action {
+        match button {
+            RowButton::Cancel => app.cancel_download(id),
+            RowButton::Retry => app.retry_download(id),
+        }
     }
     if close || resp.should_close() {
         app.ui.jobs_open = false;
     }
 }
 
-/// Adds `widget` in a child ui at most `max_w` wide, so a truncating label elides there
-/// instead of taking the whole Grid row.
-fn capped(ui: &mut egui::Ui, max_w: f32, widget: impl egui::Widget) -> egui::Response {
+/// Adds `widget` in a child ui exactly `w` wide, so a truncating label elides there and the
+/// cells of different rows line up without a Grid.
+fn capped(ui: &mut egui::Ui, w: f32, widget: impl egui::Widget) -> egui::Response {
     ui.scope(|ui| {
-        ui.set_max_width(max_w);
+        ui.set_min_width(w);
+        ui.set_max_width(w);
         ui.add(widget)
     })
     .inner
@@ -99,28 +96,182 @@ pub(crate) fn tools_ui(
 pub(crate) fn state_text(s: &DownloadState) -> String {
     match s {
         DownloadState::Queued => "queued".to_string(),
-        DownloadState::Running { percent, stage, .. } => {
-            let mut parts: Vec<String> = Vec::new();
-            if let Some(p) = percent {
-                parts.push(format!("{p:.0}%"));
-            }
-            if let Some(st) = stage {
-                parts.push(st.clone());
-            }
-            if parts.is_empty() {
-                "running".to_string()
-            } else {
-                parts.join(" · ")
-            }
-        }
+        DownloadState::Running { stage, retry, .. } => match (retry, stage) {
+            (Some(t), _) => format!("retrying: {t}"),
+            (None, Some(st)) => st.clone(),
+            (None, None) => "downloading".to_string(),
+        },
         DownloadState::Done => "done".to_string(),
         DownloadState::Failed(m) => format!("failed: {m}"),
         DownloadState::Cancelled => "cancelled".to_string(),
     }
 }
 
-pub(crate) fn cancellable(s: &DownloadState) -> bool {
-    matches!(s, DownloadState::Queued | DownloadState::Running { .. })
+/// The button a row offers, if any.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RowButton {
+    Cancel,
+    Retry,
+}
+
+pub(crate) fn row_button(s: &DownloadState) -> Option<RowButton> {
+    match s {
+        DownloadState::Queued | DownloadState::Running { .. } => Some(RowButton::Cancel),
+        DownloadState::Failed(_) | DownloadState::Cancelled => Some(RowButton::Retry),
+        DownloadState::Done => None,
+    }
+}
+
+pub(crate) fn fmt_bytes(b: u64) -> String {
+    if b < 1024 {
+        format!("{b} B")
+    } else if b < 1_048_576 {
+        format!("{:.0} KiB", b as f64 / 1024.0)
+    } else if b < 1_073_741_824 {
+        format!("{:.1} MiB", b as f64 / 1_048_576.0)
+    } else {
+        format!("{:.2} GiB", b as f64 / 1_073_741_824.0)
+    }
+}
+
+/// `downloaded / total`, or just the downloaded size, or nothing before any progress.
+pub(crate) fn size_text(downloaded: Option<u64>, total: Option<u64>) -> String {
+    match (downloaded, total) {
+        (Some(d), Some(t)) => format!("{} / {}", fmt_bytes(d), fmt_bytes(t)),
+        (Some(d), None) => fmt_bytes(d),
+        _ => String::new(),
+    }
+}
+
+/// Speed and ETA joined by `" · "`; missing parts are omitted.
+pub(crate) fn rate_text(speed: Option<f64>, eta: Option<u64>) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(s) = speed {
+        parts.push(format!("{}/s", fmt_bytes(s.round() as u64)));
+    }
+    if let Some(e) = eta {
+        parts.push(format!("ETA {}", format_duration(Duration::from_secs(e))));
+    }
+    parts.join(" · ")
+}
+
+pub(crate) fn bar_fraction(percent: Option<f32>) -> f32 {
+    percent.map_or(0.0, |p| (p / 100.0).clamp(0.0, 1.0))
+}
+
+/// One `(label, value)` pair per detail line, in display order.
+pub(crate) fn details(r: &DownloadRow) -> Vec<(&'static str, String)> {
+    let mut out: Vec<(&'static str, String)> = vec![("URL", r.url.clone())];
+    if let DownloadState::Running { stage, retry, .. } = &r.state {
+        if let Some(s) = stage {
+            out.push(("Stage", s.clone()));
+        }
+        if let Some(t) = retry {
+            out.push(("Retry", t.clone()));
+        }
+    }
+    for f in &r.files {
+        out.push(("File", f.display().to_string()));
+    }
+    out.push((
+        "Keep video",
+        if r.keep_video { "yes" } else { "no" }.to_string(),
+    ));
+    if let DownloadState::Failed(m) = &r.state {
+        out.push(("Error", m.clone()));
+    }
+    out
+}
+
+/// One row: title, state and button; a progress line while running; a collapsible Details block.
+fn row_ui(ui: &mut egui::Ui, r: &DownloadRow, theme: &crate::theme::Theme) -> Option<RowButton> {
+    let mut action = None;
+    ui.horizontal(|ui| {
+        let title = capped(ui, TITLE_W, egui::Label::new(row_label(r)).truncate());
+        title.on_hover_text(&r.url);
+
+        let state = state_text(&r.state);
+        let warn = matches!(r.state, DownloadState::Failed(_))
+            || matches!(r.state, DownloadState::Running { retry: Some(_), .. });
+        let mut text = RichText::new(&state);
+        if warn {
+            text = text.color(theme.warn);
+        }
+        capped(ui, STATE_W, egui::Label::new(text).truncate()).on_hover_text(&state);
+
+        if let Some(button) = row_button(&r.state) {
+            let label = match button {
+                RowButton::Cancel => "Cancel",
+                RowButton::Retry => "Retry",
+            };
+            if ui.small_button(label).clicked() {
+                action = Some(button);
+            }
+        }
+    });
+
+    if let DownloadState::Running {
+        percent,
+        downloaded,
+        total,
+        speed,
+        eta_secs,
+        ..
+    } = &r.state
+    {
+        ui.horizontal(|ui| {
+            capped(
+                ui,
+                TITLE_W,
+                egui::ProgressBar::new(bar_fraction(*percent))
+                    .desired_width(TITLE_W)
+                    .desired_height(14.0)
+                    .text(size_text(*downloaded, *total))
+                    .animate(percent.is_none()),
+            );
+            capped(
+                ui,
+                STATE_W,
+                egui::Label::new(rate_text(*speed, *eta_secs)).truncate(),
+            );
+        });
+    }
+
+    egui::CollapsingHeader::new("Details")
+        .id_salt(("dl-details", r.id))
+        .show(ui, |ui| details_ui(ui, r, theme));
+    action
+}
+
+/// The Details block: one wrapping line per pair, the label dimmed.
+fn details_ui(ui: &mut egui::Ui, r: &DownloadRow, theme: &crate::theme::Theme) {
+    let font = ui
+        .style()
+        .text_styles
+        .get(&egui::TextStyle::Body)
+        .cloned()
+        .unwrap_or_default();
+    for (k, v) in details(r) {
+        let mut job = egui::text::LayoutJob::default();
+        job.append(
+            &format!("{k}: "),
+            0.0,
+            egui::TextFormat {
+                font_id: font.clone(),
+                color: theme.text_dim,
+                ..Default::default()
+            },
+        );
+        job.append(
+            &v,
+            0.0,
+            egui::TextFormat {
+                font_id: font.clone(),
+                ..Default::default()
+            },
+        );
+        ui.label(job);
+    }
 }
 
 pub(crate) fn row_label(r: &DownloadRow) -> &str {
@@ -153,22 +304,27 @@ mod tests {
         }
     }
 
-    #[test]
-    fn state_text_cases() {
-        let run = |percent, stage: Option<&str>| DownloadState::Running {
-            percent,
+    fn running(stage: Option<&str>, retry: Option<&str>) -> DownloadState {
+        DownloadState::Running {
+            percent: Some(41.6),
             stage: stage.map(String::from),
             downloaded: None,
             total: None,
             speed: None,
             eta_secs: None,
-            retry: None,
-        };
+            retry: retry.map(String::from),
+        }
+    }
+
+    #[test]
+    fn state_text_cases() {
         assert_eq!(state_text(&DownloadState::Queued), "queued");
-        assert_eq!(state_text(&run(Some(41.6), Some("Merger"))), "42% · Merger");
-        assert_eq!(state_text(&run(Some(41.6), None)), "42%");
-        assert_eq!(state_text(&run(None, Some("Merger"))), "Merger");
-        assert_eq!(state_text(&run(None, None)), "running");
+        assert_eq!(state_text(&running(None, None)), "downloading");
+        assert_eq!(state_text(&running(Some("Merger"), None)), "Merger");
+        assert_eq!(
+            state_text(&running(Some("Merger"), Some("Retrying (1/3)"))),
+            "retrying: Retrying (1/3)"
+        );
         assert_eq!(state_text(&DownloadState::Done), "done");
         assert_eq!(
             state_text(&DownloadState::Failed("boom".into())),
@@ -178,20 +334,79 @@ mod tests {
     }
 
     #[test]
-    fn cancellable_only_open_states() {
-        assert!(cancellable(&DownloadState::Queued));
-        assert!(cancellable(&DownloadState::Running {
-            percent: None,
-            stage: None,
-            downloaded: None,
-            total: None,
-            speed: None,
-            eta_secs: None,
-            retry: None
-        }));
-        assert!(!cancellable(&DownloadState::Done));
-        assert!(!cancellable(&DownloadState::Failed("x".into())));
-        assert!(!cancellable(&DownloadState::Cancelled));
+    fn row_button_by_state() {
+        assert_eq!(row_button(&DownloadState::Queued), Some(RowButton::Cancel));
+        assert_eq!(
+            row_button(&running(None, None)),
+            Some(RowButton::Cancel),
+            "running"
+        );
+        assert_eq!(row_button(&DownloadState::Done), None);
+        assert_eq!(
+            row_button(&DownloadState::Failed("x".into())),
+            Some(RowButton::Retry)
+        );
+        assert_eq!(
+            row_button(&DownloadState::Cancelled),
+            Some(RowButton::Retry)
+        );
+    }
+
+    #[test]
+    fn formats_bytes_sizes_rate() {
+        assert_eq!(fmt_bytes(0), "0 B");
+        assert_eq!(fmt_bytes(1023), "1023 B");
+        assert_eq!(fmt_bytes(1024), "1 KiB");
+        assert_eq!(fmt_bytes(1_048_576), "1.0 MiB");
+        assert_eq!(fmt_bytes(1_610_612_736), "1.50 GiB");
+
+        assert_eq!(size_text(Some(1024), Some(1_048_576)), "1 KiB / 1.0 MiB");
+        assert_eq!(size_text(Some(1024), None), "1 KiB");
+        assert_eq!(size_text(None, Some(1024)), "");
+        assert_eq!(size_text(None, None), "");
+
+        assert_eq!(rate_text(Some(51234.5), Some(65)), "50 KiB/s · ETA 1:05");
+        assert_eq!(rate_text(Some(1024.0), None), "1 KiB/s");
+        assert_eq!(rate_text(None, Some(65)), "ETA 1:05");
+        assert_eq!(rate_text(None, None), "");
+
+        assert_eq!(bar_fraction(None), 0.0);
+        assert_eq!(bar_fraction(Some(150.0)), 1.0);
+        assert_eq!(bar_fraction(Some(-5.0)), 0.0);
+        assert!((bar_fraction(Some(42.0)) - 0.42).abs() < 1e-6);
+    }
+
+    #[test]
+    fn details_rows() {
+        let mut run = row(Some("Song"));
+        run.state = running(Some("Merger"), Some("Retrying (1/3)"));
+        run.keep_video = true;
+        run.files = vec!["/m/a.opus".into(), "/m/b.opus".into()];
+        assert_eq!(
+            details(&run),
+            vec![
+                ("URL", "https://x/y".to_string()),
+                ("Stage", "Merger".to_string()),
+                ("Retry", "Retrying (1/3)".to_string()),
+                ("File", "/m/a.opus".to_string()),
+                ("File", "/m/b.opus".to_string()),
+                ("Keep video", "yes".to_string()),
+            ]
+        );
+
+        let mut failed = row(None);
+        failed.state = DownloadState::Failed("boom".into());
+        failed.files = vec!["/m/a.opus".into(), "/m/b.opus".into()];
+        assert_eq!(
+            details(&failed),
+            vec![
+                ("URL", "https://x/y".to_string()),
+                ("File", "/m/a.opus".to_string()),
+                ("File", "/m/b.opus".to_string()),
+                ("Keep video", "no".to_string()),
+                ("Error", "boom".to_string()),
+            ]
+        );
     }
 
     #[test]
@@ -216,7 +431,7 @@ mod tests {
     }
 
     #[test]
-    fn long_row_fits_modal_width() {
+    fn rows_fit_modal_width() {
         let ctx = egui::Context::default();
         let input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
@@ -225,30 +440,78 @@ mod tests {
             )),
             ..Default::default()
         };
-        let (mut container_right, mut cancel_right, mut title_w) = (0.0, f32::MAX, 0.0);
-        // Three frames: a Grid sizes its columns from the previous frame.
-        for _ in 0..3 {
-            ctx.run_ui(input.clone(), |ui| {
-                ui.set_width(520.0);
-                container_right = ui.max_rect().right();
-                egui::ScrollArea::vertical().show(ui, |ui| {
-                    egui::Grid::new("t").num_columns(3).show(ui, |ui| {
-                        // A plain truncating label here gets only ~40 px (min cell width).
-                        let title = egui::Label::new("t".repeat(500)).truncate();
-                        title_w = capped(ui, TITLE_W, title).rect.width();
-                        let state = egui::Label::new(format!("failed: {}", "e".repeat(500)));
-                        capped(ui, STATE_W, state.truncate());
-                        cancel_right = ui.small_button("Cancel").rect.right();
-                        ui.end_row();
+        let theme = crate::theme::Theme::winamp();
+        // Every frame paints in the same ctx; three frames settle sizes.
+        let frame = |draw: &mut dyn FnMut(&mut egui::Ui) -> f32| {
+            let (mut right, mut container_right) = (0.0, 0.0);
+            for _ in 0..3 {
+                ctx.run_ui(input.clone(), |ui| {
+                    ui.set_width(520.0);
+                    container_right = ui.max_rect().right();
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        right = draw(ui);
                     });
-                });
-            })
-            .drop_without_applying_deltas();
-        }
+                })
+                .drop_without_applying_deltas();
+            }
+            (right, container_right)
+        };
+
+        // (a) a failed row: a 500-char title and a 300-char cause.
+        let mut failed = row(Some(&"t".repeat(500)));
+        failed.state = DownloadState::Failed("e".repeat(300));
+        let mut title_w = 0.0;
+        let mut draw = |ui: &mut egui::Ui| {
+            // Measure the title cell exactly as `row_ui` draws it.
+            title_w = capped(ui, TITLE_W, egui::Label::new("t".repeat(500)).truncate())
+                .rect
+                .width();
+            row_ui(ui, &failed, &theme);
+            ui.min_rect().right()
+        };
+        let (right, container_right) = frame(&mut draw);
         assert!(
-            cancel_right <= container_right + 0.5,
-            "{cancel_right} > {container_right}"
+            right <= container_right + 0.5,
+            "failed row: {right} > {container_right}"
         );
         assert!(title_w > TITLE_W - 10.0, "{title_w}");
+
+        // (b) a running row with every field set and a 300-char retry text.
+        let mut running_row = row(Some(&"t".repeat(500)));
+        running_row.state = DownloadState::Running {
+            percent: Some(42.0),
+            stage: Some("Merger".into()),
+            downloaded: Some(1_610_612_736),
+            total: Some(2_147_483_648),
+            speed: Some(51234.5),
+            eta_secs: Some(65),
+            retry: Some("r".repeat(300)),
+        };
+        let mut draw = |ui: &mut egui::Ui| {
+            row_ui(ui, &running_row, &theme);
+            ui.min_rect().right()
+        };
+        let (right, container_right) = frame(&mut draw);
+        assert!(
+            right <= container_right + 0.5,
+            "running row: {right} > {container_right}"
+        );
+
+        // (c) details with a 300-char URL without spaces and two long file paths.
+        let mut detailed = row(None);
+        detailed.url = "u".repeat(300);
+        detailed.files = vec![
+            format!("/m/{}", "a".repeat(300)).into(),
+            format!("/m/{}", "b".repeat(300)).into(),
+        ];
+        let mut draw = |ui: &mut egui::Ui| {
+            details_ui(ui, &detailed, &theme);
+            ui.min_rect().right()
+        };
+        let (right, container_right) = frame(&mut draw);
+        assert!(
+            right <= container_right + 0.5,
+            "details: {right} > {container_right}"
+        );
     }
 }
