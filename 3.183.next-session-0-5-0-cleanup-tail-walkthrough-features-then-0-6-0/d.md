@@ -6,3 +6,7 @@ Release checklist item (slice 4 review F3): the 0.5.0 release commit must add <r
 
 Release walkthrough must also cover slice 14 Task 2 Step 3 hand check (skipped: desktop locked): the download activity indicator in the main window title strip shows during a download, its click opens the Jobs dialog, and dragging the title strip still moves the window.
 
+## 2026-12-20T13:29:34Z — Bronnikov Aleksandr
+
+Release walkthrough must also cover slice 15 Task 1 Step 11 hand check (skipped: no display in the implementer session): Ctrl+F with the library hidden shows it with the caret in search, and typing f, z, Space goes into the field; Ctrl+PgDn on the last playlist tab goes to the first; Tab repeatedly reaches an EQ band slider, Up raises it, Space does not pause, Esc then Space pauses; in the jump dialog PgDn and Ctrl+End move the highlight and Home still moves the caret.
+
