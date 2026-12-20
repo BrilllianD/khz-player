@@ -54,3 +54,11 @@ why: Header row must fit the 260 px minimum panel width with the combo; forced-o
 evidence: measured: Panel::right("library").min_size(260.0) in src/ui/mod.rs; artist_forced/album_forced in src/ui/library_panel.rs
 result: open
 
+## 2026-12-20T11:52:01Z — Bronnikov Aleksandr
+
+phase: -
+decision: First insert stores unixepoch(); a conflict fills added_at from excluded.mtime only when that stamp is >= 0
+why: Copies with preserved mtimes (cp -p, rsync -a) would otherwise sort as years old though just added; stale rows (-1) must stay NULL
+evidence: measured: cargo test --lib library::db first_insert_sets_added_at_to_now and v6_migrates_to_v7_backfilling_added_at pass
+result: keep
+
