@@ -223,6 +223,139 @@ fn resume_source(
 mod tests {
     use super::*;
 
+    /// Direct writes to `app.cfg` in `src`, each as a short excerpt.
+    fn cfg_writes(src: &str) -> Vec<String> {
+        const IN_PLACE: [&str; 18] = [
+            "remove",
+            "push",
+            "insert",
+            "clear",
+            "retain",
+            "truncate",
+            "extend",
+            "sort",
+            "sort_by",
+            "dedup",
+            "pop",
+            "drain",
+            "append",
+            "swap_remove",
+            "get_or_insert",
+            "get_or_insert_with",
+            "take",
+            "replace",
+        ];
+        fn skip_ws(s: &str, mut i: usize) -> usize {
+            while let Some(c) = s[i..].chars().next() {
+                if !c.is_whitespace() {
+                    break;
+                }
+                i += c.len_utf8();
+            }
+            i
+        }
+        let mut hits = Vec::new();
+        for (at, _) in src.match_indices("app.cfg") {
+            let after = at + "app.cfg".len();
+            let borrowed = at.checked_sub(5).and_then(|start| src.get(start..at)) == Some("&mut ");
+            // The path: `.ident` parts, with whitespace (newlines too) between them.
+            let rest = &src[after..];
+            let mut end = 0;
+            let mut last = "";
+            loop {
+                let dot = skip_ws(rest, end);
+                if !rest[dot..].starts_with('.') {
+                    end = dot;
+                    break;
+                }
+                let start = dot + 1;
+                let len = rest[start..]
+                    .bytes()
+                    .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
+                    .count();
+                last = &rest[start..start + len];
+                end = start + len;
+            }
+            let tail = &rest[end..];
+            let write = if borrowed {
+                true
+            } else if tail.starts_with("==") || tail.starts_with("=>") {
+                false
+            } else if tail.starts_with('=')
+                || ["+=", "-=", "*=", "/=", "|=", "&=", "^=", "%="]
+                    .iter()
+                    .any(|op| tail.starts_with(op))
+            {
+                true
+            } else {
+                tail.starts_with('(') && IN_PLACE.contains(&last)
+            };
+            if write {
+                let op_len = if borrowed || tail.starts_with("==") || tail.starts_with("=>") {
+                    0
+                } else if tail.starts_with('=') || tail.starts_with('(') {
+                    1
+                } else {
+                    2
+                };
+                let stop = (after + end + op_len).min(src.len());
+                hits.push(src[at..stop].to_string());
+            }
+        }
+        hits
+    }
+
+    #[test]
+    fn cfg_writes_detects_direct_writes() {
+        for src in [
+            "app.cfg.gapless = v;",
+            "row_check(ui, \"x\", &mut app.cfg.gapless)",
+            "app.cfg.sleep_minutes += 1;",
+            "app.cfg.library_roots.remove(i);",
+            "app.cfg\n    .window\n    .library_w = Some(w);",
+        ] {
+            assert_eq!(cfg_writes(src).len(), 1, "{src:?}");
+        }
+        for src in [
+            "if app.cfg.x == y {}",
+            "app.cfg.x != y",
+            "app.cfg.x <= y",
+            "window_size(&app.cfg)",
+            "app.cfg.window.library_w.unwrap_or(LIBRARY_W)",
+            "app.cfg\n    .library_roots\n    .iter()",
+            "app.update_cfg(|c| c.gapless = v);",
+        ] {
+            assert!(cfg_writes(src).is_empty(), "{src:?}: {:?}", cfg_writes(src));
+        }
+    }
+
+    #[test]
+    fn ui_never_writes_cfg_directly() {
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/src/ui");
+        let mut files = 0;
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if !path.extension().is_some_and(|e| e == "rs") {
+                continue;
+            }
+            let text = std::fs::read_to_string(&path).unwrap();
+            let hits = cfg_writes(&text);
+            assert!(hits.is_empty(), "{}: {hits:?}", path.display());
+            files += 1;
+        }
+        assert!(files >= 10, "read only {files} UI files");
+    }
+
+    #[test]
+    fn update_cfg_marks_dirty() {
+        let src = include_str!("persist.rs");
+        let src = &src[..src.find("mod tests {").unwrap()];
+        let body = &src[src.find("pub fn update_cfg(").unwrap()..];
+        let body = &body[..body.find("\n    }\n").unwrap()];
+        assert!(body.contains("f(&mut self.cfg)"), "{body}");
+        assert!(body.contains("self.mark_cfg()"), "{body}");
+    }
+
     #[test]
     pub(super) fn debounce_waits_and_caps() {
         let t0 = Instant::now();
