@@ -22,3 +22,11 @@ why: the query TextEdit holds focus in the dialog; consuming plain Home/End woul
 evidence: measured: src/ui/jump_dialog.rs consumes keys before Modal::show while the query TextEdit has focus
 result: open
 
+## 2026-12-20T11:31:48Z — Bronnikov Aleksandr
+
+phase: -
+decision: Library tree keys are routed in App::logic (frame_actions loop) through library_panel::tree_key, not inside App::dispatch
+why: dispatch is also called by main-panel buttons and MPRIS; only key presses must reach the tree, and dispatch stays unchanged
+evidence: inferred: src/ui/main_panel.rs calls app.dispatch for buttons
+result: open
+
