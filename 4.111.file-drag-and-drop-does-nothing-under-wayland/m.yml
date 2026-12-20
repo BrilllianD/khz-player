@@ -1,11 +1,13 @@
-status: todo
+status: done
 tags:
 - bug
 - ui
 assignee: null
 created: 2026-10-21T16:40:19Z
-updated: 2026-10-21T16:40:19Z
+updated: 2026-12-20T10:26:36Z
 attachments: []
 links: []
 related:
 - '13'
+type: feature
+closed: 2026-12-20T10:26:36Z
