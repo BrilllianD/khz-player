@@ -10,6 +10,7 @@ use crate::app::{App, Confirm, PromptKind};
 use crate::audio::PlayerState;
 use crate::dialog::Purpose;
 use crate::library::{Meta, Track, format_duration};
+use crate::playlist::ClickMods;
 
 const ROW_H: f32 = 17.0;
 
@@ -368,27 +369,14 @@ fn rows(app: &mut App, ui: &mut Ui) {
         }
     }
 
-    let pl = &mut app.playlists[active];
     if let Some((i, m)) = clicked {
-        pl.cursor = Some(i);
-        if m.shift
-            && let Some(a) = pl.anchor
-        {
-            let (lo, hi) = (a.min(i), a.max(i));
-            if !m.ctrl {
-                pl.selected.clear();
-            }
-            pl.selected.extend(lo..=hi);
-        } else if m.ctrl {
-            if !pl.selected.remove(&i) {
-                pl.selected.insert(i);
-            }
-            pl.anchor = Some(i);
-        } else {
-            pl.selected.clear();
-            pl.selected.insert(i);
-            pl.anchor = Some(i);
-        }
+        app.playlists[active].click(
+            i,
+            ClickMods {
+                ctrl: m.ctrl,
+                shift: m.shift,
+            },
+        );
     }
     if let Some(i) = play {
         app.play_index(active, i);

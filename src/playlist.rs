@@ -41,6 +41,13 @@ pub enum Move {
     Last,
 }
 
+/// Modifier keys held during a row click.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ClickMods {
+    pub ctrl: bool,
+    pub shift: bool,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Playlist {
     /// Database row id; `None` until first saved.
@@ -428,6 +435,29 @@ impl Playlist {
         self.reorder_by_path(|tracks| tracks.shuffle(&mut rand::rng()));
     }
 
+    /// Applies a row click to cursor, selection and anchor.
+    pub fn click(&mut self, i: usize, mods: ClickMods) {
+        self.cursor = Some(i);
+        if mods.shift
+            && let Some(a) = self.anchor
+        {
+            let (lo, hi) = (a.min(i), a.max(i));
+            if !mods.ctrl {
+                self.selected.clear();
+            }
+            self.selected.extend(lo..=hi);
+        } else if mods.ctrl {
+            if !self.selected.remove(&i) {
+                self.selected.insert(i);
+            }
+            self.anchor = Some(i);
+        } else {
+            self.selected.clear();
+            self.selected.insert(i);
+            self.anchor = Some(i);
+        }
+    }
+
     pub fn select_all(&mut self) {
         self.selected = (0..self.tracks.len()).collect();
     }
@@ -617,6 +647,16 @@ mod tests {
         let mut p = Playlist::new("t");
         p.add((0..n).map(|i| Track::from_path(PathBuf::from(format!("/m/{i}.mp3")))));
         p
+    }
+
+    #[test]
+    fn click_plain_selects_one_and_sets_anchor() {
+        let mut p = pl(5);
+        p.selected = [1, 3].into();
+        p.click(2, ClickMods::default());
+        assert_eq!(p.selected, [2].into());
+        assert_eq!(p.anchor, Some(2));
+        assert_eq!(p.cursor, Some(2));
     }
 
     #[test]
