@@ -14,3 +14,11 @@ why: Date added means when the track entered the library, which cp -p or rsync -
 evidence: inferred: upsert_track in src/library/db.rs is the only writer of track rows (scanner apply_read, downloads upsert_one)
 result: open
 
+## 2026-12-20T11:06:27Z — Bronnikov Aleksandr
+
+phase: -
+decision: v7 backfill copies tracks.mtime into added_at inside the migration for rows with mtime <> -1; no filesystem stat under the BEGIN IMMEDIATE lock
+why: User answer Q2 is file mtime; the stored mtime column is the file stamp from the last read, and stat-ing every file under the write lock could exceed the 5 s busy timeout of a concurrent opener on slow mounts
+evidence: measured: migrate_v6 sets mtime = -1 for all rows, BUSY_TIMEOUT is 5 s in src/library/db.rs
+result: open
+
