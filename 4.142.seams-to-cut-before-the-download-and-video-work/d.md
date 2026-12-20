@@ -22,3 +22,7 @@ on it
 
 Slice 12 Task 2: key-check tests committed in 791ddc6 (stale answer dropped for both slots, separate slot generations, worker answers the last request per slot). Task 1's planted defects now go red on committed tests. 142 stays open for its remaining seams.
 
+## 2026-12-20T12:49:37Z — Bronnikov Aleksandr
+
+Slice 13 Task 1: App::update_cfg added in src/app/persist.rs; every config write in src/ui/ goes through it (settings, EQ header, library width, library_roots.remove). C3 grep prints 0 for every src/ui file. Task 2 (source-scan key check) still open.
+
