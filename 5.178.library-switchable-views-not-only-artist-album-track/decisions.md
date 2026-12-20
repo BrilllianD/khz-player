@@ -102,3 +102,11 @@ why: no ported test had a group holding both child groups and its own tracks, so
 evidence: measured: the planted defect failed the test with left [0, 1], right [1, 0]
 result: open
 
+## 2026-12-20T14:07:24Z — Bronnikov Aleksandr
+
+phase: -
+decision: Added an exact FolderTree display-order assertion inside switching_views_keeps_search_and_every_track, beyond the plan's listed assertions.
+why: The dispatch requires the committed tests to go red on Task 1 step 3's child-groups-before-own-tracks defect, and the plan's set-equality checks cannot see that order.
+evidence: measured: with own tracks collected first the test panicked left [5, 0, 1, 2, 3, 7, 4, 6] right [0, 1, 2, 3, 5, 4, 7, 6]
+result: open
+
