@@ -18,3 +18,7 @@ Slice 12 Task 1 is in commit 9a83cde: both covers now use the one lookup thread.
 
 on it
 
+## 2026-12-20T12:45:32Z — Bronnikov Aleksandr
+
+Slice 12 Task 2: key-check tests committed in 791ddc6 (stale answer dropped for both slots, separate slot generations, worker answers the last request per slot). Task 1's planted defects now go red on committed tests. 142 stays open for its remaining seams.
+
