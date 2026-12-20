@@ -6,3 +6,11 @@ why: t_play on the Video backend with engine state Playing seeks mpv to 0, resta
 evidence: inferred: src/app/transport.rs t_play Playing arm calls v.seek(Duration::ZERO)
 result: open
 
+## 2026-12-20T11:06:44Z — Bronnikov Aleksandr
+
+phase: -
+decision: Re-enable with engine Stopped loads the track into mpv stopped at 0
+why: leaving it on the engine makes Play continue as audio, the bug of 176; symmetric with off-path Handover::Load
+evidence: inferred: App::play calls t_play when now is Some, engine Command::Play
+result: open
+
