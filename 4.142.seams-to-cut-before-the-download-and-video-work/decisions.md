@@ -22,3 +22,11 @@ why: App::new needs an eframe CreationContext, audio, database and MPRIS, so no 
 evidence: measured: src/app/mod.rs App::new(cc: &eframe::CreationContext, ...) starts AudioHandle, db::open, mpris::start; no test constructs App; precedent include_str! source test in src/mpris.rs serve_claims_instance_name_before_player
 result: open
 
+## 2026-12-20T11:13:37Z — Bronnikov Aleksandr
+
+phase: -
+decision: settings.rs library_roots.remove(i) also goes through update_cfg although the C3 grep does not match it
+why: it is a UI config write; leaving it direct would keep a second style and the key-check scan bans in-place mutating calls on app.cfg
+evidence: measured: src/ui/settings.rs 'app.cfg.library_roots.remove(i);' followed by app.mark_cfg()
+result: open
+
