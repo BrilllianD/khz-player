@@ -4,10 +4,12 @@ use egui::{Id, Key, Modal, RichText};
 
 use crate::app::{App, JumpState};
 use crate::library::Track;
+use crate::playlist::Move;
 use crate::ui::playlist_panel::ScrollMode;
 use crate::ui::search;
 
 const MAX_SHOWN: usize = 200;
+const LIST_H: f32 = 360.0;
 
 fn hits(tracks: &[Track], query: &str) -> Vec<usize> {
     let terms = search::terms(query);
@@ -42,6 +44,23 @@ fn row_at_cursor(hits: &[usize], cursor: usize) -> Option<usize> {
     hits.get(cursor).copied()
 }
 
+/// One cursor step over `len` hits, clamped to the list; an empty list gives 0.
+fn step_cursor(cursor: usize, len: usize, mv: Move, page: usize) -> usize {
+    if len == 0 {
+        return 0;
+    }
+    let clamp = |v: isize| v.clamp(0, len as isize - 1) as usize;
+    match mv {
+        Move::By(d) => clamp(cursor as isize + d),
+        Move::Page(d) => {
+            let step = page.saturating_sub(1).max(1) as isize;
+            clamp(cursor as isize + d * step)
+        }
+        Move::First => 0,
+        Move::Last => len - 1,
+    }
+}
+
 pub fn show(app: &mut App, ctx: &egui::Context) {
     let Some(jump) = &mut app.ui.jump else {
         return;
@@ -51,19 +70,34 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     refresh_hits(jump, app.active, &pl.tracks);
     let hits = jump.hits.clone();
 
-    let (up, down, ctrl_enter, enter) = ctx.input_mut(|i| {
+    let s = ctx.global_style();
+    let row_h = s.spacing.interact_size.y + s.spacing.item_spacing.y;
+    let page = ((LIST_H / row_h) as usize).max(1);
+    let (up, down, page_up, page_down, first, last, ctrl_enter, enter) = ctx.input_mut(|i| {
         (
             i.consume_key(egui::Modifiers::NONE, Key::ArrowUp),
             i.consume_key(egui::Modifiers::NONE, Key::ArrowDown),
+            i.consume_key(egui::Modifiers::NONE, Key::PageUp),
+            i.consume_key(egui::Modifiers::NONE, Key::PageDown),
+            i.consume_key(egui::Modifiers::CTRL, Key::Home),
+            i.consume_key(egui::Modifiers::CTRL, Key::End),
             i.consume_key(egui::Modifiers::CTRL, Key::Enter),
             i.consume_key(egui::Modifiers::NONE, Key::Enter),
         )
     });
-    if up {
-        jump.cursor = jump.cursor.saturating_sub(1);
-    }
-    if down {
-        jump.cursor = clamp_cursor(jump.cursor + 1, &hits);
+    let moves = [
+        (up, Move::By(-1)),
+        (down, Move::By(1)),
+        (page_up, Move::Page(-1)),
+        (page_down, Move::Page(1)),
+        (first, Move::First),
+        (last, Move::Last),
+    ];
+    let moved = moves.iter().any(|(fired, _)| *fired);
+    for (fired, mv) in moves {
+        if fired {
+            jump.cursor = step_cursor(jump.cursor, hits.len(), mv, page);
+        }
     }
     jump.cursor = clamp_cursor(jump.cursor, &hits);
 
@@ -87,8 +121,8 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
             jump.cursor = 0;
         }
         egui::ScrollArea::vertical()
-            .max_height(360.0)
-            .min_scrolled_height(360.0)
+            .max_height(LIST_H)
+            .min_scrolled_height(LIST_H)
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 for (n, &i) in hits.iter().enumerate() {
@@ -103,7 +137,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                             .monospace()
                             .color(if sel { theme.text_bright } else { theme.text }),
                     );
-                    if sel && (up || down) {
+                    if sel && moved {
                         r.scroll_to_me(None);
                     }
                     if r.clicked() {
@@ -116,9 +150,11 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
             te.request_focus();
         }
         ui.label(
-            RichText::new("Enter play · Ctrl+Enter enqueue · Esc close · ↑↓ select")
-                .small()
-                .color(theme.text_dim),
+            RichText::new(
+                "Enter play · Ctrl+Enter enqueue · Esc close · ↑↓ PgUp PgDn Ctrl+Home/End select",
+            )
+            .small()
+            .color(theme.text_dim),
         );
     });
     let close = resp.should_close();
@@ -166,6 +202,18 @@ mod tests {
         assert_eq!(h.len(), MAX_SHOWN);
         assert_eq!(h.last(), Some(&199));
         assert_eq!(hits(&tracks, "").len(), MAX_SHOWN);
+    }
+
+    #[test]
+    fn step_cursor_keys() {
+        assert_eq!(step_cursor(0, 50, Move::Page(1), 10), 9);
+        assert_eq!(step_cursor(45, 50, Move::Page(1), 10), 49);
+        assert_eq!(step_cursor(5, 50, Move::Page(-1), 10), 0);
+        assert_eq!(step_cursor(7, 50, Move::First, 10), 0);
+        assert_eq!(step_cursor(7, 50, Move::Last, 10), 49);
+        assert_eq!(step_cursor(0, 50, Move::By(-1), 10), 0);
+        assert_eq!(step_cursor(3, 0, Move::Last, 10), 0);
+        assert_eq!(step_cursor(0, 50, Move::Page(1), 1), 1);
     }
 
     #[test]

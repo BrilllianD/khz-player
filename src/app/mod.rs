@@ -540,6 +540,25 @@ impl App {
             Action::SetVolume(v) => self.set_volume(v),
             Action::SetShuffle(on) => self.set_shuffle(on),
             Action::SetRepeat(r) => self.set_repeat(r),
+            Action::FocusLibrarySearch => {
+                if !self.cfg.show_library {
+                    self.cfg.show_library = true;
+                    self.resize_window(ctx);
+                }
+                self.ui.playlist_focus = false;
+                self.ui.library_search_focus = true;
+            }
+            Action::NextPlaylist | Action::PrevPlaylist => {
+                let to = playlists::cycled(
+                    self.active,
+                    self.playlists.len(),
+                    matches!(a, Action::NextPlaylist),
+                );
+                if to != self.active {
+                    self.active = to;
+                    self.mark_cfg();
+                }
+            }
         }
     }
 
@@ -593,12 +612,10 @@ impl eframe::App for App {
         self.handle_theme(ctx);
         self.handle_drops(ctx);
 
-        if !self.modal_open() && shortcuts_allowed(ctx) {
-            for a in shortcuts::collect(ctx, self.ui.playlist_focus) {
-                self.dispatch(ctx, a);
-            }
-        } else {
-            shortcuts::suspend(ctx);
+        let modal = self.modal_open();
+        let playlist_focus = self.ui.playlist_focus;
+        for a in shortcuts::frame_actions(ctx, modal, &mut self.ui.key_nav, playlist_focus) {
+            self.dispatch(ctx, a);
         }
 
         let playing = self.state == PlayerState::Playing;
@@ -716,18 +733,6 @@ fn animates(playing: bool, video: bool, idle: bool) -> bool {
     (playing && !video) || !idle
 }
 
-/// Whether the global keys apply: not while text is being edited. Any other focused widget
-/// (a clicked button, a slider) gives up focus so it does not swallow the keys.
-fn shortcuts_allowed(ctx: &egui::Context) -> bool {
-    if ctx.text_edit_focused() {
-        return false;
-    }
-    if let Some(id) = ctx.memory(|m| m.focused()) {
-        ctx.memory_mut(|m| m.surrender_focus(id));
-    }
-    true
-}
-
 pub(crate) fn expand_tilde(p: &Path) -> PathBuf {
     if let Ok(rest) = p.strip_prefix("~")
         && let Some(b) = directories::BaseDirs::new()
@@ -740,24 +745,6 @@ pub(crate) fn expand_tilde(p: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// Runs two frames; `add` shows the widget (frame 1 gives it focus); returns the verdict and
-    /// the focused id after the second frame.
-    fn gate(add: impl Fn(&mut egui::Ui, bool)) -> (bool, bool) {
-        let ctx = egui::Context::default();
-        let mut out = (false, false);
-        for frame in 0..2 {
-            ctx.run_ui(egui::RawInput::default(), |ui| {
-                add(ui, frame == 0);
-                if frame == 1 {
-                    out.0 = shortcuts_allowed(ui.ctx());
-                    out.1 = ui.ctx().memory(|m| m.focused()).is_some();
-                }
-            })
-            .drop_without_applying_deltas();
-        }
-        out
-    }
 
     fn lit_spectrum() -> (Spectrum, rtrb::Producer<f32>, rtrb::Consumer<f32>) {
         let mut s = Spectrum::new(48000);
@@ -806,31 +793,6 @@ mod tests {
         assert!(!animates(true, true, true));
         assert!(animates(true, true, false));
         assert!(!animates(false, false, true));
-    }
-
-    #[test]
-    fn focused_button_does_not_block_shortcuts() {
-        let (allowed, still_focused) = gate(|ui, first| {
-            let r = ui.button("b");
-            if first {
-                r.request_focus();
-            }
-        });
-        assert!(allowed);
-        assert!(!still_focused);
-    }
-
-    #[test]
-    fn text_edit_blocks_shortcuts() {
-        let mut text = String::new();
-        let cell = std::cell::RefCell::new(&mut text);
-        let (allowed, _) = gate(|ui, first| {
-            let r = ui.add(egui::TextEdit::singleline(&mut **cell.borrow_mut()));
-            if first {
-                r.request_focus();
-            }
-        });
-        assert!(!allowed);
     }
 
     #[test]

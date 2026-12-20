@@ -62,6 +62,12 @@ pub enum Action {
     SetShuffle(bool),
     /// MPRIS LoopStatus.
     SetRepeat(Repeat),
+    /// Ctrl+F: focus the library search (shows the library when hidden).
+    FocusLibrarySearch,
+    /// Ctrl+PgDn: next playlist tab, wrapping to the first.
+    NextPlaylist,
+    /// Ctrl+PgUp: previous playlist tab, wrapping to the last.
+    PrevPlaylist,
 }
 
 /// Matching is exact on Alt and Shift (see `binding_matches`), so no two rows of a table match
@@ -95,6 +101,9 @@ const BINDINGS: &[(Modifiers, Key, Action)] = &[
     (Modifiers::CTRL, Key::T, Action::ToggleTimeDisplay),
     (Modifiers::CTRL, Key::S, Action::SleepTimer),
     (Modifiers::CTRL, Key::D, Action::ToggleDoubleSize),
+    (Modifiers::CTRL, Key::F, Action::FocusLibrarySearch),
+    (Modifiers::CTRL, Key::PageDown, Action::NextPlaylist),
+    (Modifiers::CTRL, Key::PageUp, Action::PrevPlaylist),
 ];
 
 /// Consumed before BINDINGS while the playlist has focus (set by a click in it): the cursor
@@ -318,6 +327,79 @@ pub fn collect(ctx: &egui::Context, playlist_focus: bool) -> Vec<Action> {
         actions.push(Action::StopAfterCurrent);
     }
     actions
+}
+
+/// Focus facts of one frame, read in `App::logic` before the panels draw.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FocusFacts {
+    /// `ctx.text_edit_focused()`.
+    pub text_edit: bool,
+    /// `ctx.memory(|m| m.focused()).is_some()`.
+    pub focused: bool,
+    /// A Key::Tab press, no modifiers or Shift only, in `i.events`.
+    pub tab: bool,
+    /// `i.pointer.any_pressed()`.
+    pub pointer_pressed: bool,
+}
+
+pub fn focus_facts(ctx: &egui::Context) -> FocusFacts {
+    let tab = ctx.input(|i| {
+        i.events.iter().any(|e| {
+            matches!(
+                e,
+                egui::Event::Key {
+                    key: Key::Tab,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } if !modifiers.any() || modifiers.shift_only()
+            )
+        })
+    });
+    FocusFacts {
+        text_edit: ctx.text_edit_focused(),
+        focused: ctx.memory(|m| m.focused()).is_some(),
+        tab,
+        pointer_pressed: ctx.input(|i| i.pointer.any_pressed()),
+    }
+}
+
+/// Whether the global keys apply this frame; updates the key-nav mark.
+///
+/// The `else` matters: in the Tab frame egui has not yet handed focus to the next widget when
+/// `logic` runs, so the missing focus must not clear the mark the Tab just set.
+pub fn keys_allowed(f: FocusFacts, key_nav: &mut bool) -> bool {
+    if f.pointer_pressed {
+        *key_nav = false;
+    }
+    if f.tab {
+        *key_nav = true;
+    } else if !f.focused {
+        *key_nav = false;
+    }
+    !f.text_edit && !*key_nav
+}
+
+/// One frame of global keys: modal and focus gate, focus surrender, then `collect` or `suspend`.
+pub fn frame_actions(
+    ctx: &egui::Context,
+    modal: bool,
+    key_nav: &mut bool,
+    playlist_focus: bool,
+) -> Vec<Action> {
+    if modal {
+        *key_nav = false;
+        suspend(ctx);
+        return Vec::new();
+    }
+    if !keys_allowed(focus_facts(ctx), key_nav) {
+        suspend(ctx);
+        return Vec::new();
+    }
+    if let Some(id) = ctx.memory(|m| m.focused()) {
+        ctx.memory_mut(|m| m.surrender_focus(id));
+    }
+    collect(ctx, playlist_focus)
 }
 
 #[cfg(test)]
@@ -699,6 +781,24 @@ mod tests {
         assert_eq!(press(false, c, Key::D), [Action::ToggleDoubleSize]);
         assert_eq!(press(true, c, Key::D), [Action::ToggleDoubleSize]);
         assert!(press(false, Modifiers::NONE, Key::D).is_empty());
+    }
+
+    #[test]
+    fn new_global_bindings() {
+        let (n, c) = (Modifiers::NONE, Modifiers::CTRL);
+        for focus in [false, true] {
+            assert_eq!(press(focus, c, Key::F), [Action::FocusLibrarySearch]);
+            assert_eq!(press(focus, c, Key::PageDown), [Action::NextPlaylist]);
+            assert_eq!(press(focus, c, Key::PageUp), [Action::PrevPlaylist]);
+        }
+        assert_eq!(
+            press(true, n, Key::PageDown),
+            [Action::Cursor(Move::Page(1), false)]
+        );
+        assert!(press(false, n, Key::PageDown).is_empty());
+        assert!(press(false, c | Modifiers::SHIFT, Key::PageDown).is_empty());
+        assert!(press(false, n, Key::F).is_empty());
+        assert!(press(false, Modifiers::ALT, Key::F).is_empty());
     }
 
     #[test]

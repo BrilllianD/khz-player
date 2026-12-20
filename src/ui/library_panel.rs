@@ -186,11 +186,14 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                 .desired_height(14.0),
         );
     }
-    ui.add(
+    let resp = ui.add(
         egui::TextEdit::singleline(&mut app.ui.library_search)
             .hint_text("Search artist, album, title…")
             .desired_width(f32::INFINITY),
     );
+    if std::mem::take(&mut app.ui.library_search_focus) {
+        resp.request_focus();
+    }
 
     refresh(
         &mut app.ui.library_cache,

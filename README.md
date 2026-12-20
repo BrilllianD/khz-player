@@ -141,7 +141,11 @@ only the Arch package, with no Docker, from a dirty or untagged tree.
 | `L` | Add files (opens the file dialog) |
 | `Ctrl+L` | Download a URL with yt-dlp |
 | `Ctrl+P` | Open the settings |
+| `Ctrl+F` | Focus the library search (shows the library when hidden) |
+| `Ctrl+PgDn` `Ctrl+PgUp` | Next / previous playlist (wraps around) |
+| `Tab` `Shift+Tab` | Move keyboard focus through the buttons, EQ sliders and presets; `↑` `↓` move a focused slider, `Space` `Enter` press a focused button; `Esc` or a click returns the keys to the player |
 | `J` | Jump to a track by name |
+| `↑` `↓` `PgUp` `PgDn` `Ctrl+Home` `Ctrl+End` (jump dialog) | Select a track, move by a page, go to the first / last hit |
 | `Q` (playlist focused) | Queue / unqueue the selected tracks, or the cursor track when none is selected (played next, in order; Ctrl+Enter in the jump dialog) |
 | `↑` `↓` (playlist focused) | Move the cursor |
 | `Shift+↑` `Shift+↓` | Extend the selection |
@@ -161,6 +165,11 @@ only the Arch package, with no Docker, from a dirty or untagged tree.
 Clicking the playlist gives it keyboard focus (its border turns the accent
 color); clicking anywhere else or hiding it returns the arrows to volume. Holding a key repeats only seek, volume and
 cursor or block moves; toggles and one-shot keys fire once per press.
+
+`Tab` / `Shift+Tab` move keyboard focus through the widgets. While a widget reached this way
+holds focus, the global keys wait, so arrows move a focused slider and `Space` / `Enter` press a
+focused button or open a focused combo box. `Esc` or a click clears that focus and returns the
+keys to the player.
 
 ## Mouse
 

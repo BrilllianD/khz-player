@@ -501,6 +501,15 @@ fn lists_after_delete(
     }
 }
 
+/// The playlist tab `forward` steps from `active`, wrapping around; `len` 0 or 1 keeps `active`.
+pub(super) fn cycled(active: usize, len: usize, forward: bool) -> usize {
+    match len {
+        0 | 1 => active,
+        _ if forward => (active + 1) % len,
+        _ => (active + len - 1) % len,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -648,5 +657,15 @@ mod tests {
         assert_eq!(lists_after_delete(2, 2, 2, 2), (1, 1, true));
         assert_eq!(lists_after_delete(0, 2, 0, 2), (0, 1, false));
         assert_eq!(lists_after_delete(0, 0, 0, 1), (0, 0, true));
+    }
+
+    #[test]
+    fn cycled_wraps() {
+        assert_eq!(cycled(0, 3, true), 1);
+        assert_eq!(cycled(2, 3, true), 0);
+        assert_eq!(cycled(0, 3, false), 2);
+        assert_eq!(cycled(1, 3, false), 0);
+        assert_eq!(cycled(0, 1, true), 0);
+        assert_eq!(cycled(0, 0, false), 0);
     }
 }
