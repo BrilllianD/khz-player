@@ -1,0 +1,8 @@
+## 2026-12-20T11:15:57Z — Bronnikov Aleksandr
+
+phase: -
+decision: EQ keyboard reach (Q10): Tab/Shift+Tab focus is kept (key-nav mode) and global keys are suspended while a Tab-focused widget holds focus; a pointer press, Escape or loss of focus ends it. No EQ-specific code.
+why: shortcuts_allowed surrenders every non-text focus each frame, so egui focus traversal cannot reach EQ sliders today; restricting the kept focus to EQ ids would make the Tab chain through the main panel unreachable
+evidence: measured: src/app/mod.rs shortcuts_allowed surrenders focus; egui 0.36.2 memory/mod.rs Focus::begin_pass handles Tab/arrows/Escape, slider.rs locks vertical arrows when focused
+result: open
+
