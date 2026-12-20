@@ -1052,6 +1052,101 @@ mod tests {
     use std::os::unix::ffi::OsStrExt;
 
     #[test]
+    fn stale_cover_answer_is_dropped() {
+        let mut g = CoverGens::default();
+        let a = g.bump(CoverSlot::Now);
+        let b = g.bump(CoverSlot::Now);
+        let older = (
+            CoverSlot::Now,
+            a,
+            PathBuf::from("/m/a.mp3"),
+            Some(PathBuf::from("/c/a.jpg")),
+        );
+        let newer = (
+            CoverSlot::Now,
+            b,
+            PathBuf::from("/m/b.mp3"),
+            Some(PathBuf::from("/c/b.jpg")),
+        );
+
+        let got = fresh_answers(&g, vec![older.clone(), newer.clone()]);
+        assert_eq!(
+            got,
+            vec![newer.clone()],
+            "older answer before the newer one"
+        );
+
+        let got = fresh_answers(&g, vec![newer.clone(), older.clone()]);
+        assert_eq!(got, vec![newer], "stale answer after the newer one");
+
+        let future = (CoverSlot::Now, b + 1, PathBuf::from("/m/c.mp3"), None);
+        assert!(
+            fresh_answers(&g, vec![future]).is_empty(),
+            "an answer newer than every request is not current"
+        );
+    }
+
+    #[test]
+    fn cover_slots_have_separate_generations() {
+        let mut g = CoverGens::default();
+        let info = g.bump(CoverSlot::Info);
+        let first_now = g.bump(CoverSlot::Now);
+        let second_now = g.bump(CoverSlot::Now);
+        let info_answer = (CoverSlot::Info, info, PathBuf::from("/m/i.mp3"), None);
+        let stale_now = (CoverSlot::Now, first_now, PathBuf::from("/m/n.mp3"), None);
+
+        // Now requests do not invalidate the Info slot.
+        assert!(g.is_current(CoverSlot::Info, info));
+        assert_eq!(
+            fresh_answers(&g, vec![info_answer.clone()]),
+            vec![info_answer]
+        );
+        // Within the Now slot only the newest generation is current.
+        assert!(!g.is_current(CoverSlot::Now, first_now));
+        assert!(g.is_current(CoverSlot::Now, second_now));
+        assert!(fresh_answers(&g, vec![stale_now]).is_empty());
+    }
+
+    #[test]
+    fn cover_worker_answers_last_request_per_slot() {
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let (out_tx, out_rx) = crossbeam_channel::unbounded();
+        for req in [
+            (CoverSlot::Now, 1, PathBuf::from("/m/a.mp3")),
+            (CoverSlot::Info, 1, PathBuf::from("/m/x.mp3")),
+            (CoverSlot::Now, 2, PathBuf::from("/m/b.mp3")),
+            (CoverSlot::Info, 2, PathBuf::from("/m/y.mp3")),
+            (CoverSlot::Now, 3, PathBuf::from("/m/c.mp3")),
+        ] {
+            tx.send(req).unwrap();
+        }
+        drop(tx);
+        let looked = std::cell::RefCell::new(Vec::new());
+        cover_worker(
+            rx,
+            out_tx,
+            |p| {
+                looked.borrow_mut().push(p.to_path_buf());
+                None
+            },
+            || {},
+        );
+        let got: Vec<_> = out_rx.try_iter().collect();
+        assert_eq!(
+            got,
+            vec![
+                (CoverSlot::Now, 3, PathBuf::from("/m/c.mp3"), None),
+                (CoverSlot::Info, 2, PathBuf::from("/m/y.mp3"), None),
+            ]
+        );
+        assert_eq!(
+            *looked.borrow(),
+            vec![PathBuf::from("/m/c.mp3"), PathBuf::from("/m/y.mp3")],
+            "one lookup per answered slot"
+        );
+    }
+
+    #[test]
     fn cover_worker_looks_up_only_the_last_waiting_request() {
         let (tx, rx) = crossbeam_channel::unbounded();
         let (out_tx, out_rx) = crossbeam_channel::unbounded();
