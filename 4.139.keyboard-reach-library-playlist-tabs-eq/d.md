@@ -18,3 +18,7 @@ Slice 17b task 1 landed: clicking the library panel focuses the tree (accent bor
 
 6334756: routing tests pin that tree focus swallows Delete and Ctrl+Up/Down and turns Up/Down into tree cursor keys, never playlist edits or volume; cursor, Enter, Ctrl+A, Q and README landed in 05500df
 
+## 2026-12-20T14:56:01Z — Bronnikov Aleksandr
+
+1d01961: fix wave slice 17b F1 — App::logic refreshes the tree cache before applying a tree key, so Enter/Q after a rescan cannot append shifted indices; test stale_tree_cache_does_not_add_a_wrong_track_after_rescan.
+
