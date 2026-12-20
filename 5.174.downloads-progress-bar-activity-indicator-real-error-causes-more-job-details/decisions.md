@@ -62,3 +62,11 @@ why: Without it the stdout and stderr pump threads race, so the check stayed gre
 evidence: measured: test failed with Failed("garbage") on the defect, passed with the fix
 result: open
 
+## 2026-12-20T13:14:25Z — Bronnikov Aleksandr
+
+phase: -
+decision: Title strip: register the drag area and the download indicator in one private helper, title_interactions, called before the window buttons; the indicator is registered after the drag area but before the gear/close/min buttons.
+why: The plan's proof for the click was a hand check, which a locked session cannot run; a helper that owns both registrations makes the hit-test order testable in a committed unit test. The buttons do not overlap the indicator, so registering them after it does not change their hit test.
+evidence: measured: cargo test indicator_click_wins_over_title_drag is green, and red when the indicator is registered before title-drag; src/ui/main_panel.rs:432
+result: open
+
