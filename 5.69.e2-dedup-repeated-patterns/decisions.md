@@ -30,3 +30,11 @@ why: accessor keeps call sites destructuring as today; free fn (not Playlist met
 evidence: inferred: 5 tuple sites in playback.rs/events.rs, 2 Default sites in app/mod.rs App::new and playlists.rs delete_playlist
 result: open
 
+## 2026-12-20T11:12:58Z — Bronnikov Aleksandr
+
+phase: -
+decision: MPRIS routing adds 7 Action variants after MoveSelected: Resume, Pause, SeekOrNext(i64 us), SeekTo(Duration), SetVolume(f32), SetShuffle(bool), SetRepeat(Repeat); pure fn mpris_to_action in src/app/events.rs maps every MprisAction except Raise, Quit, OpenUri, Forward
+why: MPRIS Play/Pause/Seek semantics differ from existing key actions (X restarts, C toggles, SeekRel never skips); reusing them would regress media keys. Seek keeps microseconds so seek_past_end sees the exact offset.
+evidence: inferred: src/app/events.rs handle_mpris arms vs src/app/mod.rs dispatch arms
+result: open
+
