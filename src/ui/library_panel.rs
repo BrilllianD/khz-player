@@ -61,6 +61,8 @@ pub struct Cache {
     top: Vec<usize>,
     /// Tracks listed outside every group (Track list), library indices.
     loose: Vec<usize>,
+    /// Search-surviving library indices of the current build, ascending.
+    keep: Vec<usize>,
     /// Expanded group headers, by node id.
     open: HashSet<String>,
     /// Visible lines as of the last build; valid while `lines_for` is `Some`.
@@ -145,6 +147,7 @@ pub fn refresh(cache: &mut Cache, library: &[Track], generation: u64, query: &st
     cache.groups = groups;
     cache.top = top;
     cache.loose = tree.loose;
+    cache.keep = keep;
     cache.built = Some(Built {
         generation,
         query: query.to_string(),
@@ -483,11 +486,27 @@ impl Cache {
         out
     }
 
-    /// Stable key of a drawn row (C7 group id or library index).
+    /// The view the current tree was built for.
+    fn view(&self) -> LibraryView {
+        self.built.as_ref().map(|b| b.view).unwrap_or_default()
+    }
+
+    /// Stable key of a drawn row (C7 group id or library index). The view is
+    /// part of a group key: node ids are unique within one tree, not across
+    /// views, and a selection survives a view switch.
     pub fn key(&self, row: Row) -> Key {
         match row {
-            Row::Group(i) => Key::Group(self.groups[i].id.clone()),
+            Row::Group(i) => Key::Group(self.view(), self.groups[i].id.clone()),
             Row::Track(i) => Key::Track(i),
+        }
+    }
+
+    /// Whether `k` names a row of the current tree. A key from another view,
+    /// or one hidden by the search, does not resolve.
+    pub(crate) fn resolves(&self, k: &Key) -> bool {
+        match k {
+            Key::Group(view, id) => *view == self.view() && self.groups.iter().any(|g| &g.id == id),
+            Key::Track(i) => self.keep.binary_search(i).is_ok(),
         }
     }
 
@@ -550,6 +569,7 @@ pub fn tree(
     let mut click: Option<(usize, ClickMods)> = None;
     let mut double: Option<(usize, Row)> = None;
     let count = cache.lines(searching).len();
+    let multi_sel = cache.sel.multi(cache);
     let header_font = egui::TextStyle::Body.resolve(ui.style());
     let track_font = FontId::monospace(11.0);
     // show_rows takes its row stride from this ui's spacing, so zero it
@@ -587,7 +607,7 @@ pub fn tree(
                             egui::StrokeKind::Inside,
                         );
                     }
-                    let multi = selected && cache.sel.len() > 1;
+                    let multi = selected && multi_sel;
                     let y = rect.center().y;
                     // A double click contains a click; handle it first so the
                     // click it would record cannot undo the selection restore.
@@ -701,7 +721,7 @@ pub fn tree(
         if let Some((pos, row)) = double
             && pos < keys.len()
         {
-            if cache.sel.double_click(&keys[pos]) {
+            if cache.sel.double_click(&keys[pos]) && cache.sel.multi(cache) {
                 act = Some(Act::Add(cache.sel.tracks(cache)));
             } else if let Row::Track(i) = row {
                 act = Some(Act::Replace(vec![i]));
@@ -1439,6 +1459,71 @@ mod tests {
     }
 
     #[test]
+    fn group_selection_does_not_leak_across_views() {
+        // The artist "Jazz" and the genre "Jazz" both key to "\u{1f}jazz":
+        // the top genre id and the top artist id have the same shape.
+        let lib = vec![
+            mixed_track(
+                "/m/Jazz/A1/1.mp3",
+                Some("Jazz"),
+                Some("A1"),
+                Some("Jazz"),
+                None,
+                None,
+            ),
+            mixed_track(
+                "/m/Other/B1/1.mp3",
+                Some("Other"),
+                Some("B1"),
+                Some("Jazz"),
+                None,
+                None,
+            ),
+            mixed_track(
+                "/m/Rock/C1/1.mp3",
+                Some("Rock"),
+                Some("C1"),
+                Some("Rock"),
+                None,
+                None,
+            ),
+        ];
+        let mut c = Cache::default();
+        refresh(&mut c, &lib, 1, "", &aa());
+        let jazz = top_row(&c, "Jazz  (1)");
+        let keys = c.line_keys(false);
+        let pos = keys
+            .iter()
+            .position(|k| k == &c.key(Row::Group(jazz)))
+            .expect("the artist line");
+        c.sel.click(&keys, pos, ClickMods::default());
+        assert_eq!(c.sel.tracks(&c), [0], "the artist selection adds its track");
+
+        refresh(
+            &mut c,
+            &lib,
+            1,
+            "",
+            &spec(LibraryView::GenreArtistAlbum, &[]),
+        );
+        let genre = top_row(&c, "Jazz  (2)");
+        assert!(
+            !c.sel.contains(&c.key(Row::Group(genre))),
+            "the genre with the colliding id is not selected"
+        );
+        assert!(
+            c.sel.tracks(&c).is_empty(),
+            "the hidden artist key adds none of the genre's tracks"
+        );
+
+        // Back in the artist view the same selection resolves again.
+        refresh(&mut c, &lib, 1, "", &aa());
+        let jazz = top_row(&c, "Jazz  (1)");
+        assert!(c.sel.contains(&c.key(Row::Group(jazz))));
+        assert_eq!(c.sel.tracks(&c), [0]);
+    }
+
+    #[test]
     fn double_click_appends_the_collapsed_selection() {
         use egui::{Event, Modifiers, PointerButton, Pos2};
 
@@ -1536,5 +1621,108 @@ mod tests {
             panic!("the double click did not append the selection");
         };
         assert_eq!(v, [0, 1]);
+    }
+
+    #[test]
+    fn double_click_on_the_only_visible_selected_track_plays_it() {
+        use egui::{Event, Modifiers, PointerButton, Pos2};
+
+        let lib = vec![
+            track("Artist", "A1", 1, "hidden"),
+            track("Beta", "B1", 1, "two"),
+        ];
+        let mut c = Cache::default();
+        refresh(&mut c, &lib, 1, "", &aa());
+        let artist = top_row(&c, "Artist  (1)");
+        let all: Vec<usize> = (0..c.groups.len()).collect();
+        for i in all {
+            c.toggle(Row::Group(i), false);
+        }
+        let keys = c.line_keys(false);
+        let pos = |k: &Key| keys.iter().position(|key| key == k).expect("a line");
+        c.sel
+            .click(&keys, pos(&c.key(Row::Group(artist))), ClickMods::default());
+        c.sel.click(
+            &keys,
+            pos(&c.key(Row::Track(1))),
+            ClickMods {
+                ctrl: true,
+                shift: false,
+            },
+        );
+        assert_eq!(c.sel.len(), 2, "an artist and a track are selected");
+
+        // The search hides the artist; only the track still resolves.
+        refresh(&mut c, &lib, 1, "two", &aa());
+        assert_eq!(
+            c.lines(true).len(),
+            3,
+            "the Beta header, its album and the track"
+        );
+        let track_line = 2;
+
+        let theme = Theme::winamp();
+        let ctx = egui::Context::default();
+        theme.apply(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(300.0, 200.0));
+        let row = |n: usize| pos2(40.0, n as f32 * ROW_H + ROW_H / 2.0);
+        let button = |n: usize, pressed: bool, modifiers: Modifiers| Event::PointerButton {
+            pos: row(n),
+            button: PointerButton::Primary,
+            pressed,
+            modifiers,
+        };
+        let run = |c: &mut Cache, events: Vec<Event>, time: f64| {
+            let mut act = None;
+            ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(time),
+                    events,
+                    ..Default::default()
+                },
+                |ui| act = tree(ui, c, &lib, true, &theme),
+            )
+            .drop_without_applying_deltas();
+            act
+        };
+        for _ in 0..3 {
+            run(&mut c, Vec::new(), 0.0);
+        }
+
+        let no = Modifiers::default();
+        run(
+            &mut c,
+            vec![
+                Event::ModifiersChanged(no),
+                Event::PointerMoved(row(track_line)),
+                button(track_line, true, no),
+            ],
+            1.00,
+        );
+        run(
+            &mut c,
+            vec![Event::ModifiersChanged(no), button(track_line, false, no)],
+            1.01,
+        );
+        assert_eq!(c.sel.len(), 1, "the first click collapses the selection");
+        run(
+            &mut c,
+            vec![
+                Event::ModifiersChanged(no),
+                Event::PointerMoved(row(track_line)),
+                button(track_line, true, no),
+            ],
+            1.10,
+        );
+        let act = run(
+            &mut c,
+            vec![Event::ModifiersChanged(no), button(track_line, false, no)],
+            1.11,
+        );
+        let Some(Act::Replace(v)) = act else {
+            panic!("a double click on the only visible selected track must play it");
+        };
+        assert_eq!(v, [1]);
     }
 }

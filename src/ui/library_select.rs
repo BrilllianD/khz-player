@@ -3,15 +3,18 @@
 
 use std::collections::HashSet;
 
+use crate::config::LibraryView;
 use crate::playlist::ClickMods;
 
 use super::library_panel::Cache;
 
 /// A selectable library row. Group ids are stable across rebuilds of one
 /// library generation; track indices are stable for the whole generation.
+/// Group ids are unique within one tree, not across views, so the view that
+/// built the id is part of the key.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Key {
-    Group(String),
+    Group(LibraryView, String),
     Track(usize),
 }
 
@@ -38,6 +41,16 @@ impl Selection {
 
     pub fn len(&self) -> usize {
         self.set.len()
+    }
+
+    /// True when at least two selected keys name a row of the current tree.
+    /// Keys hidden by the search or absent from the view do not count.
+    pub fn multi(&self, cache: &Cache) -> bool {
+        self.set
+            .iter()
+            .filter(|k| cache.resolves(k))
+            .nth(1)
+            .is_some()
     }
 
     pub fn contains(&self, k: &Key) -> bool {
