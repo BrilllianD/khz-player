@@ -30,3 +30,11 @@ why: Folder names are case-sensitive on Linux, so group_key would merge distinct
 evidence: inferred: C7 id rule plus Track.path is absolute (src/library/mod.rs Track)
 result: open
 
+## 2026-12-20T11:09:54Z — Bronnikov Aleksandr
+
+phase: -
+decision: sort_tracks: desc reverses only the primary key; ties fall back to ascending tree order (artist, album, disc, track, path) and None (duration, added_at) sorts last in both directions; GenreArtistAlbum folds genre with group_key, untagged under '(no genre)' placed last
+why: Stable, predictable order on ties; missing values at the end match the Slice 6 assumption 'None sorts last'; genre fold matches artist/album folding of today's tree
+evidence: inferred: src/ui/library_panel.rs refresh sort key
+result: open
+
