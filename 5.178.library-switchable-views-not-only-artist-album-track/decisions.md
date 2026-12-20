@@ -38,3 +38,11 @@ why: Stable, predictable order on ties; missing values at the end match the Slic
 evidence: inferred: src/ui/library_panel.rs refresh sort key
 result: open
 
+## 2026-12-20T11:20:39Z — Bronnikov Aleksandr
+
+phase: -
+decision: Slice 16 row model: panel flattens views::ViewTree into a pre-order Group arena; Row = Group(arena index) | Track(library index), Line { row, depth }; open state is a HashSet of node ids shared by all views; row_tracks(row) expands children before own tracks
+why: Copy+Hash rows give Slice 17 a selection model over one generic list; ids keep open state across rebuilds, views and library generations
+evidence: inferred: C7 node ids are stable and unique per tree; today's Row is Artist/Album specific (src/ui/library_panel.rs Row)
+result: open
+
