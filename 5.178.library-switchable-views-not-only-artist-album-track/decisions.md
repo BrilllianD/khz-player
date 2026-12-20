@@ -118,3 +118,11 @@ why: Task 2's scope is view switching, open state by id and config restore; a du
 evidence: measured: forcing the depth-0 threshold to 60 made it panic left 1 right 2
 result: open
 
+## 2026-12-20T14:09:00Z — Bronnikov Aleksandr
+
+phase: -
+decision: Superseded the previous choice: added forced_open_still_uses_the_depth_zero_threshold to this commit, rather than relying only on Task 1's committed threshold test.
+why: The dispatch asks that the tests committed here go red on each of Task 1's planted defects; the new test makes Task 1 step 9's defect covered by this commit's tests as well.
+evidence: measured: with the depth-0 threshold set to 60 the new test panicked with left 1 right 2
+result: open
+
