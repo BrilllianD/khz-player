@@ -841,4 +841,85 @@ mod tests {
         assert!(inside_root(Path::new("/m/a/x.opus"), &roots));
         assert!(!inside_root(Path::new("/m/ab/x.opus"), &roots));
     }
+
+    #[test]
+    fn key_check_failure_cause_and_retry_identical_request() {
+        use crate::job::Poll;
+        use crate::ui::jobs_dialog::{RowButton, details, row_button, state_text};
+        use std::io::Write;
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::{Duration, Instant};
+
+        let dir = crate::config::test_dir("dl-keycheck");
+        let script = dir.join("yt-dlp");
+        let body = "#!/bin/sh\n\
+                    echo 'WARNING: [youtube] x: Read timed out. Retrying (1/3)...' >&2\n\
+                    echo 'ERROR: [youtube] x: Read timed out' >&2\n\
+                    exit 1\n";
+        let mut f = std::fs::File::create(&script).unwrap();
+        f.write_all(body.as_bytes()).unwrap();
+        drop(f);
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let original = Request {
+            url: "https://example.com/v".into(),
+            dest: dir.join("dest"),
+            keep_video: true,
+            playlist: true,
+            max_height: 720,
+        };
+        let mut q = DownloadQueue::default();
+        let id = q.push(original.clone());
+        let first = q.pop_next().expect("starts");
+        let mut job = download::start(
+            first.req,
+            Tools {
+                ytdlp: script,
+                ffmpeg: "ffmpeg".into(),
+            },
+            dir.join("root"),
+            egui::Context::default(),
+        );
+        let start = Instant::now();
+        while !job.is_finished() {
+            assert!(
+                start.elapsed() < Duration::from_secs(10),
+                "download job did not finish"
+            );
+            for item in job.poll() {
+                match item {
+                    Poll::Event(ev) => q.apply(id, &ev),
+                    Poll::Lost => panic!("download job lost"),
+                }
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        let cause = "[youtube] x: Read timed out";
+        let row = q.rows().iter().find(|r| r.id == id).expect("row");
+        assert_eq!(row.state, DownloadState::Failed(cause.into()));
+        assert!(
+            state_text(&row.state).contains(cause),
+            "state text shows the yt-dlp cause: {}",
+            state_text(&row.state)
+        );
+        assert!(
+            details(row)
+                .iter()
+                .any(|(k, v)| *k == "Error" && v == cause),
+            "details show the cause: {:?}",
+            details(row)
+        );
+        assert_eq!(row_button(&row.state), Some(RowButton::Retry));
+
+        assert!(q.retry(id), "a failed row can be retried");
+        assert_eq!(q.rows().len(), 1, "retry keeps the same row");
+        let row = &q.rows()[0];
+        assert_eq!(row.id, id);
+        assert_eq!(row.state, DownloadState::Queued);
+        assert!(row.keep_video, "retry keeps the original request");
+        let again = q.pop_next().expect("requeued request runs");
+        assert_eq!(again.id, id);
+        assert_eq!(again.req, original);
+    }
 }
