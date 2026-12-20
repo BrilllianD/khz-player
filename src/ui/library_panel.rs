@@ -9,7 +9,9 @@ use crate::app::App;
 use crate::config::{Config, LibraryView, TrackSort};
 use crate::library::views::{self, Node};
 use crate::library::{Track, format_duration};
+use crate::playlist::ClickMods;
 use crate::theme::Theme;
+use crate::ui::library_select::{Key, Selection};
 use crate::ui::search;
 
 /// One node of the flattened view tree.
@@ -65,6 +67,8 @@ pub struct Cache {
     lines: Vec<Line>,
     /// `searching` flag `lines` was built for; `None` = stale.
     lines_for: Option<bool>,
+    /// Selected rows; cleared when the library generation changes.
+    pub sel: Selection,
 }
 
 /// What the view is built from besides library and query; read from config every frame.
@@ -112,6 +116,7 @@ pub fn refresh(cache: &mut Cache, library: &[Track], generation: u64, query: &st
     if cache.generation != Some(generation) {
         cache.generation = Some(generation);
         cache.hay.clear();
+        cache.sel.clear();
     }
     let terms = search::terms(query);
     if !terms.is_empty() && cache.hay.is_empty() {
@@ -172,6 +177,8 @@ fn flatten(nodes: &[Node], depth: usize, groups: &mut Vec<Group>, out: &mut Vec<
 pub enum Act {
     Add(Vec<usize>),
     Replace(Vec<usize>),
+    /// Queue library tracks in the active playlist.
+    Enqueue(Vec<usize>),
     /// Open the file info dialog for one track (library index).
     Info(usize),
 }
@@ -316,6 +323,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
     match act {
         Some(Act::Add(v)) => app.add_library_tracks(&v, false),
         Some(Act::Replace(v)) => app.add_library_tracks(&v, true),
+        Some(Act::Enqueue(v)) => app.enqueue_library_tracks(&v),
         Some(Act::Info(i)) => {
             if let Some(t) = app.library.get(i).cloned() {
                 app.open_info(t)
@@ -474,6 +482,39 @@ impl Cache {
         out.extend_from_slice(&self.loose);
         out
     }
+
+    /// Stable key of a drawn row (C7 group id or library index).
+    pub fn key(&self, row: Row) -> Key {
+        match row {
+            Row::Group(i) => Key::Group(self.groups[i].id.clone()),
+            Row::Track(i) => Key::Track(i),
+        }
+    }
+
+    /// Every row in display order, as if every group were open.
+    pub fn all_rows(&self) -> Vec<Row> {
+        let mut out = Vec::new();
+        for &i in &self.top {
+            self.collect_rows(i, &mut out);
+        }
+        out.extend(self.loose.iter().map(|&i| Row::Track(i)));
+        out
+    }
+
+    fn collect_rows(&self, i: usize, out: &mut Vec<Row>) {
+        let group = &self.groups[i];
+        out.push(Row::Group(i));
+        for &child in &group.children {
+            self.collect_rows(child, out);
+        }
+        out.extend(group.tracks.iter().map(|&t| Row::Track(t)));
+    }
+
+    /// Keys of the visible lines, in the same order as `lines`.
+    pub fn line_keys(&mut self, searching: bool) -> Vec<Key> {
+        let rows: Vec<Row> = self.lines(searching).iter().map(|line| line.row).collect();
+        rows.into_iter().map(|row| self.key(row)).collect()
+    }
 }
 
 /// Small open/closed triangle for a header row.
@@ -506,6 +547,8 @@ pub fn tree(
 ) -> Option<Act> {
     let mut act: Option<Act> = None;
     let mut toggle: Option<Row> = None;
+    let mut click: Option<(usize, ClickMods)> = None;
+    let mut double: Option<(usize, Row)> = None;
     let count = cache.lines(searching).len();
     let header_font = egui::TextStyle::Body.resolve(ui.style());
     let track_font = FontId::monospace(11.0);
@@ -517,8 +560,11 @@ pub fn tree(
             .id_salt("library-tree")
             .auto_shrink([false, false])
             .show_rows(ui, ROW_H, count, |ui, range| {
+                let start = range.start;
                 let visible: Vec<Line> = cache.lines(searching)[range].to_vec();
-                for line in visible {
+                let mods = ui.input(|i| i.modifiers);
+                for (offset, line) in visible.into_iter().enumerate() {
+                    let pos = start + offset;
                     let (_, rect) = ui.allocate_space(vec2(ui.available_width(), ROW_H));
                     let id = match line.row {
                         Row::Group(i) => egui::Id::new(("lib-group", &cache.groups[i].id)),
@@ -526,10 +572,39 @@ pub fn tree(
                     };
                     let resp = ui.interact(rect, id, Sense::click());
                     let p = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
-                    if resp.hovered() {
+                    let key = cache.key(line.row);
+                    let selected = cache.sel.contains(&key);
+                    if selected {
+                        p.rect_filled(rect, 0.0, theme.selection);
+                    } else if resp.hovered() {
                         p.rect_filled(rect, 0.0, theme.bg_dark);
                     }
+                    if cache.sel.cursor() == Some(&key) {
+                        p.rect_stroke(
+                            rect,
+                            0.0,
+                            egui::Stroke::new(1.0, theme.text_dim),
+                            egui::StrokeKind::Inside,
+                        );
+                    }
+                    let multi = selected && cache.sel.len() > 1;
                     let y = rect.center().y;
+                    // A double click contains a click; handle it first so the
+                    // click it would record cannot undo the selection restore.
+                    if resp.double_clicked() {
+                        double = Some((pos, line.row));
+                    } else if resp.clicked() {
+                        click = Some((
+                            pos,
+                            ClickMods {
+                                ctrl: mods.ctrl,
+                                shift: mods.shift,
+                            },
+                        ));
+                    }
+                    if resp.secondary_clicked() && !selected {
+                        click = Some((pos, ClickMods::default()));
+                    }
                     match line.row {
                         Row::Group(i) => {
                             let group = &cache.groups[i];
@@ -552,18 +627,12 @@ pub fn tree(
                                 header_font.clone(),
                                 color,
                             );
-                            if resp.clicked() {
+                            if resp.clicked() && !resp.double_clicked() && !mods.ctrl && !mods.shift
+                            {
                                 toggle = Some(line.row);
                             }
                             resp.context_menu(|ui| {
-                                if ui.button("Add to playlist").clicked() {
-                                    act = Some(Act::Add(cache.row_tracks(line.row)));
-                                    ui.close();
-                                }
-                                if ui.button("Play (replace playlist)").clicked() {
-                                    act = Some(Act::Replace(cache.row_tracks(line.row)));
-                                    ui.close();
-                                }
+                                selection_menu(ui, cache, line.row, multi, &mut act);
                             });
                         }
                         Row::Track(i) => {
@@ -600,19 +669,9 @@ pub fn tree(
                                 track_font.clone(),
                                 theme.text,
                             );
-                            if resp.double_clicked() {
-                                act = Some(Act::Replace(vec![i]));
-                            }
                             resp.context_menu(|ui| {
-                                if ui.button("Add to playlist").clicked() {
-                                    act = Some(Act::Add(vec![i]));
-                                    ui.close();
-                                }
-                                if ui.button("Play now").clicked() {
-                                    act = Some(Act::Replace(vec![i]));
-                                    ui.close();
-                                }
-                                if ui.button("File info (Alt+3)").clicked() {
+                                selection_menu(ui, cache, line.row, multi, &mut act);
+                                if !multi && ui.button("File info (Alt+3)").clicked() {
                                     act = Some(Act::Info(i));
                                     ui.close();
                                 }
@@ -634,7 +693,56 @@ pub fn tree(
     if let Some(row) = toggle {
         cache.toggle(row, searching);
     }
+    if click.is_some() || double.is_some() {
+        let keys = cache.line_keys(searching);
+        if let Some((pos, mods)) = click {
+            cache.sel.click(&keys, pos, mods);
+        }
+        if let Some((pos, row)) = double
+            && pos < keys.len()
+        {
+            if cache.sel.double_click(&keys[pos]) {
+                act = Some(Act::Add(cache.sel.tracks(cache)));
+            } else if let Row::Track(i) = row {
+                act = Some(Act::Replace(vec![i]));
+            } else {
+                cache.toggle(row, searching);
+            }
+        }
+    }
     act
+}
+
+/// The selection-aware context-menu entries shared by group and track rows.
+fn selection_menu(ui: &mut Ui, cache: &Cache, row: Row, multi: bool, act: &mut Option<Act>) {
+    let tracks = |cache: &Cache| {
+        if multi {
+            cache.sel.tracks(cache)
+        } else {
+            cache.row_tracks(row)
+        }
+    };
+    let (add, enqueue, play) = if multi {
+        (
+            "Add selection to playlist",
+            "Enqueue selection",
+            "Play selection (replace playlist)",
+        )
+    } else {
+        ("Add to playlist", "Enqueue", "Play (replace playlist)")
+    };
+    if ui.button(add).clicked() {
+        *act = Some(Act::Add(tracks(cache)));
+        ui.close();
+    }
+    if ui.button(enqueue).clicked() {
+        *act = Some(Act::Enqueue(tracks(cache)));
+        ui.close();
+    }
+    if ui.button(play).clicked() {
+        *act = Some(Act::Replace(tracks(cache)));
+        ui.close();
+    }
 }
 
 #[cfg(test)]
@@ -1261,5 +1369,172 @@ mod tests {
         let mut c = Cache::default();
         refresh(&mut c, &lib, 1, "", &Spec::from_cfg(&cfg));
         assert_eq!(c.shown(), [2, 4, 7, 0, 3, 1, 5, 6]);
+    }
+
+    #[test]
+    fn all_rows_matches_fully_open_lines() {
+        // Artist album: groups, subgroup and tracks.
+        let lib = vec![
+            track("beta", "B1", 2, "Two"),
+            track("Alpha", "A1", 1, "One"),
+            track("beta", "B1", 1, "First"),
+            track("alpha", "A2", 1, "Other"),
+        ];
+        let mut c = Cache::default();
+        refresh(&mut c, &lib, 1, "", &aa());
+        let all: Vec<usize> = (0..c.groups.len()).collect();
+        for i in all {
+            c.toggle(Row::Group(i), false);
+        }
+        let lines: Vec<Row> = c.lines(false).iter().map(|line| line.row).collect();
+        assert_eq!(lines, c.all_rows());
+
+        // Folder tree: a subfolder is drawn before the root's own file.
+        let lib = vec![
+            Track::from_path("/m/x.mp3".into()),
+            Track::from_path("/m/sub/y.mp3".into()),
+        ];
+        let roots = [PathBuf::from("/m")];
+        let mut c = Cache::default();
+        refresh(&mut c, &lib, 1, "", &spec(LibraryView::FolderTree, &roots));
+        let all: Vec<usize> = (0..c.groups.len()).collect();
+        for i in all {
+            c.toggle(Row::Group(i), false);
+        }
+        let lines: Vec<Row> = c.lines(false).iter().map(|line| line.row).collect();
+        assert_eq!(lines, c.all_rows());
+    }
+
+    #[test]
+    fn selection_survives_query_but_not_generation() {
+        let lib = vec![
+            track("Alpha", "A1", 1, "one"),
+            track("Mid", "M1", 1, "two"),
+            track("Zeta", "Z1", 1, "three"),
+        ];
+        let mut c = Cache::default();
+        refresh(&mut c, &lib, 1, "", &aa());
+        let zeta = top_row(&c, "Zeta  (1)");
+        let key = c.key(Row::Group(zeta));
+        let keys = c.line_keys(false);
+        let pos = keys.iter().position(|k| k == &key).expect("Zeta line");
+        c.sel.click(&keys, pos, ClickMods::default());
+        assert_eq!(c.sel.tracks(&c), [2]);
+
+        // An earlier group is filtered out, so the arena indices shift.
+        refresh(&mut c, &lib, 1, "zet", &aa());
+        assert_eq!(c.top.len(), 1);
+        let zeta = c.top[0];
+        assert_eq!(c.sel.tracks(&c), c.row_tracks(Row::Group(zeta)));
+        assert_eq!(c.sel.tracks(&c), [2]);
+
+        // Clearing the query brings the other groups back; the key still resolves.
+        refresh(&mut c, &lib, 1, "", &aa());
+        let zeta = top_row(&c, "Zeta  (1)");
+        assert_eq!(c.sel.tracks(&c), c.row_tracks(Row::Group(zeta)));
+
+        // A rescan changes the generation and clears the selection.
+        refresh(&mut c, &lib, 2, "", &aa());
+        assert!(c.sel.is_empty());
+    }
+
+    #[test]
+    fn double_click_appends_the_collapsed_selection() {
+        use egui::{Event, Modifiers, PointerButton, Pos2};
+
+        let lib = vec![track("a", "A1", 1, "one"), track("b", "B1", 1, "two")];
+        let list = Spec {
+            view: LibraryView::TrackList,
+            ..Spec::default()
+        };
+        let mut c = Cache::default();
+        refresh(&mut c, &lib, 1, "", &list);
+        let theme = Theme::winamp();
+        let ctx = egui::Context::default();
+        theme.apply(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(300.0, 200.0));
+        let row = |n: usize| pos2(40.0, n as f32 * ROW_H + ROW_H / 2.0);
+        let button = |n: usize, pressed: bool, modifiers: Modifiers| Event::PointerButton {
+            pos: row(n),
+            button: PointerButton::Primary,
+            pressed,
+            modifiers,
+        };
+        let run = |c: &mut Cache, events: Vec<Event>, time: f64| {
+            let mut act = None;
+            ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(time),
+                    events,
+                    ..Default::default()
+                },
+                |ui| act = tree(ui, c, &lib, false, &theme),
+            )
+            .drop_without_applying_deltas();
+            act
+        };
+
+        // Let the row rects settle.
+        for _ in 0..3 {
+            run(&mut c, Vec::new(), 0.0);
+        }
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Default::default()
+        };
+        let no = Modifiers::default();
+        for (n, t) in [(0, 0.10), (1, 0.20)] {
+            run(
+                &mut c,
+                vec![
+                    Event::ModifiersChanged(ctrl),
+                    Event::PointerMoved(row(n)),
+                    button(n, true, ctrl),
+                ],
+                t,
+            );
+            run(
+                &mut c,
+                vec![Event::ModifiersChanged(ctrl), button(n, false, ctrl)],
+                t + 0.01,
+            );
+        }
+        assert_eq!(c.sel.len(), 2, "Ctrl+click selected both tracks");
+
+        // A plain click collapses the pair; the double click restores it.
+        run(
+            &mut c,
+            vec![
+                Event::ModifiersChanged(no),
+                Event::PointerMoved(row(1)),
+                button(1, true, no),
+            ],
+            1.00,
+        );
+        run(
+            &mut c,
+            vec![Event::ModifiersChanged(no), button(1, false, no)],
+            1.01,
+        );
+        assert_eq!(c.sel.len(), 1, "the first click collapses");
+        run(
+            &mut c,
+            vec![
+                Event::ModifiersChanged(no),
+                Event::PointerMoved(row(1)),
+                button(1, true, no),
+            ],
+            1.10,
+        );
+        let act = run(
+            &mut c,
+            vec![Event::ModifiersChanged(no), button(1, false, no)],
+            1.11,
+        );
+        let Some(Act::Add(v)) = act else {
+            panic!("the double click did not append the selection");
+        };
+        assert_eq!(v, [0, 1]);
     }
 }

@@ -357,6 +357,27 @@ impl App {
         self.refresh_prefetch();
     }
 
+    /// Adds library tracks to the active playlist and queues every added row;
+    /// refused with a toast when another list is playing, as in `enqueue_row`.
+    pub fn enqueue_library_tracks(&mut self, idx: &[usize]) {
+        let tracks: Vec<Track> = idx
+            .iter()
+            .filter_map(|&i| self.library.get(i).cloned())
+            .collect();
+        if tracks.is_empty() {
+            return;
+        }
+        if queue_refused(self.active, self.playing_list, self.now.is_some(), false) {
+            self.toast(QUEUE_REFUSED);
+            return;
+        }
+        if self.now.is_none() {
+            self.playing_list = self.active;
+        }
+        append_queued(&mut self.playlists[self.active], tracks);
+        self.after_playlist_edit();
+    }
+
     pub fn add_library_tracks(&mut self, idx: &[usize], replace_and_play: bool) {
         let tracks: Vec<Track> = idx
             .iter()
@@ -466,6 +487,15 @@ pub(super) fn refresh_entries(
     }
     let now = now.and_then(|p| by_path.get(p)).map(|t| (*t).clone());
     Refreshed { changed, now }
+}
+
+/// Appends `tracks` to `pl` and queues every row the append added.
+fn append_queued(pl: &mut Playlist, tracks: Vec<Track>) {
+    let start = pl.len();
+    pl.add(tracks);
+    for i in start..pl.len() {
+        pl.enqueue(i);
+    }
 }
 
 /// Only the first batch of an add request that asked to play starts playback.
@@ -639,6 +669,24 @@ mod tests {
         assert!(add_plays(true, false));
         assert!(!add_plays(true, true));
         assert!(!add_plays(false, false));
+    }
+
+    #[test]
+    fn append_queued_queues_new_rows_in_order() {
+        let track = |p: &str| Track {
+            path: p.into(),
+            ..Default::default()
+        };
+        let mut pl = Playlist::default();
+        pl.tracks = vec![track("/a"), track("/b")];
+        pl.enqueue(0);
+        append_queued(&mut pl, vec![track("/c"), track("/d"), track("/e")]);
+        assert_eq!(pl.len(), 5);
+        assert_eq!(pl.queue_pos(0), Some(0));
+        assert_eq!(pl.queue_pos(1), None, "the old row stays unqueued");
+        assert_eq!(pl.queue_pos(2), Some(1));
+        assert_eq!(pl.queue_pos(3), Some(2));
+        assert_eq!(pl.queue_pos(4), Some(3));
     }
 
     #[test]

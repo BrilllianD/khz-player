@@ -5,6 +5,7 @@ pub mod info_dialog;
 pub mod jobs_dialog;
 pub mod jump_dialog;
 pub mod library_panel;
+pub mod library_select;
 pub mod main_panel;
 pub mod playlist_panel;
 pub mod search;
