@@ -149,6 +149,22 @@ impl Selection {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::LibraryView;
+    use crate::library::Track;
+    use crate::ui::library_panel::{Row, Spec, refresh};
+
+    /// One album track; the artist and album embed the sort order the tree uses.
+    fn album_track(artist: &str, album: &str, no: u32, title: &str) -> Track {
+        Track {
+            path: format!("/m/{artist}/{album}/{no}.mp3").into(),
+            artist: Some(artist.into()),
+            album: Some(album.into()),
+            track_no: Some(no),
+            title: Some(title.into()),
+            year: Some(2000),
+            ..Default::default()
+        }
+    }
 
     fn keys() -> Vec<Key> {
         (0..6).map(Key::Track).collect()
@@ -299,5 +315,176 @@ mod tests {
         assert_eq!(sel.anchor, Some(k[0].clone()));
         assert_eq!(sel.cursor(), Some(&k[5]));
         assert_eq!(sel.cursor_pos(&k), Some(5));
+    }
+
+    fn aa() -> Spec<'static> {
+        Spec::default()
+    }
+
+    /// Three artists with two albums each, inserted in reverse alphabetical
+    /// order so that library indices run opposite to the Artist Album tree.
+    fn reversed_artists() -> Vec<Track> {
+        vec![
+            album_track("Zed", "Z1", 1, "z1a"),
+            album_track("Zed", "Z1", 2, "z1b"),
+            album_track("Zed", "Z2", 1, "z2a"),
+            album_track("Zed", "Z2", 2, "z2b"),
+            album_track("Mid", "M1", 1, "m1a"),
+            album_track("Mid", "M1", 2, "m1b"),
+            album_track("Mid", "M2", 1, "m2a"),
+            album_track("Mid", "M2", 2, "m2b"),
+            album_track("Alpha", "A1", 1, "a1a"),
+            album_track("Alpha", "A1", 2, "a1b"),
+            album_track("Alpha", "A2", 1, "a2a"),
+            album_track("Alpha", "A2", 2, "a2b"),
+            album_track("Alpha", "A2", 3, "a2c"),
+        ]
+    }
+
+    fn open_every_group(c: &mut Cache) {
+        for row in c.all_rows() {
+            if matches!(row, Row::Group(_)) {
+                c.toggle(row, false);
+            }
+        }
+    }
+
+    /// A group row whose subtree is exactly `tracks`, in display order.
+    fn group_with_tracks(c: &Cache, tracks: &[usize]) -> Row {
+        c.all_rows()
+            .into_iter()
+            .find(|&row| matches!(row, Row::Group(_)) && c.row_tracks(row) == tracks)
+            .unwrap_or_else(|| panic!("no group with tracks {tracks:?}"))
+    }
+
+    fn click_row(c: &mut Cache, keys: &[Key], row: Row, mods: ClickMods) {
+        let key = c.key(row);
+        let pos = keys
+            .iter()
+            .position(|k| k == &key)
+            .unwrap_or_else(|| panic!("row {row:?} is not a visible line"));
+        c.sel.click(keys, pos, mods);
+    }
+
+    fn is_subsequence(sub: &[usize], full: &[usize]) -> bool {
+        let mut full = full.iter();
+        sub.iter().all(|x| full.any(|y| y == x))
+    }
+
+    #[test]
+    fn mixed_selection_adds_in_display_order_once() {
+        let lib = reversed_artists();
+        let mut c = Cache::default();
+        refresh(&mut c, &lib, 1, "", &aa());
+        open_every_group(&mut c);
+        let keys = c.line_keys(false);
+        assert_eq!(keys.len(), c.all_rows().len(), "every group is open");
+
+        // Ctrl+clicked in an order that is neither library nor tree order.
+        let clicked = [
+            Row::Track(3),                              // last artist
+            group_with_tracks(&c, &[10, 11, 12]),       // first artist, second album
+            group_with_tracks(&c, &[8, 9, 10, 11, 12]), // first artist
+            Row::Track(10),                             // inside the second album
+            Row::Track(7),                              // middle artist
+        ];
+        for row in clicked {
+            click_row(&mut c, &keys, row, ctrl());
+        }
+
+        let expected = [8, 9, 10, 11, 12, 7, 3];
+        let got = c.sel.tracks(&c);
+        assert_eq!(got, expected, "display order, not click or library order");
+        let mut unique = got.clone();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(unique.len(), got.len(), "no track is added twice");
+        assert!(
+            is_subsequence(&got, &c.shown()),
+            "the added list is a subsequence of the tree order"
+        );
+    }
+
+    #[test]
+    fn range_selection_in_folder_tree_follows_lines() {
+        let lib: Vec<Track> = [
+            "/m/x.mp3",
+            "/m/a/1.mp3",
+            "/m/a/2.mp3",
+            "/m/a/b/1.mp3",
+            "/m/b/1.mp3",
+            "/m/b/sub/1.mp3",
+        ]
+        .iter()
+        .map(|p| Track::from_path((*p).into()))
+        .collect();
+        let roots = [std::path::PathBuf::from("/m")];
+        let spec = Spec {
+            view: LibraryView::FolderTree,
+            roots: &roots,
+            ..Spec::default()
+        };
+        let mut c = Cache::default();
+        refresh(&mut c, &lib, 1, "", &spec);
+        open_every_group(&mut c);
+        let keys = c.line_keys(false);
+        assert_eq!(keys.len(), c.all_rows().len(), "every folder is open");
+
+        c.sel.click(&keys, 0, ClickMods::default());
+        c.sel.click(&keys, keys.len() - 1, shift());
+        assert_eq!(
+            c.sel.tracks(&c),
+            c.shown(),
+            "the full range adds every shown track once"
+        );
+
+        let subfolder = group_with_tracks(&c, &[3]);
+        click_row(&mut c, &keys, subfolder, ctrl());
+        assert!(
+            !c.sel.contains(&c.key(subfolder)),
+            "the Ctrl click deselects the subfolder"
+        );
+        let got = c.sel.tracks(&c);
+        assert_eq!(
+            got,
+            c.shown(),
+            "the selected parent still covers the subfolder"
+        );
+        assert_eq!(
+            got.iter().filter(|&&i| i == 3).count(),
+            1,
+            "the subfolder's track appears once"
+        );
+    }
+
+    #[test]
+    fn selection_tracks_after_view_switch() {
+        let lib = reversed_artists();
+        let mut c = Cache::default();
+        refresh(&mut c, &lib, 1, "", &aa());
+        open_every_group(&mut c);
+        let keys = c.line_keys(false);
+        let first_artist = group_with_tracks(&c, &[8, 9, 10, 11, 12]);
+        click_row(&mut c, &keys, first_artist, ClickMods::default());
+        click_row(&mut c, &keys, Row::Track(2), ctrl());
+        assert_eq!(c.sel.tracks(&c), [8, 9, 10, 11, 12, 2]);
+
+        let list = Spec {
+            view: LibraryView::TrackList,
+            ..Spec::default()
+        };
+        refresh(&mut c, &lib, 1, "", &list);
+        assert_eq!(
+            c.sel.tracks(&c),
+            [2],
+            "the group id is absent from the flat list"
+        );
+
+        refresh(&mut c, &lib, 1, "", &aa());
+        assert_eq!(
+            c.sel.tracks(&c),
+            [8, 9, 10, 11, 12, 2],
+            "back in the tree both resolve in display order"
+        );
     }
 }
