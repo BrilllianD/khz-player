@@ -3,7 +3,7 @@
 use egui::{Align2, FontId, Rect, Slider, Stroke, Ui, pos2, vec2};
 
 use super::widgets;
-use crate::app::{App, Prompt, PromptKind};
+use crate::app::{App, PromptKind};
 use crate::audio::dsp::BAND_LABELS;
 use crate::config::BANDS;
 use crate::eq_presets::{MAX_DB, Preset};
@@ -42,11 +42,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                     app.delete_user_preset(&name);
                 }
                 if ui.button("Save…").clicked() {
-                    app.ui.prompt = Some(Prompt {
-                        kind: PromptKind::SavePreset,
-                        text: app.cfg.eq.preset.clone(),
-                        focus: true,
-                    });
+                    app.open_prompt(PromptKind::SavePreset, app.cfg.eq.preset.clone());
                 }
                 if ui.button("Reset").clicked() {
                     app.apply_preset(&Preset {

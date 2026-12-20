@@ -418,6 +418,18 @@ impl App {
         self.mark_cfg();
     }
 
+    /// Opens the text prompt modal with the given kind and initial text.
+    pub fn open_prompt(&mut self, kind: PromptKind, text: impl Into<String>) {
+        if kind == PromptKind::Download {
+            self.ui.prompt_keep_video = self.cfg.download.keep_video;
+        }
+        self.ui.prompt = Some(Prompt {
+            kind,
+            text: text.into(),
+            focus: true,
+        });
+    }
+
     pub fn dispatch(&mut self, ctx: &egui::Context, a: Action) {
         match a {
             Action::Prev => self.prev(),
@@ -487,14 +499,7 @@ impl App {
                 }
             }
             Action::ShowVideo => self.show_video(),
-            Action::DownloadUrl => {
-                self.ui.prompt_keep_video = self.cfg.download.keep_video;
-                self.ui.prompt = Some(Prompt {
-                    kind: PromptKind::Download,
-                    text: String::new(),
-                    focus: true,
-                });
-            }
+            Action::DownloadUrl => self.open_prompt(PromptKind::Download, ""),
             Action::FileInfo => {
                 let pl = &self.playlists[self.active];
                 let t = pl

@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use egui::{Align2, FontId, Rect, RichText, Sense, Ui, pos2, vec2};
 
 use super::confirm_dialog;
-use crate::app::{App, Confirm, Prompt, PromptKind};
+use crate::app::{App, Confirm, PromptKind};
 use crate::audio::PlayerState;
 use crate::dialog::Purpose;
 use crate::library::{Meta, Track, format_duration};
@@ -102,11 +102,7 @@ fn tabs(app: &mut App, ui: &mut Ui) {
             PromptKind::RenamePlaylist(i) => app.playlists[*i].name.clone(),
             _ => String::new(),
         };
-        app.ui.prompt = Some(Prompt {
-            kind,
-            text,
-            focus: true,
-        });
+        app.open_prompt(kind, text);
     }
 }
 
@@ -467,20 +463,11 @@ fn footer(app: &mut App, ui: &mut Ui) {
                 ui.close();
             }
             if ui.button("Type a path…").clicked() {
-                app.ui.prompt = Some(Prompt {
-                    kind: PromptKind::AddPath,
-                    text: String::new(),
-                    focus: true,
-                });
+                app.open_prompt(PromptKind::AddPath, "");
                 ui.close();
             }
             if ui.button("Download URL… (Ctrl+L)").clicked() {
-                app.ui.prompt_keep_video = app.cfg.download.keep_video;
-                app.ui.prompt = Some(Prompt {
-                    kind: PromptKind::Download,
-                    text: String::new(),
-                    focus: true,
-                });
+                app.open_prompt(PromptKind::Download, "");
                 ui.close();
             }
             let has_rows = !app.downloads().is_empty();
@@ -636,11 +623,7 @@ fn footer(app: &mut App, ui: &mut Ui) {
                     PromptKind::ImportM3u => format!("{music}/"),
                     _ => String::new(),
                 };
-                app.ui.prompt = Some(Prompt {
-                    kind,
-                    text,
-                    focus: true,
-                });
+                app.open_prompt(kind, text);
                 ui.close();
             }
         });
