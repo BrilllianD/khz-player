@@ -62,3 +62,11 @@ why: Copies with preserved mtimes (cp -p, rsync -a) would otherwise sort as year
 evidence: measured: cargo test --lib library::db first_insert_sets_added_at_to_now and v6_migrates_to_v7_backfilling_added_at pass
 result: keep
 
+## 2026-12-20T11:52:01Z — Bronnikov Aleksandr
+
+phase: -
+decision: Track.added_at is never bound by upsert_track; the database owns the value
+why: A caller cannot reset the instant on a rescan, which is what keeps date-added sorting correct
+evidence: measured: 5d928dc src/library/db.rs upsert_track binds 19 params; first_insert_sets_added_at_to_now asserts Some(5) is not stored
+result: keep
+
