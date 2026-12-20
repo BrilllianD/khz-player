@@ -2,10 +2,10 @@
 
 use std::time::Duration;
 
-use egui::{Align2, FontId, Id, Pos2, Rect, Sense, Ui, pos2, vec2};
+use egui::{Align2, Color32, FontId, Id, Pos2, Rect, Sense, Ui, pos2, vec2};
 
 use super::widgets;
-use crate::app::App;
+use crate::app::{App, DownloadRow, DownloadState};
 use crate::audio::PlayerState;
 use crate::config::Visualization;
 use crate::dialog::Purpose;
@@ -25,10 +25,6 @@ pub fn show(app: &mut App, ui: &mut Ui) {
 
     // --- title strip -------------------------------------------------------
     let title = Rect::from_min_max(r.min, pos2(r.right(), r.top() + TITLE_H));
-    let drag = ui.interact(title, Id::new("title-drag"), Sense::click_and_drag());
-    if drag.drag_started() {
-        ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
-    }
     {
         let p = ui.painter();
         p.rect_filled(title, 0.0, theme.panel);
@@ -49,6 +45,29 @@ pub fn show(app: &mut App, ui: &mut Ui) {
     let close_r = Rect::from_center_size(pos2(title.right() - 14.0, title.center().y), bsz);
     let min_r = Rect::from_center_size(pos2(title.right() - 36.0, title.center().y), bsz);
     let gear_r = Rect::from_center_size(pos2(title.right() - 58.0, title.center().y), bsz);
+    let label = app.download_label();
+    let color = if indicator_warn(app.downloads()) {
+        theme.warn
+    } else {
+        theme.accent
+    };
+    let download = label.as_deref().map(|l| {
+        (
+            pos2(gear_r.left() - 8.0, title.center().y),
+            l,
+            color,
+            app.downloads_active(),
+        )
+    });
+    // Registered after "title-drag" (inside the helper) so the indicator wins
+    // the hit test; the window buttons below stay clickable the same way.
+    let (drag, open_jobs) = title_interactions(ui, title, download);
+    if drag.drag_started() {
+        ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+    }
+    if open_jobs {
+        app.ui.jobs_open = true;
+    }
     if widgets::button_at(
         ui,
         gear_r,
@@ -407,6 +426,32 @@ pub fn show(app: &mut App, ui: &mut Ui) {
     }
 }
 
+/// Registers the window drag area and, while downloads are active, the
+/// download indicator. The indicator is registered after the drag area so a
+/// click on it opens Downloads instead of starting a window drag.
+fn title_interactions(
+    ui: &mut Ui,
+    title: Rect,
+    download: Option<(Pos2, &str, Color32, usize)>,
+) -> (egui::Response, bool) {
+    let drag = ui.interact(title, Id::new("title-drag"), Sense::click_and_drag());
+    let mut open_jobs = false;
+    if let Some((pos, label, color, active)) = download {
+        let rect = widgets::small_label(ui, pos, Align2::RIGHT_CENTER, label, color);
+        open_jobs = ui
+            .interact(rect.expand(2.0), Id::new("dl-indicator"), Sense::click())
+            .on_hover_text(format!("Downloads: {active} active"))
+            .clicked();
+    }
+    (drag, open_jobs)
+}
+
+/// True while a running download is retrying, which turns the indicator red.
+fn indicator_warn(rows: &[DownloadRow]) -> bool {
+    rows.iter()
+        .any(|r| matches!(&r.state, DownloadState::Running { retry: Some(_), .. }))
+}
+
 const COVER_GAP: f32 = 4.0;
 const SCOPE_SAMPLES: usize = 1024;
 
@@ -605,5 +650,86 @@ mod tests {
         let d = Some(secs(200));
         assert_eq!(time_text(false, false, secs(10), d, Some(0.25)), "0:50");
         assert_eq!(time_text(false, true, secs(10), d, Some(0.25)), "-2:30");
+    }
+
+    fn row(state: DownloadState) -> DownloadRow {
+        DownloadRow {
+            id: 1,
+            url: "https://x/y".into(),
+            title: None,
+            state,
+            keep_video: false,
+            files: Vec::new(),
+        }
+    }
+
+    fn running(retry: Option<&str>) -> DownloadState {
+        DownloadState::Running {
+            percent: None,
+            stage: None,
+            downloaded: None,
+            total: None,
+            speed: None,
+            eta_secs: None,
+            retry: retry.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn indicator_warn_only_while_retrying() {
+        assert!(!indicator_warn(&[]));
+        assert!(!indicator_warn(&[row(running(None))]));
+        assert!(!indicator_warn(&[row(DownloadState::Failed(
+            "boom".into()
+        ))]));
+        assert!(indicator_warn(&[row(running(Some("Retrying (1/3)")))]));
+        assert!(indicator_warn(&[
+            row(running(None)),
+            row(running(Some("Retrying (1/3)")))
+        ]));
+    }
+
+    #[test]
+    fn indicator_click_wins_over_title_drag() {
+        let ctx = egui::Context::default();
+        let title = Rect::from_min_max(pos2(0.0, 0.0), pos2(300.0, 20.0));
+        let target = pos2(140.0, 10.0);
+        let run = |events: Vec<egui::Event>| {
+            let mut open = false;
+            ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(title.expand(100.0)),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    let (_, clicked) = title_interactions(
+                        ui,
+                        title,
+                        Some((target, "DL 42%", egui::Color32::GREEN, 1)),
+                    );
+                    open = clicked;
+                },
+            )
+            .drop_without_applying_deltas();
+            open
+        };
+        let button = |pressed| {
+            vec![
+                egui::Event::PointerMoved(target),
+                egui::Event::PointerButton {
+                    pos: target,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]
+        };
+        // Let the widget rects settle so hit testing sees them.
+        for _ in 0..3 {
+            run(Vec::new());
+        }
+        assert!(!run(button(true)));
+        assert!(run(button(false)), "a click opens Downloads");
     }
 }
