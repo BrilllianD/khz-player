@@ -469,6 +469,18 @@ mod tests {
         assert_eq!(handover(Stopped, false), Handover::Load);
     }
 
+    #[test]
+    fn reopen_rules() {
+        use PlayerState::*;
+        let at = Duration::from_millis(83_250);
+        assert_eq!(reopen(Playing, true, at), Reopen::Resume { at, play: true });
+        assert_eq!(reopen(Paused, true, at), Reopen::Resume { at, play: false });
+        assert_eq!(reopen(Stopped, true, at), Reopen::Load);
+        assert_eq!(reopen(Playing, false, at), Reopen::Stay);
+        assert_eq!(reopen(Paused, false, at), Reopen::Stay);
+        assert_eq!(reopen(Stopped, false, at), Reopen::Stay);
+    }
+
     fn row_list(paths: &[&str], current: usize) -> crate::playlist::Playlist {
         let mut pl = crate::playlist::Playlist::new("t");
         pl.add(
