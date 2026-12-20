@@ -14,3 +14,11 @@ why: The first click of a double click would otherwise collapse the selection be
 evidence: inferred: egui reports clicked() on the first click, double_clicked() on the second; playlist_panel rows uses the same order
 result: open
 
+## 2026-12-20T11:29:06Z — Bronnikov Aleksandr
+
+phase: -
+decision: Enqueue of library tracks is refused (toast, nothing appended) when another playlist is playing
+why: Matches enqueue_row and queue_refused; appending unqueued rows would surprise
+evidence: inferred: src/app/playlists.rs enqueue_row
+result: open
+
