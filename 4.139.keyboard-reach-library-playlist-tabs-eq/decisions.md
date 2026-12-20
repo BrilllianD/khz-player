@@ -30,3 +30,11 @@ why: dispatch is also called by main-panel buttons and MPRIS; only key presses m
 evidence: inferred: src/ui/main_panel.rs calls app.dispatch for buttons
 result: open
 
+## 2026-12-20T11:31:48Z — Bronnikov Aleksandr
+
+phase: -
+decision: Enter in the focused library tree appends the selection to the active playlist, also for a single track (never replaces or plays); empty selection does nothing
+why: user answer Q12: Enter on a multi-selection appends only; one rule for one and many rows is predictable, mouse double click keeps play
+evidence: inferred: outline User answers 2026-12-20
+result: open
+
