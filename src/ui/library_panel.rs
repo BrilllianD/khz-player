@@ -33,6 +33,18 @@ struct Built {
     roots: Vec<PathBuf>,
 }
 
+impl Built {
+    /// Compares against borrowed inputs, so a no-op frame allocates nothing.
+    fn same(&self, generation: u64, query: &str, spec: &Spec) -> bool {
+        self.generation == generation
+            && self.query == query
+            && self.view == spec.view
+            && self.sort == spec.sort
+            && self.desc == spec.desc
+            && self.roots == spec.roots
+    }
+}
+
 #[derive(Default)]
 pub struct Cache {
     /// Library generation `hay` was built for.
@@ -90,15 +102,11 @@ fn haystack(t: &Track) -> String {
 
 /// Rebuilds the view when the library, the query or any `Spec` field changes.
 pub fn refresh(cache: &mut Cache, library: &[Track], generation: u64, query: &str, spec: &Spec) {
-    let key = Built {
-        generation,
-        query: query.to_string(),
-        view: spec.view,
-        sort: spec.sort,
-        desc: spec.desc,
-        roots: spec.roots.to_vec(),
-    };
-    if cache.built.as_ref() == Some(&key) {
+    if cache
+        .built
+        .as_ref()
+        .is_some_and(|key| key.same(generation, query, spec))
+    {
         return;
     }
     if cache.generation != Some(generation) {
@@ -132,7 +140,14 @@ pub fn refresh(cache: &mut Cache, library: &[Track], generation: u64, query: &st
     cache.groups = groups;
     cache.top = top;
     cache.loose = tree.loose;
-    cache.built = Some(key);
+    cache.built = Some(Built {
+        generation,
+        query: query.to_string(),
+        view: spec.view,
+        sort: spec.sort,
+        desc: spec.desc,
+        roots: spec.roots.to_vec(),
+    });
     cache.lines_for = None;
 }
 
@@ -662,6 +677,15 @@ mod tests {
         }
     }
 
+    /// A test directory removed on drop, so a failing assert leaves nothing behind.
+    struct TempDir(PathBuf);
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
     /// A track with every field the view models read set explicitly.
     fn mixed_track(
         path: &str,
@@ -919,6 +943,26 @@ mod tests {
         c.toggle(Row::Group(a1), false);
         assert!(c.open.contains(&c.groups[a1].id));
         assert_eq!(c.open.len(), 2);
+    }
+
+    #[test]
+    fn refresh_rebuilds_only_when_the_key_changes() {
+        let lib = vec![track("a", "A1", 1, "x")];
+        let roots = [PathBuf::from("/m")];
+        let mut c = Cache::default();
+        refresh(&mut c, &lib, 1, "", &spec(LibraryView::FolderTree, &roots));
+        assert_eq!(labels(&mut c, false), ["/m"]);
+
+        // The same key: no rebuild, so the sentinel survives.
+        c.matches = 99;
+        refresh(&mut c, &lib, 1, "", &spec(LibraryView::FolderTree, &roots));
+        assert_eq!(c.matches, 99, "an unchanged key must not rebuild");
+
+        // The roots alone differ: rebuild, so matches and the tree follow.
+        let other = [PathBuf::from("/n")];
+        refresh(&mut c, &lib, 1, "", &spec(LibraryView::FolderTree, &other));
+        assert_eq!(c.matches, 1, "a roots change must rebuild");
+        assert_eq!(labels(&mut c, false), ["Other"]);
     }
 
     #[test]
@@ -1190,8 +1234,8 @@ mod tests {
 
     #[test]
     fn view_and_sort_restore_from_config() {
-        let dir = test_dir("lib-view-restore");
-        let path = dir.join("config.toml");
+        let dir = TempDir(test_dir("lib-view-restore"));
+        let path = dir.0.join("config.toml");
         let (lib, roots) = mixed();
 
         std::fs::write(&path, "library_view = \"folder-tree\"\n").unwrap();
@@ -1217,7 +1261,5 @@ mod tests {
         let mut c = Cache::default();
         refresh(&mut c, &lib, 1, "", &Spec::from_cfg(&cfg));
         assert_eq!(c.shown(), [2, 4, 7, 0, 3, 1, 5, 6]);
-
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
