@@ -456,6 +456,32 @@ mod tests {
         actions
     }
 
+    /// One context; per frame the global-key gate runs first (as `App::logic` does), then
+    /// `draw`. Returns every action fired and whether a widget holds focus at the end.
+    fn run(
+        frames: &[(Vec<egui::Event>, bool)],
+        draw: impl Fn(&mut egui::Ui, usize),
+    ) -> (Vec<Action>, bool) {
+        let ctx = egui::Context::default();
+        let mut key_nav = false;
+        let mut actions = Vec::new();
+        for (index, (events, modal)) in frames.iter().enumerate() {
+            let input = egui::RawInput {
+                events: events.clone(),
+                ..Default::default()
+            };
+            let mut fired = Vec::new();
+            ctx.run_ui(input, |ui| {
+                fired = frame_actions(ui.ctx(), *modal, &mut key_nav, false);
+                draw(ui, index);
+            })
+            .drop_without_applying_deltas();
+            actions.extend(fired);
+        }
+        let focused = ctx.memory(|m| m.focused()).is_some();
+        (actions, focused)
+    }
+
     #[test]
     fn stop_after_and_sleep_keys() {
         let (c, n) = (Modifiers::CTRL, Modifiers::NONE);
@@ -916,5 +942,188 @@ mod tests {
     #[test]
     fn pause_button_matches_c_key() {
         assert_eq!(press(false, Modifiers::NONE, Key::C), [PAUSE_BUTTON]);
+    }
+
+    fn presses() -> Vec<egui::Event> {
+        let (n, c) = (Modifiers::NONE, Modifiers::CTRL);
+        vec![
+            egui::Event::ModifiersChanged(c),
+            key_event(Key::F, true, false, c),
+            key_event(Key::PageDown, true, false, c),
+            key_event(Key::PageUp, true, false, c),
+            egui::Event::ModifiersChanged(n),
+            key_event(Key::Space, true, false, n),
+            key_event(Key::Z, true, false, n),
+        ]
+    }
+
+    /// The invariant: no global key fires while a text field has focus; without focus the
+    /// same presses do.
+    #[test]
+    fn no_key_fires_in_text_field() {
+        let text = std::cell::RefCell::new(String::new());
+        let (actions, focused) = run(&[(Vec::new(), false), (presses(), false)], |ui, frame| {
+            let mut text = text.borrow_mut();
+            let resp = ui.add(egui::TextEdit::singleline(&mut *text));
+            if frame == 0 {
+                resp.request_focus();
+            }
+        });
+        assert!(actions.is_empty(), "keys fired while typing: {actions:?}");
+        assert!(focused, "the text field lost focus");
+
+        let (actions, focused) = run(&[(presses(), false)], |ui, _| {
+            ui.label("no focus");
+        });
+        assert!(!focused);
+        assert_eq!(
+            actions,
+            [
+                Action::Prev,
+                Action::TogglePlay,
+                Action::FocusLibrarySearch,
+                Action::NextPlaylist,
+                Action::PrevPlaylist,
+            ],
+            "the same presses must fire without focus"
+        );
+    }
+
+    /// Tab focus keeps the keyboard until a pointer press returns it, and key-nav must not be
+    /// cleared in the Tab frame before egui hands focus over.
+    #[test]
+    fn tab_focus_holds_keys_until_click() {
+        let tab = vec![key_event(Key::Tab, true, false, Modifiers::NONE)];
+        let space = || {
+            vec![
+                key_event(Key::Space, true, false, Modifiers::NONE),
+                key_event(Key::Space, false, false, Modifiers::NONE),
+            ]
+        };
+        let (actions, focused) = run(&[(tab.clone(), false), (space(), false)], |ui, _| {
+            let _ = ui.button("a");
+        });
+        assert!(
+            actions.is_empty(),
+            "Space fired while Tab held focus: {actions:?}"
+        );
+        assert!(focused, "Tab focus was surrendered");
+
+        let click = vec![
+            egui::Event::PointerButton {
+                pos: egui::pos2(500.0, 500.0),
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            },
+            key_event(Key::Space, true, false, Modifiers::NONE),
+        ];
+        let (actions, focused) = run(
+            &[(tab, false), (space(), false), (click, false)],
+            |ui, _| {
+                let _ = ui.button("a");
+            },
+        );
+        assert_eq!(
+            actions,
+            [Action::TogglePlay],
+            "a click must return the keys"
+        );
+        assert!(!focused, "focus must be surrendered after the click");
+    }
+
+    /// A focused widget without Tab does not hold the keys: they fire and focus is given back.
+    #[test]
+    fn clicked_button_gives_focus_back() {
+        let space = vec![key_event(Key::Space, true, false, Modifiers::NONE)];
+        let (actions, focused) = run(&[(Vec::new(), false), (space, false)], |ui, frame| {
+            let resp = ui.button("b");
+            if frame == 0 {
+                resp.request_focus();
+            }
+        });
+        assert_eq!(actions, [Action::TogglePlay]);
+        assert!(!focused, "focus must be surrendered to the player");
+    }
+
+    #[test]
+    fn modal_suspends_and_clears_key_nav() {
+        let ctx = egui::Context::default();
+        let mut key_nav = true;
+        let mut actions = Vec::new();
+        let input = egui::RawInput {
+            events: vec![key_event(Key::Space, true, false, Modifiers::NONE)],
+            ..Default::default()
+        };
+        ctx.run_ui(input, |ui| {
+            actions.extend(frame_actions(ui.ctx(), true, &mut key_nav, false));
+        })
+        .drop_without_applying_deltas();
+        assert!(actions.is_empty(), "a modal must suspend the global keys");
+        assert!(!key_nav, "a modal clears the key-nav mark");
+    }
+
+    #[test]
+    fn keys_allowed_table() {
+        let mut nav = false;
+        assert!(
+            !keys_allowed(
+                FocusFacts {
+                    text_edit: true,
+                    focused: true,
+                    tab: true,
+                    pointer_pressed: false,
+                },
+                &mut nav,
+            ),
+            "a text field always blocks the keys"
+        );
+
+        let mut nav = false;
+        assert!(
+            !keys_allowed(
+                FocusFacts {
+                    tab: true,
+                    ..Default::default()
+                },
+                &mut nav,
+            ),
+            "the Tab frame is not allowed"
+        );
+        assert!(nav, "Tab sets the key-nav mark");
+
+        let mut nav = false;
+        assert!(
+            keys_allowed(
+                FocusFacts {
+                    focused: true,
+                    ..Default::default()
+                },
+                &mut nav,
+            ),
+            "focus without Tab leaves the keys on"
+        );
+        assert!(!nav);
+
+        let mut nav = true;
+        assert!(
+            keys_allowed(
+                FocusFacts {
+                    focused: true,
+                    pointer_pressed: true,
+                    ..Default::default()
+                },
+                &mut nav,
+            ),
+            "a pointer press clears the mark in the same frame"
+        );
+        assert!(!nav, "a pointer press clears the key-nav mark");
+
+        let mut nav = true;
+        assert!(
+            keys_allowed(FocusFacts::default(), &mut nav),
+            "no focus restores the player keys in the same frame"
+        );
+        assert!(!nav, "no focus and no Tab clears the key-nav mark");
     }
 }
