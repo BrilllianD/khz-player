@@ -14,3 +14,11 @@ why: yt-dlp RetryManager reports extractor retries as WARNING and fragment retri
 evidence: inferred: yt-dlp RetryManager.report_retry format, not captured in the contract note
 result: open
 
+## 2026-12-20T11:06:13Z — Bronnikov Aleksandr
+
+phase: design
+decision: DownloadQueue keeps each pushed Request in a HashMap<u64, Request> for retry; Request derives PartialEq
+why: DownloadRow is a public Clone/PartialEq view for the UI; keeping argv data in the queue avoids widening it and lets tests compare the identical request
+evidence: inferred: src/app/downloads.rs DownloadQueue/DownloadRow shape
+result: open
+
