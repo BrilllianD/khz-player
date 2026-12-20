@@ -6,3 +6,7 @@ Partly done by epic 148 (Part C): scanner and adder run on job::Job with progres
 
 Slice 3 task 1: 463bfb3 keeps Shared private behind AudioHandle setters; mod shared and the shared field are private, src/app/ uses the seven AudioHandle methods, RG_* re-exported from audio. Done-grep `.shared|audio::shared|shared::` outside src/audio prints nothing. Not closing: other 142 parts remain.
 
+## 2026-12-20T12:35:59Z — Bronnikov Aleksandr
+
+on it
+
