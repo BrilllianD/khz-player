@@ -441,15 +441,9 @@ mod tests {
     /// Every track index a tree places: `loose` plus every node's `tracks`,
     /// recursively through `children`.
     fn placed(tree: &ViewTree) -> Vec<usize> {
-        fn visit(node: &Node, out: &mut Vec<usize>) {
-            out.extend(node.tracks.iter().copied());
-            for child in &node.children {
-                visit(child, out);
-            }
-        }
         let mut out = tree.loose.clone();
         for node in &tree.nodes {
-            visit(node, &mut out);
+            collect_tracks(node, &mut out);
         }
         out
     }
@@ -512,6 +506,15 @@ mod tests {
             ),
             t("/m/x.mp3", None, None, None, None, None, None),
             t(
+                "/m/rock/2.mp3",
+                None,
+                None,
+                Some("Unknown Album"),
+                Some(" "),
+                None,
+                None,
+            ),
+            t(
                 "/elsewhere/d/w.mp3",
                 Some("Delta"),
                 None,
@@ -527,8 +530,8 @@ mod tests {
         lib[2].added_at = Some(300);
         lib[3].added_at = Some(400);
         lib[5].added_at = Some(500);
-        lib[7].added_at = Some(600);
-        lib[8].added_at = Some(700);
+        lib[8].added_at = Some(600);
+        lib[9].added_at = Some(700);
         (lib, vec![PathBuf::from("/m"), PathBuf::from("/m/sub")])
     }
 
