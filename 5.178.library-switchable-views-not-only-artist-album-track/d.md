@@ -22,3 +22,7 @@ a728b5c: committed tests pin that every view keeps the search and all tracks, op
 
 Amended the task commit to 0ece72f: it adds forced_open_still_uses_the_depth_zero_threshold so the committed tests go red on Task 1 step 9's threshold defect too. Gates rerun green: cargo test 664 passed, 3 ignored; both clippy runs clean; fmt check clean.
 
+## 2026-12-20T14:13:58Z — Bronnikov Aleksandr
+
+Fix wave (slice 16 review): refresh compares the cache key against borrowed inputs instead of allocating query/roots every frame (00c0543); new test pins no-rebuild and roots-only rebuild; lib-view-restore temp dir now removed by a drop guard. Gates: cargo test (665 passed, 3 ignored), clippy both feature sets, fmt --check.
+
