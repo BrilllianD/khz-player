@@ -86,3 +86,11 @@ why: A case-folded FolderTree id is already caught by the fixture's A1/a1 pair; 
 evidence: measured: ids_unique_per_view went 10 unique vs 13 placed and passed after revert
 result: open
 
+## 2026-12-20T13:58:43Z — Bronnikov Aleksandr
+
+phase: -
+decision: Added a 100-track case to forced_open_follows_searching_flag
+why: the plan's 201-track case stays green under the planted depth-0 threshold defect (60 vs 200); 100 matches separates the two thresholds
+evidence: measured: the planted defect failed the test with left 1, right 2
+result: open
+
