@@ -94,3 +94,11 @@ why: the plan's 201-track case stays green under the planted depth-0 threshold d
 evidence: measured: the planted defect failed the test with left 1, right 2
 result: open
 
+## 2026-12-20T13:58:43Z — Bronnikov Aleksandr
+
+phase: -
+decision: Added the FolderTree row_tracks ordering test row_tracks_puts_child_groups_before_own_tracks
+why: no ported test had a group holding both child groups and its own tracks, so the planned row_tracks order defect had no red check
+evidence: measured: the planted defect failed the test with left [0, 1], right [1, 0]
+result: open
+
