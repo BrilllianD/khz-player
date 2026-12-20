@@ -30,3 +30,7 @@ Slice 13 Task 1: App::update_cfg added in src/app/persist.rs; every config write
 
 Slice 13 Task 1 committed: 79a64fb refactor: write config through App::update_cfg in the UI.
 
+## 2026-12-20T12:55:11Z — Bronnikov Aleksandr
+
+C3 done: 082b8e6 adds the source-scan key check in src/app/persist.rs (cfg_writes, ui_never_writes_cfg_directly, update_cfg_marks_dirty). The C3 grep prints :0 for all 13 files of src/ui/. Still open in this task: scanner and adder on one job type with progress, terminal event, cancel handle and end-on-disconnect; engine-only atomics hidden outside src/audio. src/ui has no audio.send or audio.shared, one App::modal_open() feeds the gate, and art::find has one call site outside tests (src/app/events.rs:638).
+
