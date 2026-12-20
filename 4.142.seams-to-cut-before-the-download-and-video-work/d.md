@@ -14,3 +14,7 @@ on it
 
 Slice 12 Task 1 is in commit 9a83cde: both covers now use the one lookup thread. CoverRequest/CoverAnswer carry a CoverSlot and a per-slot generation; cover_worker answers the last request of each slot with Now first; handle_cover_events filters through fresh_answers and CoverGens::is_current. The info answer lands in UiState::info_art and CoverTexture is decode-only, so art::find has one call site outside tests (start_cover_worker). Task 2 adds the key-check tests. Task kept open for the rest of yman 142. Report: ~/mem/projects/khz-player/runs/khz-0.5.0/slice-12-task-1-report.md
 
+## 2026-12-20T12:43:13Z — Bronnikov Aleksandr
+
+on it
+
