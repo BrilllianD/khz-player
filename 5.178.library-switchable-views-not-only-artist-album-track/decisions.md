@@ -70,3 +70,11 @@ why: A caller cannot reset the instant on a rescan, which is what keeps date-add
 evidence: measured: 5d928dc src/library/db.rs upsert_track binds 19 params; first_insert_sets_added_at_to_now asserts Some(5) is not stored
 result: keep
 
+## 2026-12-20T11:52:01Z — Bronnikov Aleksandr
+
+phase: -
+decision: v7 backfills added_at from the stored tracks.mtime for rows whose mtime <> -1
+why: Stat-ing every file under the write lock could exceed the 5 s BUSY_TIMEOUT of a concurrent opener; stale rows stay NULL until the next scan re-reads them
+evidence: measured: 5d928dc src/library/db.rs migrate_v7; v6_migrates_to_v7_backfilling_added_at
+result: keep
+
