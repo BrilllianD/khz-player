@@ -14,3 +14,7 @@ Slice 15 Task 2 done in bfcd413: committed tests in src/shortcuts.rs prove no gl
 
 Slice 17b task 1 landed: clicking the library panel focuses the tree (accent border), Up/Down/PgUp/PgDn/Home/End move its cursor with Shift extending, Ctrl+A selects visible lines, Enter appends the selection (no play), Q enqueues, Delete and Ctrl+Up/Down are swallowed, and the tree scrolls the cursor into view. README lists the keys. Task 2 adds the key-routing guard tests.
 
+## 2026-12-20T14:50:42Z — Bronnikov Aleksandr
+
+6334756: routing tests pin that tree focus swallows Delete and Ctrl+Up/Down and turns Up/Down into tree cursor keys, never playlist edits or volume; cursor, Enter, Ctrl+A, Q and README landed in 05500df
+
