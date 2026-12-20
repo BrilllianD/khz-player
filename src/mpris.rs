@@ -933,10 +933,7 @@ mod tests {
             .lines()
             .find(|l| l.starts_with("MimeType="))
             .unwrap();
-        assert_eq!(
-            line,
-            format!("MimeType={};inode/directory;", MIME_TYPES.join(";"))
-        );
+        assert_eq!(line, format!("MimeType={};", MIME_TYPES.join(";")));
     }
 
     #[test]
