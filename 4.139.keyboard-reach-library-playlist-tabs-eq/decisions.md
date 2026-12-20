@@ -46,3 +46,11 @@ why: reuses PLAYLIST_BINDINGS without touching shortcuts.rs (C5)
 evidence: inferred: src/ui/mod.rs playlist_focus press handling
 result: open
 
+## 2026-12-20T14:44:41Z — Bronnikov Aleksandr
+
+phase: -
+decision: Renamed Cache::view() to built_view() before adding the tree scroll field Cache.view: Option<(f32, f32)>, so cache.view and cache.view() cannot mean different things
+why: Main-agent ruling on slice 17b review finding F3; the method returns the LibraryView the tree was built for, the new field is a scroll offset
+evidence: inferred: src/ui/library_panel.rs Cache::built_view, key and resolves call sites
+result: open
+
