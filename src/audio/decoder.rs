@@ -94,16 +94,18 @@ fn last_page_serial<R: Read + Seek>(r: &mut R, len: u64) -> Option<u32> {
     r.seek(SeekFrom::Start(len - tail_len)).ok()?;
     let mut tail = vec![0u8; tail_len as usize];
     r.read_exact(&mut tail).ok()?;
-    (0..tail.len().saturating_sub(OGG_HEADER_LEN - 1)).rev().find_map(|i| {
-        if &tail[i..i + 4] != b"OggS" || tail[i + 4] != 0 {
-            return None;
-        }
-        let ns = tail[i + 26] as usize;
-        let lacing = tail.get(i + OGG_HEADER_LEN..i + OGG_HEADER_LEN + ns)?;
-        let body: usize = lacing.iter().map(|&b| b as usize).sum();
-        (i + OGG_HEADER_LEN + ns + body == tail.len())
-            .then(|| u32::from_le_bytes(tail[i + 14..i + 18].try_into().unwrap()))
-    })
+    (0..tail.len().saturating_sub(OGG_HEADER_LEN - 1))
+        .rev()
+        .find_map(|i| {
+            if &tail[i..i + 4] != b"OggS" || tail[i + 4] != 0 {
+                return None;
+            }
+            let ns = tail[i + 26] as usize;
+            let lacing = tail.get(i + OGG_HEADER_LEN..i + OGG_HEADER_LEN + ns)?;
+            let body: usize = lacing.iter().map(|&b| b as usize).sum();
+            (i + OGG_HEADER_LEN + ns + body == tail.len())
+                .then(|| u32::from_le_bytes(tail[i + 14..i + 18].try_into().unwrap()))
+        })
 }
 
 fn frames_to_duration(frames: u64, rate: u32) -> Duration {
@@ -139,7 +141,11 @@ pub fn scan_chain<R: Read + Seek>(r: &mut R) -> Option<Vec<OggLink>> {
         }
         if page.bos {
             if !prev_bos {
-                scans.push(LinkScan { offset: pos, audio: None, last_granule: None });
+                scans.push(LinkScan {
+                    offset: pos,
+                    audio: None,
+                    last_granule: None,
+                });
             }
             let mut body = vec![0u8; page.body_len as usize];
             r.read_exact(&mut body).ok()?;
@@ -181,7 +187,11 @@ fn build_links(scans: Vec<LinkScan>) -> Option<Vec<OggLink>> {
         }
         let frames = (s.last_granule?.max(0) as u64).saturating_sub(skip);
         let duration = frames_to_duration(frames, rate);
-        links.push(OggLink { offset: s.offset, start, duration });
+        links.push(OggLink {
+            offset: s.offset,
+            start,
+            duration,
+        });
         start = start.checked_add(duration)?;
     }
     Some(links)
@@ -195,7 +205,9 @@ pub fn scan_chain_path(path: &Path) -> Option<Vec<OggLink>> {
 
 /// `last.start + last.duration`; `Duration::ZERO` for an empty slice.
 pub fn chain_duration(links: &[OggLink]) -> Duration {
-    links.last().map_or(Duration::ZERO, |l| l.start + l.duration)
+    links
+        .last()
+        .map_or(Duration::ZERO, |l| l.start + l.duration)
 }
 
 pub struct Decoder {
@@ -229,7 +241,9 @@ impl Read for OffsetSource {
 impl Seek for OffsetSource {
     fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
         let target = match pos {
-            SeekFrom::Start(n) => self.file.seek(SeekFrom::Start(self.start.saturating_add(n)))?,
+            SeekFrom::Start(n) => self
+                .file
+                .seek(SeekFrom::Start(self.start.saturating_add(n)))?,
             SeekFrom::Current(d) => self.file.seek(SeekFrom::Current(d))?,
             SeekFrom::End(d) => {
                 let end = (self.start + self.len) as i64;
@@ -285,7 +299,11 @@ impl Decoder {
         // A named pipe cannot be scanned or rewound; Symphonia probes it as it is.
         let (chain, hide) = if is_regular_file(&file) {
             let chain = scan_chain(&mut file);
-            let hide = if chain.is_none() { super::mp4::traks_to_hide(&mut file, size) } else { None };
+            let hide = if chain.is_none() {
+                super::mp4::traks_to_hide(&mut file, size)
+            } else {
+                None
+            };
             file.seek(SeekFrom::Start(0))
                 .with_context(|| format!("seek {}", path.display()))?;
             (chain, hide)
@@ -478,7 +496,11 @@ impl Decoder {
             .saturating_sub(offset);
         file.seek(SeekFrom::Start(offset))
             .with_context(|| format!("seek {}", path.display()))?;
-        let source = OffsetSource { file, start: offset, len };
+        let source = OffsetSource {
+            file,
+            start: offset,
+            len,
+        };
         let reader = probe(path, Box::new(source))?;
         let setup = TrackSetup::new(reader.as_ref())?
             .ok_or_else(|| anyhow!("no audio track in link {k}"))?;
@@ -529,7 +551,13 @@ fn seek_reader(
     let time = Time::try_from_secs_f64(pos.as_secs_f64())
         .ok_or_else(|| anyhow!("seek time out of range: {pos:?}"))?;
     reader
-        .seek(SeekMode::Accurate, SeekTo::Time { time, track_id: Some(track_id) })
+        .seek(
+            SeekMode::Accurate,
+            SeekTo::Time {
+                time,
+                track_id: Some(track_id),
+            },
+        )
         .map_err(|e| anyhow!("seek failed: {e}"))
 }
 
@@ -613,7 +641,11 @@ pub(crate) mod fixtures {
 
     impl TestSource {
         pub(crate) fn new(bytes: Vec<u8>, fail_at: Option<u64>, seekable: bool) -> TestSource {
-            TestSource { cur: Cursor::new(bytes), fail_at, seekable }
+            TestSource {
+                cur: Cursor::new(bytes),
+                fail_at,
+                seekable,
+            }
         }
     }
 
@@ -692,7 +724,14 @@ pub(crate) mod fixtures {
     pub(crate) fn mp4_extra_tracks(name: &str) -> Option<PathBuf> {
         let dir = std::env::temp_dir().join(format!("khz-fixture-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let cover_args = ["-f", "lavfi", "-i", "color=c=red:size=32x32", "-frames:v", "1"];
+        let cover_args = [
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=red:size=32x32",
+            "-frames:v",
+            "1",
+        ];
         let cover = ffmpeg_fixture(&cover_args, &format!("{name}.png"))?;
         let cover_s = cover.to_str().unwrap().to_string();
         let meta = dir.join(format!("{name}.ffmeta"));
@@ -704,12 +743,40 @@ pub(crate) mod fixtures {
         .unwrap();
         let meta = meta.to_str().unwrap().to_string();
         let args = [
-            "-f", "lavfi", "-i", "testsrc=size=160x120:rate=25:duration=3.5", "-f", "lavfi", "-i",
-            "sine=frequency=440:sample_rate=48000:duration=4", "-i", &cover_s,
-            "-f", "ffmetadata", "-i", &meta, "-map", "0:v",
-            "-map", "1:a", "-map", "2:v", "-map_chapters", "3", "-c:v:0", "libx264", "-pix_fmt",
-            "yuv420p", "-c:v:1", "png", "-disposition:v:1", "attached_pic",
-            "-c:a", "aac", "-ac", "2",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=size=160x120:rate=25:duration=3.5",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=48000:duration=4",
+            "-i",
+            &cover_s,
+            "-f",
+            "ffmetadata",
+            "-i",
+            &meta,
+            "-map",
+            "0:v",
+            "-map",
+            "1:a",
+            "-map",
+            "2:v",
+            "-map_chapters",
+            "3",
+            "-c:v:0",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:v:1",
+            "png",
+            "-disposition:v:1",
+            "attached_pic",
+            "-c:a",
+            "aac",
+            "-ac",
+            "2",
         ];
         let r = ffmpeg_fixture(&args, name);
         let _ = std::fs::remove_file(&meta);
@@ -790,9 +857,11 @@ mod tests {
 
     fn sine(secs: &str) -> Vec<String> {
         let src = format!("sine=frequency=440:sample_rate=48000:duration={secs}");
-        ["-f", "lavfi", "-i", &src, "-ac", "2", "-c:a", "libopus", "-b:a", "96k"]
-            .map(String::from)
-            .to_vec()
+        [
+            "-f", "lavfi", "-i", &src, "-ac", "2", "-c:a", "libopus", "-b:a", "96k",
+        ]
+        .map(String::from)
+        .to_vec()
     }
 
     fn fixture(secs: &str, name: &str) -> Option<PathBuf> {
@@ -808,7 +877,9 @@ mod tests {
     #[test]
     fn chained_vorbis_duration_sums_links_at_their_own_rates() {
         let links = [("libvorbis", 44100, "20"), ("libvorbis", 32000, "20")];
-        let Some(p) = fixtures::chained_fixture(&links, "chain-vorbis.ogg") else { return };
+        let Some(p) = fixtures::chained_fixture(&links, "chain-vorbis.ogg") else {
+            return;
+        };
         let scan = scan_chain_path(&p);
         let bytes = std::fs::read(&p).unwrap();
         let opened = Decoder::open(&p);
@@ -826,7 +897,9 @@ mod tests {
     #[test]
     fn chained_seek_forward_into_second_link() {
         let links = [("libvorbis", 44100, "20"), ("libvorbis", 32000, "20")];
-        let Some(p) = fixtures::chained_fixture(&links, "chain-seek.ogg") else { return };
+        let Some(p) = fixtures::chained_fixture(&links, "chain-seek.ogg") else {
+            return;
+        };
         let mut d = Decoder::open(&p).unwrap();
         let reached = d.seek(Duration::from_secs(30)).unwrap();
         let rate = d.info.sample_rate;
@@ -849,9 +922,15 @@ mod tests {
     #[test]
     fn chained_ogg_key_check() {
         let links = [("libvorbis", 44100, "20"), ("libvorbis", 32000, "20")];
-        let Some(p) = fixtures::chained_fixture(&links, "chain-key.ogg") else { return };
+        let Some(p) = fixtures::chained_fixture(&links, "chain-key.ogg") else {
+            return;
+        };
         let mut d = Decoder::open(&p).unwrap();
-        assert!(near(d.info.duration.unwrap(), 40.0), "{:?}", d.info.duration);
+        assert!(
+            near(d.info.duration.unwrap(), 40.0),
+            "{:?}",
+            d.info.duration
+        );
         cross_into_link_1(&mut d);
 
         let reached = d.seek(Duration::from_secs(5)).unwrap();
@@ -875,7 +954,9 @@ mod tests {
     #[test]
     fn failed_cross_link_seek_leaves_decoder_untouched() {
         let links = [("libvorbis", 44100, "20"), ("libvorbis", 32000, "20")];
-        let Some(p) = fixtures::chained_fixture(&links, "chain-fail.ogg") else { return };
+        let Some(p) = fixtures::chained_fixture(&links, "chain-fail.ogg") else {
+            return;
+        };
         let mut d = Decoder::open(&p).unwrap();
         // Past the end of the last link: link 1 opens and probes, the in-link seek fails.
         let res = d.seek(Duration::from_secs(10_000));
@@ -894,10 +975,17 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("khz-fifo-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let fifo = dir.join("pipe.ogg");
-        let ok = std::process::Command::new("mkfifo").arg(&fifo).status().is_ok_and(|s| s.success());
+        let ok = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .is_ok_and(|s| s.success());
         if ok {
             // Held open for reading and writing so `open` neither blocks nor sees EOF.
-            let f = std::fs::OpenOptions::new().read(true).write(true).open(&fifo).unwrap();
+            let f = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&fifo)
+                .unwrap();
             assert!(!is_regular_file(&f));
         }
         let _ = std::fs::remove_dir_all(&dir);
@@ -913,20 +1001,28 @@ mod tests {
             last_granule: Some(i64::MAX),
         };
         assert!(build_links(vec![link(0), link(1), link(2)]).is_none());
-        assert_eq!(build_links(vec![link(0), link(1)]).map(|l| l.len()), Some(2));
+        assert_eq!(
+            build_links(vec![link(0), link(1)]).map(|l| l.len()),
+            Some(2)
+        );
     }
 
     #[test]
     fn frames_to_duration_does_not_wrap_on_huge_granules() {
         let d = frames_to_duration(i64::MAX as u64, 48000);
         assert_eq!(d.as_secs(), i64::MAX as u64 / 48000);
-        assert_eq!(frames_to_duration(48000 + 24000, 48000), Duration::from_millis(1500));
+        assert_eq!(
+            frames_to_duration(48000 + 24000, 48000),
+            Duration::from_millis(1500)
+        );
     }
 
     #[test]
     fn chained_opus_uses_48k_minus_pre_skip() {
         let links = [("libopus", 48000, "3"), ("libopus", 24000, "2")];
-        let Some(p) = fixtures::chained_fixture(&links, "chain-opus.opus") else { return };
+        let Some(p) = fixtures::chained_fixture(&links, "chain-opus.opus") else {
+            return;
+        };
         let scan = scan_chain_path(&p);
         let _ = std::fs::remove_file(&p);
         let total = chain_duration(&scan.expect("chain"));
@@ -940,7 +1036,12 @@ mod tests {
             let _ = std::fs::remove_file(&p);
             assert_eq!(scan, None);
         }
-        let args = ["-f", "lavfi", "-i", "sine=frequency=440:sample_rate=44100:duration=1"];
+        let args = [
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=44100:duration=1",
+        ];
         let args = [&args[..], &["-c:a", "libvorbis", "-f", "ogg"]].concat();
         if let Some(p) = fixtures::ffmpeg_fixture(&args, "plain-chain.ogg") {
             let scan = scan_chain_path(&p);
@@ -957,7 +1058,9 @@ mod tests {
 
     #[test]
     fn opus_decodes_exactly_the_samples_ffmpeg_wrote() {
-        let Some(p) = fixture("1", "gapless.opus") else { return };
+        let Some(p) = fixture("1", "gapless.opus") else {
+            return;
+        };
         let mut d = Decoder::open(&p).unwrap();
         assert_eq!(d.info.sample_rate, 48000);
         assert_eq!(d.info.codec, "OPUS");
@@ -968,7 +1071,9 @@ mod tests {
 
     #[test]
     fn webm_opus_decodes_within_one_frame_of_the_source() {
-        let Some(p) = fixture("1", "gapless.webm") else { return };
+        let Some(p) = fixture("1", "gapless.webm") else {
+            return;
+        };
         let mut d = Decoder::open(&p).unwrap();
         let n = decode_all(&mut d);
         let _ = std::fs::remove_file(&p);
@@ -996,11 +1101,25 @@ mod tests {
     #[test]
     fn mp4_h264_aac_plays_audio_track() {
         let args = [
-            "-f", "lavfi", "-i", "testsrc=size=160x120:rate=25:duration=1", "-f", "lavfi", "-i",
-            "sine=frequency=440:sample_rate=48000:duration=1", "-c:v", "libx264", "-pix_fmt", "yuv420p",
-            "-c:a", "aac", "-shortest",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=size=160x120:rate=25:duration=1",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=48000:duration=1",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-shortest",
         ];
-        let Some(p) = fixtures::ffmpeg_fixture(&args, "s5-dec-video.mp4") else { return };
+        let Some(p) = fixtures::ffmpeg_fixture(&args, "s5-dec-video.mp4") else {
+            return;
+        };
         let mut d = Decoder::open(&p).unwrap();
         assert_eq!(d.info.sample_rate, 48000);
         let frames = decode_all(&mut d);
@@ -1010,7 +1129,9 @@ mod tests {
 
     #[test]
     fn mp4_seek_past_short_tracks() {
-        let Some(p) = fixtures::mp4_extra_tracks("s2-extra.mp4") else { return };
+        let Some(p) = fixtures::mp4_extra_tracks("s2-extra.mp4") else {
+            return;
+        };
         let mut failed = Vec::new();
         for secs in [0.5, 2.0, 3.8] {
             let mut d = Decoder::open(&p).unwrap();
@@ -1034,42 +1155,69 @@ mod tests {
 
     #[test]
     fn mp4_seek_lands_on_target() {
-        let Some(p) = fixtures::mp4_extra_tracks("s2t2-lands.mp4") else { return };
+        let Some(p) = fixtures::mp4_extra_tracks("s2t2-lands.mp4") else {
+            return;
+        };
         let total = decode_all(&mut Decoder::open(&p).unwrap());
         for secs in [0.0, 0.7, 2.0, 3.0, 3.8] {
             let (reached, skipped) = seek_skipped(&p, total, secs);
-            assert!((reached - secs).abs() <= 0.025, "target {secs}: reached {reached}");
+            assert!(
+                (reached - secs).abs() <= 0.025,
+                "target {secs}: reached {reached}"
+            );
             let want = (secs * 48000.0) as i64;
-            assert!((skipped - want).abs() <= 2048, "target {secs}: skipped {skipped}");
+            assert!(
+                (skipped - want).abs() <= 2048,
+                "target {secs}: skipped {skipped}"
+            );
         }
         let _ = std::fs::remove_file(&p);
     }
 
     #[test]
     fn mp4_seek_does_not_clamp_to_short_track_end() {
-        let Some(p) = fixtures::mp4_extra_tracks("s2t2-clamp.mp4") else { return };
+        let Some(p) = fixtures::mp4_extra_tracks("s2t2-clamp.mp4") else {
+            return;
+        };
         let total = decode_all(&mut Decoder::open(&p).unwrap());
         let (_, skipped) = seek_skipped(&p, total, 2.0);
         let _ = std::fs::remove_file(&p);
-        assert!((skipped - 48000).abs() > 2048, "clamped to chapter end: skipped {skipped}");
+        assert!(
+            (skipped - 48000).abs() > 2048,
+            "clamped to chapter end: skipped {skipped}"
+        );
         assert!((skipped - 96000).abs() <= 2048, "skipped {skipped}");
     }
 
     #[test]
     fn single_track_m4a_opens_unwrapped_and_seeks_exactly() {
         let args = [
-            "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=3", "-c:a", "aac",
-            "-ac", "2",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=48000:duration=3",
+            "-c:a",
+            "aac",
+            "-ac",
+            "2",
         ];
-        let Some(p) = fixtures::ffmpeg_fixture(&args, "s2-plain.m4a") else { return };
+        let Some(p) = fixtures::ffmpeg_fixture(&args, "s2-plain.m4a") else {
+            return;
+        };
         let mut f = std::fs::File::open(&p).unwrap();
         let len = f.metadata().unwrap().len();
         assert_eq!(crate::audio::mp4::traks_to_hide(&mut f, len), None);
         let total = decode_all(&mut Decoder::open(&p).unwrap());
         let (reached, skipped) = seek_skipped(&p, total, 1.5);
         let _ = std::fs::remove_file(&p);
-        assert!((reached - 1.5).abs() <= 0.025, "target 1.5: reached {reached}");
-        assert!((skipped - 72000).abs() <= 2048, "target 1.5: skipped {skipped}");
+        assert!(
+            (reached - 1.5).abs() <= 0.025,
+            "target 1.5: reached {reached}"
+        );
+        assert!(
+            (skipped - 72000).abs() <= 2048,
+            "target 1.5: skipped {skipped}"
+        );
     }
 
     fn wav_2s(name: &str) -> PathBuf {
@@ -1104,7 +1252,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(p.parent().unwrap());
         assert!(bad.is_err());
         assert!(!want.is_empty());
-        assert_ne!(first, want, "chunks must differ for the check to mean anything");
+        assert_ne!(
+            first, want,
+            "chunks must differ for the check to mean anything"
+        );
         assert_eq!(after, want, "failed seek moved the reader");
         let reached = ok.unwrap().as_secs_f64();
         assert!((reached - 1.0).abs() <= 0.05, "{reached}");
@@ -1115,12 +1266,26 @@ mod tests {
         let p = wav_2s("kbps.wav");
         let bytes = std::fs::read(&p).unwrap();
         let _ = std::fs::remove_dir_all(p.parent().unwrap());
-        let zero = Decoder::from_source(&p, Box::new(fixtures::TestSource::new(bytes.clone(), None, true)), 0, None)
-            .unwrap();
+        let zero = Decoder::from_source(
+            &p,
+            Box::new(fixtures::TestSource::new(bytes.clone(), None, true)),
+            0,
+            None,
+        )
+        .unwrap();
         assert_eq!(zero.info.kbps, None);
         let size = bytes.len() as u64;
-        let full = Decoder::from_source(&p, Box::new(fixtures::TestSource::new(bytes, None, true)), size, None)
-            .unwrap();
-        assert!(full.info.kbps.is_some_and(|k| k > 0), "{:?}", full.info.kbps);
+        let full = Decoder::from_source(
+            &p,
+            Box::new(fixtures::TestSource::new(bytes, None, true)),
+            size,
+            None,
+        )
+        .unwrap();
+        assert!(
+            full.info.kbps.is_some_and(|k| k > 0),
+            "{:?}",
+            full.info.kbps
+        );
     }
 }

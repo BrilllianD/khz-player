@@ -80,7 +80,9 @@ pub fn start_at(dir: PathBuf, repaint: egui::Context) -> Option<ThemeWatcher> {
 /// when it exists, `dir` itself (recursive: the theme dir may be swapped as a whole or
 /// rewritten in place). `dir` is re-watched so a re-created directory gets a fresh watch.
 fn arm(w: &mut RecommendedWatcher, dir: &Path, anchor: &mut Option<PathBuf>) {
-    let nearest = dir.parent().and_then(|p| p.ancestors().find(|a| a.is_dir()));
+    let nearest = dir
+        .parent()
+        .and_then(|p| p.ancestors().find(|a| a.is_dir()));
     if nearest != anchor.as_deref() {
         if let Some(old) = anchor.take() {
             let _ = w.unwatch(&old);
@@ -121,14 +123,20 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         settle(&w.changed);
         std::fs::write(dir.join("colors.toml"), "a").unwrap();
-        assert!(w.changed.recv_timeout(wait).is_ok(), "no event after create");
+        assert!(
+            w.changed.recv_timeout(wait).is_ok(),
+            "no event after create"
+        );
 
         std::fs::remove_dir_all(&dir).unwrap();
         settle(&w.changed);
         std::fs::create_dir(&dir).unwrap();
         settle(&w.changed);
         std::fs::write(dir.join("colors.toml"), "b").unwrap();
-        assert!(w.changed.recv_timeout(wait).is_ok(), "no event after re-create");
+        assert!(
+            w.changed.recv_timeout(wait).is_ok(),
+            "no event after re-create"
+        );
 
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -144,11 +152,17 @@ mod tests {
 
         // Sibling of the theme dir: seen by the anchor watch, must be filtered out.
         std::fs::write(root.join("state/other.json"), "x").unwrap();
-        assert!(w.changed.recv_timeout(Duration::from_secs(2)).is_err(), "unrelated reload");
+        assert!(
+            w.changed.recv_timeout(Duration::from_secs(2)).is_err(),
+            "unrelated reload"
+        );
 
         // Control: a write inside the theme dir still fires.
         std::fs::write(dir.join("colors.toml"), "a").unwrap();
-        assert!(w.changed.recv_timeout(Duration::from_secs(5)).is_ok(), "no event inside");
+        assert!(
+            w.changed.recv_timeout(Duration::from_secs(5)).is_ok(),
+            "no event inside"
+        );
 
         let _ = std::fs::remove_dir_all(&root);
     }

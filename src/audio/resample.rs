@@ -184,7 +184,10 @@ mod tests {
             .filter(|w| (w[0] < 0.0) != (w[1] < 0.0))
             .count();
         let expected = 2.0 * freq * (mid.len() as f32 / 48000.0);
-        assert!((crossings as f32 - expected).abs() < 4.0, "{crossings} vs {expected}");
+        assert!(
+            (crossings as f32 - expected).abs() < 4.0,
+            "{crossings} vs {expected}"
+        );
     }
 
     #[test]
@@ -206,7 +209,8 @@ mod tests {
         };
         let a = run(&mut Resampler::new(44100, 48000).unwrap());
         let mut r = Resampler::new(44100, 48000).unwrap();
-        r.process(&vec![0.25f32; 5000 * 2], &mut Vec::new()).unwrap();
+        r.process(&vec![0.25f32; 5000 * 2], &mut Vec::new())
+            .unwrap();
         r.reset();
         let b = run(&mut r);
         assert_eq!(b, a);

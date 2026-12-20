@@ -38,7 +38,12 @@ fn head<R: Read + Seek>(r: &mut R, pos: u64, parent_end: u64) -> Option<BoxHead>
     if size < header || end > parent_end {
         return None;
     }
-    Some(BoxHead { kind, start: pos, header, end })
+    Some(BoxHead {
+        kind,
+        start: pos,
+        header,
+        end,
+    })
 }
 
 /// First child of kind `kind` in `start..end`. `Err` on an invalid box, `Ok(None)` when absent.
@@ -113,7 +118,12 @@ impl<R: Seek> HideTraks<R> {
     /// The patch follows the reader's own position, so `inner` need not be at offset 0.
     pub(crate) fn new(mut inner: R, len: u64, offsets: Vec<u64>) -> Self {
         let pos = inner.stream_position().unwrap_or(0);
-        HideTraks { inner, len, offsets, pos }
+        HideTraks {
+            inner,
+            len,
+            offsets,
+            pos,
+        }
     }
 }
 
@@ -274,7 +284,13 @@ mod tests {
         for o in &offsets {
             want[*o as usize..*o as usize + 4].copy_from_slice(b"free");
         }
-        let mk = || HideTraks::new(Cursor::new(data.clone()), data.len() as u64, offsets.clone());
+        let mk = || {
+            HideTraks::new(
+                Cursor::new(data.clone()),
+                data.len() as u64,
+                offsets.clone(),
+            )
+        };
         for chunk in [1usize, 3, 7, 64] {
             let mut h = mk();
             let mut got = Vec::new();

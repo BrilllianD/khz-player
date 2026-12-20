@@ -32,9 +32,19 @@ pub type LoadToken = u64;
 
 #[derive(Debug)]
 pub enum Command {
-    Load { path: PathBuf, play: bool, gain: ReplayGain, token: LoadToken },
+    Load {
+        path: PathBuf,
+        play: bool,
+        gain: ReplayGain,
+        token: LoadToken,
+    },
     /// Loads `path` paused at `at`; restores the previous session.
-    Resume { path: PathBuf, at: Duration, gain: ReplayGain, token: LoadToken },
+    Resume {
+        path: PathBuf,
+        at: Duration,
+        gain: ReplayGain,
+        token: LoadToken,
+    },
     Play,
     Pause,
     Stop,
@@ -55,20 +65,39 @@ pub enum Command {
 #[derive(Debug, Clone)]
 pub enum Event {
     /// A track was loaded explicitly and is now current.
-    Loaded { info: TrackInfo, token: LoadToken },
+    Loaded {
+        info: TrackInfo,
+        token: LoadToken,
+    },
     /// Gapless transition: the prefetched track became audible. `token` is
     /// the one its `PrefetchNext` carried.
-    Advanced { info: TrackInfo, token: LoadToken },
+    Advanced {
+        info: TrackInfo,
+        token: LoadToken,
+    },
     StateChanged(PlayerState),
     /// Current track finished and nothing was prefetched. `token` belongs to
     /// the track whose last frame was heard, never to a successor.
-    TrackEnded { token: LoadToken },
+    TrackEnded {
+        token: LoadToken,
+    },
     /// `token` belongs to the track the seek landed in.
-    Seeked { pos: Duration, token: LoadToken },
+    Seeked {
+        pos: Duration,
+        token: LoadToken,
+    },
     /// `Load`/`Resume` could not open the file; `play` is whether playback
     /// was requested.
-    LoadFailed { path: PathBuf, msg: String, play: bool, token: LoadToken },
-    Error { path: Option<PathBuf>, msg: String },
+    LoadFailed {
+        path: PathBuf,
+        msg: String,
+        play: bool,
+        token: LoadToken,
+    },
+    Error {
+        path: Option<PathBuf>,
+        msg: String,
+    },
 }
 
 pub struct AudioHandle {
@@ -89,12 +118,7 @@ pub struct AudioHandle {
 }
 
 impl AudioHandle {
-    pub fn start(
-        volume: f32,
-        balance: f32,
-        device: Option<&str>,
-        repaint: egui::Context,
-    ) -> Self {
+    pub fn start(volume: f32, balance: f32, device: Option<&str>, repaint: egui::Context) -> Self {
         let shared = Arc::new(Shared::new(volume, balance));
         let opened = output::open(shared.clone(), repaint.clone(), device);
         let (ring, tap, out, init_error, device_fallback) = match opened {
@@ -133,7 +157,10 @@ impl AudioHandle {
             .name("audio-engine".into())
             .spawn(move || {
                 // Wakes the UI when the thread ends, normally or by unwinding.
-                let _repaint = RepaintOnExit { ctx: eng_repaint.clone(), exited: eng_exited };
+                let _repaint = RepaintOnExit {
+                    ctx: eng_repaint.clone(),
+                    exited: eng_exited,
+                };
                 engine::run(rx, ev_tx, eng_shared, ring, eng_repaint)
             })
             .expect("spawn audio engine");
@@ -162,8 +189,7 @@ impl AudioHandle {
 
     /// True once the engine thread has ended (shutdown or panic); commands sent after that are lost.
     pub fn engine_stopped(&self) -> bool {
-        self.exited.load(Ordering::Acquire)
-            || self.thread.as_ref().is_none_or(|t| t.is_finished())
+        self.exited.load(Ordering::Acquire) || self.thread.as_ref().is_none_or(|t| t.is_finished())
     }
 
     /// Opens `device`, or the default, again after a device loss or a failed start
@@ -258,7 +284,9 @@ impl Drop for AudioHandle {
         if let Some(t) = self.thread.take()
             && !join_bounded(t, ENGINE_JOIN_TIMEOUT)
         {
-            tracing::warn!("audio engine did not stop within {ENGINE_JOIN_TIMEOUT:?}; detaching it");
+            tracing::warn!(
+                "audio engine did not stop within {ENGINE_JOIN_TIMEOUT:?}; detaching it"
+            );
         }
         if let Some(old) = self._output.take() {
             output::retire(old);
@@ -277,7 +305,10 @@ mod tests {
         h.tx.send(Command::Shutdown).unwrap();
         let start = std::time::Instant::now();
         while !h.engine_stopped() {
-            assert!(start.elapsed() < Duration::from_secs(5), "engine thread did not end");
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "engine thread did not end"
+            );
             std::thread::sleep(Duration::from_millis(1));
         }
         assert!(h.engine_stopped());
@@ -296,7 +327,11 @@ mod tests {
         });
         let t0 = std::time::Instant::now();
         assert!(!join_bounded(h, Duration::from_millis(50)));
-        assert!(t0.elapsed() < Duration::from_secs(1), "waited {:?}", t0.elapsed());
+        assert!(
+            t0.elapsed() < Duration::from_secs(1),
+            "waited {:?}",
+            t0.elapsed()
+        );
 
         let quick = std::thread::spawn(|| {});
         assert!(join_bounded(quick, Duration::from_secs(5)));
@@ -305,7 +340,10 @@ mod tests {
     #[test]
     fn dropping_repaint_on_exit_sets_the_flag() {
         let exited = Arc::new(AtomicBool::new(false));
-        let guard = RepaintOnExit { ctx: egui::Context::default(), exited: exited.clone() };
+        let guard = RepaintOnExit {
+            ctx: egui::Context::default(),
+            exited: exited.clone(),
+        };
         assert!(!exited.load(Ordering::Acquire));
         drop(guard);
         assert!(exited.load(Ordering::Acquire));

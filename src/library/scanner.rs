@@ -11,7 +11,10 @@ const BATCH: usize = 200;
 
 #[derive(Debug)]
 pub enum ScanEvent {
-    Progress { done: usize, total: usize },
+    Progress {
+        done: usize,
+        total: usize,
+    },
     Done {
         tracks: Vec<Track>,
         updated: usize,
@@ -82,7 +85,11 @@ fn walk_root(root: &Path) -> RootWalk {
 }
 
 /// Writes one scan result; returns 1 when a row was updated.
-fn apply_read(tx: &rusqlite::Transaction<'_>, path: &Path, track: &Option<Track>) -> rusqlite::Result<usize> {
+fn apply_read(
+    tx: &rusqlite::Transaction<'_>,
+    path: &Path,
+    track: &Option<Track>,
+) -> rusqlite::Result<usize> {
     match track {
         None => db::mark_seen(tx, path).map(|()| 0),
         // Vanished since the walk: keep any old row, stamp it stale so the next scan re-reads
@@ -242,7 +249,10 @@ pub(crate) mod tests {
         let music = dir.join("music");
         std::fs::create_dir_all(&music).unwrap();
         let db = dir.join("lib.db");
-        write_wav(&music.join(std::ffi::OsStr::from_bytes(b"bad\xff.wav")), 8000);
+        write_wav(
+            &music.join(std::ffi::OsStr::from_bytes(b"bad\xff.wav")),
+            8000,
+        );
         assert_eq!(run(&music, &db), (1, 1, 0));
         assert_eq!(run(&music, &db), (1, 0, 0));
         std::fs::remove_dir_all(dir).unwrap();
@@ -296,7 +306,11 @@ pub(crate) mod tests {
     fn prunable_rules() {
         let f = || vec![PathBuf::from("a.wav")];
         let e = || vec!["boom".to_string()];
-        let walk = |files, errors, error_paths| RootWalk { files, errors, error_paths };
+        let walk = |files, errors, error_paths| RootWalk {
+            files,
+            errors,
+            error_paths,
+        };
         assert!(walk(f(), vec![], vec![]).prunable());
         assert!(!walk(vec![], vec![], vec![]).prunable());
         assert!(walk(f(), e(), vec!["x".into()]).prunable());
@@ -345,13 +359,22 @@ pub(crate) mod tests {
     fn vanished_file_keeps_old_row_stale_and_uncounted() {
         let mut conn = db::open_memory().unwrap();
         let path = PathBuf::from("/m/a.wav");
-        let old = Track { path: path.clone(), meta: Meta::Read { mtime: 5 }, size: 9, ..Default::default() };
+        let old = Track {
+            path: path.clone(),
+            meta: Meta::Read { mtime: 5 },
+            size: 9,
+            ..Default::default()
+        };
         let tx = conn.transaction().unwrap();
         db::upsert_track(&tx, &old).unwrap();
         // As at the start of a scan: the row counts as unseen until the read marks it.
         db::clear_seen(&tx, &[PathBuf::from("/m")]).unwrap();
         // The file vanished between the walk and the read: tags::read gives Missing.
-        let gone = Some(Track { path: path.clone(), meta: Meta::Missing, ..Default::default() });
+        let gone = Some(Track {
+            path: path.clone(),
+            meta: Meta::Missing,
+            ..Default::default()
+        });
         assert_eq!(apply_read(&tx, &path, &gone).unwrap(), 0);
         tx.commit().unwrap();
         let rows = db::load_tracks(&conn).unwrap();
@@ -372,7 +395,9 @@ pub(crate) mod tests {
         assert_eq!(run(&music, &db), (1, 1, 0));
         assert_eq!(run(&music, &db), (1, 0, 0));
         match scan(&[music], &db, true, &|_| {}).unwrap() {
-            ScanEvent::Done { updated, removed, .. } => assert_eq!((updated, removed), (1, 0)),
+            ScanEvent::Done {
+                updated, removed, ..
+            } => assert_eq!((updated, removed), (1, 0)),
             other => panic!("{other:?}"),
         }
         std::fs::remove_dir_all(dir).unwrap();
@@ -445,7 +470,9 @@ pub(crate) mod tests {
         assert_eq!(run_roots(&roots, &db), (3, 0, 0, 1));
         let conn = db::open(&db).unwrap();
         assert_eq!(
-            db::eq_auto_get(&conn, &music.join("sub/b.wav")).unwrap().as_deref(),
+            db::eq_auto_get(&conn, &music.join("sub/b.wav"))
+                .unwrap()
+                .as_deref(),
             Some("Rock")
         );
         drop(conn);
@@ -466,7 +493,9 @@ pub(crate) mod tests {
         assert_eq!(run_roots(&[dir.join("missing")], &db), (1, 0, 0, 1));
         let conn = db::open(&db).unwrap();
         assert_eq!(
-            db::eq_auto_get(&conn, &real.join("a.wav")).unwrap().as_deref(),
+            db::eq_auto_get(&conn, &real.join("a.wav"))
+                .unwrap()
+                .as_deref(),
             Some("Rock")
         );
         drop(conn);

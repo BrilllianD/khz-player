@@ -94,7 +94,9 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 for (n, &i) in hits.iter().enumerate() {
                     let t = &pl.tracks[i];
                     let sel = n == jump.cursor;
-                    let tag = queue_pos[n].map(|k| format!(" [{}]", k + 1)).unwrap_or_default();
+                    let tag = queue_pos[n]
+                        .map(|k| format!(" [{}]", k + 1))
+                        .unwrap_or_default();
                     let r = ui.selectable_label(
                         sel,
                         RichText::new(format!("{}. {}{}", i + 1, t.display_name(), tag))
@@ -168,8 +170,15 @@ mod tests {
 
     #[test]
     fn refresh_hits_reuses_the_cache() {
-        let mut tracks = vec![track(0, "Кино", "A"), track(1, "Кино", "B"), track(2, "Z", "C")];
-        let mut jump = JumpState { query: "кино".into(), ..Default::default() };
+        let mut tracks = vec![
+            track(0, "Кино", "A"),
+            track(1, "Кино", "B"),
+            track(2, "Z", "C"),
+        ];
+        let mut jump = JumpState {
+            query: "кино".into(),
+            ..Default::default()
+        };
         refresh_hits(&mut jump, 0, &tracks);
         assert_eq!(jump.hits, [0, 1]);
         tracks[1].title = Some("B".into());
@@ -189,8 +198,15 @@ mod tests {
 
     #[test]
     fn jump_hits_follow_appended_rows() {
-        let mut pl = playlist(vec![track(0, "Кино", "A"), track(1, "Кино", "B"), track(2, "Z", "C")]);
-        let mut jump = JumpState { query: "кино".into(), ..Default::default() };
+        let mut pl = playlist(vec![
+            track(0, "Кино", "A"),
+            track(1, "Кино", "B"),
+            track(2, "Z", "C"),
+        ]);
+        let mut jump = JumpState {
+            query: "кино".into(),
+            ..Default::default()
+        };
         refresh_hits(&mut jump, 0, &pl.tracks);
         assert_eq!(jump.hits, [0, 1]);
         pl.add([track(3, "Кино", "Кукушка")]);
@@ -200,8 +216,15 @@ mod tests {
 
     #[test]
     fn jump_hits_follow_removed_rows() {
-        let mut pl = playlist(vec![track(0, "Кино", "A"), track(1, "Z", "B"), track(2, "Кино", "Кукушка")]);
-        let mut jump = JumpState { query: "кино".into(), ..Default::default() };
+        let mut pl = playlist(vec![
+            track(0, "Кино", "A"),
+            track(1, "Z", "B"),
+            track(2, "Кино", "Кукушка"),
+        ]);
+        let mut jump = JumpState {
+            query: "кино".into(),
+            ..Default::default()
+        };
         refresh_hits(&mut jump, 0, &pl.tracks);
         assert_eq!(jump.hits, [0, 2]);
         jump.cursor = 1;
@@ -215,8 +238,15 @@ mod tests {
 
     #[test]
     fn jump_hits_follow_refreshed_entries() {
-        let mut pl = playlist(vec![track(0, "Кино", "A"), track(1, "Кино", "B"), track(2, "Z", "C")]);
-        let mut jump = JumpState { query: "кино".into(), ..Default::default() };
+        let mut pl = playlist(vec![
+            track(0, "Кино", "A"),
+            track(1, "Кино", "B"),
+            track(2, "Z", "C"),
+        ]);
+        let mut jump = JumpState {
+            query: "кино".into(),
+            ..Default::default()
+        };
         refresh_hits(&mut jump, 0, &pl.tracks);
         assert_eq!(jump.hits, [0, 1]);
         pl.tracks[2].artist = Some("Кино".into());
@@ -231,7 +261,10 @@ mod tests {
             playlist(vec![track(0, "Кино", "A"), track(1, "Z", "B")]),
             playlist(vec![track(0, "Z", "A"), track(1, "Кино", "B")]),
         ];
-        let mut jump = JumpState { query: "кино".into(), ..Default::default() };
+        let mut jump = JumpState {
+            query: "кино".into(),
+            ..Default::default()
+        };
         refresh_hits(&mut jump, 0, &pls[0].tracks);
         assert_eq!(jump.hits, [0]);
         refresh_hits(&mut jump, 1, &pls[1].tracks);

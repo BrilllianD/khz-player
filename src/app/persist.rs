@@ -14,8 +14,12 @@ impl App {
             self.toast(m);
         }
         // Remember the list that is playing, so the next start resumes it.
-        let (list, playing) =
-            resume_source(self.now.is_some(), self.state, self.playing_list, self.active);
+        let (list, playing) = resume_source(
+            self.now.is_some(),
+            self.state,
+            self.playing_list,
+            self.active,
+        );
         if let Some(s) = session_keys(
             self.db.is_some(),
             self.playlists.get(list),
@@ -26,7 +30,11 @@ impl App {
             self.cfg.last_track_index = s.track_index;
             self.cfg.last_position_ms = s.position_ms;
         }
-        let r = self.cfg.save().err().map(|e| format!("Could not save settings: {e}"));
+        let r = self
+            .cfg
+            .save()
+            .err()
+            .map(|e| format!("Could not save settings: {e}"));
         let ok = r.is_none();
         if let Some(m) = failure_toast(&mut self.cfg_save_failed, r, ok) {
             self.toast(m);
@@ -40,7 +48,12 @@ impl App {
             return;
         }
         if let Some(deadline) = self.zoom_settle {
-            if !zoom_settled(ctx.content_rect().size(), window_size(&self.cfg), Instant::now(), deadline) {
+            if !zoom_settled(
+                ctx.content_rect().size(),
+                window_size(&self.cfg),
+                Instant::now(),
+                deadline,
+            ) {
                 return;
             }
             self.zoom_settle = None;
@@ -79,7 +92,12 @@ impl App {
 
 /// After a zoom change the window may still be mid-resize: settled once its
 /// content size is within 2 px of the wanted size on both axes, or at `deadline`.
-pub(super) fn zoom_settled(content: egui::Vec2, wanted: egui::Vec2, now: Instant, deadline: Instant) -> bool {
+pub(super) fn zoom_settled(
+    content: egui::Vec2,
+    wanted: egui::Vec2,
+    now: Instant,
+    deadline: Instant,
+) -> bool {
     now >= deadline || ((content.x - wanted.x).abs() <= 2.0 && (content.y - wanted.y).abs() <= 2.0)
 }
 
@@ -161,7 +179,11 @@ pub(super) fn save_dirty<E: std::fmt::Display>(
 
 /// The message to toast once per failure streak, or None (success, nothing to
 /// report, or already reported: then it is logged). Updates `failed`.
-pub(super) fn failure_toast(failed: &mut bool, error: Option<String>, succeeded: bool) -> Option<String> {
+pub(super) fn failure_toast(
+    failed: &mut bool,
+    error: Option<String>,
+    succeeded: bool,
+) -> Option<String> {
     match error {
         Some(msg) if !*failed => {
             *failed = true;

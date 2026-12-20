@@ -2,18 +2,18 @@
 //! applies EQ, taps the spectrum, applies volume/balance and writes the device buffer.
 //! No locks, no allocation in the steady state, no logging.
 
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use anyhow::{anyhow, Context};
+use anyhow::{Context, anyhow};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{
-    BufferSize, FromSample, SampleFormat, SizedSample, StreamConfig, SupportedBufferSize,
-    SupportedStreamConfig, SupportedStreamConfigRange, I24, U24,
+    BufferSize, FromSample, I24, SampleFormat, SizedSample, StreamConfig, SupportedBufferSize,
+    SupportedStreamConfig, SupportedStreamConfigRange, U24,
 };
 
-use crate::audio::dsp::{approach, channel_gains, soft_clip, Equalizer};
+use crate::audio::dsp::{Equalizer, approach, channel_gains, soft_clip};
 use crate::audio::shared::Shared;
 
 /// Ring capacity in seconds of stereo audio.
@@ -597,9 +597,10 @@ mod tests {
         let default = range(2, 8000, 192000, SampleFormat::DsdU16).with_sample_rate(44100);
         let got = attempt_list(&[], &default);
         assert_eq!(got.len(), 2);
-        assert!(got
-            .iter()
-            .all(|(f, c)| *f == SampleFormat::F32 && c.channels == 2 && c.sample_rate == 44100));
+        assert!(
+            got.iter()
+                .all(|(f, c)| *f == SampleFormat::F32 && c.channels == 2 && c.sample_rate == 44100)
+        );
         assert_eq!(got[1].1.buffer_size, BufferSize::Default);
     }
 
@@ -777,7 +778,10 @@ mod tests {
         st.fill(&mut out);
         let g = st.gain.0;
         let want = (soft_clip(0.6 * g) + soft_clip(0.2 * g)) * 0.5;
-        assert!(out.iter().all(|&s| (s - want).abs() < 1e-6), "{out:?} vs {want}");
+        assert!(
+            out.iter().all(|&s| (s - want).abs() < 1e-6),
+            "{out:?} vs {want}"
+        );
 
         let (mut ring, _tap, mut st) = callback_ch(&shared, 1024, 64, 6);
         warm_up(&mut st);
@@ -788,7 +792,10 @@ mod tests {
         for frame in f.as_chunks::<6>().0 {
             assert!((frame[0] - soft_clip(0.6 * g)).abs() < 1e-6, "{frame:?}");
             assert!((frame[1] - soft_clip(0.2 * g)).abs() < 1e-6, "{frame:?}");
-            assert!(frame[2..].iter().all(|&s| s == f32::EQUILIBRIUM), "{frame:?}");
+            assert!(
+                frame[2..].iter().all(|&s| s == f32::EQUILIBRIUM),
+                "{frame:?}"
+            );
         }
 
         let (mut ring, _tap, mut st) = callback_ch(&shared, 1024, 64, 6);
@@ -799,7 +806,10 @@ mod tests {
         let g = st.gain.0;
         let want = [0.6f32, 0.2].map(|v| u16::from_sample(soft_clip(v * g)));
         for frame in u.as_chunks::<6>().0 {
-            assert!(frame[2..].iter().all(|&s| s == u16::EQUILIBRIUM), "{frame:?}");
+            assert!(
+                frame[2..].iter().all(|&s| s == u16::EQUILIBRIUM),
+                "{frame:?}"
+            );
             for (got, want) in frame[..2].iter().zip(want) {
                 assert!(got.abs_diff(want) <= 1, "{frame:?} want {want}");
             }
@@ -822,7 +832,11 @@ mod tests {
         for i in 0..600 {
             let ramp = ((i + 1) as f32 / FADE_FRAMES as f32).min(1.0);
             let want = soft_clip(0.5 * g * ramp);
-            assert!((out[i * 2] - want).abs() < 1e-3, "frame {i}: {} vs {want}", out[i * 2]);
+            assert!(
+                (out[i * 2] - want).abs() < 1e-3,
+                "frame {i}: {} vs {want}",
+                out[i * 2]
+            );
             if i > 0 {
                 assert!(out[i * 2] >= out[(i - 1) * 2], "frame {i} decreased");
             }
@@ -840,7 +854,11 @@ mod tests {
         st.fill(&mut out);
         for i in 0..frames {
             let want = tone(256 + i) * (1.0 - (i + 1) as f32 / FADE_FRAMES as f32).max(0.0);
-            assert!((out[i * 2] - want).abs() < 1e-3, "frame {i}: {} vs {want}", out[i * 2]);
+            assert!(
+                (out[i * 2] - want).abs() < 1e-3,
+                "frame {i}: {} vs {want}",
+                out[i * 2]
+            );
         }
 
         let consumed = shared.consumed.load(Ordering::Acquire);
@@ -1029,6 +1047,10 @@ mod tests {
         st.fill(&mut out);
 
         let want = 0.5 * 0.056234;
-        assert!((out[480 * 2] - want).abs() < 1e-4, "frame 480 {}", out[480 * 2]);
+        assert!(
+            (out[480 * 2] - want).abs() < 1e-4,
+            "frame 480 {}",
+            out[480 * 2]
+        );
     }
 }

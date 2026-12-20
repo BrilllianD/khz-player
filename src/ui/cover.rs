@@ -100,7 +100,15 @@ pub struct CoverTexture {
 impl CoverTexture {
     pub fn new(name: &'static str) -> Self {
         let (tx, rx) = crossbeam_channel::unbounded();
-        Self { name, want: None, pending: None, loaded: None, tex: None, tx, rx }
+        Self {
+            name,
+            want: None,
+            pending: None,
+            loaded: None,
+            tex: None,
+            tx,
+            rx,
+        }
     }
 
     /// `image` is an image file. Call every frame while the picture is wanted.
@@ -131,21 +139,31 @@ impl CoverTexture {
                 self.loaded = Some(p);
             }
         }
-        if should_spawn(self.want.as_deref(), self.pending.as_deref(), self.loaded.as_deref()) {
+        if should_spawn(
+            self.want.as_deref(),
+            self.pending.as_deref(),
+            self.loaded.as_deref(),
+        ) {
             let Some(p) = self.want.clone() else { return };
-            let guard = ResultGuard { tx: self.tx.clone(), key: p.clone(), sent: false };
+            let guard = ResultGuard {
+                tx: self.tx.clone(),
+                key: p.clone(),
+                sent: false,
+            };
             let ctx = ctx.clone();
             let key = p.clone();
-            let spawned = std::thread::Builder::new().name("cover-decode".into()).spawn(move || {
-                let guard = guard;
-                let img = if find {
-                    art::find(&p).and_then(|c| decode(&c, COVER_PX))
-                } else {
-                    decode(&p, COVER_PX)
-                };
-                guard.send(img);
-                ctx.request_repaint();
-            });
+            let spawned = std::thread::Builder::new()
+                .name("cover-decode".into())
+                .spawn(move || {
+                    let guard = guard;
+                    let img = if find {
+                        art::find(&p).and_then(|c| decode(&c, COVER_PX))
+                    } else {
+                        decode(&p, COVER_PX)
+                    };
+                    guard.send(img);
+                    ctx.request_repaint();
+                });
             match spawned {
                 Ok(_) => self.pending = Some(key),
                 Err(e) => {
@@ -248,7 +266,11 @@ mod tests {
     #[test]
     fn last_wanted_cover_wins() {
         let d = tmp("last");
-        let (a, b, c) = (png(&d, "a.png", 10, 8), png(&d, "b.png", 12, 8), png(&d, "c.png", 14, 8));
+        let (a, b, c) = (
+            png(&d, "a.png", 10, 8),
+            png(&d, "b.png", 12, 8),
+            png(&d, "c.png", 14, 8),
+        );
         let ctx = egui::Context::default();
         let mut t = CoverTexture::new("t");
         for p in [&a, &b, &c] {
@@ -287,10 +309,18 @@ mod tests {
     #[test]
     fn dropped_guard_still_reports_its_key() {
         let (tx, rx) = crossbeam_channel::unbounded();
-        let g = ResultGuard { tx: tx.clone(), key: "a".into(), sent: false };
+        let g = ResultGuard {
+            tx: tx.clone(),
+            key: "a".into(),
+            sent: false,
+        };
         drop(g);
         assert_eq!(rx.try_recv().unwrap(), (PathBuf::from("a"), None));
-        let g = ResultGuard { tx, key: "b".into(), sent: false };
+        let g = ResultGuard {
+            tx,
+            key: "b".into(),
+            sent: false,
+        };
         g.send(None);
         assert_eq!(rx.try_recv().unwrap(), (PathBuf::from("b"), None));
         assert!(rx.try_recv().is_err());

@@ -1,8 +1,8 @@
 //! `VideoPlayer` over libmpv: one mpv core with its own window, one event thread.
 
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -90,7 +90,9 @@ impl VideoPlayer {
             let (alive, closing) = (alive.clone(), closing.clone());
             std::thread::Builder::new()
                 .name("mpv-events".into())
-                .spawn(move || event_loop(&mpv, &tx, &last_load, &pos_ms, &alive, &closing, &repaint))?
+                .spawn(move || {
+                    event_loop(&mpv, &tx, &last_load, &pos_ms, &alive, &closing, &repaint)
+                })?
         };
         Ok(VideoPlayer {
             mpv,
@@ -264,10 +266,7 @@ fn event_loop(
                 false,
             ),
             Some(Ok(ev)) => match ev {
-                Event::StartFile => (
-                    Some(Raw::StartFile(start_path(mpv, last_load))),
-                    false,
-                ),
+                Event::StartFile => (Some(Raw::StartFile(start_path(mpv, last_load))), false),
                 Event::FileLoaded => (Some(Raw::FileLoaded), false),
                 Event::EndFile(r) => (
                     Some(Raw::EndFile {
@@ -278,7 +277,9 @@ fn event_loop(
                 ),
                 Event::Seek => (Some(Raw::Seek), false),
                 Event::PlaybackRestart => (
-                    Some(Raw::PlaybackRestart(mpv.get_property::<f64>("time-pos").ok())),
+                    Some(Raw::PlaybackRestart(
+                        mpv.get_property::<f64>("time-pos").ok(),
+                    )),
                     false,
                 ),
                 Event::PropertyChange { name, change, .. } => (property(name, change), false),
@@ -320,7 +321,10 @@ fn event_loop(
 /// mpv reaches 0.38 or later (`loadfile` returns the entry id there).
 fn start_path(mpv: &Mpv, last_load: &Mutex<Option<PathBuf>>) -> Option<PathBuf> {
     let last = last_load.lock().unwrap();
-    pick_start(mpv.get_property::<String>("path").ok().map(PathBuf::from), last.as_ref())
+    pick_start(
+        mpv.get_property::<String>("path").ok().map(PathBuf::from),
+        last.as_ref(),
+    )
 }
 
 fn pick_start(live: Option<PathBuf>, last: Option<&PathBuf>) -> Option<PathBuf> {
@@ -427,14 +431,19 @@ mod tests {
                 let e = seen.remove(i);
                 return pick(&e).unwrap();
             }
-            assert!(Instant::now() < deadline, "timeout waiting for {what}; seen {seen:?}");
+            assert!(
+                Instant::now() < deadline,
+                "timeout waiting for {what}; seen {seen:?}"
+            );
             std::thread::sleep(Duration::from_millis(20));
         }
     }
 
     #[test]
     fn plays_generated_file_to_end() {
-        let Some(p) = fixture("video-mpv-1s.mp4") else { return };
+        let Some(p) = fixture("video-mpv-1s.mp4") else {
+            return;
+        };
         let vp = player();
         vp.load(&p, true, Duration::ZERO);
         let mut seen = Vec::new();
@@ -451,7 +460,7 @@ mod tests {
                 path: p.clone(),
                 error: None,
             })
-            .then_some(())
+                .then_some(())
         });
         assert!(
             !seen.iter().any(|e| matches!(e, VideoEvent::Seeked(_))),
@@ -461,7 +470,9 @@ mod tests {
 
     #[test]
     fn seek_reports_position() {
-        let Some(p) = fixture("video-mpv-seek.mp4") else { return };
+        let Some(p) = fixture("video-mpv-seek.mp4") else {
+            return;
+        };
         let vp = player();
         vp.load(&p, false, Duration::ZERO);
         let mut seen = Vec::new();
@@ -485,14 +496,19 @@ mod tests {
         vp.load(&p, true, Duration::ZERO);
         let mut seen = Vec::new();
         wait_for(&vp, &mut seen, "Ended with error", |e| match e {
-            VideoEvent::Ended { path, error: Some(_) } if *path == p => Some(()),
+            VideoEvent::Ended {
+                path,
+                error: Some(_),
+            } if *path == p => Some(()),
             _ => None,
         });
     }
 
     #[test]
     fn missing_then_valid_starts_under_its_own_path() {
-        let Some(good) = fixture("video-mpv-order.mp4") else { return };
+        let Some(good) = fixture("video-mpv-order.mp4") else {
+            return;
+        };
         let vp = player();
         let bad = PathBuf::from("/nonexistent/khz-video-order.mp4");
         vp.load(&bad, true, Duration::ZERO);
@@ -508,13 +524,15 @@ mod tests {
                 path: good.clone(),
                 error: None,
             })
-            .then_some(())
+                .then_some(())
         });
     }
 
     #[test]
     fn drop_does_not_hang() {
-        let Some(p) = fixture("video-mpv-drop.mp4") else { return };
+        let Some(p) = fixture("video-mpv-drop.mp4") else {
+            return;
+        };
         let vp = player();
         vp.load(&p, true, Duration::ZERO);
         drop(vp);

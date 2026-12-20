@@ -229,7 +229,10 @@ pub fn migrate_legacy_dirs() {
         return;
     };
     let pairs = [
-        (old.config_dir().to_path_buf(), new.config_dir().to_path_buf()),
+        (
+            old.config_dir().to_path_buf(),
+            new.config_dir().to_path_buf(),
+        ),
         (old.data_dir().to_path_buf(), new.data_dir().to_path_buf()),
     ];
     migrate_dirs(&pairs);
@@ -242,7 +245,11 @@ fn fallback_dir() -> PathBuf {
 
 /// `tmp/khz-player`, with `/tmp` standing in for a relative `tmp` (a relative `TMPDIR`).
 fn fallback_in(tmp: PathBuf) -> PathBuf {
-    let tmp = if tmp.is_absolute() { tmp } else { PathBuf::from("/tmp") };
+    let tmp = if tmp.is_absolute() {
+        tmp
+    } else {
+        PathBuf::from("/tmp")
+    };
     tmp.join("khz-player")
 }
 
@@ -272,7 +279,10 @@ impl Config {
     /// Config for a load that failed: no library folders, so the scanner does
     /// not fall back to `~/Music` and prune the library against it.
     fn no_roots() -> Self {
-        Config { library_roots: Vec::new(), ..Default::default() }
+        Config {
+            library_roots: Vec::new(),
+            ..Default::default()
+        }
     }
 
     pub fn load_from(path: &Path) -> (Self, Option<String>) {
@@ -292,7 +302,9 @@ impl Config {
             Err(e) => (Self::no_roots(), Some(set_aside(path, &e))),
         };
         if !unknown.is_empty() {
-            let name = path.file_name().map_or_else(|| "config".into(), |n| n.to_string_lossy());
+            let name = path
+                .file_name()
+                .map_or_else(|| "config".into(), |n| n.to_string_lossy());
             let msg = format!(
                 "{name}: unknown key(s) ignored and dropped on the next save: {}",
                 unknown.join(", ")
@@ -304,7 +316,9 @@ impl Config {
         }
         let clamped = cfg.clamp();
         if !clamped.is_empty() {
-            let name = path.file_name().map_or_else(|| "config".into(), |n| n.to_string_lossy());
+            let name = path
+                .file_name()
+                .map_or_else(|| "config".into(), |n| n.to_string_lossy());
             let msg = format!(
                 "{name}: out-of-range value(s) pulled into range: {}",
                 clamped.join(", ")
@@ -320,7 +334,9 @@ impl Config {
     /// Whole-struct parse failed: keep every key that is valid on its own.
     fn load_partial(path: &Path, text: &str, e: toml::de::Error) -> (Self, Option<String>) {
         let whole = |e: &dyn std::fmt::Display| (Self::no_roots(), Some(set_aside(path, e)));
-        let Ok(mut t) = text.parse::<toml::Table>() else { return whole(&e) };
+        let Ok(mut t) = text.parse::<toml::Table>() else {
+            return whole(&e);
+        };
         let bad = drop_bad_keys(&mut t);
         if bad.is_empty() {
             return whole(&e);
@@ -364,10 +380,17 @@ impl Config {
         }
         self.replaygain.preamp_db = in_range(self.replaygain.preamp_db, -15.0, 15.0, 0.0);
         self.replaygain.untagged_db = in_range(self.replaygain.untagged_db, -15.0, 15.0, 0.0);
-        for v in [&mut self.window.w, &mut self.window.h, &mut self.window.library_w] {
+        for v in [
+            &mut self.window.w,
+            &mut self.window.h,
+            &mut self.window.library_w,
+        ] {
             *v = v.filter(|x| x.is_finite() && *x > 0.0);
         }
-        self.download.max_height = self.download.max_height.clamp(MIN_VIDEO_HEIGHT, MAX_VIDEO_HEIGHT);
+        self.download.max_height = self
+            .download
+            .max_height
+            .clamp(MIN_VIDEO_HEIGHT, MAX_VIDEO_HEIGHT);
         self.download.folder = self
             .download
             .folder
@@ -386,14 +409,25 @@ impl Config {
         note("eq.preamp", !same(before.eq.preamp, self.eq.preamp));
         note(
             "eq.bands",
-            !before.eq.bands.iter().zip(&self.eq.bands).all(|(&a, &b)| same(a, b)),
+            !before
+                .eq
+                .bands
+                .iter()
+                .zip(&self.eq.bands)
+                .all(|(&a, &b)| same(a, b)),
         );
-        note("replaygain.preamp_db", !same(before.replaygain.preamp_db, self.replaygain.preamp_db));
+        note(
+            "replaygain.preamp_db",
+            !same(before.replaygain.preamp_db, self.replaygain.preamp_db),
+        );
         note(
             "replaygain.untagged_db",
             !same(before.replaygain.untagged_db, self.replaygain.untagged_db),
         );
-        note("download.max_height", before.download.max_height != self.download.max_height);
+        note(
+            "download.max_height",
+            before.download.max_height != self.download.max_height,
+        );
         changed
     }
 }
@@ -416,7 +450,10 @@ fn schema() -> toml::Table {
             h: Some(0.0),
             library_w: Some(0.0),
         },
-        download: DownloadConfig { folder: Some(PathBuf::from("d")), ..Default::default() },
+        download: DownloadConfig {
+            folder: Some(PathBuf::from("d")),
+            ..Default::default()
+        },
         ..Default::default()
     };
     toml::to_string(&c)
@@ -480,18 +517,28 @@ fn drop_bad_keys(table: &mut toml::Table) -> Vec<String> {
 
 /// Clamps a finite `v` into `lo..=hi`; non-finite gives `fallback`.
 pub(crate) fn in_range(v: f32, lo: f32, hi: f32, fallback: f32) -> f32 {
-    if v.is_finite() { v.clamp(lo, hi) } else { fallback }
+    if v.is_finite() {
+        v.clamp(lo, hi)
+    } else {
+        fallback
+    }
 }
 
 /// Renames a file that failed to parse to `<name>.broken` (or `<name>.broken.1`, `.2`, ... when
 /// that exists), so neither the next save nor an earlier broken copy is overwritten. Returns a
 /// message for the user.
 pub fn set_aside(path: &Path, err: &dyn std::fmt::Display) -> String {
-    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
     let mut n = 0u32;
     let (broken_name, broken) = loop {
-        let broken_name =
-            if n == 0 { format!("{name}.broken") } else { format!("{name}.broken.{n}") };
+        let broken_name = if n == 0 {
+            format!("{name}.broken")
+        } else {
+            format!("{name}.broken.{n}")
+        };
         let broken = path.with_file_name(&broken_name);
         if std::fs::symlink_metadata(&broken).is_err() {
             break (broken_name, broken);
@@ -508,7 +555,10 @@ static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new
 
 /// Unique hidden sibling of `path` for `write_atomic`.
 fn tmp_path(path: &Path) -> PathBuf {
-    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
     let n = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     path.with_file_name(format!(".{name}.{}.{n}.tmp", std::process::id()))
 }
@@ -526,7 +576,10 @@ pub fn write_atomic(path: &Path, text: &str) -> anyhow::Result<()> {
 /// Removes `tmp` on failure only when this call created it.
 fn write_via(tmp: &Path, path: &Path, text: &str) -> anyhow::Result<()> {
     use std::io::Write;
-    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(tmp)?;
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(tmp)?;
     let res = f.write_all(text.as_bytes()).and_then(|()| {
         drop(f);
         std::fs::rename(tmp, path)
@@ -670,7 +723,11 @@ mod tests {
     fn legacy_keys_not_reported() {
         let dir = test_dir("legacy-keys");
         let path = dir.join("config.toml");
-        std::fs::write(&path, "version = 1\nx = 1\n[window]\nx = 10.0\ny = 20.0\nw = 700.0\n").unwrap();
+        std::fs::write(
+            &path,
+            "version = 1\nx = 1\n[window]\nx = 10.0\ny = 20.0\nw = 700.0\n",
+        )
+        .unwrap();
         let (cfg, msg) = Config::load_from(&path);
         assert_eq!(
             msg.as_deref(),
@@ -732,14 +789,20 @@ mod tests {
             },
             video: VideoConfig { enabled: false },
         };
-        let mut table = toml::to_string(&orig).unwrap().parse::<toml::Table>().unwrap();
+        let mut table = toml::to_string(&orig)
+            .unwrap()
+            .parse::<toml::Table>()
+            .unwrap();
         let (mut have, mut want) = (Vec::new(), Vec::new());
         dotted(&table, "", &mut have);
         dotted(&schema(), "", &mut want);
         assert_eq!(have, want);
 
         table.insert("version".into(), toml::Value::Integer(1));
-        let window = table.get_mut("window").and_then(|w| w.as_table_mut()).unwrap();
+        let window = table
+            .get_mut("window")
+            .and_then(|w| w.as_table_mut())
+            .unwrap();
         window.insert("x".into(), toml::Value::Float(10.0));
         window.insert("y".into(), toml::Value::Float(20.0));
         let dir = test_dir("config-legacy");
@@ -749,10 +812,16 @@ mod tests {
         let (loaded, msg) = Config::load_from(&path);
         assert_eq!(msg, None);
         assert!(!dir.join("config.toml.broken").exists());
-        assert_eq!(toml::to_string(&loaded).unwrap(), toml::to_string(&orig).unwrap());
+        assert_eq!(
+            toml::to_string(&loaded).unwrap(),
+            toml::to_string(&orig).unwrap()
+        );
 
         loaded.save_to(&path).unwrap();
-        let saved = std::fs::read_to_string(&path).unwrap().parse::<toml::Table>().unwrap();
+        let saved = std::fs::read_to_string(&path)
+            .unwrap()
+            .parse::<toml::Table>()
+            .unwrap();
         assert!(!saved.contains_key("version"));
         let window = saved["window"].as_table().unwrap();
         assert!(!window.contains_key("x"));
@@ -767,7 +836,10 @@ mod tests {
         std::fs::write(&path, "[window]\nw = 0.0\nh = -1.0\nlibrary_w = inf\n").unwrap();
         let (c, msg) = Config::load_from(&path);
         assert_eq!(msg, None);
-        assert_eq!((c.window.w, c.window.h, c.window.library_w), (None, None, None));
+        assert_eq!(
+            (c.window.w, c.window.h, c.window.library_w),
+            (None, None, None)
+        );
 
         std::fs::write(&path, "[window]\nw = 0.5\nh = 400.0\n").unwrap();
         let (c, msg) = Config::load_from(&path);
@@ -779,13 +851,19 @@ mod tests {
     fn unknown_key_named_and_values_kept() {
         let dir = test_dir("unknown-key");
         let p = dir.join("config.toml");
-        std::fs::write(&p, "volume = 0.5\nvolme = 0.5\n[eq]\nenabled = true\nbogus = 1\n").unwrap();
+        std::fs::write(
+            &p,
+            "volume = 0.5\nvolme = 0.5\n[eq]\nenabled = true\nbogus = 1\n",
+        )
+        .unwrap();
         let (cfg, msg) = Config::load_from(&p);
         assert_eq!(cfg.volume, 0.5);
         assert!(cfg.eq.enabled);
         assert_eq!(
             msg.as_deref(),
-            Some("config.toml: unknown key(s) ignored and dropped on the next save: eq.bogus, volme")
+            Some(
+                "config.toml: unknown key(s) ignored and dropped on the next save: eq.bogus, volme"
+            )
         );
         assert!(!dir.join("config.toml.broken").exists());
     }
@@ -872,7 +950,10 @@ mod tests {
         let c: Config = toml::from_str("visualization = \"scope\"\n").unwrap();
         assert_eq!(c.visualization, Visualization::Scope);
         assert_eq!(Visualization::Bars.next(), Visualization::Scope);
-        assert_eq!(Visualization::Bars.next().next().next(), Visualization::Bars);
+        assert_eq!(
+            Visualization::Bars.next().next().next(),
+            Visualization::Bars
+        );
     }
 
     #[test]
@@ -893,8 +974,11 @@ mod tests {
         let target = dir.join("config.toml");
         std::fs::create_dir_all(target.join("inner")).unwrap();
         assert!(write_atomic(&target, "x").is_err());
-        let names: Vec<_> =
-            std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name()).collect();
+        let names: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name())
+            .collect();
         assert_eq!(names, ["config.toml"]);
     }
 
@@ -912,8 +996,11 @@ mod tests {
         let res = write_atomic(&path, "new");
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
         let content = std::fs::read_to_string(&path).unwrap();
-        let names: Vec<_> =
-            std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name()).collect();
+        let names: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name())
+            .collect();
         let _ = std::fs::remove_dir_all(&dir);
         assert!(res.is_err());
         assert_eq!(content, "old");
@@ -927,14 +1014,22 @@ mod tests {
         write_atomic(&p, "a").unwrap();
         write_atomic(&p, "b").unwrap();
         assert_eq!(std::fs::read_to_string(&p).unwrap(), "b");
-        let names: Vec<_> =
-            std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name()).collect();
+        let names: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name())
+            .collect();
         assert_eq!(names, ["config.toml"]);
         let (t1, t2) = (tmp_path(&p), tmp_path(&p));
         assert_ne!(t1, t2);
         for t in [&t1, &t2] {
             assert_eq!(t.parent(), Some(dir.as_path()));
-            assert!(t.file_name().unwrap().to_string_lossy().starts_with(".config.toml."));
+            assert!(
+                t.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with(".config.toml.")
+            );
         }
     }
 
@@ -968,7 +1063,10 @@ mod tests {
         assert!(cfg.library_roots.is_empty());
         assert_eq!(cfg.volume, Config::default().volume);
         cfg.save_to(&path).unwrap();
-        assert_eq!(std::fs::read_to_string(dir.join("config.toml.broken")).unwrap(), text);
+        assert_eq!(
+            std::fs::read_to_string(dir.join("config.toml.broken")).unwrap(),
+            text
+        );
         let (_, err) = Config::load_from(&path);
         assert!(err.is_none());
     }
@@ -997,7 +1095,10 @@ mod tests {
         std::fs::write(&path, bytes).unwrap();
         let (cfg, err) = Config::load_from(&path);
         assert!(err.is_some_and(|e| e.contains("config.toml.broken")));
-        assert_eq!(std::fs::read(dir.join("config.toml.broken")).unwrap(), bytes);
+        assert_eq!(
+            std::fs::read(dir.join("config.toml.broken")).unwrap(),
+            bytes
+        );
         assert!(cfg.library_roots.is_empty());
 
         let dir = test_dir("config-isdir");
@@ -1021,7 +1122,9 @@ mod tests {
         let (cfg, err) = Config::load_from(&path);
         let err = err.unwrap();
         assert!(
-            err.contains("volume") && err.contains("eq.bands") && err.contains("config.toml.broken")
+            err.contains("volume")
+                && err.contains("eq.bands")
+                && err.contains("config.toml.broken")
         );
         assert!(cfg.shuffle);
         assert!(cfg.eq.enabled);
@@ -1050,7 +1153,9 @@ mod tests {
         let (c, err) = Config::load_from(&path);
         assert_eq!(
             err.as_deref(),
-            Some("config.toml: out-of-range value(s) pulled into range: volume, balance, animation_fps, sleep_minutes, eq.preamp, eq.bands, replaygain.preamp_db, replaygain.untagged_db")
+            Some(
+                "config.toml: out-of-range value(s) pulled into range: volume, balance, animation_fps, sleep_minutes, eq.preamp, eq.bands, replaygain.preamp_db, replaygain.untagged_db"
+            )
         );
         assert_eq!(c.volume, 1.0);
         assert_eq!(c.balance, -1.0);
@@ -1067,8 +1172,14 @@ mod tests {
     #[test]
     fn fallback_dir_is_absolute() {
         assert!(fallback_dir().is_absolute());
-        assert_eq!(fallback_in("rel/tmp".into()), PathBuf::from("/tmp/khz-player"));
-        assert_eq!(fallback_in("/var/t".into()), PathBuf::from("/var/t/khz-player"));
+        assert_eq!(
+            fallback_in("rel/tmp".into()),
+            PathBuf::from("/tmp/khz-player")
+        );
+        assert_eq!(
+            fallback_in("/var/t".into()),
+            PathBuf::from("/var/t/khz-player")
+        );
     }
 
     #[test]
@@ -1135,7 +1246,11 @@ mod tests {
     fn download_empty_folder_loads_as_none() {
         let dir = test_dir("config-dl-folder");
         let path = dir.join("config.toml");
-        for (written, want) in [("", None), ("  ", None), ("/m/dl", Some(PathBuf::from("/m/dl")))] {
+        for (written, want) in [
+            ("", None),
+            ("  ", None),
+            ("/m/dl", Some(PathBuf::from("/m/dl"))),
+        ] {
             std::fs::write(&path, format!("[download]\nfolder = \"{written}\"\n")).unwrap();
             let (c, err) = Config::load_from(&path);
             assert!(err.is_none());

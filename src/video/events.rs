@@ -23,7 +23,10 @@ pub enum VideoEvent {
     Seeked(Duration),
     /// The file ended: `error: None` at its end, `Some(text)` when it failed.
     /// Never sent for `stop`, a newer `load` or quit.
-    Ended { path: PathBuf, error: Option<String> },
+    Ended {
+        path: PathBuf,
+        error: Option<String>,
+    },
     /// The mpv core shut down without the owner asking for it.
     WindowClosed,
 }
@@ -232,7 +235,10 @@ mod tests {
     fn start_and_loaded_give_started() {
         let mut m = Mapper::new();
         assert!(m.feed(Raw::StartFile(Some(p("/a.mp4")))).is_empty());
-        assert_eq!(m.feed(Raw::FileLoaded), vec![VideoEvent::Started(p("/a.mp4"))]);
+        assert_eq!(
+            m.feed(Raw::FileLoaded),
+            vec![VideoEvent::Started(p("/a.mp4"))]
+        );
     }
 
     #[test]

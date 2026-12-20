@@ -12,7 +12,12 @@ use crate::theme::Theme;
 pub fn lcd(ui: &Ui, rect: Rect, theme: &Theme) {
     let p = ui.painter();
     p.rect_filled(rect, CornerRadius::ZERO, theme.bg_darker);
-    p.rect_stroke(rect, CornerRadius::ZERO, Stroke::new(1.0, theme.frame), StrokeKind::Inside);
+    p.rect_stroke(
+        rect,
+        CornerRadius::ZERO,
+        Stroke::new(1.0, theme.frame),
+        StrokeKind::Inside,
+    );
 }
 
 /// Segment mask for a seven-segment cell: a=bit 0 (top), b, c, d (bottom), e, f, g=bit 6 (middle).
@@ -38,10 +43,19 @@ fn segments(c: char) -> u8 {
 fn lcd_cells(text: &str, rect: Rect) -> Vec<(char, Rect)> {
     let chars: Vec<char> = text
         .chars()
-        .map(|c| if c.is_ascii_digit() || c == ':' || c == '-' { c } else { ' ' })
+        .map(|c| {
+            if c.is_ascii_digit() || c == ':' || c == '-' {
+                c
+            } else {
+                ' '
+            }
+        })
         .collect();
     let widths = |h: f32| -> Vec<f32> {
-        chars.iter().map(|&c| if c == ':' { 0.25 * h } else { 0.55 * h }).collect()
+        chars
+            .iter()
+            .map(|&c| if c == ':' { 0.25 * h } else { 0.55 * h })
+            .collect()
     };
     let total = |h: f32| -> f32 {
         let n = chars.len();
@@ -69,7 +83,9 @@ fn lcd_cells(text: &str, rect: Rect) -> Vec<(char, Rect)> {
 /// Union of the digit cell rects of `text` in `rect`; `Rect::NOTHING` when there are none.
 #[cfg(test)]
 pub(crate) fn lcd_digits_rect(text: &str, rect: Rect) -> Rect {
-    lcd_cells(text, rect).into_iter().fold(Rect::NOTHING, |u, (_, c)| u.union(c))
+    lcd_cells(text, rect)
+        .into_iter()
+        .fold(Rect::NOTHING, |u, (_, c)| u.union(c))
 }
 
 /// Large seven-segment time readout; unlit segments stay faintly visible.
@@ -85,7 +101,11 @@ pub fn digits(ui: &mut Ui, rect: Rect, text: &str, theme: &Theme) -> Response {
         if c == ':' {
             for f in [1.0 / 3.0, 2.0 / 3.0] {
                 let ctr = pos2(cell.center().x, cell.top() + cell.height() * f);
-                p.rect_filled(Rect::from_center_size(ctr, vec2(t, t)), CornerRadius::ZERO, lit);
+                p.rect_filled(
+                    Rect::from_center_size(ctr, vec2(t, t)),
+                    CornerRadius::ZERO,
+                    lit,
+                );
             }
             continue;
         }
@@ -117,7 +137,10 @@ pub fn digits(ui: &mut Ui, rect: Rect, text: &str, theme: &Theme) -> Response {
 /// with a line break still scrolls on one line.
 fn one_line(text: &str) -> std::borrow::Cow<'_, str> {
     if text.chars().any(char::is_control) {
-        text.chars().map(|c| if c.is_control() { ' ' } else { c }).collect::<String>().into()
+        text.chars()
+            .map(|c| if c.is_control() { ' ' } else { c })
+            .collect::<String>()
+            .into()
     } else {
         text.into()
     }
@@ -166,7 +189,11 @@ pub fn spectrum(ui: &mut Ui, rect: Rect, bars: &[f32; BARS], peaks: &[f32; BARS]
             let t = s as f32 / n_seg as f32;
             let y1 = inner.bottom() - s as f32 * seg;
             let r = Rect::from_min_max(pos2(x, y1 - seg + 1.0), pos2(x + bw, y1));
-            p.rect_filled(r, CornerRadius::ZERO, theme.spectrum_lo.lerp_to_gamma(theme.spectrum_hi, t));
+            p.rect_filled(
+                r,
+                CornerRadius::ZERO,
+                theme.spectrum_lo.lerp_to_gamma(theme.spectrum_hi, t),
+            );
         }
         if peaks[k] > 0.01 {
             let y = inner.bottom() - peaks[k].clamp(0.0, 1.0) * inner.height();
@@ -185,7 +212,10 @@ pub fn scope(ui: &mut Ui, rect: Rect, samples: &[f32], theme: &Theme) {
         [pos2(inner.left(), c), pos2(inner.right(), c)],
         Stroke::new(1.0, theme.spectrum_lo.gamma_multiply(0.3)),
     );
-    p.line(scope_points(inner, samples), Stroke::new(1.0, theme.spectrum_hi));
+    p.line(
+        scope_points(inner, samples),
+        Stroke::new(1.0, theme.spectrum_hi),
+    );
 }
 
 fn scope_points(inner: Rect, samples: &[f32]) -> Vec<Pos2> {
@@ -206,24 +236,57 @@ fn scope_points(inner: Rect, samples: &[f32]) -> Vec<Pos2> {
 /// Small LED-style toggle button.
 pub fn led_toggle(ui: &mut Ui, on: bool, label: &str, theme: &Theme) -> Response {
     let font = FontId::monospace(11.0);
-    let color = if on { theme.text_bright } else { theme.text_dim };
+    let color = if on {
+        theme.text_bright
+    } else {
+        theme.text_dim
+    };
     let g = ui.painter().layout_no_wrap(label.to_string(), font, color);
     let size = vec2(g.size().x + 20.0, 18.0);
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
     let p = ui.painter();
-    let bg = if resp.hovered() { theme.panel } else { theme.bg_dark };
+    let bg = if resp.hovered() {
+        theme.panel
+    } else {
+        theme.bg_dark
+    };
     p.rect_filled(rect, CornerRadius::ZERO, bg);
-    p.rect_stroke(rect, CornerRadius::ZERO, Stroke::new(1.0, theme.frame), StrokeKind::Inside);
+    p.rect_stroke(
+        rect,
+        CornerRadius::ZERO,
+        Stroke::new(1.0, theme.frame),
+        StrokeKind::Inside,
+    );
     let led = Rect::from_center_size(pos2(rect.left() + 8.0, rect.center().y), vec2(5.0, 5.0));
-    p.rect_filled(led, CornerRadius::ZERO, if on { theme.accent } else { theme.muted.gamma_multiply(0.5) });
-    p.galley(pos2(rect.left() + 14.0, rect.center().y - g.size().y / 2.0), g, color);
+    p.rect_filled(
+        led,
+        CornerRadius::ZERO,
+        if on {
+            theme.accent
+        } else {
+            theme.muted.gamma_multiply(0.5)
+        },
+    );
+    p.galley(
+        pos2(rect.left() + 14.0, rect.center().y - g.size().y / 2.0),
+        g,
+        color,
+    );
     resp
 }
 
 /// Flat transport button with an icon glyph.
 pub fn button(ui: &mut Ui, size: Vec2, glyph: &str, active: bool, theme: &Theme) -> Response {
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
-    paint_button(ui, rect, &resp, glyph, FontId::proportional(14.0), active, theme);
+    paint_button(
+        ui,
+        rect,
+        &resp,
+        glyph,
+        FontId::proportional(14.0),
+        active,
+        theme,
+    );
     resp
 }
 
@@ -261,7 +324,12 @@ fn paint_button(
         (theme.bg_dark, theme.text)
     };
     p.rect_filled(rect, CornerRadius::ZERO, bg);
-    p.rect_stroke(rect, CornerRadius::ZERO, Stroke::new(1.0, theme.frame), StrokeKind::Inside);
+    p.rect_stroke(
+        rect,
+        CornerRadius::ZERO,
+        Stroke::new(1.0, theme.frame),
+        StrokeKind::Inside,
+    );
     p.text(rect.center(), Align2::CENTER_CENTER, glyph, font, fg);
 }
 
@@ -276,22 +344,45 @@ pub fn bar(
 ) -> (Response, Option<f32>) {
     let resp = ui.allocate_rect(rect, Sense::click_and_drag());
     let p = ui.painter();
-    let track = Rect::from_center_size(rect.center(), vec2(rect.width(), 6.0_f32.min(rect.height())));
+    let track = Rect::from_center_size(
+        rect.center(),
+        vec2(rect.width(), 6.0_f32.min(rect.height())),
+    );
     p.rect_filled(track, CornerRadius::ZERO, theme.bg_darker);
-    p.rect_stroke(track, CornerRadius::ZERO, Stroke::new(1.0, theme.frame), StrokeKind::Inside);
+    p.rect_stroke(
+        track,
+        CornerRadius::ZERO,
+        Stroke::new(1.0, theme.frame),
+        StrokeKind::Inside,
+    );
     let f = frac.clamp(0.0, 1.0);
     let x = track.left() + f * track.width();
     let fill = if centered {
         let c = track.center().x;
-        Rect::from_min_max(pos2(c.min(x), track.top() + 1.0), pos2(c.max(x), track.bottom() - 1.0))
+        Rect::from_min_max(
+            pos2(c.min(x), track.top() + 1.0),
+            pos2(c.max(x), track.bottom() - 1.0),
+        )
     } else {
-        Rect::from_min_max(track.left_top() + vec2(1.0, 1.0), pos2(x, track.bottom() - 1.0))
+        Rect::from_min_max(
+            track.left_top() + vec2(1.0, 1.0),
+            pos2(x, track.bottom() - 1.0),
+        )
     };
     p.rect_filled(fill, CornerRadius::ZERO, theme.accent.gamma_multiply(0.7));
     let knob = Rect::from_center_size(pos2(x, rect.center().y), vec2(8.0, rect.height().min(14.0)));
-    let kc = if resp.hovered() || resp.dragged() { theme.text_bright } else { theme.text };
+    let kc = if resp.hovered() || resp.dragged() {
+        theme.text_bright
+    } else {
+        theme.text
+    };
     p.rect_filled(knob, CornerRadius::ZERO, kc);
-    p.rect_stroke(knob, CornerRadius::ZERO, Stroke::new(1.0, theme.bg_darker), StrokeKind::Inside);
+    p.rect_stroke(
+        knob,
+        CornerRadius::ZERO,
+        Stroke::new(1.0, theme.bg_darker),
+        StrokeKind::Inside,
+    );
 
     let new = if resp.dragged() || resp.clicked() || resp.drag_started() {
         resp.interact_pointer_pos()
@@ -326,7 +417,10 @@ mod tests {
         let pts = scope_points(inner, &[2.0, -2.0]);
         assert_eq!(pts.first().unwrap().x, inner.left());
         assert_eq!(pts.last().unwrap().x, inner.right());
-        assert!(pts.iter().all(|p| (inner.top()..=inner.bottom()).contains(&p.y)));
+        assert!(
+            pts.iter()
+                .all(|p| (inner.top()..=inner.bottom()).contains(&p.y))
+        );
     }
 
     #[test]

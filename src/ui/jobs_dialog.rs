@@ -233,7 +233,10 @@ mod tests {
             })
             .drop_without_applying_deltas();
         }
-        assert!(cancel_right <= container_right + 0.5, "{cancel_right} > {container_right}");
+        assert!(
+            cancel_right <= container_right + 0.5,
+            "{cancel_right} > {container_right}"
+        );
         assert!(title_w > TITLE_W - 10.0, "{title_w}");
     }
 }

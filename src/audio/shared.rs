@@ -147,7 +147,11 @@ pub fn replay_gain_factor(rg: &ReplayGain, mode: u8, preamp_db: f32, untagged_db
     let pair = |g: Option<f32>, peak: Option<f32>| g.filter(|g| g.is_finite()).map(|g| (g, peak));
     let track = pair(rg.track_gain_db, rg.track_peak);
     let album = pair(rg.album_gain_db, rg.album_peak);
-    let chosen = if mode == RG_ALBUM { album.or(track) } else { track.or(album) };
+    let chosen = if mode == RG_ALBUM {
+        album.or(track)
+    } else {
+        track.or(album)
+    };
     let (db, peak) = chosen.unwrap_or((untagged_db, None));
     let db = (db + preamp_db).clamp(-MAX_RG_DB, MAX_RG_DB);
     let lin = 10f32.powf(db / 20.0);
@@ -175,35 +179,63 @@ mod tests {
 
     #[test]
     fn off_is_exactly_one() {
-        assert_eq!(replay_gain_factor(&tagged(Some(-6.0), None), RG_OFF, 3.0, -6.0), 1.0);
-        assert_eq!(replay_gain_factor(&ReplayGain::default(), RG_OFF, 0.0, -6.0), 1.0);
+        assert_eq!(
+            replay_gain_factor(&tagged(Some(-6.0), None), RG_OFF, 3.0, -6.0),
+            1.0
+        );
+        assert_eq!(
+            replay_gain_factor(&ReplayGain::default(), RG_OFF, 0.0, -6.0),
+            1.0
+        );
     }
 
     #[test]
     fn track_gain_applies() {
-        near(replay_gain_factor(&tagged(Some(-6.0206), None), RG_TRACK, 0.0, 0.0), 0.5);
+        near(
+            replay_gain_factor(&tagged(Some(-6.0206), None), RG_TRACK, 0.0, 0.0),
+            0.5,
+        );
     }
 
     #[test]
     fn track_mode_falls_back_to_album() {
-        near(replay_gain_factor(&tagged(None, Some(-6.0206)), RG_TRACK, 0.0, 0.0), 0.5);
+        near(
+            replay_gain_factor(&tagged(None, Some(-6.0206)), RG_TRACK, 0.0, 0.0),
+            0.5,
+        );
     }
 
     #[test]
     fn album_mode_prefers_album() {
-        near(replay_gain_factor(&tagged(Some(0.0), Some(-6.0206)), RG_ALBUM, 0.0, 0.0), 0.5);
-        near(replay_gain_factor(&tagged(Some(-6.0206), Some(0.0)), RG_TRACK, 0.0, 0.0), 0.5);
+        near(
+            replay_gain_factor(&tagged(Some(0.0), Some(-6.0206)), RG_ALBUM, 0.0, 0.0),
+            0.5,
+        );
+        near(
+            replay_gain_factor(&tagged(Some(-6.0206), Some(0.0)), RG_TRACK, 0.0, 0.0),
+            0.5,
+        );
     }
 
     #[test]
     fn untagged_uses_untagged_gain() {
-        near(replay_gain_factor(&ReplayGain::default(), RG_TRACK, 0.0, -6.0206), 0.5);
+        near(
+            replay_gain_factor(&ReplayGain::default(), RG_TRACK, 0.0, -6.0206),
+            0.5,
+        );
     }
 
     #[test]
     fn preamp_is_added() {
-        near(replay_gain_factor(&tagged(Some(-6.0206), None), RG_TRACK, 3.0103, 0.0), std::f32::consts::FRAC_1_SQRT_2);
-        let rg = ReplayGain { track_gain_db: Some(0.0), track_peak: Some(0.25), ..Default::default() };
+        near(
+            replay_gain_factor(&tagged(Some(-6.0206), None), RG_TRACK, 3.0103, 0.0),
+            std::f32::consts::FRAC_1_SQRT_2,
+        );
+        let rg = ReplayGain {
+            track_gain_db: Some(0.0),
+            track_peak: Some(0.25),
+            ..Default::default()
+        };
         near(replay_gain_factor(&rg, RG_TRACK, 6.0206, 0.0), 2.0);
     }
 
@@ -219,7 +251,11 @@ mod tests {
             let f = replay_gain_factor(&tagged(Some(g), None), RG_TRACK, 6.0, 0.0);
             assert!(f.is_finite() && f <= 1.0, "{g}: {f}");
         }
-        let rg = ReplayGain { track_gain_db: Some(800.0), track_peak: Some(0.5), ..Default::default() };
+        let rg = ReplayGain {
+            track_gain_db: Some(800.0),
+            track_peak: Some(0.5),
+            ..Default::default()
+        };
         assert!(replay_gain_factor(&rg, RG_TRACK, 0.0, 0.0).is_finite());
     }
 
@@ -247,6 +283,9 @@ mod tests {
 
     #[test]
     fn nan_gain_falls_back_to_other() {
-        near(replay_gain_factor(&tagged(Some(f32::NAN), Some(-6.0206)), RG_TRACK, 0.0, 0.0), 0.5);
+        near(
+            replay_gain_factor(&tagged(Some(f32::NAN), Some(-6.0206)), RG_TRACK, 0.0, 0.0),
+            0.5,
+        );
     }
 }

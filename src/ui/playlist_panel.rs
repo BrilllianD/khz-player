@@ -36,8 +36,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
         let footer_h = 24.0;
         let list_h = (ui.available_height() - footer_h).max(40.0);
         let list_rect = Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), list_h));
-        ui.painter()
-            .rect_filled(list_rect, 0.0, theme.bg_darker);
+        ui.painter().rect_filled(list_rect, 0.0, theme.bg_darker);
         ui.scope_builder(egui::UiBuilder::new().max_rect(list_rect), |ui| {
             rows(app, ui);
         });
@@ -133,14 +132,14 @@ struct MenuTarget {
 
 /// `Some(target.row)` only while `tracks[target.row]` still has `target.path`.
 fn menu_row(target: &MenuTarget, tracks: &[Track]) -> Option<usize> {
-    tracks.get(target.row).filter(|t| t.path == target.path).map(|_| target.row)
+    tracks
+        .get(target.row)
+        .filter(|t| t.path == target.path)
+        .map(|_| target.row)
 }
 
 /// Always empties `slot`; returns the request only when its row is `< n`.
-fn take_scroll(
-    slot: &mut Option<(usize, ScrollMode)>,
-    n: usize,
-) -> Option<(usize, ScrollMode)> {
+fn take_scroll(slot: &mut Option<(usize, ScrollMode)>, n: usize) -> Option<(usize, ScrollMode)> {
     slot.take().filter(|&(row, _)| row < n)
 }
 
@@ -171,7 +170,10 @@ fn rows(app: &mut App, ui: &mut Ui) {
     let mut info_ctx: Option<usize> = None;
     // Drag-reorder: set when a row drag starts, cleared on release.
     let drag_id = list.with("drag");
-    let mut dragging = ui.ctx().data(|d| d.get_temp::<bool>(drag_id)).unwrap_or(false);
+    let mut dragging = ui
+        .ctx()
+        .data(|d| d.get_temp::<bool>(drag_id))
+        .unwrap_or(false);
     // The release can happen where this panel never sees it (outside the
     // window, another tab, panel hidden); a flag with no button held, or with
     // a new press, is left over from such a drag.
@@ -237,7 +239,11 @@ fn rows(app: &mut App, ui: &mut Ui) {
                 Align2::RIGHT_CENTER,
                 format!("{}.", i + 1),
                 font.clone(),
-                if current { theme.accent } else { theme.text_dim },
+                if current {
+                    theme.accent
+                } else {
+                    theme.text_dim
+                },
             );
             let dur = t.duration().map(format_duration).unwrap_or_default();
             let dur_rect = painter.text(
@@ -289,11 +295,17 @@ fn rows(app: &mut App, ui: &mut Ui) {
                 clicked = Some((i, egui::Modifiers::NONE));
             }
             if resp.secondary_clicked() {
-                let target = MenuTarget { row: i, path: t.path.clone() };
-                ui.ctx().data_mut(|d| d.insert_temp(list.with("menu"), target));
+                let target = MenuTarget {
+                    row: i,
+                    path: t.path.clone(),
+                };
+                ui.ctx()
+                    .data_mut(|d| d.insert_temp(list.with("menu"), target));
             }
             resp.context_menu(|ui| {
-                let target = ui.ctx().data(|d| d.get_temp::<MenuTarget>(list.with("menu")));
+                let target = ui
+                    .ctx()
+                    .data(|d| d.get_temp::<MenuTarget>(list.with("menu")));
                 let Some(row) = target.and_then(|m| menu_row(&m, &pl.tracks)) else {
                     ui.close();
                     return;
@@ -348,7 +360,8 @@ fn rows(app: &mut App, ui: &mut Ui) {
     if dragging {
         ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
         // Keeps edge scrolling going while the pointer holds still.
-        ui.ctx().request_repaint_after(std::time::Duration::from_millis(16));
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(16));
         if ui.input(|i| i.pointer.any_released()) {
             ui.ctx().data_mut(|d| d.remove::<bool>(drag_id));
             if let Some(gap) = drop_gap
@@ -439,11 +452,17 @@ fn footer(app: &mut App, ui: &mut Ui) {
         let mut edited = false;
         ui.menu_button("ADD", |ui| {
             let idle = !app.dialog_open();
-            if ui.add_enabled(idle, egui::Button::new("Add files…")).clicked() {
+            if ui
+                .add_enabled(idle, egui::Button::new("Add files…"))
+                .clicked()
+            {
                 app.open_dialog(Purpose::AddFiles);
                 ui.close();
             }
-            if ui.add_enabled(idle, egui::Button::new("Add folder…")).clicked() {
+            if ui
+                .add_enabled(idle, egui::Button::new("Add folder…"))
+                .clicked()
+            {
                 app.open_dialog(Purpose::AddFolder);
                 ui.close();
             }
@@ -465,7 +484,10 @@ fn footer(app: &mut App, ui: &mut Ui) {
                 ui.close();
             }
             let has_rows = !app.downloads().is_empty();
-            if ui.add_enabled(has_rows, egui::Button::new("Downloads…")).clicked() {
+            if ui
+                .add_enabled(has_rows, egui::Button::new("Downloads…"))
+                .clicked()
+            {
                 app.jobs_open = true;
                 ui.close();
             }
@@ -498,7 +520,8 @@ fn footer(app: &mut App, ui: &mut Ui) {
                 edited = true;
                 ui.close();
             }
-            if ui.button("Remove duplicate songs (tags)")
+            if ui
+                .button("Remove duplicate songs (tags)")
                 .on_hover_text("Same artist and title, length within 2 s; keeps the first")
                 .clicked()
             {
@@ -531,21 +554,33 @@ fn footer(app: &mut App, ui: &mut Ui) {
             let pl = &mut app.playlists[app.active];
             let lc = |s: &Option<String>| s.as_deref().unwrap_or("").to_lowercase();
             if ui.button("Sort by title").clicked() {
-                pl.sort_by(|a, b| a.display_title().to_lowercase().cmp(&b.display_title().to_lowercase()));
+                pl.sort_by(|a, b| {
+                    a.display_title()
+                        .to_lowercase()
+                        .cmp(&b.display_title().to_lowercase())
+                });
                 edited = true;
                 ui.close();
             }
             if ui.button("Sort by artist").clicked() {
                 pl.sort_by(|a, b| {
-                    (lc(&a.artist), lc(&a.album), a.disc_no, a.track_no)
-                        .cmp(&(lc(&b.artist), lc(&b.album), b.disc_no, b.track_no))
+                    (lc(&a.artist), lc(&a.album), a.disc_no, a.track_no).cmp(&(
+                        lc(&b.artist),
+                        lc(&b.album),
+                        b.disc_no,
+                        b.track_no,
+                    ))
                 });
                 edited = true;
                 ui.close();
             }
             if ui.button("Sort by album").clicked() {
                 pl.sort_by(|a, b| {
-                    (lc(&a.album), a.disc_no, a.track_no).cmp(&(lc(&b.album), b.disc_no, b.track_no))
+                    (lc(&a.album), a.disc_no, a.track_no).cmp(&(
+                        lc(&b.album),
+                        b.disc_no,
+                        b.track_no,
+                    ))
                 });
                 edited = true;
                 ui.close();
@@ -635,9 +670,13 @@ fn footer(app: &mut App, ui: &mut Ui) {
             };
             let adding = if app.adding() { "adding… " } else { "" };
             ui.label(
-                RichText::new(format!("{adding}{sel}{} tracks {}", pl.len(), format_duration(total)))
-                    .monospace()
-                    .color(theme.text_dim),
+                RichText::new(format!(
+                    "{adding}{sel}{} tracks {}",
+                    pl.len(),
+                    format_duration(total)
+                ))
+                .monospace()
+                .color(theme.text_dim),
             );
             if let Some(s) = dl {
                 let l = ui.add(
@@ -661,7 +700,11 @@ mod tests {
 
     #[test]
     fn row_muted_from_cached_state_only() {
-        let t = |meta| Track { path: "/nonexistent/khz/x.mp3".into(), meta, ..Default::default() };
+        let t = |meta| Track {
+            path: "/nonexistent/khz/x.mp3".into(),
+            meta,
+            ..Default::default()
+        };
         let none = HashSet::new();
         assert!(row_muted(&t(Meta::Missing), &none));
         assert!(!row_muted(&t(Meta::Unread), &none));
@@ -689,9 +732,15 @@ mod tests {
 
     #[test]
     fn menu_row_hits_unchanged_row() {
-        let t = |p: &str| Track { path: p.into(), ..Default::default() };
+        let t = |p: &str| Track {
+            path: p.into(),
+            ..Default::default()
+        };
         let tracks = [t("/m/a.mp3"), t("/m/b.mp3")];
-        let target = MenuTarget { row: 1, path: "/m/b.mp3".into() };
+        let target = MenuTarget {
+            row: 1,
+            path: "/m/b.mp3".into(),
+        };
         assert_eq!(menu_row(&target, &tracks), Some(1));
         // The row moved: the old index now holds another file.
         let moved = [t("/m/a.mp3"), t("/m/c.mp3"), t("/m/b.mp3")];
@@ -702,18 +751,36 @@ mod tests {
 
     #[test]
     fn menu_target_does_not_follow_a_moved_row() {
-        let t = |p: &str| Track { path: p.into(), ..Default::default() };
-        let target = MenuTarget { row: 1, path: "/m/b.mp3".into() };
-        assert_eq!(menu_row(&target, &[t("/m/a.mp3"), t("/m/b.mp3"), t("/m/c.mp3")]), Some(1));
+        let t = |p: &str| Track {
+            path: p.into(),
+            ..Default::default()
+        };
+        let target = MenuTarget {
+            row: 1,
+            path: "/m/b.mp3".into(),
+        };
+        assert_eq!(
+            menu_row(&target, &[t("/m/a.mp3"), t("/m/b.mp3"), t("/m/c.mp3")]),
+            Some(1)
+        );
         // Row 0 removed: b is row 0 now, row 1 is c.
         assert_eq!(menu_row(&target, &[t("/m/b.mp3"), t("/m/c.mp3")]), None);
         // Sorted: c is row 1.
-        assert_eq!(menu_row(&target, &[t("/m/a.mp3"), t("/m/c.mp3"), t("/m/b.mp3")]), None);
+        assert_eq!(
+            menu_row(&target, &[t("/m/a.mp3"), t("/m/c.mp3"), t("/m/b.mp3")]),
+            None
+        );
         // Shrunk below the row.
         assert_eq!(menu_row(&target, &[t("/m/a.mp3")]), None);
         // Duplicate path: target {1, a}, row 0 removed leaves [a, b]; row 1 is b.
-        let dup = MenuTarget { row: 1, path: "/m/a.mp3".into() };
-        assert_eq!(menu_row(&dup, &[t("/m/a.mp3"), t("/m/a.mp3"), t("/m/b.mp3")]), Some(1));
+        let dup = MenuTarget {
+            row: 1,
+            path: "/m/a.mp3".into(),
+        };
+        assert_eq!(
+            menu_row(&dup, &[t("/m/a.mp3"), t("/m/a.mp3"), t("/m/b.mp3")]),
+            Some(1)
+        );
         assert_eq!(menu_row(&dup, &[t("/m/a.mp3"), t("/m/b.mp3")]), None);
     }
 
@@ -734,7 +801,10 @@ mod tests {
         assert_eq!(drop_gap_at(pos2(-5.0, 45.0), 2, 3, row(34.0), clip), None);
         // Row 0 scrolled above the clip.
         assert_eq!(drop_gap_at(pos2(100.0, 10.0), 0, 3, row(0.0), clip), None);
-        assert_eq!(drop_gap_at(pos2(100.0, 45.0), 2, 3, row(34.0), clip), Some(3));
+        assert_eq!(
+            drop_gap_at(pos2(100.0, 45.0), 2, 3, row(34.0), clip),
+            Some(3)
+        );
     }
 
     #[test]
@@ -757,12 +827,21 @@ mod tests {
         assert_eq!(scroll_target(10, view, ScrollMode::Third), None);
         assert_eq!(scroll_target(19, view, ScrollMode::Third), None);
         // Below or above the view: row lands a third of the way down.
-        assert_eq!(scroll_target(20, view, ScrollMode::Third), Some(20.0 * ROW_H - 170.0 / 3.0));
-        assert_eq!(scroll_target(9, view, ScrollMode::Third), Some(9.0 * ROW_H - 170.0 / 3.0));
+        assert_eq!(
+            scroll_target(20, view, ScrollMode::Third),
+            Some(20.0 * ROW_H - 170.0 / 3.0)
+        );
+        assert_eq!(
+            scroll_target(9, view, ScrollMode::Third),
+            Some(9.0 * ROW_H - 170.0 / 3.0)
+        );
         // Partly hidden counts as out of view.
         assert!(scroll_target(10, (171.0, 170.0), ScrollMode::Third).is_some());
         // Near the top the offset clamps to 0.
-        assert_eq!(scroll_target(1, (500.0, 170.0), ScrollMode::Third), Some(0.0));
+        assert_eq!(
+            scroll_target(1, (500.0, 170.0), ScrollMode::Third),
+            Some(0.0)
+        );
         // No view stored yet (NaN offset): always scroll.
         assert!(scroll_target(0, (f32::NAN, 170.0), ScrollMode::Third).is_some());
     }
@@ -773,7 +852,10 @@ mod tests {
         let n = ScrollMode::Nearest;
         assert_eq!(scroll_target(10, view, n), None);
         assert_eq!(scroll_target(19, view, n), None);
-        assert_eq!(scroll_target(20, view, n), Some(20.0 * ROW_H + ROW_H - 170.0));
+        assert_eq!(
+            scroll_target(20, view, n),
+            Some(20.0 * ROW_H + ROW_H - 170.0)
+        );
         assert_eq!(scroll_target(9, view, n), Some(9.0 * ROW_H));
         assert_eq!(scroll_target(0, (f32::NAN, 170.0), n), Some(0.0));
     }

@@ -24,7 +24,12 @@ pub(super) fn classic_focus(class: &str) -> String {
 pub(super) fn socket_path(sig: Option<&OsStr>, runtime: Option<&OsStr>) -> Option<PathBuf> {
     let sig = sig.filter(|s| !s.is_empty())?;
     let runtime = runtime.filter(|s| !s.is_empty())?;
-    Some(Path::new(runtime).join("hypr").join(sig).join(".socket.sock"))
+    Some(
+        Path::new(runtime)
+            .join("hypr")
+            .join(sig)
+            .join(".socket.sock"),
+    )
 }
 
 /// True when the Lua config handled the request (success, or a "window not found" warning).
@@ -70,22 +75,25 @@ pub(super) fn spawn_focus(sock: PathBuf) {
 mod tests {
     use super::*;
     use std::os::unix::net::UnixListener;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::mpsc::{channel, Receiver};
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::mpsc::{Receiver, channel};
     use std::time::Instant;
 
     /// Fake Hyprland socket: for each scripted reply accepts one connection, records what it
     /// read, writes the reply and closes.
     fn fake_server(name: &str, replies: &[&str]) -> (PathBuf, Receiver<String>) {
-        let path = std::env::temp_dir().join(format!("khz-hypr-{}-{name}.sock", std::process::id()));
+        let path =
+            std::env::temp_dir().join(format!("khz-hypr-{}-{name}.sock", std::process::id()));
         let _ = std::fs::remove_file(&path);
         let listener = UnixListener::bind(&path).unwrap();
         let (tx, rx) = channel();
         let replies: Vec<String> = replies.iter().map(|r| r.to_string()).collect();
         std::thread::spawn(move || {
             for reply in replies {
-                let Ok((mut conn, _)) = listener.accept() else { return };
+                let Ok((mut conn, _)) = listener.accept() else {
+                    return;
+                };
                 let mut buf = [0u8; 4096];
                 let n = conn.read(&mut buf).unwrap_or(0);
                 let _ = tx.send(String::from_utf8_lossy(&buf[..n]).into_owned());
@@ -112,7 +120,10 @@ mod tests {
     #[test]
     fn socket_path_joins_runtime_and_signature() {
         let p = socket_path(Some(OsStr::new("abc")), Some(OsStr::new("/run/user/1000")));
-        assert_eq!(p, Some(PathBuf::from("/run/user/1000/hypr/abc/.socket.sock")));
+        assert_eq!(
+            p,
+            Some(PathBuf::from("/run/user/1000/hypr/abc/.socket.sock"))
+        );
     }
 
     #[test]
@@ -164,7 +175,8 @@ mod tests {
 
     /// Socket that accepts and never replies; counts accepted connections.
     fn silent_server(name: &str) -> (PathBuf, Arc<AtomicUsize>) {
-        let path = std::env::temp_dir().join(format!("khz-hypr-{}-{name}.sock", std::process::id()));
+        let path =
+            std::env::temp_dir().join(format!("khz-hypr-{}-{name}.sock", std::process::id()));
         let _ = std::fs::remove_file(&path);
         let listener = UnixListener::bind(&path).unwrap();
         let count = Arc::new(AtomicUsize::new(0));
@@ -185,7 +197,11 @@ mod tests {
         let start = Instant::now();
         let res = focus(&path, VIDEO_CLASS, Duration::from_millis(200));
         assert!(res.is_err());
-        assert!(start.elapsed() < Duration::from_secs(1), "took {:?}", start.elapsed());
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "took {:?}",
+            start.elapsed()
+        );
         // A timeout is an error, no classic retry: only the Lua request connected.
         std::thread::sleep(Duration::from_millis(100));
         assert_eq!(count.load(Ordering::SeqCst), 1);
@@ -197,7 +213,11 @@ mod tests {
         let (path, _count) = silent_server("spawn");
         let start = Instant::now();
         spawn_focus(path.clone());
-        assert!(start.elapsed() < Duration::from_millis(50), "took {:?}", start.elapsed());
+        assert!(
+            start.elapsed() < Duration::from_millis(50),
+            "took {:?}",
+            start.elapsed()
+        );
         let _ = std::fs::remove_file(&path);
     }
 
@@ -207,6 +227,10 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         let start = Instant::now();
         assert!(request(&path, "version", T).is_err());
-        assert!(start.elapsed() < Duration::from_millis(100), "took {:?}", start.elapsed());
+        assert!(
+            start.elapsed() < Duration::from_millis(100),
+            "took {:?}",
+            start.elapsed()
+        );
     }
 }

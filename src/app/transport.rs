@@ -46,7 +46,11 @@ pub(super) struct LoadTokens {
 
 impl LoadTokens {
     pub(super) fn new() -> Self {
-        Self { next_token: 1, cur_token: 0, announced: Vec::new() }
+        Self {
+            next_token: 1,
+            cur_token: 0,
+            announced: Vec::new(),
+        }
     }
 
     fn fresh(&mut self) -> LoadToken {
@@ -150,8 +154,11 @@ impl App {
     /// True when `path` plays in the mpv window. Never creates the player.
     pub(super) fn plays_as_video(&self, path: &Path) -> bool {
         let usable = self.cfg.video.enabled && self.video_error.is_none();
-        backend_for(usable && tags::has_video(path), self.cfg.video.enabled, self.video_error.is_none())
-            == Backend::Video
+        backend_for(
+            usable && tags::has_video(path),
+            self.cfg.video.enabled,
+            self.video_error.is_none(),
+        ) == Backend::Video
     }
 
     /// Picks the backend for `path`, creating the player when needed.
@@ -195,7 +202,14 @@ impl App {
     }
 
     /// Switches to mpv for a new track and loads it.
-    fn load_video(&mut self, path: PathBuf, play: bool, at: Duration, gain: ReplayGain, initial: PlayerState) {
+    fn load_video(
+        &mut self,
+        path: PathBuf,
+        play: bool,
+        at: Duration,
+        gain: ReplayGain,
+        initial: PlayerState,
+    ) {
         if self.backend == Backend::Engine {
             self.audio.send(Command::Stop);
             self.audio.send(Command::PrefetchNext(None));
@@ -282,7 +296,9 @@ impl App {
             self.audio.send(Command::Stop);
             return;
         }
-        let Some(cur) = &mut self.video_cur else { return };
+        let Some(cur) = &mut self.video_cur else {
+            return;
+        };
         cur.loaded = false;
         if let Some(v) = &self.video {
             v.stop();
@@ -321,10 +337,19 @@ impl App {
                 if self.backend == Backend::Video {
                     self.leave_video();
                 }
-                self.audio.send(Command::Load { path, play, gain, token });
+                self.audio.send(Command::Load {
+                    path,
+                    play,
+                    gain,
+                    token,
+                });
             }
             Backend::Video => {
-                let initial = if play { PlayerState::Playing } else { PlayerState::Stopped };
+                let initial = if play {
+                    PlayerState::Playing
+                } else {
+                    PlayerState::Stopped
+                };
                 self.load_video(path, play, Duration::ZERO, gain, initial);
             }
         }
@@ -338,7 +363,12 @@ impl App {
                 if self.backend == Backend::Video {
                     self.leave_video();
                 }
-                self.audio.send(Command::Resume { path, at, gain, token });
+                self.audio.send(Command::Resume {
+                    path,
+                    at,
+                    gain,
+                    token,
+                });
             }
             Backend::Video => self.load_video(path, false, at, gain, PlayerState::Paused),
         }
@@ -379,7 +409,11 @@ mod tests {
 
     fn row_list(paths: &[&str], current: usize) -> crate::playlist::Playlist {
         let mut pl = crate::playlist::Playlist::new("t");
-        pl.add(paths.iter().map(|p| crate::library::Track::from_path(PathBuf::from(p))));
+        pl.add(
+            paths
+                .iter()
+                .map(|p| crate::library::Track::from_path(PathBuf::from(p))),
+        );
         pl.set_current(current);
         pl
     }
@@ -408,7 +442,13 @@ mod tests {
         pl: &mut crate::playlist::Playlist,
     ) {
         if tokens.accept(ev) {
-            super::super::playback::advance_after_end(stop_after, pl, crate::playlist::Repeat::Off, false, super::super::playback::Sleep::Off);
+            super::super::playback::advance_after_end(
+                stop_after,
+                pl,
+                crate::playlist::Repeat::Off,
+                false,
+                super::super::playback::Sleep::Off,
+            );
         }
     }
 
@@ -436,13 +476,27 @@ mod tests {
         let t1 = tokens.begin();
         let t2 = tokens.announce(Path::new("/m/b"));
         let t3 = tokens.begin();
-        let failed = Event::LoadFailed { path: "/m/x".into(), msg: String::new(), play: true, token: t1 };
-        let seeked = Event::Seeked { pos: Duration::ZERO, token: t1 };
+        let failed = Event::LoadFailed {
+            path: "/m/x".into(),
+            msg: String::new(),
+            play: true,
+            token: t1,
+        };
+        let seeked = Event::Seeked {
+            pos: Duration::ZERO,
+            token: t1,
+        };
         assert!(!tokens.accept(&adv("/m/b", t2)));
         assert!(!tokens.accept(&failed));
         assert!(!tokens.accept(&seeked));
-        assert!(!tokens.accept(&Event::Loaded { info: loaded_info(), token: t1 }));
-        assert!(tokens.accept(&Event::Loaded { info: loaded_info(), token: t3 }));
+        assert!(!tokens.accept(&Event::Loaded {
+            info: loaded_info(),
+            token: t1
+        }));
+        assert!(tokens.accept(&Event::Loaded {
+            info: loaded_info(),
+            token: t3
+        }));
     }
 
     fn loaded_info() -> crate::audio::decoder::TrackInfo {
@@ -473,7 +527,11 @@ mod tests {
     fn video_only_when_all_three() {
         for bits in 0..8u8 {
             let (a, b, c) = (bits & 1 != 0, bits & 2 != 0, bits & 4 != 0);
-            let want = if a && b && c { Backend::Video } else { Backend::Engine };
+            let want = if a && b && c {
+                Backend::Video
+            } else {
+                Backend::Engine
+            };
             assert_eq!(backend_for(a, b, c), want, "{a} {b} {c}");
         }
     }

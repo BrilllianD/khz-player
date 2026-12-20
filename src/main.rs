@@ -69,7 +69,11 @@ fn lock_path() -> Option<PathBuf> {
 /// `Ok(None)`: another process holds it. The lock is `flock` based, so it is released when
 /// the process dies.
 fn try_instance_lock(path: &Path) -> std::io::Result<Option<std::fs::File>> {
-    let file = std::fs::OpenOptions::new().create(true).write(true).truncate(false).open(path)?;
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(path)?;
     match file.try_lock() {
         Ok(()) => Ok(Some(file)),
         Err(std::fs::TryLockError::WouldBlock) => Ok(None),
@@ -219,7 +223,10 @@ mod tests {
 
     #[test]
     fn parse_args_double_dash() {
-        assert_eq!(p(&["--", "-a.mp3", "--version"]), run(&["-a.mp3", "--version"]));
+        assert_eq!(
+            p(&["--", "-a.mp3", "--version"]),
+            run(&["-a.mp3", "--version"])
+        );
     }
 
     #[test]
@@ -230,6 +237,9 @@ mod tests {
     #[test]
     fn parse_args_non_utf8() {
         let raw = OsString::from_vec(b"\xFF.mp3".to_vec());
-        assert_eq!(parse_args([raw.clone()]), Cli::Run(vec![PathBuf::from(raw)]));
+        assert_eq!(
+            parse_args([raw.clone()]),
+            Cli::Run(vec![PathBuf::from(raw)])
+        );
     }
 }

@@ -88,17 +88,57 @@ const PLAYLIST_BINDINGS: &[(Modifiers, Key, Action)] = &[
     (Modifiers::CTRL, Key::A, Action::SelectAll),
     (Modifiers::CTRL, Key::ArrowUp, Action::MoveSelected(-1)),
     (Modifiers::CTRL, Key::ArrowDown, Action::MoveSelected(1)),
-    (Modifiers::SHIFT, Key::ArrowUp, Action::Cursor(Move::By(-1), true)),
-    (Modifiers::SHIFT, Key::ArrowDown, Action::Cursor(Move::By(1), true)),
-    (Modifiers::SHIFT, Key::PageUp, Action::Cursor(Move::Page(-1), true)),
-    (Modifiers::SHIFT, Key::PageDown, Action::Cursor(Move::Page(1), true)),
-    (Modifiers::SHIFT, Key::Home, Action::Cursor(Move::First, true)),
+    (
+        Modifiers::SHIFT,
+        Key::ArrowUp,
+        Action::Cursor(Move::By(-1), true),
+    ),
+    (
+        Modifiers::SHIFT,
+        Key::ArrowDown,
+        Action::Cursor(Move::By(1), true),
+    ),
+    (
+        Modifiers::SHIFT,
+        Key::PageUp,
+        Action::Cursor(Move::Page(-1), true),
+    ),
+    (
+        Modifiers::SHIFT,
+        Key::PageDown,
+        Action::Cursor(Move::Page(1), true),
+    ),
+    (
+        Modifiers::SHIFT,
+        Key::Home,
+        Action::Cursor(Move::First, true),
+    ),
     (Modifiers::SHIFT, Key::End, Action::Cursor(Move::Last, true)),
-    (Modifiers::NONE, Key::ArrowUp, Action::Cursor(Move::By(-1), false)),
-    (Modifiers::NONE, Key::ArrowDown, Action::Cursor(Move::By(1), false)),
-    (Modifiers::NONE, Key::PageUp, Action::Cursor(Move::Page(-1), false)),
-    (Modifiers::NONE, Key::PageDown, Action::Cursor(Move::Page(1), false)),
-    (Modifiers::NONE, Key::Home, Action::Cursor(Move::First, false)),
+    (
+        Modifiers::NONE,
+        Key::ArrowUp,
+        Action::Cursor(Move::By(-1), false),
+    ),
+    (
+        Modifiers::NONE,
+        Key::ArrowDown,
+        Action::Cursor(Move::By(1), false),
+    ),
+    (
+        Modifiers::NONE,
+        Key::PageUp,
+        Action::Cursor(Move::Page(-1), false),
+    ),
+    (
+        Modifiers::NONE,
+        Key::PageDown,
+        Action::Cursor(Move::Page(1), false),
+    ),
+    (
+        Modifiers::NONE,
+        Key::Home,
+        Action::Cursor(Move::First, false),
+    ),
     (Modifiers::NONE, Key::End, Action::Cursor(Move::Last, false)),
     (Modifiers::NONE, Key::Q, Action::EnqueueSelected),
     (Modifiers::NONE, Key::Delete, Action::RemoveSelected),
@@ -136,9 +176,13 @@ fn binding_matches(pressed: Modifiers, m: Modifiers, k: Key) -> bool {
 fn take(i: &mut egui::InputState, m: Modifiers, k: Key) -> Option<bool> {
     let mut found = None;
     i.events.retain(|e| match e {
-        egui::Event::Key { key, pressed: true, repeat, modifiers, .. }
-            if *key == k && binding_matches(*modifiers, m, k) =>
-        {
+        egui::Event::Key {
+            key,
+            pressed: true,
+            repeat,
+            modifiers,
+            ..
+        } if *key == k && binding_matches(*modifiers, m, k) => {
             found = Some(found.unwrap_or(false) || !*repeat);
             false
         }
@@ -196,15 +240,27 @@ pub fn collect(ctx: &egui::Context, playlist_focus: bool) -> Vec<Action> {
                 s.v_ctrl = true;
                 true
             }
-            egui::Event::Key { key: Key::V, pressed: true, .. } if s.v_ctrl => false,
-            egui::Event::Key { key: Key::V, pressed: true, modifiers, .. }
-                if !modifiers.ctrl && !modifiers.command =>
-            {
+            egui::Event::Key {
+                key: Key::V,
+                pressed: true,
+                ..
+            } if s.v_ctrl => false,
+            egui::Event::Key {
+                key: Key::V,
+                pressed: true,
+                modifiers,
+                ..
+            } if !modifiers.ctrl && !modifiers.command => {
                 s.v_down = true;
                 s.mods = *modifiers;
                 true
             }
-            egui::Event::Key { key: Key::V, pressed: false, modifiers, .. } => {
+            egui::Event::Key {
+                key: Key::V,
+                pressed: false,
+                modifiers,
+                ..
+            } => {
                 // Alt or Shift in play: not a Ctrl+V, so the unmatched release is no toggle.
                 let odd = s.mods.alt || s.mods.shift || modifiers.alt || modifiers.shift;
                 if s.v_ctrl {
@@ -228,7 +284,11 @@ pub fn collect(ctx: &egui::Context, playlist_focus: bool) -> Vec<Action> {
             _ => true,
         });
         s.mods = i.modifiers;
-        let first: &[_] = if playlist_focus { PLAYLIST_BINDINGS } else { &[] };
+        let first: &[_] = if playlist_focus {
+            PLAYLIST_BINDINGS
+        } else {
+            &[]
+        };
         let mut actions = Vec::new();
         for (m, k, a) in first.iter().chain(BINDINGS) {
             if take(i, *m, *k).is_some_and(|fresh| fresh || a.repeats()) {
@@ -251,7 +311,10 @@ mod tests {
     fn press(focus: bool, modifiers: Modifiers, key: Key) -> Vec<Action> {
         frames(
             focus,
-            &[vec![egui::Event::ModifiersChanged(modifiers), key_event(key, true, false, modifiers)]],
+            &[vec![
+                egui::Event::ModifiersChanged(modifiers),
+                key_event(key, true, false, modifiers),
+            ]],
         )
     }
 
@@ -271,7 +334,13 @@ mod tests {
     }
 
     fn key_event(key: Key, pressed: bool, repeat: bool, modifiers: Modifiers) -> egui::Event {
-        egui::Event::Key { key, physical_key: Some(key), pressed, repeat, modifiers }
+        egui::Event::Key {
+            key,
+            physical_key: Some(key),
+            pressed,
+            repeat,
+            modifiers,
+        }
     }
 
     /// One context, one frame per entry; actions of all frames concatenated.
@@ -279,7 +348,10 @@ mod tests {
         let ctx = egui::Context::default();
         let mut actions = Vec::new();
         for events in frames {
-            let input = egui::RawInput { events: events.clone(), ..Default::default() };
+            let input = egui::RawInput {
+                events: events.clone(),
+                ..Default::default()
+            };
             ctx.run_ui(input, |ui| actions.extend(collect(ui.ctx(), focus)))
                 .drop_without_applying_deltas();
         }
@@ -319,7 +391,13 @@ mod tests {
         // Ctrl down in an earlier frame than the Paste.
         let got = frames(
             false,
-            &[vec![MC(c)], vec![paste()], vec![MC(n)], vec![vp()], vec![vr()]],
+            &[
+                vec![MC(c)],
+                vec![paste()],
+                vec![MC(n)],
+                vec![vp()],
+                vec![vr()],
+            ],
         );
         assert_eq!(got, [Action::StopAfterCurrent]);
         // A plain V tap afterwards still stops.
@@ -337,29 +415,36 @@ mod tests {
         );
         assert_eq!(got, [Action::StopAfterCurrent, Action::Stop]);
         // A bare Ctrl tap marks nothing: the next plain V still stops.
-        let got = frames(
-            false,
-            &[vec![MC(c)], vec![MC(n)], vec![vp()], vec![vr()]],
-        );
+        let got = frames(false, &[vec![MC(c)], vec![MC(n)], vec![vp()], vec![vr()]]);
         assert_eq!(got, [Action::Stop]);
         // Shift-only paste is not a Ctrl+V.
         let got = frames(
             false,
-            &[vec![MC(Modifiers::SHIFT), paste()], vec![MC(n)], vec![vp()], vec![vr()]],
+            &[
+                vec![MC(Modifiers::SHIFT), paste()],
+                vec![MC(n)],
+                vec![vp()],
+                vec![vr()],
+            ],
         );
         assert_eq!(got, [Action::Stop]);
         // Focus loss forgets the held Ctrl+V.
         let got = frames(
             false,
-            &[vec![MC(c), paste()], vec![WindowFocused(false)], vec![vp()], vec![vr()]],
+            &[
+                vec![MC(c), paste()],
+                vec![WindowFocused(false)],
+                vec![vp()],
+                vec![vr()],
+            ],
         );
         assert_eq!(got, [Action::Stop]);
     }
 
     #[test]
     fn stop_key_after_ctrl_sequences() {
-        use egui::Event::{ModifiersChanged as MC, Paste};
         use Action::{Stop, StopAfterCurrent};
+        use egui::Event::{ModifiersChanged as MC, Paste};
         let (c, n) = (Modifiers::CTRL, Modifiers::NONE);
         let paste = || Paste("x".into());
         let vp = |m| vec![key_event(Key::V, true, false, m)];
@@ -368,7 +453,11 @@ mod tests {
         type Case = (&'static str, Vec<Vec<egui::Event>>, Vec<Action>);
         let cases: Vec<Case> = vec![
             ("bare Ctrl tap", vec![vec![MC(c)], vec![MC(n)]], vec![Stop]),
-            ("bare Ctrl tap, one frame", vec![vec![MC(c), MC(n)]], vec![Stop]),
+            (
+                "bare Ctrl tap, one frame",
+                vec![vec![MC(c), MC(n)]],
+                vec![Stop],
+            ),
             (
                 "Ctrl+V, V released first",
                 vec![vec![MC(c), paste()], vr(c), vec![MC(n)]],
@@ -413,7 +502,10 @@ mod tests {
         let ctx = egui::Context::default();
         let mut actions = Vec::new();
         for (handled, events) in frames {
-            let input = egui::RawInput { events: events.clone(), ..Default::default() };
+            let input = egui::RawInput {
+                events: events.clone(),
+                ..Default::default()
+            };
             ctx.run_ui(input, |ui| {
                 if *handled {
                     actions.extend(collect(ui.ctx(), false));
@@ -439,7 +531,13 @@ mod tests {
     }
 
     fn paste_with(m: Modifiers) -> (bool, Vec<egui::Event>) {
-        (true, vec![egui::Event::ModifiersChanged(m), egui::Event::Paste("x".into())])
+        (
+            true,
+            vec![
+                egui::Event::ModifiersChanged(m),
+                egui::Event::Paste("x".into()),
+            ],
+        )
     }
 
     /// F1: plain V held, Ctrl pressed (the autorepeat arrives as Paste), release; a later
@@ -505,14 +603,22 @@ mod tests {
 
     #[test]
     fn modified_keys_need_their_binding() {
-        let (n, c, sh, alt) = (Modifiers::NONE, Modifiers::CTRL, Modifiers::SHIFT, Modifiers::ALT);
+        let (n, c, sh, alt) = (
+            Modifiers::NONE,
+            Modifiers::CTRL,
+            Modifiers::SHIFT,
+            Modifiers::ALT,
+        );
         assert!(press(false, sh, Key::Z).is_empty());
         assert!(press(false, alt, Key::Z).is_empty());
         assert!(press(false, sh, Key::V).is_empty());
         assert!(press(false, c | sh, Key::D).is_empty());
         assert!(press(true, c | sh, Key::ArrowUp).is_empty());
         assert_eq!(press(false, sh, Key::Plus), [Action::VolumeDelta(0.02)]);
-        assert_eq!(press(true, sh, Key::ArrowDown), [Action::Cursor(Move::By(1), true)]);
+        assert_eq!(
+            press(true, sh, Key::ArrowDown),
+            [Action::Cursor(Move::By(1), true)]
+        );
         assert_eq!(press(false, alt, Key::V), [Action::ShowVideo]);
         assert_eq!(press(false, n, Key::Z), [Action::Prev]);
     }
@@ -541,7 +647,10 @@ mod tests {
     fn keys_map_to_actions() {
         assert_eq!(press(false, Modifiers::NONE, Key::C), [Action::PauseToggle]);
         // Alt+L must not also count as a plain L.
-        assert_eq!(press(false, Modifiers::ALT, Key::L), [Action::ToggleLibrary]);
+        assert_eq!(
+            press(false, Modifiers::ALT, Key::L),
+            [Action::ToggleLibrary]
+        );
         assert_eq!(press(false, Modifiers::NONE, Key::L), [Action::AddFiles]);
         assert_eq!(press(false, Modifiers::CTRL, Key::P), [Action::Settings]);
     }
@@ -555,7 +664,10 @@ mod tests {
     #[test]
     fn q_enqueues() {
         assert!(press(false, Modifiers::NONE, Key::Q).is_empty());
-        assert_eq!(press(true, Modifiers::NONE, Key::Q), [Action::EnqueueSelected]);
+        assert_eq!(
+            press(true, Modifiers::NONE, Key::Q),
+            [Action::EnqueueSelected]
+        );
     }
 
     #[test]
@@ -603,7 +715,10 @@ mod tests {
         let (c, n) = (Modifiers::CTRL, Modifiers::NONE);
         let up = vec![key_event(Key::V, false, false, n)];
         let with_paste = [
-            vec![egui::Event::ModifiersChanged(c), egui::Event::Paste("x".into())],
+            vec![
+                egui::Event::ModifiersChanged(c),
+                egui::Event::Paste("x".into()),
+            ],
             vec![egui::Event::ModifiersChanged(n)],
             up.clone(),
         ];
@@ -621,8 +736,14 @@ mod tests {
         let (n, c) = (Modifiers::NONE, Modifiers::CTRL);
         let down = vec![key_event(Key::V, true, false, n)];
         let lost = vec![egui::Event::WindowFocused(false)];
-        let up = vec![egui::Event::ModifiersChanged(c), key_event(Key::V, false, false, c)];
-        assert_eq!(frames(false, &[down, lost, up]), [Action::Stop, Action::StopAfterCurrent]);
+        let up = vec![
+            egui::Event::ModifiersChanged(c),
+            key_event(Key::V, false, false, c),
+        ];
+        assert_eq!(
+            frames(false, &[down, lost, up]),
+            [Action::Stop, Action::StopAfterCurrent]
+        );
     }
 
     #[test]
@@ -656,7 +777,10 @@ mod tests {
         // egui marks a press as a repeat only when the key is already down, so
         // send the fresh press first and keep the actions of the repeat frame.
         let rep = |focus, m, k| {
-            let down = vec![egui::Event::ModifiersChanged(m), key_event(k, true, false, m)];
+            let down = vec![
+                egui::Event::ModifiersChanged(m),
+                key_event(k, true, false, m),
+            ];
             let held = vec![key_event(k, true, true, m)];
             let fresh = frames(focus, std::slice::from_ref(&down)).len();
             frames(focus, &[down, held]).split_off(fresh)
@@ -665,7 +789,10 @@ mod tests {
         assert!(rep(false, c, Key::D).is_empty());
         assert!(rep(true, n, Key::Delete).is_empty());
         assert_eq!(rep(false, n, Key::ArrowUp), [Action::VolumeDelta(0.02)]);
-        assert_eq!(rep(true, n, Key::ArrowUp), [Action::Cursor(Move::By(-1), false)]);
+        assert_eq!(
+            rep(true, n, Key::ArrowUp),
+            [Action::Cursor(Move::By(-1), false)]
+        );
         assert_eq!(rep(true, c, Key::ArrowUp), [Action::MoveSelected(-1)]);
         assert!(rep(false, Modifiers::ALT, Key::L).is_empty());
     }

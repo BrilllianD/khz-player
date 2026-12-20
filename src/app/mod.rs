@@ -898,13 +898,19 @@ mod tests {
         }
         tx.commit().unwrap();
         let roots = [root.clone()];
-        assert!(!needs_rescan(&load_tracks(&conn).unwrap(), || live_roots(&roots)));
+        assert!(!needs_rescan(&load_tracks(&conn).unwrap(), || live_roots(
+            &roots
+        )));
         let tx = conn.transaction().unwrap();
         mark_seen_stale(&tx, &root.join("b.wav")).unwrap();
         tx.commit().unwrap();
-        assert!(needs_rescan(&load_tracks(&conn).unwrap(), || live_roots(&roots)));
+        assert!(needs_rescan(&load_tracks(&conn).unwrap(), || live_roots(
+            &roots
+        )));
         std::fs::remove_file(root.join("x.wav")).unwrap();
-        assert!(!needs_rescan(&load_tracks(&conn).unwrap(), || live_roots(&roots)));
+        assert!(!needs_rescan(&load_tracks(&conn).unwrap(), || live_roots(
+            &roots
+        )));
         std::fs::remove_dir_all(d).unwrap();
     }
 
@@ -941,7 +947,10 @@ mod tests {
         cfg.window.h = Some(ui::MAIN_H + ui::EQ_H + 300.0);
         assert_eq!(window_size(&cfg).y, ui::MAIN_H + ui::EQ_H + 300.0);
         cfg.window.h = Some(ui::MAIN_H);
-        assert_eq!(window_size(&cfg).y, ui::MAIN_H + ui::EQ_H + ui::PLAYLIST_MIN_H);
+        assert_eq!(
+            window_size(&cfg).y,
+            ui::MAIN_H + ui::EQ_H + ui::PLAYLIST_MIN_H
+        );
         cfg.show_eq = false;
         cfg.window.h = Some(ui::MAIN_H + 300.0);
         assert_eq!(window_size(&cfg).y, ui::MAIN_H + 300.0);

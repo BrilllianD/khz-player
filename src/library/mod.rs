@@ -110,7 +110,11 @@ impl Track {
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .or(self.artist.as_deref().map(str::trim).filter(|s| !s.is_empty()))
+            .or(self
+                .artist
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty()))
             .unwrap_or("Unknown Artist")
     }
 
@@ -143,7 +147,13 @@ mod tests {
 
     #[test]
     fn meta_db_round_trip() {
-        for m in [Meta::Read { mtime: 0 }, Meta::Read { mtime: 1_700_000_000 }, Meta::Stale] {
+        for m in [
+            Meta::Read { mtime: 0 },
+            Meta::Read {
+                mtime: 1_700_000_000,
+            },
+            Meta::Stale,
+        ] {
             assert_eq!(Meta::from_db(m.db_mtime().unwrap()), m);
         }
         assert_eq!(Meta::Unread.db_mtime(), None);

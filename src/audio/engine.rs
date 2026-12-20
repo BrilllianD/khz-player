@@ -319,8 +319,18 @@ impl Engine {
     /// Returns false on shutdown.
     fn handle(&mut self, cmd: Command) -> bool {
         match cmd {
-            Command::Load { path, play, gain, token } => self.load(path, play, gain, token),
-            Command::Resume { path, at, gain, token } => {
+            Command::Load {
+                path,
+                play,
+                gain,
+                token,
+            } => self.load(path, play, gain, token),
+            Command::Resume {
+                path,
+                at,
+                gain,
+                token,
+            } => {
                 self.load(path, false, gain, token);
                 if self.cur.is_some() {
                     if !at.is_zero() {
@@ -362,7 +372,11 @@ impl Engine {
                 }
             }
             Command::PrefetchNext(next) => self.prefetch(next),
-            Command::SetOutput { ring, rate, generation } => self.set_output(ring, rate, generation),
+            Command::SetOutput {
+                ring,
+                rate,
+                generation,
+            } => self.set_output(ring, rate, generation),
             Command::Shutdown => return false,
         }
         true
@@ -385,7 +399,11 @@ impl Engine {
 
     fn open_current(&mut self, decoder: Decoder, gain: ReplayGain) -> anyhow::Result<()> {
         let resampler = Resampler::new(decoder.info.sample_rate, self.out_rate)?;
-        self.cur = Some(Current { decoder, resampler, gain });
+        self.cur = Some(Current {
+            decoder,
+            resampler,
+            gain,
+        });
         self.eof = false;
         Ok(())
     }
@@ -449,7 +467,11 @@ impl Engine {
     /// and announces the first successor again, so a seek lands in the track
     /// the user hears. Nothing changes when the reopen fails.
     fn restore_predecessor(&mut self) {
-        let Some(path) = self.last_path.clone().filter(|_| !self.transitions.is_empty()) else {
+        let Some(path) = self
+            .last_path
+            .clone()
+            .filter(|_| !self.transitions.is_empty())
+        else {
             return;
         };
         let decoder = match guard(|| Decoder::open(&path)) {
@@ -545,8 +567,9 @@ impl Engine {
             Some(&(mark, ..)) => mark,
             None => self.shared.track_start.load(Ordering::Acquire),
         };
-        let decoded =
-            Duration::from_secs_f64((decoded_end - cur_start).max(0) as f64 / self.out_rate.max(1) as f64);
+        let decoded = Duration::from_secs_f64(
+            (decoded_end - cur_start).max(0) as f64 / self.out_rate.max(1) as f64,
+        );
         self.ring = ring;
         self.out_rate = rate;
         self.cancel_prefetch();
@@ -894,7 +917,14 @@ mod tests {
             let s = shared.clone();
             std::thread::spawn(move || run(rx, ev_tx, s, ring_tx, egui::Context::default()))
         };
-        Threaded { tx, events, shared, stop, eng, cb }
+        Threaded {
+            tx,
+            events,
+            shared,
+            stop,
+            eng,
+            cb,
+        }
     }
 
     impl Threaded {
@@ -905,7 +935,14 @@ mod tests {
 
         /// Sends `Shutdown` when `shutdown`, drops `tx`, joins the engine, then stops and joins the callback.
         fn finish(self, shutdown: bool) {
-            let Threaded { tx, events: _events, shared: _shared, stop, eng, cb } = self;
+            let Threaded {
+                tx,
+                events: _events,
+                shared: _shared,
+                stop,
+                eng,
+                cb,
+            } = self;
             if shutdown {
                 tx.send(Command::Shutdown).unwrap();
             }
@@ -925,12 +962,26 @@ mod tests {
 
         let t = spawn_engine();
 
-        t.tx.send(Command::Resume { path, at: Duration::from_millis(2500), gain: ReplayGain::default(), token: 1 }).unwrap();
-        wait_for(&t.events, |e| matches!(e, Event::StateChanged(PlayerState::Paused)), 5);
+        t.tx.send(Command::Resume {
+            path,
+            at: Duration::from_millis(2500),
+            gain: ReplayGain::default(),
+            token: 1,
+        })
+        .unwrap();
+        wait_for(
+            &t.events,
+            |e| matches!(e, Event::StateChanged(PlayerState::Paused)),
+            5,
+        );
         assert!((t.pos().as_secs_f64() - 2.5).abs() < 0.05, "{:?}", t.pos());
 
         t.tx.send(Command::Play).unwrap();
-        wait_for(&t.events, |e| matches!(e, Event::StateChanged(PlayerState::Playing)), 5);
+        wait_for(
+            &t.events,
+            |e| matches!(e, Event::StateChanged(PlayerState::Playing)),
+            5,
+        );
         wait_until(|| t.pos() > Duration::from_millis(2500), 5);
 
         t.finish(true);
@@ -954,15 +1005,30 @@ mod tests {
         let pos = || shared.position_frames() as f64 / shared.out_rate().max(1) as f64;
 
         // Resume paused at 1 s; the test plays the callback and acks the flush.
-        tx.send(Command::Resume { path, at: Duration::from_secs(1), gain: ReplayGain::default(), token: 1 }).unwrap();
-        wait_for(&ev_rx, |e| matches!(e, Event::StateChanged(PlayerState::Paused)), 5);
+        tx.send(Command::Resume {
+            path,
+            at: Duration::from_secs(1),
+            gain: ReplayGain::default(),
+            token: 1,
+        })
+        .unwrap();
+        wait_for(
+            &ev_rx,
+            |e| matches!(e, Event::StateChanged(PlayerState::Paused)),
+            5,
+        );
         shared.flush.store(false, Ordering::Release);
         let p0 = pos();
         assert!((p0 - 1.0).abs() < 0.05, "p0 {p0}");
 
         // Reopen while paused: the seek waits for an ack that does not come.
         let (ring_b, ring_b_rx) = rtrb::RingBuffer::new(44100 * 2 * 3 / 10);
-        tx.send(Command::SetOutput { ring: ring_b, rate: 44100, generation: 0 }).unwrap();
+        tx.send(Command::SetOutput {
+            ring: ring_b,
+            rate: 44100,
+            generation: 0,
+        })
+        .unwrap();
         wait_until(|| shared.flush.load(Ordering::Acquire), 2);
         let t0 = Instant::now();
         let mut early = 0;
@@ -979,11 +1045,16 @@ mod tests {
             std::thread::sleep(Duration::from_millis(1));
         }
 
-        assert!(early > 0, "sampler never saw the old rate before the rebase");
+        assert!(
+            early > 0,
+            "sampler never saw the old rate before the rebase"
+        );
 
         let mut seen = Vec::new();
         loop {
-            let e = ev_rx.recv_timeout(Duration::from_secs(5)).expect("timed out waiting for Seeked");
+            let e = ev_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("timed out waiting for Seeked");
             let done = matches!(e, Event::Seeked { .. });
             seen.push(e);
             if done {
@@ -991,17 +1062,27 @@ mod tests {
             }
         }
         wait_until(|| shared.out_rate() == 44100, 2);
-        assert!((pos() - p0).abs() < 0.005, "position after reopen {} (was {p0})", pos());
+        assert!(
+            (pos() - p0).abs() < 0.005,
+            "position after reopen {} (was {p0})",
+            pos()
+        );
         seen.extend(ev_rx.try_iter());
         assert!(
-            !seen.iter().any(|e| matches!(e, Event::StateChanged(PlayerState::Playing))),
+            !seen
+                .iter()
+                .any(|e| matches!(e, Event::StateChanged(PlayerState::Playing))),
             "paused engine started playing across a reopen"
         );
 
         // Play at the new rate: 4410 frames are 0.1 s at 44.1 kHz.
         shared.flush.store(false, Ordering::Release);
         tx.send(Command::Play).unwrap();
-        wait_for(&ev_rx, |e| matches!(e, Event::StateChanged(PlayerState::Playing)), 5);
+        wait_for(
+            &ev_rx,
+            |e| matches!(e, Event::StateChanged(PlayerState::Playing)),
+            5,
+        );
         wait_until(|| ring_b_rx.slots() > 0, 2);
         // Let the fill that follows Play finish, so it cannot refill the drained ring.
         let mut last = ring_b_rx.slots();
@@ -1020,10 +1101,18 @@ mod tests {
         wait_until(|| ring_b_rx.slots() > 0, 2);
         shared.consumed.fetch_add(4410, Ordering::AcqRel);
         let p1 = pos();
-        assert!((p1 - (p0 + 0.1)).abs() < 0.002, "position {p1}, want {}", p0 + 0.1);
+        assert!(
+            (p1 - (p0 + 0.1)).abs() < 0.002,
+            "position {p1}, want {}",
+            p0 + 0.1
+        );
 
         tx.send(Command::Pause).unwrap();
-        wait_for(&ev_rx, |e| matches!(e, Event::StateChanged(PlayerState::Paused)), 5);
+        wait_for(
+            &ev_rx,
+            |e| matches!(e, Event::StateChanged(PlayerState::Paused)),
+            5,
+        );
         tx.send(Command::Shutdown).unwrap();
         eng.join().unwrap();
         std::fs::remove_dir_all(dir).unwrap();
@@ -1039,10 +1128,24 @@ mod tests {
         let t = spawn_engine();
 
         // Stopped: the engine is blocked on the channel and must still react.
-        t.tx.send(Command::Load { path, play: true, gain: ReplayGain::default(), token: 1 }).unwrap();
-        wait_for(&t.events, |e| matches!(e, Event::StateChanged(PlayerState::Playing)), 5);
+        t.tx.send(Command::Load {
+            path,
+            play: true,
+            gain: ReplayGain::default(),
+            token: 1,
+        })
+        .unwrap();
+        wait_for(
+            &t.events,
+            |e| matches!(e, Event::StateChanged(PlayerState::Playing)),
+            5,
+        );
         t.tx.send(Command::Stop).unwrap();
-        wait_for(&t.events, |e| matches!(e, Event::StateChanged(PlayerState::Stopped)), 5);
+        wait_for(
+            &t.events,
+            |e| matches!(e, Event::StateChanged(PlayerState::Stopped)),
+            5,
+        );
 
         // Dropping the sender while blocked ends the thread.
         t.finish(false);
@@ -1053,7 +1156,10 @@ mod tests {
     fn wait_until(cond: impl Fn() -> bool, secs: u64) {
         let start = Instant::now();
         while !cond() {
-            assert!(start.elapsed() < Duration::from_secs(secs), "condition not met in {secs} s");
+            assert!(
+                start.elapsed() < Duration::from_secs(secs),
+                "condition not met in {secs} s"
+            );
             std::thread::sleep(Duration::from_millis(1));
         }
     }
@@ -1156,8 +1262,14 @@ mod tests {
         e.load(c.clone(), true, ReplayGain::default(), 1);
         consume(&e, &mut ring, 0);
         let evs: Vec<Event> = events.try_iter().collect();
-        assert!(!evs.iter().any(|ev| matches!(ev, Event::Advanced { .. })), "{evs:?}");
-        assert!(matches!(evs.last(), Some(Event::Loaded { info: i, .. }) if i.path == c), "{evs:?}");
+        assert!(
+            !evs.iter().any(|ev| matches!(ev, Event::Advanced { .. })),
+            "{evs:?}"
+        );
+        assert!(
+            matches!(evs.last(), Some(Event::Loaded { info: i, .. }) if i.path == c),
+            "{evs:?}"
+        );
 
         // Stop drops a pending switch too, and Play then restarts the audible track.
         while ring.pop().is_ok() {}
@@ -1165,7 +1277,11 @@ mod tests {
         e.fill();
         assert_eq!(e.transitions.len(), 1);
         e.stop();
-        assert!(!events.try_iter().any(|ev| matches!(ev, Event::Advanced { .. })));
+        assert!(
+            !events
+                .try_iter()
+                .any(|ev| matches!(ev, Event::Advanced { .. }))
+        );
         assert_eq!(e.last_path.as_ref(), Some(&c));
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -1283,13 +1399,21 @@ mod tests {
         events.try_iter().for_each(drop);
 
         let (ring, mut new_rx) = rtrb::RingBuffer::new(44100 * 2 * 3 / 10);
-        assert!(e.handle(Command::SetOutput { ring, rate: 44100, generation: 0 }));
+        assert!(e.handle(Command::SetOutput {
+            ring,
+            rate: 44100,
+            generation: 0
+        }));
         assert_eq!(e.out_rate, 44100);
         assert_eq!(e.shared.out_rate(), 44100);
         assert_eq!(e.state, PlayerState::Playing);
         let pos = e.position().as_secs_f64();
         assert!((pos - 0.1).abs() < 0.010, "position {pos}");
-        assert!(events.try_iter().any(|ev| matches!(ev, Event::Seeked { .. })));
+        assert!(
+            events
+                .try_iter()
+                .any(|ev| matches!(ev, Event::Seeked { .. }))
+        );
 
         consume(&e, &mut new_rx, 0);
         e.fill();
@@ -1319,7 +1443,11 @@ mod tests {
         play_unacked(&e, &mut old_rx, 4800);
         events.try_iter().for_each(drop);
         let (ring, _new_rx) = rtrb::RingBuffer::new(44100 * 2 * 3 / 10);
-        e.handle(Command::SetOutput { ring, rate: 44100, generation: 0 });
+        e.handle(Command::SetOutput {
+            ring,
+            rate: 44100,
+            generation: 0,
+        });
         let seeked: Vec<Duration> = events
             .try_iter()
             .filter_map(|ev| match ev {
@@ -1349,10 +1477,17 @@ mod tests {
         events.try_iter().for_each(drop);
 
         let (ring, mut new_rx) = rtrb::RingBuffer::new(1024);
-        e.handle(Command::SetOutput { ring, rate: 44100, generation: 0 });
+        e.handle(Command::SetOutput {
+            ring,
+            rate: 44100,
+            generation: 0,
+        });
         consume(&e, &mut new_rx, 0);
         let evs: Vec<Event> = events.try_iter().collect();
-        assert!(matches!(evs.first(), Some(Event::Advanced { info: i, .. }) if i.path == b), "{evs:?}");
+        assert!(
+            matches!(evs.first(), Some(Event::Advanced { info: i, .. }) if i.path == b),
+            "{evs:?}"
+        );
         assert!(e.transitions.is_empty());
         assert_eq!(e.last_path.as_ref(), Some(&b));
         assert_eq!(e.position(), Duration::ZERO);
@@ -1365,10 +1500,18 @@ mod tests {
         e.shared.reopen_gen.store(2, Ordering::Release);
         e.shared.reopening.store(true, Ordering::Release);
         let (ring, _rx) = rtrb::RingBuffer::new(1024);
-        e.handle(Command::SetOutput { ring, rate: 44100, generation: 1 });
+        e.handle(Command::SetOutput {
+            ring,
+            rate: 44100,
+            generation: 1,
+        });
         assert!(e.shared.reopening.load(Ordering::Acquire));
         let (ring, _rx2) = rtrb::RingBuffer::new(1024);
-        e.handle(Command::SetOutput { ring, rate: 44100, generation: 2 });
+        e.handle(Command::SetOutput {
+            ring,
+            rate: 44100,
+            generation: 2,
+        });
         assert!(!e.shared.reopening.load(Ordering::Acquire));
     }
 
@@ -1392,7 +1535,11 @@ mod tests {
         // The new stream reports an error before the engine takes its ring.
         e.shared.device_lost.store(true, Ordering::Release);
         let (ring, _new_rx) = rtrb::RingBuffer::new(44100 * 2 * 3 / 10);
-        e.handle(Command::SetOutput { ring, rate: 44100, generation: 0 });
+        e.handle(Command::SetOutput {
+            ring,
+            rate: 44100,
+            generation: 0,
+        });
         assert!(!e.shared.reopening.load(Ordering::Acquire));
         assert!(e.shared.device_lost.load(Ordering::Acquire));
         std::fs::remove_dir_all(dir).unwrap();
@@ -1419,11 +1566,14 @@ mod tests {
         e.load(path.clone(), true, ReplayGain::default(), 1);
         let evs: Vec<Event> = events.try_iter().collect();
         assert!(
-            evs.iter().any(|ev| matches!(ev, Event::LoadFailed { path: p, play: true, .. } if *p == path)),
+            evs.iter().any(
+                |ev| matches!(ev, Event::LoadFailed { path: p, play: true, .. } if *p == path)
+            ),
             "{evs:?}"
         );
         assert!(
-            evs.iter().any(|ev| matches!(ev, Event::LoadFailed { token: 1, .. })),
+            evs.iter()
+                .any(|ev| matches!(ev, Event::LoadFailed { token: 1, .. })),
             "{evs:?}"
         );
         assert_eq!(e.state, PlayerState::Stopped);
@@ -1431,7 +1581,10 @@ mod tests {
         assert!(e.last_path.is_none());
         e.handle(Command::Play);
         let evs: Vec<Event> = events.try_iter().collect();
-        assert!(!evs.iter().any(|ev| matches!(ev, Event::Loaded { .. })), "{evs:?}");
+        assert!(
+            !evs.iter().any(|ev| matches!(ev, Event::Loaded { .. })),
+            "{evs:?}"
+        );
         assert_eq!(e.state, PlayerState::Stopped);
     }
 
@@ -1450,7 +1603,10 @@ mod tests {
     }
 
     fn gain_db(db: f32) -> ReplayGain {
-        ReplayGain { track_gain_db: Some(db), ..Default::default() }
+        ReplayGain {
+            track_gain_db: Some(db),
+            ..Default::default()
+        }
     }
 
     #[test]
@@ -1538,7 +1694,10 @@ mod tests {
         let [a, b] = into_gapless_window(&mut e, &events, &mut ring, &dir);
         e.handle(Command::SeekRelMs(-1000));
         let evs: Vec<Event> = events.try_iter().collect();
-        assert!(!evs.iter().any(|ev| matches!(ev, Event::Advanced { .. })), "{evs:?}");
+        assert!(
+            !evs.iter().any(|ev| matches!(ev, Event::Advanced { .. })),
+            "{evs:?}"
+        );
         let seeked: Vec<_> = evs
             .iter()
             .filter_map(|ev| match ev {
@@ -1588,7 +1747,10 @@ mod tests {
         let [a, _b] = into_gapless_window(&mut e, &events, &mut ring, &dir);
         e.handle(Command::Seek(Duration::from_millis(500)));
         let evs: Vec<Event> = events.try_iter().collect();
-        assert!(!evs.iter().any(|ev| matches!(ev, Event::Advanced { .. })), "{evs:?}");
+        assert!(
+            !evs.iter().any(|ev| matches!(ev, Event::Advanced { .. })),
+            "{evs:?}"
+        );
         let seeked: Vec<_> = evs
             .iter()
             .filter_map(|ev| match ev {
@@ -1598,7 +1760,11 @@ mod tests {
             .collect();
         assert_eq!(seeked.len(), 1, "{evs:?}");
         assert_eq!(seeked[0].1, 1);
-        assert!(seeked[0].0 <= Duration::from_millis(500), "{:?}", seeked[0].0);
+        assert!(
+            seeked[0].0 <= Duration::from_millis(500),
+            "{:?}",
+            seeked[0].0
+        );
         assert_eq!(e.last_path.as_ref(), Some(&a));
         assert!(e.transitions.is_empty());
         std::fs::remove_dir_all(dir).unwrap();
@@ -1612,7 +1778,10 @@ mod tests {
         assert_eq!(e.state, PlayerState::Playing);
         e.handle(Command::Play);
         let evs: Vec<Event> = events.try_iter().collect();
-        assert!(!evs.iter().any(|ev| matches!(ev, Event::Advanced { .. })), "{evs:?}");
+        assert!(
+            !evs.iter().any(|ev| matches!(ev, Event::Advanced { .. })),
+            "{evs:?}"
+        );
         let seeked: Vec<_> = evs
             .iter()
             .filter_map(|ev| match ev {
@@ -1631,9 +1800,9 @@ mod tests {
     /// The result of the open in flight, if any, without blocking when none is.
     fn recv_prefetch_if_pending(e: &Engine) -> Option<Prefetched> {
         e.prefetch_rx.try_recv().ok().or_else(|| {
-            e.pending.as_ref().and_then(|_| {
-                e.prefetch_rx.recv_timeout(Duration::from_secs(5)).ok()
-            })
+            e.pending
+                .as_ref()
+                .and_then(|_| e.prefetch_rx.recv_timeout(Duration::from_secs(5)).ok())
         })
     }
 
@@ -1667,7 +1836,10 @@ mod tests {
             if ended > 0 {
                 break;
             }
-            assert!(consumed < mark || ended > 0, "consumed {consumed} past mark {mark}");
+            assert!(
+                consumed < mark || ended > 0,
+                "consumed {consumed} past mark {mark}"
+            );
             consume(&e, &mut ring, 777);
         }
         assert_eq!(ended, 1);
@@ -1802,13 +1974,21 @@ mod tests {
         // Decoding is done but the ring still plays: not ended yet. Leave one frame.
         while ring.slots() > 2 {
             e.check_progress();
-            assert!(!events.try_iter().any(|ev| matches!(ev, Event::TrackEnded { .. })));
+            assert!(
+                !events
+                    .try_iter()
+                    .any(|ev| matches!(ev, Event::TrackEnded { .. }))
+            );
             let step = (ring.slots() / 2 - 1).min(1000);
             consume(&e, &mut ring, step);
         }
         // One frame left: still playing.
         e.check_progress();
-        assert!(!events.try_iter().any(|ev| matches!(ev, Event::TrackEnded { .. })));
+        assert!(
+            !events
+                .try_iter()
+                .any(|ev| matches!(ev, Event::TrackEnded { .. }))
+        );
         assert_eq!(consume(&e, &mut ring, 1000), 1);
         for _ in 0..3 {
             e.fill();
@@ -1920,19 +2100,33 @@ mod tests {
         let path = PathBuf::from(std::env::var("KHZ_TEST_FILE").expect("KHZ_TEST_FILE"));
         let t = spawn_engine();
 
-        t.tx.send(Command::Load { path: path.clone(), play: true, gain: ReplayGain::default(), token: 1 }).unwrap();
-        let Event::Loaded { info, .. } = wait_for(&t.events, |e| matches!(e, Event::Loaded { .. }), 5) else {
+        t.tx.send(Command::Load {
+            path: path.clone(),
+            play: true,
+            gain: ReplayGain::default(),
+            token: 1,
+        })
+        .unwrap();
+        let Event::Loaded { info, .. } =
+            wait_for(&t.events, |e| matches!(e, Event::Loaded { .. }), 5)
+        else {
             unreachable!()
         };
         let dur = info.duration.expect("duration");
         println!("loaded {info:?}");
         std::thread::sleep(Duration::from_millis(500));
-        assert!(t.pos() > Duration::from_millis(200), "position does not advance: {:?}", t.pos());
+        assert!(
+            t.pos() > Duration::from_millis(200),
+            "position does not advance: {:?}",
+            t.pos()
+        );
 
         // Accurate seek.
         let target = dur / 2;
         t.tx.send(Command::Seek(target)).unwrap();
-        let Event::Seeked { pos: reached, .. } = wait_for(&t.events, |e| matches!(e, Event::Seeked { .. }), 5) else {
+        let Event::Seeked { pos: reached, .. } =
+            wait_for(&t.events, |e| matches!(e, Event::Seeked { .. }), 5)
+        else {
             unreachable!()
         };
         let diff = reached.as_secs_f64() - target.as_secs_f64();
@@ -1948,20 +2142,35 @@ mod tests {
         t.tx.send(Command::Play).unwrap();
 
         // Gapless: prefetch the same file and run into the end.
-        t.tx.send(Command::PrefetchNext(Some((path.clone(), ReplayGain::default(), 2)))).unwrap();
-        t.tx.send(Command::Seek(dur.saturating_sub(Duration::from_secs(2)))).unwrap();
+        t.tx.send(Command::PrefetchNext(Some((
+            path.clone(),
+            ReplayGain::default(),
+            2,
+        ))))
+        .unwrap();
+        t.tx.send(Command::Seek(dur.saturating_sub(Duration::from_secs(2))))
+            .unwrap();
         wait_for(&t.events, |e| matches!(e, Event::Advanced { .. }), 10);
-        assert!(t.pos() < Duration::from_secs(2), "position not reset: {:?}", t.pos());
+        assert!(
+            t.pos() < Duration::from_secs(2),
+            "position not reset: {:?}",
+            t.pos()
+        );
 
         // Without prefetch the track ends and the engine stops.
-        t.tx.send(Command::Seek(dur.saturating_sub(Duration::from_secs(1)))).unwrap();
+        t.tx.send(Command::Seek(dur.saturating_sub(Duration::from_secs(1))))
+            .unwrap();
         wait_for(&t.events, |e| matches!(e, Event::TrackEnded { .. }), 10);
 
         t.finish(true);
     }
 
     /// Runs the fill / progress / consume loop until `TrackEnded`; returns all events seen.
-    fn run_to_end(e: &mut Engine, events: &Receiver<Event>, ring: &mut rtrb::Consumer<f32>) -> Vec<Event> {
+    fn run_to_end(
+        e: &mut Engine,
+        events: &Receiver<Event>,
+        ring: &mut rtrb::Consumer<f32>,
+    ) -> Vec<Event> {
         let _guard = Watchdog::new(events.clone());
         let mut seen = Vec::new();
         for _ in 0..5000 {
@@ -1997,7 +2206,10 @@ mod tests {
                 while !flag.load(Ordering::Acquire) {
                     if events.len() > 10_000 || Instant::now() > deadline {
                         // Raw stderr: the test harness would swallow `eprintln!` on abort.
-                        let msg = format!("watchdog: engine loop does not return ({} events queued)\n", events.len());
+                        let msg = format!(
+                            "watchdog: engine loop does not return ({} events queued)\n",
+                            events.len()
+                        );
                         let _ = std::io::Write::write_all(&mut std::io::stderr(), msg.as_bytes());
                         std::process::abort();
                     }
@@ -2015,7 +2227,9 @@ mod tests {
     }
 
     fn count_ended(evs: &[Event]) -> usize {
-        evs.iter().filter(|ev| matches!(ev, Event::TrackEnded { .. })).count()
+        evs.iter()
+            .filter(|ev| matches!(ev, Event::TrackEnded { .. }))
+            .count()
     }
 
     #[test]
@@ -2035,7 +2249,9 @@ mod tests {
         events.try_iter().for_each(drop);
         let evs = run_to_end(&mut e, &events, &mut ring);
         assert_eq!(
-            evs.iter().filter(|ev| matches!(ev, Event::TrackEnded { token: 1 })).count(),
+            evs.iter()
+                .filter(|ev| matches!(ev, Event::TrackEnded { token: 1 }))
+                .count(),
             1,
             "{evs:?}"
         );
@@ -2083,9 +2299,16 @@ mod tests {
         let err = evs
             .iter()
             .position(|ev| matches!(ev, Event::Error { path: Some(q), .. } if *q == p));
-        let end = evs.iter().position(|ev| matches!(ev, Event::TrackEnded { .. }));
+        let end = evs
+            .iter()
+            .position(|ev| matches!(ev, Event::TrackEnded { .. }));
         assert!(err.is_some() && err < end, "{evs:?}");
-        assert_eq!(evs.iter().filter(|ev| matches!(ev, Event::Error { .. })).count(), 1);
+        assert_eq!(
+            evs.iter()
+                .filter(|ev| matches!(ev, Event::Error { .. }))
+                .count(),
+            1
+        );
         assert_eq!(count_ended(&evs), 1);
         assert_eq!(e.pushed_total, e.consumed());
         std::fs::remove_dir_all(dir).unwrap();
@@ -2140,7 +2363,10 @@ mod tests {
         e.load(p.clone(), true, ReplayGain::default(), 1);
         e.cur.as_mut().unwrap().decoder = Decoder::open_source(
             &p,
-            Box::new(PanicSource { cur: std::io::Cursor::new(bytes), panic_at: 200_000 }),
+            Box::new(PanicSource {
+                cur: std::io::Cursor::new(bytes),
+                panic_at: 200_000,
+            }),
         )
         .unwrap();
         consume(&e, &mut ring, 0);
@@ -2154,15 +2380,26 @@ mod tests {
             })
             .map(|(i, _)| i)
             .collect();
-        let end = evs.iter().position(|ev| matches!(ev, Event::TrackEnded { .. }));
+        let end = evs
+            .iter()
+            .position(|ev| matches!(ev, Event::TrackEnded { .. }));
         assert_eq!(errs.len(), 1, "{evs:?}");
         assert!(Some(errs[0]) < end, "{evs:?}");
         assert_eq!(count_ended(&evs), 1);
         assert_eq!(e.pushed_total, e.consumed());
-        let more = e.handle(Command::Load { path: p, play: false, gain: ReplayGain::default(), token: 2 });
+        let more = e.handle(Command::Load {
+            path: p,
+            play: false,
+            gain: ReplayGain::default(),
+            token: 2,
+        });
         assert!(more);
         let evs: Vec<Event> = events.try_iter().collect();
-        assert!(evs.iter().any(|ev| matches!(ev, Event::Loaded { token: 2, .. })), "{evs:?}");
+        assert!(
+            evs.iter()
+                .any(|ev| matches!(ev, Event::Loaded { token: 2, .. })),
+            "{evs:?}"
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -2195,7 +2432,17 @@ mod tests {
             consume(&e, &mut ring, 777);
         }
         assert_eq!(e.cur.as_ref().unwrap().resampler.in_rate(), 8000);
-        assert_eq!(e.cur.as_ref().unwrap().decoder.info.path.file_name().unwrap(), "a.wav");
+        assert_eq!(
+            e.cur
+                .as_ref()
+                .unwrap()
+                .decoder
+                .info
+                .path
+                .file_name()
+                .unwrap(),
+            "a.wav"
+        );
         let mut evs: Vec<Event> = events.try_iter().collect();
         consume(&e, &mut ring, 777);
         evs.extend(run_to_end(&mut e, &events, &mut ring));
@@ -2208,7 +2455,11 @@ mod tests {
             .collect();
         assert_eq!(adv, [(2, 2)], "{evs:?}");
         assert_eq!(count_ended(&evs), 1);
-        assert!((e.pushed_total - 72000).abs() <= 4, "pushed {}", e.pushed_total);
+        assert!(
+            (e.pushed_total - 72000).abs() <= 4,
+            "pushed {}",
+            e.pushed_total
+        );
         assert_eq!(e.consumed(), e.pushed_total);
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -2251,12 +2502,17 @@ mod tests {
         consume(&e, &mut ring, 0);
         e.fill();
         let pos = e.position().as_secs_f64();
-        assert!((pos - 0.5).abs() <= 1.0 / e.out_rate as f64, "position {pos}");
+        assert!(
+            (pos - 0.5).abs() <= 1.0 / e.out_rate as f64,
+            "position {pos}"
+        );
         events.try_iter().for_each(drop);
 
         let evs = run_to_end(&mut e, &events, &mut ring);
         assert_eq!(
-            evs.iter().filter(|ev| matches!(ev, Event::TrackEnded { token: 1 })).count(),
+            evs.iter()
+                .filter(|ev| matches!(ev, Event::TrackEnded { token: 1 }))
+                .count(),
             1,
             "{evs:?}"
         );
@@ -2268,7 +2524,10 @@ mod tests {
 
     /// 4 s WAV with an unseekable decoder (a backward seek fails), acked and
     /// played for 1 s.
-    fn unseekable_engine(name: &str, played: i64) -> (Engine, Receiver<Event>, rtrb::Consumer<f32>, PathBuf) {
+    fn unseekable_engine(
+        name: &str,
+        played: i64,
+    ) -> (Engine, Receiver<Event>, rtrb::Consumer<f32>, PathBuf) {
         use crate::audio::decoder::fixtures::TestSource;
         let dir = crate::config::test_dir(name);
         let p = dir.join("t.wav");
@@ -2286,7 +2545,11 @@ mod tests {
             e.fill();
             consume(&e, &mut ring, 777);
         }
-        assert!(e.consumed() >= played, "consumed {} of {played}", e.consumed());
+        assert!(
+            e.consumed() >= played,
+            "consumed {} of {played}",
+            e.consumed()
+        );
         events.try_iter().for_each(drop);
         (e, events, ring, dir)
     }
@@ -2297,7 +2560,10 @@ mod tests {
         let (slots, pushed, pos) = (ring.slots(), e.pushed_total, e.position());
         e.handle(Command::Seek(Duration::ZERO));
         let evs: Vec<Event> = events.try_iter().collect();
-        assert!(matches!(evs.as_slice(), [Event::Error { path: None, .. }]), "{evs:?}");
+        assert!(
+            matches!(evs.as_slice(), [Event::Error { path: None, .. }]),
+            "{evs:?}"
+        );
         assert!(!e.shared.flush.load(Ordering::Acquire));
         assert_eq!(ring.slots(), slots);
         assert_eq!(e.pushed_total, pushed);
@@ -2325,7 +2591,10 @@ mod tests {
         }
         assert_eq!(count_ended(&seen), 1, "{seen:?}");
         let before = last.expect("track ended");
-        assert!((before - 192_000).abs() <= 4, "position before the end: {before}");
+        assert!(
+            (before - 192_000).abs() <= 4,
+            "position before the end: {before}"
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -2369,33 +2638,50 @@ mod tests {
         let decoded = (e.pushed_total + ((e.buf.len() - e.buf_pos) / 2) as i64) as f64 / 48000.0;
         assert!(decoded > 0.1);
         let (new_ring, _new_rx) = rtrb::RingBuffer::new(44100 * 2 * 3 / 10);
-        e.handle(Command::SetOutput { ring: new_ring, rate: 44100, generation: 0 });
+        e.handle(Command::SetOutput {
+            ring: new_ring,
+            rate: 44100,
+            generation: 0,
+        });
         let evs: Vec<Event> = events.try_iter().collect();
         assert_eq!(
-            evs.iter().filter(|ev| matches!(ev, Event::Error { path: None, .. })).count(),
+            evs.iter()
+                .filter(|ev| matches!(ev, Event::Error { path: None, .. }))
+                .count(),
             1,
             "{evs:?}"
         );
         let pos = e.position().as_secs_f64();
-        assert!((pos - decoded).abs() <= 0.001, "position {pos}, decoder {decoded}");
+        assert!(
+            (pos - decoded).abs() <= 0.001,
+            "position {pos}, decoder {decoded}"
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
     fn set_output_after_failed_seek_announces_pending_successor() {
-        let (mut e, events, mut ring, dir) = unseekable_engine("engine-output-failed-seek-gapless", 0);
+        let (mut e, events, mut ring, dir) =
+            unseekable_engine("engine-output-failed-seek-gapless", 0);
         e.fill();
         consume(&e, &mut ring, 4800);
         // The unseekable decoder is a gapless successor, 2400 frames in.
         let info = e.cur.as_ref().unwrap().decoder.info.clone();
         let mark = e.pushed_total - 2400;
-        e.transitions.push_back((mark, info.clone(), ReplayGain::default(), 2));
+        e.transitions
+            .push_back((mark, info.clone(), ReplayGain::default(), 2));
         let decoded = (2400 + (e.buf.len() - e.buf_pos) / 2) as f64 / 48000.0;
         let (new_ring, _new_rx) = rtrb::RingBuffer::new(44100 * 2 * 3 / 10);
-        e.handle(Command::SetOutput { ring: new_ring, rate: 44100, generation: 0 });
+        e.handle(Command::SetOutput {
+            ring: new_ring,
+            rate: 44100,
+            generation: 0,
+        });
         let evs: Vec<Event> = events.try_iter().collect();
         assert_eq!(
-            evs.iter().filter(|ev| matches!(ev, Event::Advanced { token: 2, .. })).count(),
+            evs.iter()
+                .filter(|ev| matches!(ev, Event::Advanced { token: 2, .. }))
+                .count(),
             1,
             "{evs:?}"
         );
@@ -2405,7 +2691,11 @@ mod tests {
         // No stale mark fires later.
         e.shared.consumed.fetch_add(10_000, Ordering::AcqRel);
         e.check_progress();
-        assert!(!events.try_iter().any(|ev| matches!(ev, Event::Advanced { .. })));
+        assert!(
+            !events
+                .try_iter()
+                .any(|ev| matches!(ev, Event::Advanced { .. }))
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 

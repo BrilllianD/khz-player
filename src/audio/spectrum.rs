@@ -191,7 +191,10 @@ mod tests {
         for rate in [44100, 48000] {
             let edges = Spectrum::new(rate).edges;
             assert_eq!(edges, head_edges(rate), "rate {rate}");
-            assert!(edges.windows(2).all(|w| w[0] < w[1]), "rate {rate}: {edges:?}");
+            assert!(
+                edges.windows(2).all(|w| w[0] < w[1]),
+                "rate {rate}: {edges:?}"
+            );
         }
     }
 
@@ -248,7 +251,11 @@ mod tests {
                     .max_by(|&x, &y| s.bars[x].total_cmp(&s.bars[y]))
                     .unwrap();
                 assert_eq!(loudest, k, "rate {rate}, k {k}, bars {:?}", s.bars);
-                assert!(s.bars[loudest] > MIN, "rate {rate}, k {k}, level {}", s.bars[loudest]);
+                assert!(
+                    s.bars[loudest] > MIN,
+                    "rate {rate}, k {k}, level {}",
+                    s.bars[loudest]
+                );
             }
         }
     }
@@ -257,7 +264,11 @@ mod tests {
     fn edges_strictly_increase_at_high_rates() {
         for rate in [96000u32, 192000] {
             let s = Spectrum::new(rate);
-            assert!(s.edges.windows(2).all(|w| w[0] < w[1]), "{rate}: {:?}", s.edges);
+            assert!(
+                s.edges.windows(2).all(|w| w[0] < w[1]),
+                "{rate}: {:?}",
+                s.edges
+            );
             assert!(s.edges[BARS] <= N / 2, "{rate}");
         }
     }

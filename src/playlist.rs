@@ -340,8 +340,10 @@ impl Playlist {
         for (new, &old) in order.iter().enumerate() {
             new_pos[old] = new;
         }
-        let mut old: Vec<Option<Track>> =
-            std::mem::take(&mut self.tracks).into_iter().map(Some).collect();
+        let mut old: Vec<Option<Track>> = std::mem::take(&mut self.tracks)
+            .into_iter()
+            .map(Some)
+            .collect();
         self.tracks = order
             .iter()
             .map(|&i| old[i].take().expect("index used once"))
@@ -549,7 +551,9 @@ impl Playlist {
                 self.current = None;
                 self.reshuffle();
                 // Avoid playing the same track twice in a row across the wrap.
-                if self.shuffle_order.len() > 1 && self.shuffle_order[0] == last.unwrap_or(usize::MAX) {
+                if self.shuffle_order.len() > 1
+                    && self.shuffle_order[0] == last.unwrap_or(usize::MAX)
+                {
                     self.shuffle_order.swap(0, 1);
                 }
                 self.shuffle_pos = 0;
@@ -793,7 +797,11 @@ mod tests {
                     p.set_current(start);
                     for _ in 0..6 {
                         let peek = p.peek_next(repeat, false, auto);
-                        assert_eq!(p.next(repeat, false, auto), peek, "{repeat:?} {auto} {start}");
+                        assert_eq!(
+                            p.next(repeat, false, auto),
+                            peek,
+                            "{repeat:?} {auto} {start}"
+                        );
                     }
                 }
             }
@@ -1094,7 +1102,10 @@ mod tests {
                 p.current = p.shuffle_order.last().copied();
                 let peek = p.peek_next(repeat, true, false);
                 let got = p.next(repeat, true, false);
-                assert_eq!(peek, None, "{repeat:?}: a shuffle wrap cannot be predicted, got {peek:?} (next {got:?})");
+                assert_eq!(
+                    peek, None,
+                    "{repeat:?}: a shuffle wrap cannot be predicted, got {peek:?} (next {got:?})"
+                );
             }
         }
     }
@@ -1332,7 +1343,11 @@ mod tests {
         p.add(["a", "b", "a", "c"].map(|n| Track::from_path(PathBuf::from(format!("/m/{n}.mp3")))));
         shuffled_at(&mut p, 3);
         p.remove_duplicates();
-        let paths: Vec<_> = p.tracks.iter().map(|t| t.path.display().to_string()).collect();
+        let paths: Vec<_> = p
+            .tracks
+            .iter()
+            .map(|t| t.path.display().to_string())
+            .collect();
         assert_eq!(paths, ["/m/a.mp3", "/m/b.mp3", "/m/c.mp3"]);
         assert_eq!(p.current, Some(2));
         assert_eq!(path_of(&p), "/m/c.mp3");
@@ -1347,7 +1362,11 @@ mod tests {
             t.duration_ms = Some(ms);
             t
         };
-        let tracks = [mk("x1", "Song", 100_000), mk("x2", "Song", 101_000), mk("y", "Other", 90_000)];
+        let tracks = [
+            mk("x1", "Song", 100_000),
+            mk("x2", "Song", 101_000),
+            mk("y", "Other", 90_000),
+        ];
         p.add(tracks);
         shuffled_at(&mut p, 2);
         p.remove_duplicate_songs();

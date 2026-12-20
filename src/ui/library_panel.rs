@@ -26,7 +26,10 @@ pub struct Artist {
 
 impl Artist {
     pub fn tracks(&self) -> Vec<usize> {
-        self.albums.iter().flat_map(|a| a.tracks.iter().copied()).collect()
+        self.albums
+            .iter()
+            .flat_map(|a| a.tracks.iter().copied())
+            .collect()
     }
 }
 
@@ -143,7 +146,11 @@ pub enum Act {
 pub fn show(app: &mut App, ui: &mut Ui) {
     let theme = app.theme.clone();
     ui.horizontal(|ui| {
-        ui.label(RichText::new("LIBRARY").monospace().color(theme.text_bright));
+        ui.label(
+            RichText::new("LIBRARY")
+                .monospace()
+                .color(theme.text_bright),
+        );
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let scanning = app.scan_progress.is_some();
             if ui
@@ -168,7 +175,11 @@ pub fn show(app: &mut App, ui: &mut Ui) {
         });
     });
     if let Some((done, total)) = app.scan_progress {
-        let f = if total == 0 { 0.0 } else { done as f32 / total as f32 };
+        let f = if total == 0 {
+            0.0
+        } else {
+            done as f32 / total as f32
+        };
         ui.add(
             egui::ProgressBar::new(f)
                 .text(format!("Scanning {done}/{total}"))
@@ -197,7 +208,11 @@ pub fn show(app: &mut App, ui: &mut Ui) {
         egui::Layout::left_to_right(egui::Align::Center),
         |ui| {
             let n = app.library_cache.matches;
-            ui.label(RichText::new(format!("{n} shown")).small().color(theme.text_dim));
+            ui.label(
+                RichText::new(format!("{n} shown"))
+                    .small()
+                    .color(theme.text_dim),
+            );
             let can_add = searching && n > 0;
             if ui
                 .add_enabled(can_add, egui::Button::new("Add all shown").small())
@@ -264,7 +279,9 @@ impl Cache {
 
     fn album_open(&self, a: &Artist, al: &Album, searching: bool) -> bool {
         self.album_forced(searching)
-            || self.open_albums.contains(&(a.name.clone(), al.name.clone()))
+            || self
+                .open_albums
+                .contains(&(a.name.clone(), al.name.clone()))
     }
 
     /// Opens or closes a header; no change while a search holds it open.
@@ -319,16 +336,30 @@ impl Cache {
 fn arrow(p: &egui::Painter, at: egui::Pos2, open: bool, color: egui::Color32) {
     let s = 3.5;
     let pts = if open {
-        vec![at + vec2(-s, -s * 0.6), at + vec2(s, -s * 0.6), at + vec2(0.0, s * 0.8)]
+        vec![
+            at + vec2(-s, -s * 0.6),
+            at + vec2(s, -s * 0.6),
+            at + vec2(0.0, s * 0.8),
+        ]
     } else {
-        vec![at + vec2(-s * 0.6, -s), at + vec2(s * 0.8, 0.0), at + vec2(-s * 0.6, s)]
+        vec![
+            at + vec2(-s * 0.6, -s),
+            at + vec2(s * 0.8, 0.0),
+            at + vec2(-s * 0.6, s),
+        ]
     };
     p.add(egui::Shape::convex_polygon(pts, color, egui::Stroke::NONE));
 }
 
 /// Artist > Album > Track tree for the cached view; returns the requested action.
 /// Only the rows in view are laid out, so a big library costs nothing per frame.
-pub fn tree(ui: &mut Ui, cache: &mut Cache, lib: &[Track], searching: bool, theme: &Theme) -> Option<Act> {
+pub fn tree(
+    ui: &mut Ui,
+    cache: &mut Cache,
+    lib: &[Track],
+    searching: bool,
+    theme: &Theme,
+) -> Option<Act> {
     let mut act: Option<Act> = None;
     let mut toggle: Option<Row> = None;
     cache.ensure_rows(searching);
@@ -363,7 +394,12 @@ pub fn tree(ui: &mut Ui, cache: &mut Cache, lib: &[Track], searching: bool, them
                         Row::Artist(ai) => {
                             let a = &cache.artists[ai];
                             let x = rect.left() + 6.0;
-                            arrow(&p, pos2(x, y), cache.artist_open(a, searching), theme.text_dim);
+                            arrow(
+                                &p,
+                                pos2(x, y),
+                                cache.artist_open(a, searching),
+                                theme.text_dim,
+                            );
                             p.text(
                                 pos2(x + 10.0, y),
                                 Align2::LEFT_CENTER,
@@ -389,7 +425,12 @@ pub fn tree(ui: &mut Ui, cache: &mut Cache, lib: &[Track], searching: bool, them
                             let a = &cache.artists[ai];
                             let al = &a.albums[bi];
                             let x = rect.left() + 6.0 + INDENT;
-                            arrow(&p, pos2(x, y), cache.album_open(a, al, searching), theme.text_dim);
+                            arrow(
+                                &p,
+                                pos2(x, y),
+                                cache.album_open(a, al, searching),
+                                theme.text_dim,
+                            );
                             p.text(
                                 pos2(x + 10.0, y),
                                 Align2::LEFT_CENTER,
@@ -535,7 +576,10 @@ mod tests {
 
         // A small search result opens everything regardless of the sets.
         refresh(&mut c, &lib, 1, "bee");
-        assert_eq!(c.visible_rows(true), [Row::Artist(0), Row::Album(0, 0), Row::Track(3)]);
+        assert_eq!(
+            c.visible_rows(true),
+            [Row::Artist(0), Row::Album(0, 0), Row::Track(3)]
+        );
     }
 
     #[test]
@@ -550,7 +594,10 @@ mod tests {
         assert_eq!(c.artists.len(), 1);
         assert_eq!(c.artists[0].count, 3);
         assert_eq!(c.artists[0].albums.len(), 2);
-        let star = c.artists[0].albums.iter().find(|al| al.name.to_lowercase() == "звезда");
+        let star = c.artists[0]
+            .albums
+            .iter()
+            .find(|al| al.name.to_lowercase() == "звезда");
         assert_eq!(star.expect("album").tracks, [0, 1]);
     }
 

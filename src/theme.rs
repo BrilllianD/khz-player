@@ -72,12 +72,18 @@ impl Theme {
         };
         set(&mut t.bg, &["background"]);
         set(&mut t.bg_dark, &["dark_background", "background"]);
-        set(&mut t.bg_darker, &["darker_background", "dark_background", "background"]);
+        set(
+            &mut t.bg_darker,
+            &["darker_background", "dark_background", "background"],
+        );
         set(&mut t.panel, &["lighter_background", "selection"]);
         set(&mut t.frame, &["muted", "color8"]);
         set(&mut t.text, &["foreground"]);
         set(&mut t.text_dim, &["dark_foreground", "muted", "color8"]);
-        set(&mut t.text_bright, &["bright_foreground", "light_foreground", "foreground"]);
+        set(
+            &mut t.text_bright,
+            &["bright_foreground", "light_foreground", "foreground"],
+        );
         set(&mut t.digits, &["accent", "foreground"]);
         set(&mut t.accent, &["accent", "blue", "color4"]);
         set(&mut t.selection, &["selection", "selection_background"]);
@@ -94,10 +100,7 @@ impl Theme {
     }
 
     pub fn omarchy_dir() -> Option<PathBuf> {
-        directories::BaseDirs::new().map(|b| {
-            b.home_dir()
-                .join(".local/state/omarchy/current")
-        })
+        directories::BaseDirs::new().map(|b| b.home_dir().join(".local/state/omarchy/current"))
     }
 
     /// Loads the current Omarchy theme, or the Winamp palette.
@@ -276,8 +279,8 @@ hyprland_active_border = "rgba(509475ee) 45deg"
 
     #[test]
     fn partial_falls_back_per_role() {
-        let t = Theme::from_omarchy("background = \"#102030\"\nfoo = \"rgba(1,2,3)\"\n", "x")
-            .unwrap();
+        let t =
+            Theme::from_omarchy("background = \"#102030\"\nfoo = \"rgba(1,2,3)\"\n", "x").unwrap();
         assert_eq!(t.bg, hex(0x102030));
         assert_eq!(t.text, Theme::winamp().text);
     }
@@ -301,7 +304,11 @@ hyprland_active_border = "rgba(509475ee) 45deg"
     #[test]
     fn builtin_only_for_winamp_palette() {
         assert!(Theme::winamp().is_builtin());
-        assert!(!Theme::from_omarchy(OSAKA, "osaka-jade").unwrap().is_builtin());
+        assert!(
+            !Theme::from_omarchy(OSAKA, "osaka-jade")
+                .unwrap()
+                .is_builtin()
+        );
     }
 
     #[test]

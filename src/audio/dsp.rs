@@ -1,7 +1,7 @@
 //! Realtime-safe DSP: 10-band peaking equalizer, preamp, volume and balance.
 //! Nothing here allocates after construction.
 
-use crate::config::{in_range, BANDS};
+use crate::config::{BANDS, in_range};
 
 pub const BAND_FREQS: [f32; BANDS] = [
     60.0, 170.0, 310.0, 600.0, 1000.0, 3000.0, 6000.0, 12000.0, 14000.0, 16000.0,
@@ -167,7 +167,11 @@ impl Equalizer {
                 continue;
             }
             let next = cur + (target - cur) * SMOOTH_COEF;
-            let next = if (target - next).abs() <= EPS { target } else { next };
+            let next = if (target - next).abs() <= EPS {
+                target
+            } else {
+                next
+            };
             self.cur_db[i] = next;
             let f = &mut self.filters[i];
             if next == 0.0 {
@@ -305,12 +309,18 @@ mod tests {
 
     /// Interleaved stereo sine, `frames` frames long.
     fn sine(frames: usize, amp: f32) -> Vec<f32> {
-        (0..frames * 2).map(|i| ((i / 2) as f32 * 0.05).sin() * amp).collect()
+        (0..frames * 2)
+            .map(|i| ((i / 2) as f32 * 0.05).sin() * amp)
+            .collect()
     }
 
     /// All bands at +12 dB, enabled.
     fn boost(preamp_db: f32) -> EqParams {
-        EqParams { enabled: true, preamp_db, bands_db: [12.0; BANDS] }
+        EqParams {
+            enabled: true,
+            preamp_db,
+            bands_db: [12.0; BANDS],
+        }
     }
 
     #[test]
@@ -423,7 +433,11 @@ mod tests {
         eq.process(&mut buf, &p);
         assert!(eq.filters.iter().any(|f| f.z1.iter().any(|&z| z != 0.0)));
         eq.reset();
-        assert!(eq.filters.iter().all(|f| f.z1 == [0.0; 2] && f.z2 == [0.0; 2]));
+        assert!(
+            eq.filters
+                .iter()
+                .all(|f| f.z1 == [0.0; 2] && f.z2 == [0.0; 2])
+        );
         assert!(eq.cur_db.iter().all(|&g| g == 12.0));
     }
 

@@ -42,7 +42,11 @@ fn find_in(track: &Path, cache: &Path) -> Option<PathBuf> {
 /// Folder of `track`; a bare relative path has an empty parent, which is the current dir.
 fn track_dir(track: &Path) -> Option<&Path> {
     let dir = track.parent()?;
-    Some(if dir.as_os_str().is_empty() { Path::new(".") } else { dir })
+    Some(if dir.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        dir
+    })
 }
 
 fn embedded(track: &Path) -> Option<Vec<u8>> {
@@ -122,7 +126,11 @@ fn folder_cover(dir: &Path) -> Option<PathBuf> {
         if !path.is_file() {
             continue;
         }
-        let Some(name) = path.file_name().and_then(|n| n.to_str()).map(str::to_lowercase) else {
+        let Some(name) = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(str::to_lowercase)
+        else {
             continue;
         };
         let Some((stem, ext)) = name.rsplit_once('.') else {
@@ -169,10 +177,14 @@ fn clear_dir(dir: &Path, keep: Option<&Path>) -> std::io::Result<()> {
 
 /// Removes `.<hash>.<pid>.<n>.tmp` files that other, dead processes left in the cache.
 fn sweep_leftovers(cache: &Path, own_pid: u32) {
-    let Ok(entries) = fs::read_dir(cache) else { return };
+    let Ok(entries) = fs::read_dir(cache) else {
+        return;
+    };
     for entry in entries.flatten() {
         let path = entry.path();
-        let Some(name) = path.file_name().and_then(|n| n.to_str()) else { continue };
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
         let parts: Vec<&str> = name.split('.').collect();
         let foreign = matches!(parts.as_slice(),
             ["", _, pid, _, "tmp"] if pid.parse::<u32>().is_ok_and(|p| p != own_pid));
@@ -243,7 +255,13 @@ mod tests {
     #[test]
     fn folder_fallback_order_and_case() {
         let dir = crate::config::test_dir("art-folder");
-        for f in ["Front.PNG", "Folder.jpg", "cover.txt", "back.jpg", "track.mp3"] {
+        for f in [
+            "Front.PNG",
+            "Folder.jpg",
+            "cover.txt",
+            "back.jpg",
+            "track.mp3",
+        ] {
             fs::write(dir.join(f), b"xx").unwrap();
         }
         let track = dir.join("track.mp3");
@@ -281,7 +299,11 @@ mod tests {
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
         fill();
         clear_dir(&dir, Some(&dir.join("a.jpg"))).unwrap();
-        let names: Vec<_> = fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name()).collect();
+        let names: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name())
+            .collect();
         assert_eq!(names, ["a.jpg"]);
         clear_dir(&dir, None).unwrap();
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);

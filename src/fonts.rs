@@ -180,7 +180,10 @@ mod tests {
         assert!(t.elapsed() < Duration::from_secs(1));
         let mut ok = Command::new("printf");
         ok.arg("x");
-        assert_eq!(run_with_timeout(ok, Duration::from_secs(5)), Ok(b"x".to_vec()));
+        assert_eq!(
+            run_with_timeout(ok, Duration::from_secs(5)),
+            Ok(b"x".to_vec())
+        );
         assert!(run_with_timeout(Command::new("false"), Duration::from_secs(5)).is_err());
     }
 

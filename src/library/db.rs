@@ -187,7 +187,12 @@ fn migrate_v5(conn: &Connection) -> rusqlite::Result<()> {
 /// rows stay: mtime = -1 never matches a file stamp, so the next scan re-reads every file,
 /// and App::new starts that scan (`needs_rescan`).
 fn migrate_v6(conn: &Connection) -> rusqlite::Result<()> {
-    for col in ["rg_track_gain", "rg_track_peak", "rg_album_gain", "rg_album_peak"] {
+    for col in [
+        "rg_track_gain",
+        "rg_track_peak",
+        "rg_album_gain",
+        "rg_album_peak",
+    ] {
         if !has_column(conn, "tracks", col)? {
             conn.execute_batch(&format!("ALTER TABLE tracks ADD COLUMN {col} REAL;"))?;
         }
@@ -212,9 +217,7 @@ fn path_bytes(p: &Path) -> &[u8] {
 
 fn get_path(r: &Row<'_>, i: usize) -> rusqlite::Result<PathBuf> {
     match r.get_ref(i)? {
-        ValueRef::Blob(b) | ValueRef::Text(b) => {
-            Ok(PathBuf::from(OsString::from_vec(b.to_vec())))
-        }
+        ValueRef::Blob(b) | ValueRef::Text(b) => Ok(PathBuf::from(OsString::from_vec(b.to_vec()))),
         other => Err(rusqlite::Error::InvalidColumnType(
             i,
             "path".into(),
@@ -269,10 +272,8 @@ pub fn get_track(conn: &Connection, path: &Path) -> rusqlite::Result<Option<Trac
 
 pub fn stamps(conn: &Connection) -> rusqlite::Result<HashMap<PathBuf, (i64, i64)>> {
     let mut stmt = conn.prepare("SELECT path, mtime, size FROM tracks")?;
-    stmt.query_map([], |r| {
-        Ok((get_path(r, 0)?, (r.get(1)?, r.get(2)?)))
-    })?
-    .collect()
+    stmt.query_map([], |r| Ok((get_path(r, 0)?, (r.get(1)?, r.get(2)?))))?
+        .collect()
 }
 
 pub fn upsert_track(tx: &Transaction<'_>, t: &Track) -> rusqlite::Result<()> {
@@ -365,14 +366,16 @@ pub fn delete_outside_roots(conn: &Connection, roots: &[PathBuf]) -> rusqlite::R
         if !cond.is_empty() {
             cond.push_str(" OR ");
         }
-        cond.push_str(&format!("(path >= ?{} AND path < ?{})", args.len() + 1, args.len() + 2));
+        cond.push_str(&format!(
+            "(path >= ?{} AND path < ?{})",
+            args.len() + 1,
+            args.len() + 2
+        ));
         args.push(lo);
         args.push(hi);
     }
     conn.execute(
-        &format!(
-            "DELETE FROM eq_auto WHERE path IN (SELECT path FROM tracks WHERE NOT ({cond}))"
-        ),
+        &format!("DELETE FROM eq_auto WHERE path IN (SELECT path FROM tracks WHERE NOT ({cond}))"),
         rusqlite::params_from_iter(args.iter()),
     )?;
     conn.execute(
@@ -409,7 +412,10 @@ pub fn mark_seen_under(conn: &Connection, paths: &[PathBuf]) -> rusqlite::Result
 }
 
 pub fn delete_unseen(conn: &Connection) -> rusqlite::Result<usize> {
-    conn.execute("DELETE FROM eq_auto WHERE path IN (SELECT path FROM tracks WHERE seen = 0)", [])?;
+    conn.execute(
+        "DELETE FROM eq_auto WHERE path IN (SELECT path FROM tracks WHERE seen = 0)",
+        [],
+    )?;
     conn.execute("DELETE FROM tracks WHERE seen = 0", [])
 }
 
@@ -446,7 +452,11 @@ pub fn load_playlists(conn: &Connection) -> rusqlite::Result<Vec<Playlist>> {
 }
 
 /// Inserts or updates the playlist and replaces its items.
-pub fn save_playlist(conn: &mut Connection, p: &mut Playlist, position: usize) -> rusqlite::Result<()> {
+pub fn save_playlist(
+    conn: &mut Connection,
+    p: &mut Playlist,
+    position: usize,
+) -> rusqlite::Result<()> {
     let tx = conn.transaction()?;
     let id = match p.id {
         Some(id) => {
@@ -546,7 +556,8 @@ mod tests {
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(SCHEMA_V1).unwrap();
         conn.execute_batch("PRAGMA user_version = 5;").unwrap();
-        conn.execute_batch("ALTER TABLE tracks ADD COLUMN rg_track_gain REAL;").unwrap();
+        conn.execute_batch("ALTER TABLE tracks ADD COLUMN rg_track_gain REAL;")
+            .unwrap();
         conn.execute(
             "INSERT INTO tracks (path, mtime, size) VALUES (CAST('/m/a.mp3' AS BLOB), 7, 2)",
             [],
@@ -576,7 +587,9 @@ mod tests {
         )
         .unwrap();
         locked_step(&conn, 6, migrate_v6).unwrap();
-        let mtime: i64 = conn.query_row("SELECT mtime FROM tracks", [], |r| r.get(0)).unwrap();
+        let mtime: i64 = conn
+            .query_row("SELECT mtime FROM tracks", [], |r| r.get(0))
+            .unwrap();
         assert_eq!(mtime, 7, "a finished migration must not be redone");
     }
 
@@ -588,8 +601,11 @@ mod tests {
             [],
         )
         .unwrap();
-        conn.execute("INSERT INTO playlists (id, name, position) VALUES (1, 'P', 0)", [])
-            .unwrap();
+        conn.execute(
+            "INSERT INTO playlists (id, name, position) VALUES (1, 'P', 0)",
+            [],
+        )
+        .unwrap();
         conn.execute(
             "INSERT INTO playlist_items (playlist_id, position, path) \
              VALUES (1, 0, CAST('/m/a.mp3' AS BLOB))",
@@ -599,12 +615,17 @@ mod tests {
         for (target, body) in STEPS {
             locked_step(&conn, target, body).unwrap();
         }
-        let v: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
+        let v: i64 = conn
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
         assert_eq!(v, 6);
-        let mtime: i64 = conn.query_row("SELECT mtime FROM tracks", [], |r| r.get(0)).unwrap();
+        let mtime: i64 = conn
+            .query_row("SELECT mtime FROM tracks", [], |r| r.get(0))
+            .unwrap();
         assert_eq!(mtime, 7);
-        let items: i64 =
-            conn.query_row("SELECT COUNT(*) FROM playlist_items", [], |r| r.get(0)).unwrap();
+        let items: i64 = conn
+            .query_row("SELECT COUNT(*) FROM playlist_items", [], |r| r.get(0))
+            .unwrap();
         assert_eq!(items, 1);
         assert!(conn.is_autocommit());
     }
@@ -643,14 +664,17 @@ mod tests {
                     assert_eq!(h.join().unwrap().unwrap(), 6, "{case} round {i}");
                 }
                 let conn = open(&path).unwrap();
-                let v: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
+                let v: i64 = conn
+                    .pragma_query_value(None, "user_version", |r| r.get(0))
+                    .unwrap();
                 assert_eq!(v, 6, "{case} round {i}");
                 if case == "v3" {
                     let items: i64 = conn
                         .query_row("SELECT COUNT(*) FROM playlist_items", [], |r| r.get(0))
                         .unwrap();
-                    let tracks: i64 =
-                        conn.query_row("SELECT COUNT(*) FROM tracks", [], |r| r.get(0)).unwrap();
+                    let tracks: i64 = conn
+                        .query_row("SELECT COUNT(*) FROM tracks", [], |r| r.get(0))
+                        .unwrap();
                     assert_eq!((items, tracks), (1, 0), "{case} round {i}");
                 }
                 drop(conn);
@@ -680,7 +704,11 @@ mod tests {
         clear_seen(&conn, &[PathBuf::from("/m")]).unwrap();
         mark_seen_under(&conn, &[PathBuf::from("/m/sub")]).unwrap();
         assert_eq!(delete_unseen(&conn).unwrap(), 1);
-        let left: Vec<_> = load_tracks(&conn).unwrap().into_iter().map(|t| t.path).collect();
+        let left: Vec<_> = load_tracks(&conn)
+            .unwrap()
+            .into_iter()
+            .map(|t| t.path)
+            .collect();
         assert!(left.contains(&PathBuf::from("/m/sub/b.mp3")));
         assert!(left.contains(&PathBuf::from("/other/c.mp3")));
         assert_eq!(left.len(), 2);
@@ -696,7 +724,11 @@ mod tests {
         clear_seen(&conn, &[PathBuf::from("/m")]).unwrap();
         mark_seen_under(&conn, &[PathBuf::from("/m/l.mp3")]).unwrap();
         assert_eq!(delete_unseen(&conn).unwrap(), 1);
-        let left: Vec<_> = load_tracks(&conn).unwrap().into_iter().map(|t| t.path).collect();
+        let left: Vec<_> = load_tracks(&conn)
+            .unwrap()
+            .into_iter()
+            .map(|t| t.path)
+            .collect();
         assert_eq!(left, vec![PathBuf::from("/m/l.mp3")]);
     }
 
@@ -704,10 +736,14 @@ mod tests {
     fn upsert_one_inserts_then_updates() {
         let conn = open_memory().unwrap();
         upsert_one(&conn, &track("/m/dl/a.opus", "A")).unwrap();
-        let a = get_track(&conn, Path::new("/m/dl/a.opus")).unwrap().unwrap();
+        let a = get_track(&conn, Path::new("/m/dl/a.opus"))
+            .unwrap()
+            .unwrap();
         assert_eq!(a.title.as_deref(), Some("A"));
         upsert_one(&conn, &track("/m/dl/a.opus", "B")).unwrap();
-        let a = get_track(&conn, Path::new("/m/dl/a.opus")).unwrap().unwrap();
+        let a = get_track(&conn, Path::new("/m/dl/a.opus"))
+            .unwrap()
+            .unwrap();
         assert_eq!(a.title.as_deref(), Some("B"));
         assert_eq!(load_tracks(&conn).unwrap().len(), 1);
     }
@@ -732,7 +768,11 @@ mod tests {
         mark_seen(&tx, Path::new("/m/a.mp3")).unwrap();
         tx.commit().unwrap();
         assert_eq!(delete_unseen(&conn).unwrap(), 1);
-        let left: Vec<_> = load_tracks(&conn).unwrap().into_iter().map(|t| t.path).collect();
+        let left: Vec<_> = load_tracks(&conn)
+            .unwrap()
+            .into_iter()
+            .map(|t| t.path)
+            .collect();
         assert!(left.contains(&PathBuf::from("/m/a.mp3")));
         assert!(left.contains(&PathBuf::from("/other/c.mp3")));
         assert_eq!(stamps(&conn).unwrap()[Path::new("/m/a.mp3")], (1, 2));
@@ -748,7 +788,11 @@ mod tests {
         tx.commit().unwrap();
         clear_seen(&conn, &[PathBuf::from("/m/")]).unwrap();
         assert_eq!(delete_unseen(&conn).unwrap(), 2);
-        let left: Vec<_> = load_tracks(&conn).unwrap().into_iter().map(|t| t.path).collect();
+        let left: Vec<_> = load_tracks(&conn)
+            .unwrap()
+            .into_iter()
+            .map(|t| t.path)
+            .collect();
         assert_eq!(
             left,
             [PathBuf::from("/m2/z.mp3"), PathBuf::from("/other/c.mp3")]
@@ -766,8 +810,15 @@ mod tests {
         }
         tx.commit().unwrap();
         assert_eq!(delete_outside_roots(&conn, &[]).unwrap(), 0);
-        assert_eq!(delete_outside_roots(&conn, &[PathBuf::from("/m/a")]).unwrap(), 2);
-        let left: Vec<_> = load_tracks(&conn).unwrap().into_iter().map(|t| t.path).collect();
+        assert_eq!(
+            delete_outside_roots(&conn, &[PathBuf::from("/m/a")]).unwrap(),
+            2
+        );
+        let left: Vec<_> = load_tracks(&conn)
+            .unwrap()
+            .into_iter()
+            .map(|t| t.path)
+            .collect();
         assert_eq!(left, [PathBuf::from("/m/a/x.mp3")]);
     }
 
@@ -787,11 +838,22 @@ mod tests {
             .unwrap();
         }
         // Trailing slash root keeps its tracks.
-        assert_eq!(delete_outside_roots(&conn, &[PathBuf::from("/m/a/")]).unwrap(), 1);
-        let mut stmt = conn.prepare("SELECT path FROM eq_auto ORDER BY path").unwrap();
-        let rows: Vec<Vec<u8>> =
-            stmt.query_map([], |r| r.get(0)).unwrap().map(|r| r.unwrap()).collect();
-        assert_eq!(rows, [b"/elsewhere/free.mp3".to_vec(), b"/m/a/x.mp3".to_vec()]);
+        assert_eq!(
+            delete_outside_roots(&conn, &[PathBuf::from("/m/a/")]).unwrap(),
+            1
+        );
+        let mut stmt = conn
+            .prepare("SELECT path FROM eq_auto ORDER BY path")
+            .unwrap();
+        let rows: Vec<Vec<u8>> = stmt
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        assert_eq!(
+            rows,
+            [b"/elsewhere/free.mp3".to_vec(), b"/m/a/x.mp3".to_vec()]
+        );
     }
 
     #[test]
@@ -829,7 +891,9 @@ mod tests {
         let lists = load_playlists(&conn).unwrap();
         assert_eq!(lists[0].tracks[0].title.as_deref(), Some("Known"));
         assert_eq!(
-            eq_auto_get(&conn, Path::new("/m/a.mp3")).unwrap().as_deref(),
+            eq_auto_get(&conn, Path::new("/m/a.mp3"))
+                .unwrap()
+                .as_deref(),
             Some("Pop")
         );
         assert_eq!(stamps(&conn).unwrap()[Path::new("/m/a.mp3")], (-1, 2));
@@ -848,13 +912,32 @@ mod tests {
             album_gain_db: Some(-7.1),
             album_peak: Some(1.0),
         };
-        let part = ReplayGain { track_gain_db: Some(-3.0), ..Default::default() };
+        let part = ReplayGain {
+            track_gain_db: Some(-3.0),
+            ..Default::default()
+        };
         let tx = conn.transaction().unwrap();
-        upsert_track(&tx, &Track { replay_gain: full, ..track("/m/a.mp3", "A") }).unwrap();
-        upsert_track(&tx, &Track { replay_gain: part, ..track("/m/b.mp3", "B") }).unwrap();
+        upsert_track(
+            &tx,
+            &Track {
+                replay_gain: full,
+                ..track("/m/a.mp3", "A")
+            },
+        )
+        .unwrap();
+        upsert_track(
+            &tx,
+            &Track {
+                replay_gain: part,
+                ..track("/m/b.mp3", "B")
+            },
+        )
+        .unwrap();
         tx.commit().unwrap();
 
-        let rg = |conn: &Connection, p: &str| get_track(conn, Path::new(p)).unwrap().unwrap().replay_gain;
+        let rg = |conn: &Connection, p: &str| {
+            get_track(conn, Path::new(p)).unwrap().unwrap().replay_gain
+        };
         assert_eq!(rg(&conn, "/m/a.mp3"), full);
         assert_eq!(rg(&conn, "/m/b.mp3"), part);
         let all = load_tracks(&conn).unwrap();
@@ -862,7 +945,10 @@ mod tests {
         assert_eq!(all[1].replay_gain, part);
 
         let mut p = Playlist::new("Rock");
-        p.add([Track::from_path("/m/a.mp3".into()), Track::from_path("/m/b.mp3".into())]);
+        p.add([
+            Track::from_path("/m/a.mp3".into()),
+            Track::from_path("/m/b.mp3".into()),
+        ]);
         save_playlist(&mut conn, &mut p, 0).unwrap();
         let lists = load_playlists(&conn).unwrap();
         assert_eq!(lists[0].tracks[0].replay_gain, full);
@@ -884,10 +970,27 @@ mod tests {
             album_peak: Some(1.0),
         };
         let tx = conn.transaction().unwrap();
-        upsert_track(&tx, &Track { replay_gain: rg, ..track("/m/a.mp3", "A") }).unwrap();
+        upsert_track(
+            &tx,
+            &Track {
+                replay_gain: rg,
+                ..track("/m/a.mp3", "A")
+            },
+        )
+        .unwrap();
         tx.commit().unwrap();
-        let want = ReplayGain { track_gain_db: None, album_gain_db: None, ..rg };
-        assert_eq!(get_track(&conn, Path::new("/m/a.mp3")).unwrap().unwrap().replay_gain, want);
+        let want = ReplayGain {
+            track_gain_db: None,
+            album_gain_db: None,
+            ..rg
+        };
+        assert_eq!(
+            get_track(&conn, Path::new("/m/a.mp3"))
+                .unwrap()
+                .unwrap()
+                .replay_gain,
+            want
+        );
         assert_eq!(load_tracks(&conn).unwrap()[0].replay_gain, want);
     }
 
@@ -909,7 +1012,9 @@ mod tests {
         let lists = load_playlists(&conn).unwrap();
         assert_eq!(lists[0].tracks[0].title.as_deref(), Some("Known"));
         assert_eq!(
-            eq_auto_get(&conn, Path::new("/m/a.mp3")).unwrap().as_deref(),
+            eq_auto_get(&conn, Path::new("/m/a.mp3"))
+                .unwrap()
+                .as_deref(),
             Some("Pop")
         );
         let n: i64 = conn
@@ -926,15 +1031,42 @@ mod tests {
     fn upsert_skips_unstorable_meta() {
         let mut conn = open_memory().unwrap();
         let tx = conn.transaction().unwrap();
-        upsert_track(&tx, &Track { meta: Meta::Unread, ..track("/m/u.mp3", "u") }).unwrap();
-        upsert_track(&tx, &Track { meta: Meta::Missing, ..track("/m/x.mp3", "x") }).unwrap();
+        upsert_track(
+            &tx,
+            &Track {
+                meta: Meta::Unread,
+                ..track("/m/u.mp3", "u")
+            },
+        )
+        .unwrap();
+        upsert_track(
+            &tx,
+            &Track {
+                meta: Meta::Missing,
+                ..track("/m/x.mp3", "x")
+            },
+        )
+        .unwrap();
         tx.commit().unwrap();
         assert!(load_tracks(&conn).unwrap().is_empty());
         let tx = conn.transaction().unwrap();
         upsert_track(&tx, &track("/m/a.mp3", "a")).unwrap();
-        upsert_track(&tx, &Track { meta: Meta::Stale, ..track("/m/a.mp3", "a") }).unwrap();
+        upsert_track(
+            &tx,
+            &Track {
+                meta: Meta::Stale,
+                ..track("/m/a.mp3", "a")
+            },
+        )
+        .unwrap();
         tx.commit().unwrap();
-        assert_eq!(get_track(&conn, Path::new("/m/a.mp3")).unwrap().unwrap().meta, Meta::Stale);
+        assert_eq!(
+            get_track(&conn, Path::new("/m/a.mp3"))
+                .unwrap()
+                .unwrap()
+                .meta,
+            Meta::Stale
+        );
         assert_eq!(stamps(&conn).unwrap()[Path::new("/m/a.mp3")], (-1, 2));
     }
 
@@ -943,7 +1075,14 @@ mod tests {
         let mut conn = open_memory().unwrap();
         let p = PathBuf::from(std::ffi::OsStr::from_bytes(b"/m/bad\xff.mp3"));
         let tx = conn.transaction().unwrap();
-        upsert_track(&tx, &Track { path: p.clone(), ..track("x", "bad") }).unwrap();
+        upsert_track(
+            &tx,
+            &Track {
+                path: p.clone(),
+                ..track("x", "bad")
+            },
+        )
+        .unwrap();
         tx.commit().unwrap();
         assert!(get_track(&conn, &p).unwrap().is_some());
         assert_eq!(stamps(&conn).unwrap()[&p], (1, 2));
@@ -1032,7 +1171,12 @@ mod tests {
         tx.commit().unwrap();
         assert_eq!(delete_unseen(&conn).unwrap(), 1);
         assert_eq!(eq_auto_get(&conn, Path::new("/m/a.mp3")).unwrap(), None);
-        assert_eq!(eq_auto_get(&conn, Path::new("/m/b.mp3")).unwrap().as_deref(), Some("Pop"));
+        assert_eq!(
+            eq_auto_get(&conn, Path::new("/m/b.mp3"))
+                .unwrap()
+                .as_deref(),
+            Some("Pop")
+        );
     }
 
     #[test]
@@ -1070,7 +1214,9 @@ mod tests {
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch("PRAGMA user_version = 5;").unwrap();
         locked_step(&conn, 6, body_sees_old_version).unwrap();
-        let v: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
+        let v: i64 = conn
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
         assert_eq!(v, 6);
     }
 
@@ -1091,7 +1237,9 @@ mod tests {
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
         assert_eq!(v, 6);
-        let n: i64 = conn.query_row("SELECT COUNT(*) FROM tracks", [], |r| r.get(0)).unwrap();
+        let n: i64 = conn
+            .query_row("SELECT COUNT(*) FROM tracks", [], |r| r.get(0))
+            .unwrap();
         assert_eq!(n, 0);
         let lists = load_playlists(&conn).unwrap();
         assert_eq!(lists.len(), 1);
@@ -1103,8 +1251,16 @@ mod tests {
     #[test]
     fn meta_round_trips_through_every_reader() {
         let mut conn = open_memory().unwrap();
-        let with = |p: &str, meta| Track { meta, ..track(p, p) };
-        let a = with("/m/a.wav", Meta::Read { mtime: 1_700_000_000 });
+        let with = |p: &str, meta| Track {
+            meta,
+            ..track(p, p)
+        };
+        let a = with(
+            "/m/a.wav",
+            Meta::Read {
+                mtime: 1_700_000_000,
+            },
+        );
         let b = with("/m/b.wav", Meta::Stale);
         let c = with("/m/c.wav", Meta::Unread);
         let d = with("/m/d.wav", Meta::Missing);
@@ -1133,7 +1289,16 @@ mod tests {
         save_playlist(&mut conn, &mut p, 0).unwrap();
         let lists = load_playlists(&conn).unwrap();
         let metas: Vec<Meta> = lists[0].tracks.iter().map(|t| t.meta).collect();
-        assert_eq!(metas, [Meta::Read { mtime: 1_700_000_000 }, Meta::Stale, Meta::Unread]);
+        assert_eq!(
+            metas,
+            [
+                Meta::Read {
+                    mtime: 1_700_000_000
+                },
+                Meta::Stale,
+                Meta::Unread
+            ]
+        );
         assert_eq!(lists[0].tracks[0].title, a.title);
     }
 }

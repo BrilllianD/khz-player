@@ -68,10 +68,7 @@ struct Instance {
     send: Box<dyn Fn(MprisAction) + Send + Sync>,
 }
 
-#[mpris_server::zbus::interface(
-    name = "org.khz_player.Instance1",
-    crate = "mpris_server::zbus"
-)]
+#[mpris_server::zbus::interface(name = "org.khz_player.Instance1", crate = "mpris_server::zbus")]
 impl Instance {
     fn open(&self, uris: Vec<String>) {
         (self.send)(MprisAction::Forward(uris));
@@ -84,7 +81,12 @@ async fn instance_connection(
 ) -> mpris_server::zbus::Result<mpris_server::zbus::Connection> {
     mpris_server::zbus::connection::Builder::session()?
         .name(INSTANCE_NAME)?
-        .serve_at(INSTANCE_PATH, Instance { send: Box::new(send) })?
+        .serve_at(
+            INSTANCE_PATH,
+            Instance {
+                send: Box::new(send),
+            },
+        )?
         .build()
         .await
 }
@@ -195,7 +197,11 @@ pub fn should_notify(enabled: bool, focused: Option<bool>) -> bool {
 
 /// Notification body: artist and album joined by an em dash, markup escaped.
 pub fn notify_body(artist: Option<&str>, album: Option<&str>) -> String {
-    let esc = |s: &str| s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
+    let esc = |s: &str| {
+        s.replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+    };
     [artist, album]
         .into_iter()
         .flatten()
@@ -215,7 +221,10 @@ fn notify_hints(
 ) -> std::collections::HashMap<&'static str, mpris_server::zbus::zvariant::Value<'static>> {
     let mut hints = std::collections::HashMap::new();
     if let Some(p) = icon {
-        hints.insert("image-path", mpris_server::zbus::zvariant::Value::from(file_url(p)));
+        hints.insert(
+            "image-path",
+            mpris_server::zbus::zvariant::Value::from(file_url(p)),
+        );
     }
     hints
 }
@@ -287,7 +296,11 @@ pub fn path_from_file_url(url: &str) -> Option<PathBuf> {
 
 /// `arg` as a `file://` URL, relative paths resolved against `cwd`.
 fn forward_url(arg: &Path, cwd: &Path) -> String {
-    file_url(&cwd.join(crate::app::expand_tilde(arg)).components().collect::<PathBuf>())
+    file_url(
+        &cwd.join(crate::app::expand_tilde(arg))
+            .components()
+            .collect::<PathBuf>(),
+    )
 }
 
 /// Outcome of handing the command line to an already running instance.
@@ -319,7 +332,7 @@ fn forward_route(instance_owned: bool, mpris_owned: bool) -> Option<Route> {
 }
 
 fn service_unknown(e: &mpris_server::zbus::Error) -> bool {
-    use mpris_server::zbus::{fdo, Error};
+    use mpris_server::zbus::{Error, fdo};
     match e {
         Error::MethodError(name, ..) => {
             name.as_str() == "org.freedesktop.DBus.Error.ServiceUnknown"
@@ -345,8 +358,14 @@ async fn legacy_forward(
         )
         .await?;
     }
-    conn.call_method(Some(BUS_NAME), path, Some("org.mpris.MediaPlayer2"), "Raise", &())
-        .await?;
+    conn.call_method(
+        Some(BUS_NAME),
+        path,
+        Some("org.mpris.MediaPlayer2"),
+        "Raise",
+        &(),
+    )
+    .await?;
     Ok(())
 }
 
@@ -389,7 +408,10 @@ pub fn forward_to_running(args: &[PathBuf], wait: Duration) -> Forward {
             // Opposite to the server's claim order (instance, then player): a player seen on
             // `BUS_NAME` has already claimed `INSTANCE_NAME`, so a race cannot misroute.
             let mpris_owned = bus.name_has_owner(name.clone()).await.unwrap_or(false);
-            let instance_owned = bus.name_has_owner(instance_name.clone()).await.unwrap_or(false);
+            let instance_owned = bus
+                .name_has_owner(instance_name.clone())
+                .await
+                .unwrap_or(false);
             if let Some(r) = forward_route(instance_owned, mpris_owned) {
                 break r;
             }
@@ -559,9 +581,7 @@ async fn serve(
         let s = send.clone();
         player.connect_set_shuffle(move |_, v| s(MprisAction::Shuffle(v)));
         let s = send.clone();
-        player.connect_set_loop_status(move |_, l| {
-            s(MprisAction::Repeat(repeat_from(l)))
-        });
+        player.connect_set_loop_status(move |_, l| s(MprisAction::Repeat(repeat_from(l))));
         let s = send.clone();
         player.connect_raise(move |_| s(MprisAction::Raise));
         let s = send.clone();
@@ -606,7 +626,11 @@ async fn serve(
                     m.set_art_url(art.map(|p| file_url(&p)));
                     player.set_metadata(m).await
                 }
-                MprisUpdate::Notify { summary, body, icon } => {
+                MprisUpdate::Notify {
+                    summary,
+                    body,
+                    icon,
+                } => {
                     let mut res: Result<(), String> = Ok(());
                     if notify_conn.is_none() {
                         match mpris_server::zbus::connection::Builder::session() {
@@ -697,7 +721,10 @@ mod tests {
         drop(inst);
         let got: Vec<MprisAction> = rx.iter().collect();
         assert_eq!(got.len(), 2, "{got:?}");
-        assert!(matches!(&got[0], MprisAction::Forward(v) if *v == [u1, u2]), "{got:?}");
+        assert!(
+            matches!(&got[0], MprisAction::Forward(v) if *v == [u1, u2]),
+            "{got:?}"
+        );
         assert!(matches!(got[1], MprisAction::Raise), "{got:?}");
     }
 
@@ -709,7 +736,10 @@ mod tests {
         let serve = &src[src.find("async fn serve(").unwrap()..];
         let instance = serve.find("instance_connection(send.clone())").unwrap();
         let player = serve.find("Player::builder(").unwrap();
-        assert!(instance < player, "INSTANCE_NAME must be claimed before BUS_NAME");
+        assert!(
+            instance < player,
+            "INSTANCE_NAME must be claimed before BUS_NAME"
+        );
     }
 
     #[test]
@@ -722,9 +752,13 @@ mod tests {
 
     #[test]
     fn service_unknown_only() {
-        use mpris_server::zbus::{fdo, Error};
-        assert!(service_unknown(&Error::FDO(Box::new(fdo::Error::ServiceUnknown("x".into())))));
-        assert!(!service_unknown(&Error::FDO(Box::new(fdo::Error::Failed("x".into())))));
+        use mpris_server::zbus::{Error, fdo};
+        assert!(service_unknown(&Error::FDO(Box::new(
+            fdo::Error::ServiceUnknown("x".into())
+        ))));
+        assert!(!service_unknown(&Error::FDO(Box::new(fdo::Error::Failed(
+            "x".into()
+        )))));
         assert!(!service_unknown(&Error::Failure("x".into())));
     }
 
@@ -775,7 +809,10 @@ mod tests {
     #[test]
     fn file_url_round_trips() {
         for p in ["/m/a b/Кино #1%.mp3", "/a/%25 b.mp3"] {
-            assert_eq!(path_from_file_url(&file_url(Path::new(p))), Some(PathBuf::from(p)));
+            assert_eq!(
+                path_from_file_url(&file_url(Path::new(p))),
+                Some(PathBuf::from(p))
+            );
         }
         let raw = Path::new(std::ffi::OsStr::from_bytes(b"/m/\xFF.mp3"));
         assert_eq!(path_from_file_url(&file_url(raw)).as_deref(), Some(raw));
@@ -791,7 +828,12 @@ mod tests {
 
     #[test]
     fn path_from_url_rejects_remote_and_relative() {
-        for u in ["http://x/a.mp3", "file://host/a.mp3", "file://a.mp3", "file:///a%2"] {
+        for u in [
+            "http://x/a.mp3",
+            "file://host/a.mp3",
+            "file://a.mp3",
+            "file:///a%2",
+        ] {
             assert_eq!(path_from_file_url(u), None, "{u}");
         }
     }
@@ -836,13 +878,22 @@ mod tests {
     #[test]
     fn forward_url_maps_relative_to_cwd() {
         let cwd = Path::new("/home/u");
-        assert_eq!(forward_url(Path::new("a b.mp3"), cwd), "file:///home/u/a%20b.mp3");
-        assert_eq!(forward_url(Path::new("./x/a.mp3"), cwd), "file:///home/u/x/a.mp3");
+        assert_eq!(
+            forward_url(Path::new("a b.mp3"), cwd),
+            "file:///home/u/a%20b.mp3"
+        );
+        assert_eq!(
+            forward_url(Path::new("./x/a.mp3"), cwd),
+            "file:///home/u/x/a.mp3"
+        );
     }
 
     #[test]
     fn forward_url_expands_tilde() {
-        let home = directories::BaseDirs::new().unwrap().home_dir().to_path_buf();
+        let home = directories::BaseDirs::new()
+            .unwrap()
+            .home_dir()
+            .to_path_buf();
         assert_eq!(
             path_from_file_url(&forward_url(Path::new("~/a b.mp3"), Path::new("/cwd"))),
             Some(home.join("a b.mp3"))
@@ -882,12 +933,18 @@ mod tests {
             .lines()
             .find(|l| l.starts_with("MimeType="))
             .unwrap();
-        assert_eq!(line, format!("MimeType={};inode/directory;", MIME_TYPES.join(";")));
+        assert_eq!(
+            line,
+            format!("MimeType={};inode/directory;", MIME_TYPES.join(";"))
+        );
     }
 
     #[test]
     fn forward_url_keeps_absolute() {
-        assert_eq!(forward_url(Path::new("/m/a.mp3"), Path::new("/home/u")), "file:///m/a.mp3");
+        assert_eq!(
+            forward_url(Path::new("/m/a.mp3"), Path::new("/home/u")),
+            "file:///m/a.mp3"
+        );
     }
 
     #[test]
@@ -914,21 +971,48 @@ mod tests {
         assert_eq!(m.artist(), Some(vec!["A".to_string()]));
         assert_eq!(m.album(), Some("B"));
         assert_eq!(m.length(), Some(Time::from_micros(3_000_000)));
-        let m = track_metadata(1, "t".into(), None, None, Some(Duration::from_millis(3250)), Path::new("/m/a.mp3"));
+        let m = track_metadata(
+            1,
+            "t".into(),
+            None,
+            None,
+            Some(Duration::from_millis(3250)),
+            Path::new("/m/a.mp3"),
+        );
         assert_eq!(m.length(), Some(Time::from_micros(3_250_000)));
     }
 
     #[test]
     fn time_is_microseconds() {
-        assert_eq!(time(Duration::from_millis(1500)), Time::from_micros(1_500_000));
+        assert_eq!(
+            time(Duration::from_millis(1500)),
+            Time::from_micros(1_500_000)
+        );
         assert_eq!(time(Duration::from_micros(1)), Time::from_micros(1));
-        assert_eq!(time(Duration::from_secs(3 * 3600)), Time::from_micros(10_800_000_000));
+        assert_eq!(
+            time(Duration::from_secs(3 * 3600)),
+            Time::from_micros(10_800_000_000)
+        );
     }
 
     #[test]
     fn set_position_bounds_in_micros() {
-        let m = track_metadata(4, "t".into(), None, None, Some(Duration::from_secs(3)), Path::new("/m/a.mp3"));
-        let ok = |us| set_position_ok(m.trackid().as_ref(), m.length(), &track_id(4), Time::from_micros(us));
+        let m = track_metadata(
+            4,
+            "t".into(),
+            None,
+            None,
+            Some(Duration::from_secs(3)),
+            Path::new("/m/a.mp3"),
+        );
+        let ok = |us| {
+            set_position_ok(
+                m.trackid().as_ref(),
+                m.length(),
+                &track_id(4),
+                Time::from_micros(us),
+            )
+        };
         assert!(ok(3_000_000));
         assert!(!ok(3_000_001));
     }

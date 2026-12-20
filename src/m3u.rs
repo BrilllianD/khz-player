@@ -70,11 +70,16 @@ pub fn parse_bytes(bytes: &[u8], base_dir: &Path) -> Vec<Entry> {
         let raw = percent_decode(raw, is_file_url);
         let p = if has_drive(&raw) {
             // A drive-letter path cannot resolve on Linux; assume the file sits next to the list.
-            let name = raw[2..].rsplit(|&b| b == b'\\' || b == b'/').next().unwrap_or(b"");
+            let name = raw[2..]
+                .rsplit(|&b| b == b'\\' || b == b'/')
+                .next()
+                .unwrap_or(b"");
             base_dir.join(OsStr::from_bytes(name))
         } else if raw.contains(&b'\\') && !raw.contains(&b'/') {
-            let fixed: Vec<u8> =
-                raw.iter().map(|&b| if b == b'\\' { b'/' } else { b }).collect();
+            let fixed: Vec<u8> = raw
+                .iter()
+                .map(|&b| if b == b'\\' { b'/' } else { b })
+                .collect();
             PathBuf::from(OsString::from_vec(fixed))
         } else {
             PathBuf::from(OsString::from_vec(raw))
@@ -99,7 +104,9 @@ pub fn read(path: &Path) -> anyhow::Result<Vec<Entry>> {
     let base = path.parent().unwrap_or(Path::new("/"));
     // UTF-8 (raw path bytes kept): valid UTF-8, `.m3u8`, or our `#EXTENC:UTF-8`; else CP1251.
     let utf8 = std::str::from_utf8(&bytes).is_ok()
-        || path.extension().is_some_and(|e| e.eq_ignore_ascii_case("m3u8"))
+        || path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("m3u8"))
         || bytes
             .split(|&b| b == b'\n')
             .any(|l| l.trim_ascii().eq_ignore_ascii_case(b"#EXTENC:UTF-8"));

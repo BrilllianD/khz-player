@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use egui::{Id, Modal, RichText};
 
 use crate::app::App;
-use crate::library::{format_duration, Track};
+use crate::library::{Track, format_duration};
 
 pub fn show(app: &mut App, ctx: &egui::Context) {
     let Some(t) = &app.info else {
@@ -79,7 +79,9 @@ pub(crate) fn rows(t: &Track, source: Option<&str>) -> Vec<(&'static str, String
     push("Duration", t.duration().map(format_duration));
     push(
         "Format",
-        t.path.extension().map(|e| e.to_string_lossy().to_uppercase()),
+        t.path
+            .extension()
+            .map(|e| e.to_string_lossy().to_uppercase()),
     );
     push("Bitrate", t.bitrate.map(|n| format!("{n} kbps")));
     push("Sample rate", t.sample_rate.map(|n| format!("{n} Hz")));

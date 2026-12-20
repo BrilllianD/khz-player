@@ -382,7 +382,11 @@ impl App {
 
     /// The configured library roots, `~` expanded.
     pub(super) fn library_roots(&self) -> Vec<PathBuf> {
-        self.cfg.library_roots.iter().map(|r| expand_tilde(r)).collect()
+        self.cfg
+            .library_roots
+            .iter()
+            .map(|r| expand_tilde(r))
+            .collect()
     }
 
     pub(super) fn start_scan(&mut self, force: bool) {
@@ -398,7 +402,12 @@ impl App {
         }
         self.scan_progress = Some((0, 0));
         self.scan_roots = roots.clone();
-        self.scan = Some(scanner::start(roots, db::default_path(), force, self.ctx.clone()));
+        self.scan = Some(scanner::start(
+            roots,
+            db::default_path(),
+            force,
+            self.ctx.clone(),
+        ));
     }
 }
 
@@ -499,9 +508,17 @@ mod tests {
         std::fs::write(&txt, "x").unwrap();
         std::fs::write(&m3u, "#EXTM3U\n").unwrap();
         let missing = dir.join("missing.m3u");
-        assert!(import_problem(&missing).unwrap().starts_with("Cannot read "));
+        assert!(
+            import_problem(&missing)
+                .unwrap()
+                .starts_with("Cannot read ")
+        );
         assert!(import_problem(&dir).unwrap().starts_with("Not a file: "));
-        assert!(import_problem(&txt).unwrap().starts_with("Not an M3U playlist: "));
+        assert!(
+            import_problem(&txt)
+                .unwrap()
+                .starts_with("Not an M3U playlist: ")
+        );
         assert_eq!(import_problem(&m3u), None);
         #[cfg(unix)]
         {
@@ -528,7 +545,10 @@ mod tests {
     fn refresh_entries_applies_filter_and_reports_changes() {
         let track = |p: &str, g: Option<f32>| Track {
             path: p.into(),
-            replay_gain: crate::library::ReplayGain { track_gain_db: g, ..Default::default() },
+            replay_gain: crate::library::ReplayGain {
+                track_gain_db: g,
+                ..Default::default()
+            },
             ..Default::default()
         };
         let mut pls = vec![Playlist::default()];
@@ -546,7 +566,11 @@ mod tests {
 
     #[test]
     fn fill_replaces_only_unread_or_missing() {
-        let track = |p: &str, meta| Track { path: p.into(), meta, ..Default::default() };
+        let track = |p: &str, meta| Track {
+            path: p.into(),
+            meta,
+            ..Default::default()
+        };
         let mut pls = vec![Playlist::default()];
         pls[0].tracks = vec![
             track("/a", Meta::Unread),

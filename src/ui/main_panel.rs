@@ -32,7 +32,11 @@ pub fn show(app: &mut App, ui: &mut Ui) {
     {
         let p = ui.painter();
         p.rect_filled(title, 0.0, theme.panel);
-        p.hline(title.x_range(), title.bottom(), egui::Stroke::new(1.0, theme.frame));
+        p.hline(
+            title.x_range(),
+            title.bottom(),
+            egui::Stroke::new(1.0, theme.frame),
+        );
         p.text(
             pos2(x0, title.center().y),
             Align2::LEFT_CENTER,
@@ -45,16 +49,41 @@ pub fn show(app: &mut App, ui: &mut Ui) {
     let close_r = Rect::from_center_size(pos2(title.right() - 14.0, title.center().y), bsz);
     let min_r = Rect::from_center_size(pos2(title.right() - 36.0, title.center().y), bsz);
     let gear_r = Rect::from_center_size(pos2(title.right() - 58.0, title.center().y), bsz);
-    if widgets::button_at(ui, gear_r, Id::new(("title-btn", icons.settings)), icons.settings, FontId::monospace(10.0), &theme)
-        .on_hover_text("Settings (Ctrl+P)")
-        .clicked()
+    if widgets::button_at(
+        ui,
+        gear_r,
+        Id::new(("title-btn", icons.settings)),
+        icons.settings,
+        FontId::monospace(10.0),
+        &theme,
+    )
+    .on_hover_text("Settings (Ctrl+P)")
+    .clicked()
     {
         app.settings_open = true;
     }
-    if widgets::button_at(ui, close_r, Id::new(("title-btn", "x")), "x", FontId::monospace(10.0), &theme).clicked() {
+    if widgets::button_at(
+        ui,
+        close_r,
+        Id::new(("title-btn", "x")),
+        "x",
+        FontId::monospace(10.0),
+        &theme,
+    )
+    .clicked()
+    {
         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
     }
-    if widgets::button_at(ui, min_r, Id::new(("title-btn", "_")), "_", FontId::monospace(10.0), &theme).clicked() {
+    if widgets::button_at(
+        ui,
+        min_r,
+        Id::new(("title-btn", "_")),
+        "_",
+        FontId::monospace(10.0),
+        &theme,
+    )
+    .clicked()
+    {
         ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
     }
 
@@ -79,8 +108,8 @@ pub fn show(app: &mut App, ui: &mut Ui) {
         PlayerState::Paused => icons.pause,
         PlayerState::Stopped => icons.stop,
     };
-    let blink_off = app.state == PlayerState::Paused
-        && (ui.input(|i| i.time) * 2.0) as i64 % 2 == 1;
+    let blink_off =
+        app.state == PlayerState::Paused && (ui.input(|i| i.time) * 2.0) as i64 % 2 == 1;
     if !blink_off {
         ui.painter().text(
             digits_r.left_top() + vec2(8.0, 6.0),
@@ -115,8 +144,20 @@ pub fn show(app: &mut App, ui: &mut Ui) {
     };
     let kb = kbps.map_or("---".into(), |k| k.to_string());
     let kh = khz.map_or("--".into(), |r| format!("{}", (r as f32 / 1000.0).round()));
-    widgets::small_label(ui, pos2(x0, info_y), Align2::LEFT_CENTER, &format!("{kb:>4} kbps"), theme.text);
-    widgets::small_label(ui, pos2(x0 + 82.0, info_y), Align2::LEFT_CENTER, &format!("{kh} kHz"), theme.text);
+    widgets::small_label(
+        ui,
+        pos2(x0, info_y),
+        Align2::LEFT_CENTER,
+        &format!("{kb:>4} kbps"),
+        theme.text,
+    );
+    widgets::small_label(
+        ui,
+        pos2(x0 + 82.0, info_y),
+        Align2::LEFT_CENTER,
+        &format!("{kh} kHz"),
+        theme.text,
+    );
     let loaded = app.now.is_some();
     widgets::small_label(
         ui,
@@ -132,15 +173,16 @@ pub fn show(app: &mut App, ui: &mut Ui) {
     // Scrolls only while playing (App::logic already repaints at animation_fps then);
     // paused/stopped it holds at the start.
     let playing = app.state == PlayerState::Playing;
-    let marquee_t = if playing { app.marquee_start.elapsed().as_secs_f32() } else { 0.0 };
-    widgets::marquee(
-        ui,
-        marquee_r,
-        &title_text,
-        marquee_t,
-        &theme,
+    let marquee_t = if playing {
+        app.marquee_start.elapsed().as_secs_f32()
+    } else {
+        0.0
+    };
+    widgets::marquee(ui, marquee_r, &title_text, marquee_t, &theme);
+    let spec_r = Rect::from_min_max(
+        pos2(right_x, marquee_r.bottom() + 4.0),
+        pos2(x1, top + 76.0),
     );
-    let spec_r = Rect::from_min_max(pos2(right_x, marquee_r.bottom() + 4.0), pos2(x1, top + 76.0));
     let (spec_r, cover_r) = split_cover(spec_r, app.cfg.show_cover);
     if ui.allocate_rect(spec_r, Sense::click()).clicked() {
         app.cycle_visualization();
@@ -150,8 +192,11 @@ pub fn show(app: &mut App, ui: &mut Ui) {
             widgets::spectrum(ui, spec_r, &app.spectrum.bars, &app.spectrum.peaks, &theme);
         }
         Visualization::Scope => {
-            let s: Vec<f32> =
-                if playing { app.spectrum.recent(SCOPE_SAMPLES).collect() } else { Vec::new() };
+            let s: Vec<f32> = if playing {
+                app.spectrum.recent(SCOPE_SAMPLES).collect()
+            } else {
+                Vec::new()
+            };
             widgets::scope(ui, spec_r, &s, &theme);
         }
         Visualization::Off => widgets::lcd(ui, spec_r, &theme),
@@ -168,7 +213,13 @@ pub fn show(app: &mut App, ui: &mut Ui) {
     let s = ((toggles_x - 8.0 - x0 - 66.0) / 260.0).clamp(0.3, 1.0);
     let (vol_w, bal_w) = (170.0 * s, 90.0 * s);
     let bal_x = x0 + 28.0 + vol_w + 10.0;
-    widgets::small_label(ui, pos2(x0, row_y + 8.0), Align2::LEFT_CENTER, "VOL", theme.text_dim);
+    widgets::small_label(
+        ui,
+        pos2(x0, row_y + 8.0),
+        Align2::LEFT_CENTER,
+        "VOL",
+        theme.text_dim,
+    );
     let vol_r = Rect::from_min_size(pos2(x0 + 28.0, row_y), vec2(vol_w, 16.0));
     let (vresp, v) = widgets::bar(ui, vol_r, app.cfg.volume, false, &theme);
     if let Some(v) = v {
@@ -176,13 +227,23 @@ pub fn show(app: &mut App, ui: &mut Ui) {
     }
     // 2 % per wheel notch. Read the raw events: the smoothed scroll delta
     // spreads one notch over several frames.
-    let notches = if vresp.hovered() { ui.input(wheel_notches) } else { 0.0 };
+    let notches = if vresp.hovered() {
+        ui.input(wheel_notches)
+    } else {
+        0.0
+    };
     if notches != 0.0 {
         app.set_volume(app.cfg.volume + notches * 0.02);
     }
     vresp.on_hover_text(format!("Volume {:.0}%", app.cfg.volume * 100.0));
 
-    widgets::small_label(ui, pos2(bal_x, row_y + 8.0), Align2::LEFT_CENTER, "BAL", theme.text_dim);
+    widgets::small_label(
+        ui,
+        pos2(bal_x, row_y + 8.0),
+        Align2::LEFT_CENTER,
+        "BAL",
+        theme.text_dim,
+    );
     let bal_r = Rect::from_min_size(pos2(bal_x + 28.0, row_y), vec2(bal_w, 16.0));
     let (bresp, b) = widgets::bar(ui, bal_r, (app.cfg.balance + 1.0) / 2.0, true, &theme);
     if let Some(b) = b {
@@ -200,18 +261,23 @@ pub fn show(app: &mut App, ui: &mut Ui) {
 
     let toggles = Rect::from_min_max(pos2(toggles_x, row_y - 1.0), pos2(x1, row_y + 17.0));
     let mut toggle_actions = Vec::new();
-    ui.scope_builder(egui::UiBuilder::new().max_rect(toggles).layout(egui::Layout::right_to_left(egui::Align::Center)), |ui| {
-        ui.spacing_mut().item_spacing.x = 3.0;
-        if widgets::led_toggle(ui, app.cfg.show_library, "LIB", &theme).clicked() {
-            toggle_actions.push(Action::ToggleLibrary);
-        }
-        if widgets::led_toggle(ui, app.cfg.show_playlist, "PL", &theme).clicked() {
-            toggle_actions.push(Action::TogglePlaylist);
-        }
-        if widgets::led_toggle(ui, app.cfg.show_eq, "EQ", &theme).clicked() {
-            toggle_actions.push(Action::ToggleEq);
-        }
-    });
+    ui.scope_builder(
+        egui::UiBuilder::new()
+            .max_rect(toggles)
+            .layout(egui::Layout::right_to_left(egui::Align::Center)),
+        |ui| {
+            ui.spacing_mut().item_spacing.x = 3.0;
+            if widgets::led_toggle(ui, app.cfg.show_library, "LIB", &theme).clicked() {
+                toggle_actions.push(Action::ToggleLibrary);
+            }
+            if widgets::led_toggle(ui, app.cfg.show_playlist, "PL", &theme).clicked() {
+                toggle_actions.push(Action::TogglePlaylist);
+            }
+            if widgets::led_toggle(ui, app.cfg.show_eq, "EQ", &theme).clicked() {
+                toggle_actions.push(Action::ToggleEq);
+            }
+        },
+    );
 
     // --- seek bar ----------------------------------------------------------
     let seek_y = row_y + 26.0;
@@ -247,49 +313,91 @@ pub fn show(app: &mut App, ui: &mut Ui) {
     let tr = Rect::from_min_max(pos2(x0, tr_y), pos2(x1, tr_y + 24.0));
     let mut actions = Vec::new();
     let mut open_files = false;
-    ui.scope_builder(egui::UiBuilder::new().max_rect(tr).layout(egui::Layout::left_to_right(egui::Align::Center)), |ui| {
-        ui.spacing_mut().item_spacing.x = 2.0;
-        let sz = vec2(34.0, 22.0);
-        if widgets::button(ui, sz, icons.prev, false, &theme).on_hover_text("Previous (Z)").clicked() {
-            actions.push(Action::Prev);
-        }
-        if widgets::button(ui, sz, icons.play, app.state == PlayerState::Playing, &theme).on_hover_text("Play (X)").clicked() {
-            actions.push(Action::Play);
-        }
-        if widgets::button(ui, sz, icons.pause, app.state == PlayerState::Paused, &theme).on_hover_text("Pause (C)").clicked() {
-            actions.push(PAUSE_BUTTON);
-        }
-        let stop = widgets::button(ui, sz, icons.stop, false, &theme)
-            .on_hover_text("Stop (V). Right-click: stop after current (Ctrl+V)");
-        if stop.clicked() {
-            actions.push(Action::Stop);
-        } else if stop.secondary_clicked() {
-            actions.push(Action::StopAfterCurrent);
-        }
-        if widgets::button(ui, sz, icons.next, false, &theme).on_hover_text("Next (B)").clicked() {
-            actions.push(Action::Next);
-        }
-        ui.add_space(6.0);
-        if widgets::button(ui, vec2(28.0, 22.0), icons.eject, false, &theme).on_hover_text("Add files… (L)").clicked() {
-            open_files = true;
-        }
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.spacing_mut().item_spacing.x = 3.0;
-            let rep = app.cfg.repeat;
-            if widgets::led_toggle(ui, rep != crate::playlist::Repeat::Off, &format!("{} {}", icons.repeat, rep.label()), &theme)
+    ui.scope_builder(
+        egui::UiBuilder::new()
+            .max_rect(tr)
+            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+        |ui| {
+            ui.spacing_mut().item_spacing.x = 2.0;
+            let sz = vec2(34.0, 22.0);
+            if widgets::button(ui, sz, icons.prev, false, &theme)
+                .on_hover_text("Previous (Z)")
+                .clicked()
+            {
+                actions.push(Action::Prev);
+            }
+            if widgets::button(
+                ui,
+                sz,
+                icons.play,
+                app.state == PlayerState::Playing,
+                &theme,
+            )
+            .on_hover_text("Play (X)")
+            .clicked()
+            {
+                actions.push(Action::Play);
+            }
+            if widgets::button(
+                ui,
+                sz,
+                icons.pause,
+                app.state == PlayerState::Paused,
+                &theme,
+            )
+            .on_hover_text("Pause (C)")
+            .clicked()
+            {
+                actions.push(PAUSE_BUTTON);
+            }
+            let stop = widgets::button(ui, sz, icons.stop, false, &theme)
+                .on_hover_text("Stop (V). Right-click: stop after current (Ctrl+V)");
+            if stop.clicked() {
+                actions.push(Action::Stop);
+            } else if stop.secondary_clicked() {
+                actions.push(Action::StopAfterCurrent);
+            }
+            if widgets::button(ui, sz, icons.next, false, &theme)
+                .on_hover_text("Next (B)")
+                .clicked()
+            {
+                actions.push(Action::Next);
+            }
+            ui.add_space(6.0);
+            if widgets::button(ui, vec2(28.0, 22.0), icons.eject, false, &theme)
+                .on_hover_text("Add files… (L)")
+                .clicked()
+            {
+                open_files = true;
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 3.0;
+                let rep = app.cfg.repeat;
+                if widgets::led_toggle(
+                    ui,
+                    rep != crate::playlist::Repeat::Off,
+                    &format!("{} {}", icons.repeat, rep.label()),
+                    &theme,
+                )
                 .on_hover_text("Repeat: off / all / one (R)")
                 .clicked()
-            {
-                actions.push(Action::CycleRepeat);
-            }
-            if widgets::led_toggle(ui, app.cfg.shuffle, &format!("{} SHUF", icons.shuffle), &theme)
+                {
+                    actions.push(Action::CycleRepeat);
+                }
+                if widgets::led_toggle(
+                    ui,
+                    app.cfg.shuffle,
+                    &format!("{} SHUF", icons.shuffle),
+                    &theme,
+                )
                 .on_hover_text("Shuffle (S)")
                 .clicked()
-            {
-                actions.push(Action::ToggleShuffle);
-            }
-        });
-    });
+                {
+                    actions.push(Action::ToggleShuffle);
+                }
+            });
+        },
+    );
 
     for a in toggle_actions.into_iter().chain(actions) {
         app.dispatch(&ctx, a);
@@ -309,7 +417,10 @@ fn split_cover(spec_r: Rect, show: bool) -> (Rect, Option<Rect>) {
     if !show || spec_r.width() < 3.0 * h {
         return (spec_r, None);
     }
-    let cover = Rect::from_min_max(pos2(spec_r.right() - h, spec_r.top()), spec_r.right_bottom());
+    let cover = Rect::from_min_max(
+        pos2(spec_r.right() - h, spec_r.top()),
+        spec_r.right_bottom(),
+    );
     let spec = Rect::from_min_max(spec_r.min, pos2(cover.left() - COVER_GAP, spec_r.bottom()));
     (spec, Some(cover))
 }
@@ -369,9 +480,7 @@ pub(crate) fn time_text(
     };
     if stopped {
         "  :  ".to_string()
-    } else if remaining
-        && let Some(d) = dur
-    {
+    } else if remaining && let Some(d) = dur {
         format!("-{}", format_duration(d.saturating_sub(shown)))
     } else {
         format_duration(shown)
@@ -411,9 +520,10 @@ mod tests {
         let p = armed_pos(digits_r);
         // Painted height: the laid-out label, not the font size.
         let ctx = egui::Context::default();
-        ctx.run_ui(Default::default(), |_| {}).drop_without_applying_deltas();
-        let half = ctx
-            .fonts_mut(|f| {
+        ctx.run_ui(Default::default(), |_| {})
+            .drop_without_applying_deltas();
+        let half =
+            ctx.fonts_mut(|f| {
                 f.layout_no_wrap(
                     "Sleep 59:59".to_owned(),
                     FontId::monospace(ARMED_FONT),
@@ -421,8 +531,7 @@ mod tests {
                 )
             })
             .size()
-            .y
-            / 2.0;
+            .y / 2.0;
         for text in ["  :  ", "0:07", "12:34", "-3:21", "1:02:03", "-1:02:03"] {
             let cells = widgets::lcd_digits_rect(text, digits_r);
             assert!(cells.bottom() + 1.0 <= p.y - half, "{text}");

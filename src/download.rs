@@ -581,16 +581,18 @@ mod tests {
         r.playlist = true;
         r.max_height = 720;
         let a = strs(&build_args(&r, Path::new("/t/j")));
-        assert!(a
-            .windows(2)
-            .any(|w| w == ["-f", "bv*[height<=?720]+ba/b[height<=?720]"]));
+        assert!(
+            a.windows(2)
+                .any(|w| w == ["-f", "bv*[height<=?720]+ba/b[height<=?720]"])
+        );
         assert!(a.windows(2).any(|w| w == ["-S", "vcodec:h264,acodec:aac"]));
         assert!(a.windows(2).any(|w| w == ["--merge-output-format", "mp4"]));
         assert!(a.iter().any(|x| x == "--yes-playlist"));
         assert!(a.iter().any(|x| x == "--embed-thumbnail"));
-        assert!(!a
-            .iter()
-            .any(|x| x == "-x" || x == "--no-playlist" || x == "--ignore-config"));
+        assert!(
+            !a.iter()
+                .any(|x| x == "-x" || x == "--no-playlist" || x == "--ignore-config")
+        );
         assert_eq!(a.last().unwrap(), "https://example.com/v");
     }
 

@@ -19,7 +19,8 @@ use super::{Meta, ReplayGain, Track};
 /// features enabled in `Cargo.toml` (Opus through the libopus adapter);
 /// WavPack, APE and Musepack do not.
 pub const AUDIO_EXTENSIONS: &[&str] = &[
-    "mp3", "mp2", "mp1", "flac", "ogg", "oga", "m4a", "mp4", "aac", "wav", "aif", "aiff", "aifc", "opus", "webm",
+    "mp3", "mp2", "mp1", "flac", "ogg", "oga", "m4a", "mp4", "aac", "wav", "aif", "aiff", "aifc",
+    "opus", "webm",
 ];
 
 pub fn is_audio(path: &Path) -> bool {
@@ -41,8 +42,14 @@ pub fn file_stamp(path: &Path) -> Option<(i64, i64)> {
 }
 
 fn clean(s: Option<std::borrow::Cow<'_, str>>, legacy: bool) -> Option<String> {
-    s.map(|v| if legacy { fix_cp1251(v.trim()) } else { v.trim().to_string() })
-        .filter(|v| !v.is_empty() && !is_lost(v))
+    s.map(|v| {
+        if legacy {
+            fix_cp1251(v.trim())
+        } else {
+            v.trim().to_string()
+        }
+    })
+    .filter(|v| !v.is_empty() && !is_lost(v))
 }
 
 /// Tags written through a lossy codepage come out as "???????"; nothing can be
@@ -62,7 +69,10 @@ pub fn fix_cp1251(s: &str) -> String {
         return s.to_string();
     }
     let letters = s.chars().filter(|c| c.is_alphabetic()).count();
-    let high = s.chars().filter(|&c| (0xC0..=0xFF).contains(&(c as u32))).count();
+    let high = s
+        .chars()
+        .filter(|&c| (0xC0..=0xFF).contains(&(c as u32)))
+        .count();
     if high < 3 || high * 2 < letters {
         return s.to_string();
     }
@@ -88,7 +98,8 @@ pub fn decode_cp1251(bytes: &[u8]) -> String {
 const CP1251_HIGH: [char; 64] = [
     'Ђ', 'Ѓ', '‚', 'ѓ', '„', '…', '†', '‡', '€', '‰', 'Љ', '‹', 'Њ', 'Ќ', 'Ћ', 'Џ', //
     'ђ', '‘', '’', '“', '”', '•', '–', '—', '\u{98}', '™', 'љ', '›', 'њ', 'ќ', 'ћ', 'џ', //
-    '\u{A0}', 'Ў', 'ў', 'Ј', '¤', 'Ґ', '¦', '§', 'Ё', '©', 'Є', '«', '¬', '\u{AD}', '®', 'Ї', //
+    '\u{A0}', 'Ў', 'ў', 'Ј', '¤', 'Ґ', '¦', '§', 'Ё', '©', 'Є', '«', '¬', '\u{AD}', '®',
+    'Ї', //
     '°', '±', 'І', 'і', 'ґ', 'µ', '¶', '·', 'ё', '№', 'є', '»', 'ј', 'Ѕ', 'ѕ', 'ї',
 ];
 
@@ -109,7 +120,11 @@ fn parse_rg(s: &str) -> Option<f32> {
     } else {
         s
     };
-    s.trim().replace(',', ".").parse::<f32>().ok().filter(|v| v.is_finite())
+    s.trim()
+        .replace(',', ".")
+        .parse::<f32>()
+        .ok()
+        .filter(|v| v.is_finite())
 }
 
 /// Beyond any real ReplayGain value (ID3 RVA2 tops out near +-64 dB); larger gains are dropped.
@@ -140,7 +155,11 @@ fn apply_tag(t: &mut Track, tag: &Tag) {
     t.track_no = tag.track();
     t.disc_no = tag.disk();
     t.year = tag.date().map(|d| d.year as u32).filter(|&y| y > 0);
-    t.album_artist = clean(tag.get_string(ItemKey::AlbumArtist).map(std::borrow::Cow::Borrowed), legacy);
+    t.album_artist = clean(
+        tag.get_string(ItemKey::AlbumArtist)
+            .map(std::borrow::Cow::Borrowed),
+        legacy,
+    );
     t.replay_gain = replay_gain(tag);
 }
 
@@ -180,7 +199,9 @@ pub fn read(path: &Path) -> Track {
     // lofty divides the last link's granule by the first link's rate, so for a chained Ogg
     // the result is neither link's length: sum the links instead.
     let is_ogg = path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
-        ["ogg", "oga", "opus"].iter().any(|o| e.eq_ignore_ascii_case(o))
+        ["ogg", "oga", "opus"]
+            .iter()
+            .any(|o| e.eq_ignore_ascii_case(o))
     });
     if is_ogg && let Some(links) = crate::audio::decoder::scan_chain_path(path) {
         let ms = crate::audio::decoder::chain_duration(&links).as_millis();
@@ -276,7 +297,9 @@ fn is_real_video(t: &SymTrack) -> bool {
 /// Matroska attachments) are not tracks; a cover stored as an MJPEG or one-frame
 /// video stream is ignored too. Blocking file I/O.
 pub fn has_video(path: &Path) -> bool {
-    let Ok(file) = std::fs::File::open(path) else { return false };
+    let Ok(file) = std::fs::File::open(path) else {
+        return false;
+    };
     let mss = MediaSourceStream::new(Box::new(file), Default::default());
     let mut hint = Hint::new();
     if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
@@ -295,11 +318,11 @@ pub fn has_video(path: &Path) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        AUDIO_EXTENSIONS, apply_tag, decode_cp1251, fix_cp1251, is_audio, is_lost, parse_rg,
-        pick_replay_gain, is_real_video, url_from_tag, CodecParameters, CODEC_ID_MJPEG, SymTrack,
-    };
     use super::read;
+    use super::{
+        AUDIO_EXTENSIONS, CODEC_ID_MJPEG, CodecParameters, SymTrack, apply_tag, decode_cp1251,
+        fix_cp1251, is_audio, is_lost, is_real_video, parse_rg, pick_replay_gain, url_from_tag,
+    };
     use crate::library::{Meta, ReplayGain, Track};
     use lofty::prelude::*;
     use lofty::tag::{Tag, TagType};
@@ -313,7 +336,11 @@ mod tests {
         let f = dir.join("junk.mp3");
         std::fs::write(&f, b"not audio").unwrap();
         let t = read(&f);
-        assert!(matches!(t.meta, Meta::Read { mtime } if mtime > 0), "{:?}", t.meta);
+        assert!(
+            matches!(t.meta, Meta::Read { mtime } if mtime > 0),
+            "{:?}",
+            t.meta
+        );
         assert_eq!(t.size, 9);
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -426,12 +453,22 @@ mod tests {
     fn opus_tags_read_through_lofty() {
         use crate::audio::decoder::fixtures::ffmpeg_fixture;
         let common = [
-            "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=1", "-ac", "2",
-            "-c:a", "libopus", "-b:a", "96k",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=48000:duration=1",
+            "-ac",
+            "2",
+            "-c:a",
+            "libopus",
+            "-b:a",
+            "96k",
         ];
         let mut args = common.to_vec();
         args.extend(["-metadata", "title=Khz", "-metadata", "artist=Opus"]);
-        let Some(p) = ffmpeg_fixture(&args, "tags.opus") else { return };
+        let Some(p) = ffmpeg_fixture(&args, "tags.opus") else {
+            return;
+        };
         let t = super::read(&p);
         let _ = std::fs::remove_file(&p);
         assert_eq!(t.title.as_deref(), Some("Khz"));
@@ -439,7 +476,9 @@ mod tests {
         let ms = t.duration_ms.unwrap();
         assert!((950..=1050).contains(&ms), "{ms}");
 
-        let Some(w) = ffmpeg_fixture(&common, "tags.webm") else { return };
+        let Some(w) = ffmpeg_fixture(&common, "tags.webm") else {
+            return;
+        };
         let t = super::read(&w);
         let _ = std::fs::remove_file(&w);
         assert_eq!(t.path, w);
@@ -449,7 +488,9 @@ mod tests {
     fn chained_ogg_duration_ms_is_the_sum() {
         use crate::audio::decoder::fixtures::chained_fixture;
         let links = [("libvorbis", 44100, "20"), ("libvorbis", 32000, "20")];
-        let Some(p) = chained_fixture(&links, "tags-chain.ogg") else { return };
+        let Some(p) = chained_fixture(&links, "tags-chain.ogg") else {
+            return;
+        };
         let t = super::read(&p);
         let _ = std::fs::remove_file(&p);
         let ms = t.duration_ms.unwrap();
@@ -468,10 +509,14 @@ mod tests {
     fn url_from_tag_prefers_purl_and_skips_non_urls() {
         let both = tag_with(
             TagType::Mp4Ilst,
-            &[(ItemKey::PodcastUrl, "https://a/1"), (ItemKey::Comment, "https://b/2")],
+            &[
+                (ItemKey::PodcastUrl, "https://a/1"),
+                (ItemKey::Comment, "https://b/2"),
+            ],
         );
         assert_eq!(url_from_tag(&both).as_deref(), Some("https://a/1"));
-        let comment = |v: &str| url_from_tag(&tag_with(TagType::VorbisComments, &[(ItemKey::Comment, v)]));
+        let comment =
+            |v: &str| url_from_tag(&tag_with(TagType::VorbisComments, &[(ItemKey::Comment, v)]));
         assert_eq!(comment("hello"), None);
         assert_eq!(comment("  HTTPS://x/y  ").as_deref(), Some("HTTPS://x/y"));
         assert_eq!(comment("ftp://x"), None);
@@ -487,7 +532,10 @@ mod tests {
         use symphonia::core::codecs::video::well_known::CODEC_ID_H264;
         let video = |codec| {
             let mut t = SymTrack::new(0);
-            t.with_codec_params(CodecParameters::Video(VideoCodecParameters { codec, ..Default::default() }));
+            t.with_codec_params(CodecParameters::Video(VideoCodecParameters {
+                codec,
+                ..Default::default()
+            }));
             t
         };
         assert!(is_real_video(&video(CODEC_ID_H264)));
@@ -501,8 +549,18 @@ mod tests {
         assert!(!is_real_video(&SymTrack::new(2)));
     }
 
-    const SINE: [&str; 4] = ["-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=1"];
-    const TESTSRC: [&str; 4] = ["-f", "lavfi", "-i", "testsrc=size=160x120:rate=25:duration=1"];
+    const SINE: [&str; 4] = [
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=frequency=440:sample_rate=48000:duration=1",
+    ];
+    const TESTSRC: [&str; 4] = [
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc=size=160x120:rate=25:duration=1",
+    ];
 
     fn timed(name: &str, p: &Path) -> bool {
         let t0 = std::time::Instant::now();
@@ -515,30 +573,78 @@ mod tests {
     fn has_video_ignores_covers() {
         use crate::audio::decoder::fixtures::ffmpeg_fixture;
         let Some(jpg) = ffmpeg_fixture(
-            &["-f", "lavfi", "-i", "color=c=red:size=64x64", "-frames:v", "1"],
+            &[
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=red:size=64x64",
+                "-frames:v",
+                "1",
+            ],
             "s5-cover.jpg",
         ) else {
             return;
         };
         let mut mp4 = TESTSRC.to_vec();
-        mp4.extend(["-f", "lavfi", "-i", SINE[3], "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest"]);
-        let Some(video_mp4) = ffmpeg_fixture(&mp4, "s5-video.mp4") else { return };
+        mp4.extend([
+            "-f",
+            "lavfi",
+            "-i",
+            SINE[3],
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-shortest",
+        ]);
+        let Some(video_mp4) = ffmpeg_fixture(&mp4, "s5-video.mp4") else {
+            return;
+        };
         let mut webm = TESTSRC.to_vec();
         webm.extend([
-            "-f", "lavfi", "-i", SINE[3], "-c:v", "libvpx-vp9", "-deadline", "realtime", "-cpu-used", "8",
-            "-c:a", "libopus", "-shortest",
+            "-f",
+            "lavfi",
+            "-i",
+            SINE[3],
+            "-c:v",
+            "libvpx-vp9",
+            "-deadline",
+            "realtime",
+            "-cpu-used",
+            "8",
+            "-c:a",
+            "libopus",
+            "-shortest",
         ]);
-        let Some(video_webm) = ffmpeg_fixture(&webm, "s5-video.webm") else { return };
+        let Some(video_webm) = ffmpeg_fixture(&webm, "s5-video.webm") else {
+            return;
+        };
         let jpg_s = jpg.to_str().unwrap();
         let mut cover = SINE.to_vec();
         cover.extend([
-            "-i", jpg_s, "-map", "0:a", "-map", "1:v", "-c:a", "aac", "-c:v", "copy", "-disposition:v:0",
+            "-i",
+            jpg_s,
+            "-map",
+            "0:a",
+            "-map",
+            "1:v",
+            "-c:a",
+            "aac",
+            "-c:v",
+            "copy",
+            "-disposition:v:0",
             "attached_pic",
         ]);
-        let Some(cover_mp4) = ffmpeg_fixture(&cover, "s5-cover.mp4") else { return };
+        let Some(cover_mp4) = ffmpeg_fixture(&cover, "s5-cover.mp4") else {
+            return;
+        };
         let mut opus = SINE.to_vec();
         opus.extend(["-ac", "2", "-c:a", "libopus", "-b:a", "96k"]);
-        let Some(opus_p) = ffmpeg_fixture(&opus, "s5-cover.opus") else { return };
+        let Some(opus_p) = ffmpeg_fixture(&opus, "s5-cover.opus") else {
+            return;
+        };
 
         let plain = timed("opus without picture", &opus_p);
         let mut file = lofty::read_from_path(&opus_p).unwrap();
@@ -546,7 +652,8 @@ mod tests {
         let pic = lofty::picture::Picture::from_reader(&mut &bytes[..]).unwrap();
         let tag = file.primary_tag_mut().expect("opus has a primary tag");
         tag.push_picture(pic);
-        file.save_to_path(&opus_p, lofty::config::WriteOptions::default()).unwrap();
+        file.save_to_path(&opus_p, lofty::config::WriteOptions::default())
+            .unwrap();
         let reread = lofty::read_from_path(&opus_p).unwrap();
         assert_eq!(reread.primary_tag().unwrap().picture_count(), 1);
 
@@ -571,7 +678,12 @@ mod tests {
         let meta = |extra: &str| -> Vec<String> {
             let mut a: Vec<String> = SINE.iter().map(|s| s.to_string()).collect();
             a.extend(extra.split(' ').map(String::from));
-            a.extend(["-metadata".into(), format!("purl={URL}"), "-metadata".into(), format!("comment={URL}")]);
+            a.extend([
+                "-metadata".into(),
+                format!("purl={URL}"),
+                "-metadata".into(),
+                format!("comment={URL}"),
+            ]);
             a
         };
         for (name, codec) in [
@@ -581,14 +693,18 @@ mod tests {
         ] {
             let args = meta(codec);
             let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-            let Some(p) = ffmpeg_fixture(&refs, name) else { return };
+            let Some(p) = ffmpeg_fixture(&refs, name) else {
+                return;
+            };
             let got = super::source_url(&p);
             let _ = std::fs::remove_file(&p);
             assert_eq!(got.as_deref(), Some(URL), "{name}");
         }
         let mut a = SINE.to_vec();
         a.extend(["-c:a", "aac", "-metadata", "comment=hello"]);
-        let Some(p) = ffmpeg_fixture(&a, "s5-nourl.m4a") else { return };
+        let Some(p) = ffmpeg_fixture(&a, "s5-nourl.m4a") else {
+            return;
+        };
         let got = super::source_url(&p);
         let _ = std::fs::remove_file(&p);
         assert_eq!(got, None);
@@ -629,7 +745,10 @@ mod tests {
     #[test]
     fn real_latin1_and_unicode_untouched() {
         assert_eq!(fix_cp1251("Beyoncé"), "Beyoncé");
-        assert_eq!(fix_cp1251("Sigur Rós - Hoppípolla"), "Sigur Rós - Hoppípolla");
+        assert_eq!(
+            fix_cp1251("Sigur Rós - Hoppípolla"),
+            "Sigur Rós - Hoppípolla"
+        );
         assert_eq!(fix_cp1251("Ария"), "Ария");
         assert_eq!(fix_cp1251("Plain ASCII"), "Plain ASCII");
     }
@@ -645,14 +764,20 @@ mod tests {
 
     #[test]
     fn decodes_cp1251_bytes() {
-        assert_eq!(decode_cp1251(b"\xcf\xf0\xe8\xe2\xe5\xf2 1.mp3"), "Привет 1.mp3");
+        assert_eq!(
+            decode_cp1251(b"\xcf\xf0\xe8\xe2\xe5\xf2 1.mp3"),
+            "Привет 1.mp3"
+        );
         assert_eq!(decode_cp1251(b"\xb3\xbf\xba\x92"), "іїє’");
         assert_eq!(decode_cp1251(b"\xa5\xb4\x85\x99"), "Ґґ…™");
     }
 
     #[test]
     fn only_id3_tags_are_repaired() {
-        for (ty, want) in [(TagType::VorbisComments, "Ïðèâåò"), (TagType::Id3v2, "Привет")] {
+        for (ty, want) in [
+            (TagType::VorbisComments, "Ïðèâåò"),
+            (TagType::Id3v2, "Привет"),
+        ] {
             let mut tag = Tag::new(ty);
             tag.set_title("Ïðèâåò".into());
             let mut t = Track::default();

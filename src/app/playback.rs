@@ -29,11 +29,18 @@ const SLEEP_PAUSE_RETRY: Duration = Duration::from_secs(2);
 pub enum Sleep {
     #[default]
     Off,
-    Armed { deadline: Instant },
-    Fading { since: Instant },
+    Armed {
+        deadline: Instant,
+    },
+    Fading {
+        since: Instant,
+    },
     /// `paused_seen`: the player was seen not playing since the pause, so a later
     /// `playing` is the user resuming, not a missed Pause.
-    Pausing { since: Instant, paused_seen: bool },
+    Pausing {
+        since: Instant,
+        paused_seen: bool,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -61,9 +68,21 @@ fn sleep_step(s: Sleep, now: Instant, playing: bool) -> (Sleep, SleepStep) {
         Sleep::Fading { since } => {
             let e = now.saturating_duration_since(since);
             if !playing {
-                (Sleep::Pausing { since: now, paused_seen: true }, SleepStep::Idle)
+                (
+                    Sleep::Pausing {
+                        since: now,
+                        paused_seen: true,
+                    },
+                    SleepStep::Idle,
+                )
             } else if e >= SLEEP_FADE {
-                (Sleep::Pausing { since: now, paused_seen: false }, SleepStep::Pause)
+                (
+                    Sleep::Pausing {
+                        since: now,
+                        paused_seen: false,
+                    },
+                    SleepStep::Pause,
+                )
             } else {
                 (s, SleepStep::Gain(fade_gain(e)))
             }
@@ -74,7 +93,13 @@ fn sleep_step(s: Sleep, now: Instant, playing: bool) -> (Sleep, SleepStep) {
                 if e >= SLEEP_RESTORE_DELAY {
                     (Sleep::Off, SleepStep::Restore)
                 } else {
-                    (Sleep::Pausing { since, paused_seen: true }, SleepStep::Idle)
+                    (
+                        Sleep::Pausing {
+                            since,
+                            paused_seen: true,
+                        },
+                        SleepStep::Idle,
+                    )
                 }
             } else if paused_seen {
                 // Paused, then playing again: the user resumed during the window.
@@ -82,7 +107,13 @@ fn sleep_step(s: Sleep, now: Instant, playing: bool) -> (Sleep, SleepStep) {
             } else if e >= SLEEP_PAUSE_RETRY {
                 // Still playing, never seen paused: the engine missed the Pause (a
                 // queued auto-advance `Load` with `play` can override it).
-                (Sleep::Pausing { since: now, paused_seen: false }, SleepStep::Repause)
+                (
+                    Sleep::Pausing {
+                        since: now,
+                        paused_seen: false,
+                    },
+                    SleepStep::Repause,
+                )
             } else {
                 (s, SleepStep::Idle)
             }
@@ -114,7 +145,11 @@ fn armed_label(stop_after: bool, sleep: Sleep, now: Instant) -> Option<String> {
         }
         Sleep::Fading { .. } | Sleep::Pausing { .. } => parts.push("SLEEP".to_string()),
     }
-    if parts.is_empty() { None } else { Some(parts.join(" ")) }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(" "))
+    }
 }
 
 impl App {
@@ -243,7 +278,9 @@ impl App {
         match self.sleep {
             Sleep::Off => {}
             Sleep::Armed { deadline } => {
-                let wait = deadline.saturating_duration_since(now).min(Duration::from_secs(1));
+                let wait = deadline
+                    .saturating_duration_since(now)
+                    .min(Duration::from_secs(1));
                 self.ctx.request_repaint_after(wait);
             }
             Sleep::Fading { .. } | Sleep::Pausing { .. } => {
@@ -282,8 +319,10 @@ impl App {
     pub fn publish_replay_gain(&self) {
         let rg = &self.cfg.replaygain;
         let sh = &self.audio.shared;
-        sh.rg_mode
-            .store(rg_mode_code(rg.mode, self.cfg.shuffle), std::sync::atomic::Ordering::Relaxed);
+        sh.rg_mode.store(
+            rg_mode_code(rg.mode, self.cfg.shuffle),
+            std::sync::atomic::Ordering::Relaxed,
+        );
         sh.rg_preamp_db.store(rg.preamp_db);
         sh.rg_untagged_db.store(rg.untagged_db);
     }
@@ -347,31 +386,55 @@ mod tests {
     fn advance_after_end_rules() {
         let mut stop = false;
         let mut p = pl3(0);
-        assert_eq!(advance_after_end(&mut stop, &mut p, Repeat::Off, false, Sleep::Off), Some(1));
+        assert_eq!(
+            advance_after_end(&mut stop, &mut p, Repeat::Off, false, Sleep::Off),
+            Some(1)
+        );
 
         let mut stop = true;
         let mut p = pl3(0);
-        assert_eq!(advance_after_end(&mut stop, &mut p, Repeat::Off, false, Sleep::Off), None);
+        assert_eq!(
+            advance_after_end(&mut stop, &mut p, Repeat::Off, false, Sleep::Off),
+            None
+        );
         assert!(!stop);
         assert_eq!(p.current, Some(0));
 
         let mut stop = false;
         let mut p = pl3(2);
-        assert_eq!(advance_after_end(&mut stop, &mut p, Repeat::Off, false, Sleep::Off), None);
+        assert_eq!(
+            advance_after_end(&mut stop, &mut p, Repeat::Off, false, Sleep::Off),
+            None
+        );
         let mut p = pl3(2);
-        assert_eq!(advance_after_end(&mut stop, &mut p, Repeat::All, false, Sleep::Off), Some(0));
+        assert_eq!(
+            advance_after_end(&mut stop, &mut p, Repeat::All, false, Sleep::Off),
+            Some(0)
+        );
         let mut p = pl3(2);
-        assert_eq!(advance_after_end(&mut stop, &mut p, Repeat::One, false, Sleep::Off), Some(2));
+        assert_eq!(
+            advance_after_end(&mut stop, &mut p, Repeat::One, false, Sleep::Off),
+            Some(2)
+        );
 
         let mut p = pl3(0);
         p.enqueue(2);
-        assert_eq!(advance_after_end(&mut stop, &mut p, Repeat::Off, false, Sleep::Off), Some(2));
+        assert_eq!(
+            advance_after_end(&mut stop, &mut p, Repeat::Off, false, Sleep::Off),
+            Some(2)
+        );
 
         // The sleep timer is pausing: no auto-advance, stop-after kept.
-        let pausing = Sleep::Pausing { since: Instant::now(), paused_seen: false };
+        let pausing = Sleep::Pausing {
+            since: Instant::now(),
+            paused_seen: false,
+        };
         let mut stop = true;
         let mut p = pl3(0);
-        assert_eq!(advance_after_end(&mut stop, &mut p, Repeat::All, false, pausing), None);
+        assert_eq!(
+            advance_after_end(&mut stop, &mut p, Repeat::All, false, pausing),
+            None
+        );
         assert!(stop);
         assert_eq!(p.current, Some(0));
     }
@@ -405,14 +468,19 @@ mod tests {
     #[test]
     fn sleep_armed_waits_then_fades() {
         let t0 = Instant::now();
-        let s = Sleep::Armed { deadline: t0 + secs(60) };
+        let s = Sleep::Armed {
+            deadline: t0 + secs(60),
+        };
         assert_eq!(sleep_step(s, t0, true), (s, SleepStep::Idle));
         let at = t0 + secs(60);
         assert_eq!(
             sleep_step(s, at, true),
             (Sleep::Fading { since: at }, SleepStep::Gain(1.0))
         );
-        assert_eq!(sleep_step(Sleep::Off, t0, true), (Sleep::Off, SleepStep::Idle));
+        assert_eq!(
+            sleep_step(Sleep::Off, t0, true),
+            (Sleep::Off, SleepStep::Idle)
+        );
     }
 
     #[test]
@@ -432,7 +500,13 @@ mod tests {
         let at = t0 + SLEEP_FADE;
         assert_eq!(
             sleep_step(s, at, true),
-            (Sleep::Pausing { since: at, paused_seen: false }, SleepStep::Pause)
+            (
+                Sleep::Pausing {
+                    since: at,
+                    paused_seen: false
+                },
+                SleepStep::Pause
+            )
         );
     }
 
@@ -442,10 +516,22 @@ mod tests {
         let t1 = t0 + secs(3);
         assert_eq!(
             sleep_step(Sleep::Fading { since: t0 }, t1, false),
-            (Sleep::Pausing { since: t1, paused_seen: true }, SleepStep::Idle)
+            (
+                Sleep::Pausing {
+                    since: t1,
+                    paused_seen: true
+                },
+                SleepStep::Idle
+            )
         );
-        let p = Sleep::Pausing { since: t1, paused_seen: true };
-        assert_eq!(sleep_step(p, t1 + Duration::from_millis(100), false), (p, SleepStep::Idle));
+        let p = Sleep::Pausing {
+            since: t1,
+            paused_seen: true,
+        };
+        assert_eq!(
+            sleep_step(p, t1 + Duration::from_millis(100), false),
+            (p, SleepStep::Idle)
+        );
         assert_eq!(
             sleep_step(p, t1 + SLEEP_RESTORE_DELAY, false),
             (Sleep::Off, SleepStep::Restore)
@@ -455,27 +541,54 @@ mod tests {
     #[test]
     fn sleep_restore_waits_for_state_and_delay() {
         let t0 = Instant::now();
-        let p = Sleep::Pausing { since: t0, paused_seen: false };
-        assert_eq!(sleep_step(p, t0 + Duration::from_millis(100), true), (p, SleepStep::Idle));
+        let p = Sleep::Pausing {
+            since: t0,
+            paused_seen: false,
+        };
+        assert_eq!(
+            sleep_step(p, t0 + Duration::from_millis(100), true),
+            (p, SleepStep::Idle)
+        );
         assert_eq!(
             sleep_step(p, t0 + Duration::from_millis(200), false),
             (Sleep::Off, SleepStep::Restore)
         );
         assert_eq!(
             sleep_step(p, t0 + secs(2), true),
-            (Sleep::Pausing { since: t0 + secs(2), paused_seen: false }, SleepStep::Repause)
+            (
+                Sleep::Pausing {
+                    since: t0 + secs(2),
+                    paused_seen: false
+                },
+                SleepStep::Repause
+            )
         );
-        let late = Sleep::Pausing { since: t0, paused_seen: false };
-        assert_eq!(sleep_step(late, t0 + secs(3), false), (Sleep::Off, SleepStep::Restore));
+        let late = Sleep::Pausing {
+            since: t0,
+            paused_seen: false,
+        };
+        assert_eq!(
+            sleep_step(late, t0 + secs(3), false),
+            (Sleep::Off, SleepStep::Restore)
+        );
     }
 
     #[test]
     fn sleep_user_play_after_seen_pause_restores_at_once() {
         let t0 = Instant::now();
-        let p = Sleep::Pausing { since: t0, paused_seen: false };
+        let p = Sleep::Pausing {
+            since: t0,
+            paused_seen: false,
+        };
         let (seen, step) = sleep_step(p, t0 + Duration::from_millis(50), false);
         assert_eq!(step, SleepStep::Idle);
-        assert_eq!(seen, Sleep::Pausing { since: t0, paused_seen: true });
+        assert_eq!(
+            seen,
+            Sleep::Pausing {
+                since: t0,
+                paused_seen: true
+            }
+        );
         assert_eq!(
             sleep_step(seen, t0 + Duration::from_millis(100), true),
             (Sleep::Off, SleepStep::Restore)
@@ -483,7 +596,13 @@ mod tests {
         // Never seen paused: a late playing still means a missed Pause.
         assert_eq!(
             sleep_step(p, t0 + secs(2), true),
-            (Sleep::Pausing { since: t0 + secs(2), paused_seen: false }, SleepStep::Repause)
+            (
+                Sleep::Pausing {
+                    since: t0 + secs(2),
+                    paused_seen: false
+                },
+                SleepStep::Repause
+            )
         );
     }
 
@@ -499,13 +618,20 @@ mod tests {
     fn armed_label_formats() {
         let t0 = Instant::now();
         assert_eq!(armed_label(false, Sleep::Off, t0), None);
-        assert_eq!(armed_label(true, Sleep::Off, t0).as_deref(), Some("STOP AFTER"));
-        let a = Sleep::Armed { deadline: t0 + secs(30 * 60) };
+        assert_eq!(
+            armed_label(true, Sleep::Off, t0).as_deref(),
+            Some("STOP AFTER")
+        );
+        let a = Sleep::Armed {
+            deadline: t0 + secs(30 * 60),
+        };
         assert_eq!(
             armed_label(false, a, t0 + secs(1)).as_deref(),
             Some("SLEEP 30m")
         );
-        let a = Sleep::Armed { deadline: t0 + Duration::from_millis(44_200) };
+        let a = Sleep::Armed {
+            deadline: t0 + Duration::from_millis(44_200),
+        };
         assert_eq!(armed_label(false, a, t0).as_deref(), Some("SLEEP 45s"));
         let at = |d: Duration| Sleep::Armed { deadline: t0 + d };
         assert_eq!(

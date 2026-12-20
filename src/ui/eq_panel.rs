@@ -69,14 +69,24 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                         if !app.user_presets.is_empty() {
                             ui.label(egui::RichText::new("User").color(theme.text_dim));
                             for p in &app.user_presets {
-                                if ui.selectable_label(app.cfg.eq.preset == p.name, &p.name).clicked() {
+                                if ui
+                                    .selectable_label(app.cfg.eq.preset == p.name, &p.name)
+                                    .clicked()
+                                {
                                     chosen = Some(p.clone());
                                 }
                             }
                             ui.separator();
                         }
-                        for p in app.builtin_presets.iter().filter(|b| !app.user_presets.iter().any(|u| u.name == b.name)) {
-                            if ui.selectable_label(app.cfg.eq.preset == p.name, &p.name).clicked() {
+                        for p in app
+                            .builtin_presets
+                            .iter()
+                            .filter(|b| !app.user_presets.iter().any(|u| u.name == b.name))
+                        {
+                            if ui
+                                .selectable_label(app.cfg.eq.preset == p.name, &p.name)
+                                .clicked()
+                            {
                                 chosen = Some(p.clone());
                             }
                         }
@@ -97,7 +107,10 @@ pub fn show(app: &mut App, ui: &mut Ui) {
     // Response curve behind the band sliders.
     let bands_left = body.left() + col_w + 24.0;
     let bands_right = (bands_left + col_w * BANDS as f32).min(body.right());
-    let curve_r = Rect::from_min_max(pos2(bands_left, body.top()), pos2(bands_right, body.top() + slider_h));
+    let curve_r = Rect::from_min_max(
+        pos2(bands_left, body.top()),
+        pos2(bands_right, body.top() + slider_h),
+    );
     widgets::lcd(ui, curve_r, &theme);
     let mid = curve_r.center().y;
     let y_of = |db: f32| mid - db / MAX_DB * (slider_h / 2.0 - 8.0);
@@ -105,9 +118,18 @@ pub fn show(app: &mut App, ui: &mut Ui) {
         let p = ui.painter().with_clip_rect(curve_r);
         p.hline(curve_r.x_range(), mid, Stroke::new(1.0, theme.frame));
         let pts: Vec<egui::Pos2> = (0..BANDS)
-            .map(|i| pos2(bands_left + col_w * (i as f32 + 0.5), y_of(app.cfg.eq.bands[i])))
+            .map(|i| {
+                pos2(
+                    bands_left + col_w * (i as f32 + 0.5),
+                    y_of(app.cfg.eq.bands[i]),
+                )
+            })
             .collect();
-        let color = if app.cfg.eq.enabled { theme.accent } else { theme.muted };
+        let color = if app.cfg.eq.enabled {
+            theme.accent
+        } else {
+            theme.muted
+        };
         p.line(pts, Stroke::new(1.5, color.gamma_multiply(0.6)));
     }
 
@@ -164,13 +186,23 @@ pub fn show(app: &mut App, ui: &mut Ui) {
     let scale_x = bands_left - 4.0;
     for (text, db) in scale_labels(MAX_DB) {
         let y = y_of(db);
-        widgets::small_label(ui, pos2(scale_x, y), Align2::RIGHT_CENTER, &text, theme.text_dim);
+        widgets::small_label(
+            ui,
+            pos2(scale_x, y),
+            Align2::RIGHT_CENTER,
+            &text,
+            theme.text_dim,
+        );
     }
 }
 
 /// Labels for the dB scale beside the curve, top to bottom, each with the dB it marks.
 fn scale_labels(max_db: f32) -> [(String, f32); 3] {
-    [(format!("+{max_db}"), max_db), ("0".to_string(), 0.0), (format!("-{max_db}"), -max_db)]
+    [
+        (format!("+{max_db}"), max_db),
+        ("0".to_string(), 0.0),
+        (format!("-{max_db}"), -max_db),
+    ]
 }
 
 #[cfg(test)]

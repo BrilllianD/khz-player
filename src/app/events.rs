@@ -1,8 +1,8 @@
+use super::playlists::refresh_entries;
 use super::*;
 use crate::library::art;
-use crate::ui::playlist_panel::ScrollMode;
-use super::playlists::refresh_entries;
 use crate::playlist::Repeat;
+use crate::ui::playlist_panel::ScrollMode;
 use transport::Backend;
 
 /// Minimum time between attempts to reopen a lost audio output.
@@ -31,7 +31,9 @@ impl App {
                 Event::StateChanged(s) => self.set_state(s),
                 Event::TrackEnded { .. } => self.on_track_end(),
                 Event::Seeked { pos, .. } => self.mpris.send(MprisUpdate::Seeked(pos)),
-                Event::LoadFailed { path, msg, play, .. } => {
+                Event::LoadFailed {
+                    path, msg, play, ..
+                } => {
                     let name = path.file_name().unwrap_or_default().to_string_lossy();
                     self.toast(format!("{name}: {msg}"));
                     self.failed.insert(path.clone());
@@ -114,7 +116,10 @@ impl App {
             }
             match ev {
                 VideoEvent::Started(p) => {
-                    let initial = self.video_cur.as_ref().map_or(PlayerState::Playing, |c| c.initial);
+                    let initial = self
+                        .video_cur
+                        .as_ref()
+                        .map_or(PlayerState::Playing, |c| c.initial);
                     let info = self.video_track_info(&p);
                     self.on_track_started(info, false);
                     self.set_state(initial);
@@ -144,7 +149,10 @@ impl App {
                     self.set_state(PlayerState::Stopped);
                     self.on_track_end();
                 }
-                VideoEvent::Ended { path, error: Some(msg) } => {
+                VideoEvent::Ended {
+                    path,
+                    error: Some(msg),
+                } => {
                     let name = path.file_name().unwrap_or_default().to_string_lossy();
                     self.toast(format!("{name}: {msg}"));
                     self.failed.insert(path.clone());
@@ -288,7 +296,12 @@ impl App {
         self.failed.remove(&info.path);
         if gapless && self.playing_list < self.playlists.len() {
             let (repeat, shuffle) = (self.cfg.repeat, self.cfg.shuffle);
-            sync_gapless(&mut self.playlists[self.playing_list], repeat, shuffle, &info.path);
+            sync_gapless(
+                &mut self.playlists[self.playing_list],
+                repeat,
+                shuffle,
+                &info.path,
+            );
         }
         let track = self
             .playlists
@@ -378,7 +391,12 @@ impl App {
     /// Replaces playlist entries' metadata with fresh library data after a scan.
     pub(super) fn refresh_playlist_metadata(&mut self) {
         let now = self.now.as_ref().map(|n| n.path.clone());
-        let r = refresh_entries(&mut self.playlists, now.as_deref(), &self.library, |old, new| old != new);
+        let r = refresh_entries(
+            &mut self.playlists,
+            now.as_deref(),
+            &self.library,
+            |old, new| old != new,
+        );
         self.after_entries_refreshed(r);
     }
 
@@ -420,7 +438,9 @@ impl App {
                         self.t_seek_rel(us / 1000);
                     }
                 }
-                MprisAction::SetPosition(us) => self.t_seek(Duration::from_micros(us.max(0) as u64)),
+                MprisAction::SetPosition(us) => {
+                    self.t_seek(Duration::from_micros(us.max(0) as u64))
+                }
                 MprisAction::Volume(v) => self.set_volume(v as f32),
                 MprisAction::Shuffle(v) => self.set_shuffle(v),
                 MprisAction::Repeat(r) => self.set_repeat(r),
@@ -428,11 +448,8 @@ impl App {
                 MprisAction::Quit => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
                 MprisAction::OpenUri(uri) => match mpris::path_from_file_url(&uri) {
                     Some(p) => {
-                        let play = open_plays(
-                            Opener::MprisOpenUri,
-                            self.state,
-                            self.play_add_pending(),
-                        );
+                        let play =
+                            open_plays(Opener::MprisOpenUri, self.state, self.play_add_pending());
                         self.add_paths(vec![p], play);
                     }
                     None => {
@@ -455,8 +472,7 @@ impl App {
             && self.last_mpris_pos.elapsed() > Duration::from_millis(500)
         {
             self.last_mpris_pos = Instant::now();
-            self.mpris
-                .send(MprisUpdate::Position(self.position()));
+            self.mpris.send(MprisUpdate::Position(self.position()));
         }
         let nonempty = |l: Option<&Playlist>| l.is_some_and(|p| !p.is_empty());
         let play_list = self.playlists.get(self.playing_list);
@@ -554,7 +570,12 @@ impl App {
 
 /// Scan to start after one ended: the queued one, else a plain rescan when a finished scan
 /// ran over roots that have changed since.
-fn rescan_after(queued: Option<bool>, done: bool, started: &[PathBuf], now: &[PathBuf]) -> Option<bool> {
+fn rescan_after(
+    queued: Option<bool>,
+    done: bool,
+    started: &[PathBuf],
+    now: &[PathBuf],
+) -> Option<bool> {
     queued.or((done && started != now).then_some(false))
 }
 
@@ -680,7 +701,11 @@ fn forward_requests(
 /// The engine moved on by itself; advance the playlist pointer to match.
 fn sync_gapless(pl: &mut Playlist, repeat: Repeat, shuffle: bool, path: &Path) {
     let expected = pl.peek_next(repeat, shuffle, true);
-    if expected.and_then(|i| pl.tracks.get(i)).map(|t| t.path.as_path()) == Some(path) {
+    if expected
+        .and_then(|i| pl.tracks.get(i))
+        .map(|t| t.path.as_path())
+        == Some(path)
+    {
         pl.next(repeat, shuffle, true);
     } else if let Some(i) = pl.tracks.iter().position(|t| t.path == path) {
         pl.set_current(i);
@@ -720,7 +745,10 @@ mod routing_tests {
         h.tx.send(crate::audio::Command::Shutdown).unwrap();
         let start = Instant::now();
         while !h.engine_stopped() {
-            assert!(start.elapsed() < Duration::from_secs(5), "engine thread did not end");
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "engine thread did not end"
+            );
             std::thread::sleep(Duration::from_millis(1));
         }
         assert!(engine_stop_due(h.engine_stopped(), &mut reported));
@@ -735,25 +763,56 @@ mod routing_tests {
         assert!(!open_uri_plays(PlayerState::Stopped, true));
         assert!(!open_uri_plays(PlayerState::Playing, false));
         assert!(!open_uri_plays(PlayerState::Paused, false));
-        assert!(open_plays(Opener::SecondLaunch, PlayerState::Playing, false));
-        assert!(!open_plays(Opener::MprisOpenUri, PlayerState::Playing, false));
+        assert!(open_plays(
+            Opener::SecondLaunch,
+            PlayerState::Playing,
+            false
+        ));
+        assert!(!open_plays(
+            Opener::MprisOpenUri,
+            PlayerState::Playing,
+            false
+        ));
     }
 
     #[test]
     fn second_launch_plays_in_every_state() {
-        for s in [PlayerState::Playing, PlayerState::Paused, PlayerState::Stopped] {
+        for s in [
+            PlayerState::Playing,
+            PlayerState::Paused,
+            PlayerState::Stopped,
+        ] {
             for pending in [false, true] {
-                assert!(open_plays(Opener::SecondLaunch, s, pending), "{s:?} pending={pending}");
+                assert!(
+                    open_plays(Opener::SecondLaunch, s, pending),
+                    "{s:?} pending={pending}"
+                );
             }
         }
     }
 
     #[test]
     fn plain_open_uri_never_interrupts() {
-        assert!(!open_plays(Opener::MprisOpenUri, PlayerState::Playing, false));
-        assert!(!open_plays(Opener::MprisOpenUri, PlayerState::Paused, false));
-        assert!(open_plays(Opener::MprisOpenUri, PlayerState::Stopped, false));
-        assert!(!open_plays(Opener::MprisOpenUri, PlayerState::Stopped, true));
+        assert!(!open_plays(
+            Opener::MprisOpenUri,
+            PlayerState::Playing,
+            false
+        ));
+        assert!(!open_plays(
+            Opener::MprisOpenUri,
+            PlayerState::Paused,
+            false
+        ));
+        assert!(open_plays(
+            Opener::MprisOpenUri,
+            PlayerState::Stopped,
+            false
+        ));
+        assert!(!open_plays(
+            Opener::MprisOpenUri,
+            PlayerState::Stopped,
+            true
+        ));
     }
 
     #[test]
@@ -764,7 +823,10 @@ mod routing_tests {
             "file:///m/a%20b.mp3".to_string(),
         ];
         let (paths, bad) = forward_paths(&uris);
-        assert_eq!(paths, vec![PathBuf::from("/m/b.mp3"), PathBuf::from("/m/a b.mp3")]);
+        assert_eq!(
+            paths,
+            vec![PathBuf::from("/m/b.mp3"), PathBuf::from("/m/a b.mp3")]
+        );
         assert_eq!(bad, vec!["http://x/y".to_string()]);
     }
 
@@ -773,19 +835,46 @@ mod routing_tests {
         let uris = vec!["file:///m/b.mp3".to_string(), "file:///m/a.mp3".to_string()];
         let (reqs, bad) = forward_requests(&uris, PlayerState::Playing, true);
         assert!(bad.is_empty());
-        assert_eq!(reqs, vec![(vec![PathBuf::from("/m/b.mp3"), PathBuf::from("/m/a.mp3")], true)]);
-        assert!(forward_requests(&[], PlayerState::Stopped, false).0.is_empty());
+        assert_eq!(
+            reqs,
+            vec![(
+                vec![PathBuf::from("/m/b.mp3"), PathBuf::from("/m/a.mp3")],
+                true
+            )]
+        );
+        assert!(
+            forward_requests(&[], PlayerState::Stopped, false)
+                .0
+                .is_empty()
+        );
     }
 
     fn ev_all() -> Vec<Event> {
         vec![
-            Event::Loaded { info: info("/a"), token: 1 },
-            Event::Advanced { info: info("/a"), token: 1 },
+            Event::Loaded {
+                info: info("/a"),
+                token: 1,
+            },
+            Event::Advanced {
+                info: info("/a"),
+                token: 1,
+            },
             Event::StateChanged(PlayerState::Stopped),
             Event::TrackEnded { token: 1 },
-            Event::Seeked { pos: Duration::ZERO, token: 1 },
-            Event::Error { path: None, msg: "x".into() },
-            Event::LoadFailed { path: "/a".into(), msg: "x".into(), play: true, token: 1 },
+            Event::Seeked {
+                pos: Duration::ZERO,
+                token: 1,
+            },
+            Event::Error {
+                path: None,
+                msg: "x".into(),
+            },
+            Event::LoadFailed {
+                path: "/a".into(),
+                msg: "x".into(),
+                play: true,
+                token: 1,
+            },
         ]
     }
 
@@ -813,7 +902,10 @@ mod routing_tests {
     fn video_events_filtered_by_path() {
         let (a, b) = (PathBuf::from("/a"), PathBuf::from("/b"));
         let started = VideoEvent::Started(a.clone());
-        let ended = VideoEvent::Ended { path: a.clone(), error: None };
+        let ended = VideoEvent::Ended {
+            path: a.clone(),
+            error: None,
+        };
         for ev in [&started, &ended] {
             assert!(video_event_applies(ev, Some(&a)));
             assert!(!video_event_applies(ev, Some(&b)));
@@ -889,7 +981,12 @@ mod routing_tests {
     fn skip_after_failure_counts_streak() {
         let cur = Path::new("/m/1.mp3");
         let mut n = 0;
-        assert!(!skip_after_failure(Some(Path::new("/other")), cur, 3, &mut n));
+        assert!(!skip_after_failure(
+            Some(Path::new("/other")),
+            cur,
+            3,
+            &mut n
+        ));
         assert_eq!(n, 0);
         assert!(!skip_after_failure(None, cur, 3, &mut n));
         assert_eq!(n, 0);
@@ -910,7 +1007,8 @@ mod tests {
         let (tx, rx) = crossbeam_channel::unbounded();
         let (out_tx, out_rx) = crossbeam_channel::unbounded();
         for id in 1..=3 {
-            tx.send((id, PathBuf::from(format!("/m/{id}.mp3")))).unwrap();
+            tx.send((id, PathBuf::from(format!("/m/{id}.mp3"))))
+                .unwrap();
         }
         drop(tx);
         let looked = std::cell::RefCell::new(Vec::new());

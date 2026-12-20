@@ -99,7 +99,9 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
 
     if app.cfg.show_library {
         let settling_id = Id::new("khz.library.settling");
-        let was_settling = ctx.data(|d| d.get_temp::<bool>(settling_id)).unwrap_or(false);
+        let was_settling = ctx
+            .data(|d| d.get_temp::<bool>(settling_id))
+            .unwrap_or(false);
         let settling = app.window_settling();
         ctx.data_mut(|d| d.insert_temp(settling_id, settling));
         let pinned = library_pinned(settling, was_settling);
@@ -132,7 +134,11 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             .show(ui, |ui| eq_panel::show(app, ui));
     }
 
-    let border = if app.playlist_focus { app.theme.accent } else { app.theme.frame };
+    let border = if app.playlist_focus {
+        app.theme.accent
+    } else {
+        app.theme.frame
+    };
     let central = egui::CentralPanel::default()
         .frame(section_frame(app).stroke(egui::Stroke::new(1.0, border)))
         .show(ui, |ui| {
@@ -140,7 +146,12 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 playlist_panel::show(app, ui);
             }
         });
-    let press = ctx.input(|i| i.pointer.primary_pressed().then(|| i.pointer.interact_pos()).flatten());
+    let press = ctx.input(|i| {
+        i.pointer
+            .primary_pressed()
+            .then(|| i.pointer.interact_pos())
+            .flatten()
+    });
     if let Some(pos) = press {
         app.playlist_focus = app.cfg.show_playlist && central.response.rect.contains(pos);
     }
@@ -256,13 +267,18 @@ fn toasts(app: &App, ctx: &egui::Context) {
 fn resize_grip(ctx: &egui::Context, theme: &crate::theme::Theme) {
     let screen = ctx.content_rect();
     let size = 12.0;
-    let rect = egui::Rect::from_min_size(screen.max - egui::vec2(size, size), egui::vec2(size, size));
+    let rect =
+        egui::Rect::from_min_size(screen.max - egui::vec2(size, size), egui::vec2(size, size));
     egui::Area::new(Id::new("resize-grip"))
         .fixed_pos(rect.min)
         .order(egui::Order::Foreground)
         .show(ctx, |ui| {
             let (resp, painter) = ui.allocate_painter(rect.size(), egui::Sense::drag());
-            let c = if resp.hovered() { theme.accent } else { theme.frame };
+            let c = if resp.hovered() {
+                theme.accent
+            } else {
+                theme.frame
+            };
             for k in 1..=3 {
                 let o = k as f32 * 3.5;
                 painter.line_segment(

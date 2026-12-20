@@ -59,7 +59,8 @@ fn split_row(
         x
     });
     let stroke = ui.visuals().widgets.noninteractive.bg_stroke;
-    ui.painter().vline(row.inner, row.response.rect.y_range(), stroke);
+    ui.painter()
+        .vline(row.inner, row.response.rect.y_range(), stroke);
     row.inner
 }
 
@@ -187,7 +188,9 @@ fn row_enabled<R>(
 
 /// A dim, wrapped hint in the control column.
 fn hint(ui: &mut egui::Ui, text: impl Into<String>, color: egui::Color32) {
-    row(ui, "", |ui| ui.add(egui::Label::new(RichText::new(text.into()).color(color)).wrap()));
+    row(ui, "", |ui| {
+        ui.add(egui::Label::new(RichText::new(text.into()).color(color)).wrap())
+    });
 }
 
 /// The size of the framed selectable `text`: egui frames it when hovered or selected and then
@@ -284,7 +287,9 @@ fn library(app: &mut App, ui: &mut egui::Ui) {
 
     form(ui, "settings-library", |ui| {
         if app.cfg.library_roots.is_empty() {
-            row(ui, "Folders", |ui| ui.label(RichText::new("None").color(dim)));
+            row(ui, "Folders", |ui| {
+                ui.label(RichText::new("None").color(dim))
+            });
         }
         for (i, root) in app.cfg.library_roots.iter().enumerate() {
             row(ui, if i == 0 { "Folders" } else { "" }, |ui| {
@@ -353,12 +358,12 @@ fn playback(app: &mut App, ui: &mut egui::Ui) {
     let mut toggle = false;
     form(ui, "settings-playback", |ui| {
         if row_check(ui, "Gapless playback", &mut app.cfg.gapless) {
-                app.mark_cfg();
-                app.refresh_prefetch();
+            app.mark_cfg();
+            app.refresh_prefetch();
         }
         let mut video_on = app.cfg.video.enabled;
         if row_check(ui, "Video window", &mut video_on) {
-                app.set_video_enabled(video_on);
+            app.set_video_enabled(video_on);
         }
         hint(ui, video_hint, dim);
         row(ui, "Sleep timer", |ui| {
@@ -370,14 +375,26 @@ fn playback(app: &mut App, ui: &mut egui::Ui) {
                 app.cfg.sleep_minutes = m;
                 app.mark_cfg();
             }
-            let label = if app.sleep_running() { "Cancel" } else { "Start" };
+            let label = if app.sleep_running() {
+                "Cancel"
+            } else {
+                "Start"
+            };
             toggle = ui.button(label).clicked();
         });
-        hint(ui, "Ctrl+S starts or cancels. Fades out over 10 s, then pauses.", dim);
+        hint(
+            ui,
+            "Ctrl+S starts or cancels. Fades out over 10 s, then pauses.",
+            dim,
+        );
         if row_check(ui, "Notifications", &mut app.cfg.notify_track_change) {
-                app.mark_cfg();
+            app.mark_cfg();
         }
-        hint(ui, "On track change, only while the window is unfocused.", dim);
+        hint(
+            ui,
+            "On track change, only while the window is unfocused.",
+            dim,
+        );
     });
     if toggle {
         app.toggle_sleep();
@@ -426,7 +443,9 @@ fn audio(app: &mut App, ui: &mut egui::Ui) {
                 gain_changed |= ui
                     .add_enabled(
                         enabled,
-                        egui::Slider::new(v, -15.0..=15.0).step_by(0.5).suffix(" dB"),
+                        egui::Slider::new(v, -15.0..=15.0)
+                            .step_by(0.5)
+                            .suffix(" dB"),
                     )
                     .changed();
             });
@@ -490,15 +509,19 @@ fn appearance(app: &mut App, ui: &mut egui::Ui) {
 
     form(ui, "settings-appearance", |ui| {
         if row_check(ui, "Omarchy theme", &mut follow) {
-                app.set_follow_theme(follow);
+            app.set_follow_theme(follow);
         }
         if app.cfg.follow_omarchy_theme && app.theme.is_builtin() {
-            hint(ui, "No usable Omarchy colors.toml found; showing the Winamp colors", dim);
+            hint(
+                ui,
+                "No usable Omarchy colors.toml found; showing the Winamp colors",
+                dim,
+            );
         }
         if row_check_with(ui, "Double size", &mut app.cfg.double_size, |ui| {
             ui.label(RichText::new("Ctrl+D").color(dim));
         }) {
-                app.mark_cfg();
+            app.mark_cfg();
         }
         row(ui, "Frame rate", |ui| {
             let mut fps = app.cfg.animation_fps;
@@ -508,10 +531,10 @@ fn appearance(app: &mut App, ui: &mut egui::Ui) {
             }
         });
         if row_check(ui, "Remaining time", &mut app.cfg.time_remaining) {
-                app.mark_cfg();
+            app.mark_cfg();
         }
         if row_check(ui, "Cover", &mut app.cfg.show_cover) {
-                app.mark_cfg();
+            app.mark_cfg();
         }
         row(ui, "Visualization", |ui| {
             let mut v = app.cfg.visualization;
@@ -531,7 +554,11 @@ fn appearance(app: &mut App, ui: &mut egui::Ui) {
                 app.mark_cfg();
             }
         });
-        hint(ui, "Empty = automatic Nerd Font. Applies after restart.", dim);
+        hint(
+            ui,
+            "Empty = automatic Nerd Font. Applies after restart.",
+            dim,
+        );
         let check_id = Id::new("settings-font-check");
         let text = font_text.trim();
         let cached: Option<(String, Option<String>)> = ui.ctx().data(|d| d.get_temp(check_id));
@@ -582,7 +609,7 @@ fn downloads(app: &mut App, ui: &mut egui::Ui) {
         if row_check_with(ui, "Keep video", &mut app.cfg.download.keep_video, |ui| {
             ui.label(RichText::new("default of the download prompt").color(dim));
         }) {
-                app.mark_cfg();
+            app.mark_cfg();
         }
         row(ui, "Highest video height", |ui| {
             let mut h = app.cfg.download.max_height;
@@ -595,9 +622,13 @@ fn downloads(app: &mut App, ui: &mut egui::Ui) {
             }
         });
         if row_check(ui, "Whole playlists", &mut app.cfg.download.playlist) {
-                app.mark_cfg();
+            app.mark_cfg();
         }
-        hint(ui, "Off: a playlist URL downloads the linked item only.", dim);
+        hint(
+            ui,
+            "Off: a playlist URL downloads the linked item only.",
+            dim,
+        );
     });
     ui.ctx().data_mut(|d| d.insert_temp(dl_folder_id(), folder));
     ui.separator();
@@ -660,7 +691,8 @@ mod tests {
             ..Default::default()
         };
         let mut ui_fn = ui_fn;
-        ctx.run_ui(input, |ui| ui_fn(ui)).drop_without_applying_deltas();
+        ctx.run_ui(input, |ui| ui_fn(ui))
+            .drop_without_applying_deltas();
     }
 
     /// Rects of the interesting widgets of one modal frame.
@@ -740,7 +772,11 @@ mod tests {
         let mut section = Section::Library;
         let rest = settle(&ctx, Vec::new(), &mut section);
         // With `ui.separator()` the modal grows once a list item is hovered.
-        let r = settle(&ctx, vec![Event::PointerMoved(item(&rest, widest(&ctx).0))], &mut section);
+        let r = settle(
+            &ctx,
+            vec![Event::PointerMoved(item(&rest, widest(&ctx).0))],
+            &mut section,
+        );
         let st = ctx.global_style();
         let body_height = BODY_ROWS * (st.spacing.interact_size.y + st.spacing.item_spacing.y);
         assert!(
@@ -771,7 +807,11 @@ mod tests {
         let left_right =
             r.close.left() + widest(&ctx).1 + 2.0 * st.spacing.button_padding.x + 2.0 * stroke;
         let line = left_right + st.spacing.item_spacing.x + SPLIT_SPACING / 2.0;
-        assert!((r.line_x - line).abs() < 1.0, "line at {}, want {line}", r.line_x);
+        assert!(
+            (r.line_x - line).abs() < 1.0,
+            "line at {}, want {line}",
+            r.line_x
+        );
         let gap = SPLIT_SPACING / 2.0 + st.spacing.item_spacing.x;
         assert!(
             (r.right.left() - r.line_x - gap).abs() < 1.0,
@@ -788,11 +828,18 @@ mod tests {
         for i in 0..SECTIONS.len() {
             let pointer = item(&rest, i);
             let hovered = settle(&ctx, vec![Event::PointerMoved(pointer)], &mut section);
-            assert!(hovered.items[i].contains(pointer), "pointer outside item {i}");
+            assert!(
+                hovered.items[i].contains(pointer),
+                "pointer outside item {i}"
+            );
             assert_eq!(hovered.hover_count, 1, "not exactly one item hovered");
             assert_eq!(hovered.hovered, Some(i), "egui hovers another item");
             assert_eq!(
-                Rects { hovered: None, hover_count: 0, ..hovered },
+                Rects {
+                    hovered: None,
+                    hover_count: 0,
+                    ..hovered
+                },
                 rest,
                 "hover on {i} changed the layout"
             );
@@ -807,10 +854,17 @@ mod tests {
         for i in 0..SECTIONS.len() {
             let pointer = item(&rest, i);
             let hovered = settle(&ctx, vec![Event::PointerMoved(pointer)], &mut section);
-            assert_eq!(hovered.hover_count, 1, "item {i}: not exactly one item hovered");
+            assert_eq!(
+                hovered.hover_count, 1,
+                "item {i}: not exactly one item hovered"
+            );
             assert_eq!(hovered.hovered, Some(i), "egui hovers another item");
             assert_eq!(
-                Rects { hovered: None, hover_count: 0, ..hovered },
+                Rects {
+                    hovered: None,
+                    hover_count: 0,
+                    ..hovered
+                },
                 rest,
                 "hover on {i} changed the layout"
             );
@@ -852,12 +906,18 @@ mod tests {
             {
                 frame(&ctx, events.clone(), |ui| {
                     let mut v = Visualization::Scope;
-                    out = Some(ui.horizontal(|ui| {
-                        ui.label("Visualization");
-                        let rs = visualization_row(ui, &mut v);
-                        let after = ui.label("after").rect;
-                        (rs.iter().map(|r| (r.rect, r.hovered())).collect::<Vec<_>>(), after)
-                    }).inner);
+                    out = Some(
+                        ui.horizontal(|ui| {
+                            ui.label("Visualization");
+                            let rs = visualization_row(ui, &mut v);
+                            let after = ui.label("after").rect;
+                            (
+                                rs.iter().map(|r| (r.rect, r.hovered())).collect::<Vec<_>>(),
+                                after,
+                            )
+                        })
+                        .inner,
+                    );
                 });
             }
             out.unwrap()
@@ -910,7 +970,12 @@ mod tests {
                 pressed,
                 modifiers: Default::default(),
             };
-            modal_frame_with(&ctx, vec![Event::PointerMoved(target)], &mut section, &stub_body);
+            modal_frame_with(
+                &ctx,
+                vec![Event::PointerMoved(target)],
+                &mut section,
+                &stub_body,
+            );
             modal_frame_with(&ctx, vec![button(true)], &mut section, &stub_body);
             modal_frame_with(&ctx, vec![button(false)], &mut section, &stub_body);
             assert_eq!(section, *want, "click on item {i} did not switch");
@@ -992,7 +1057,10 @@ mod tests {
         }
         let first = lefts[0].1;
         for (name, x) in &lefts {
-            assert!((x - first).abs() < 0.5, "{name} control starts at {x}, want {first}: {lefts:?}");
+            assert!(
+                (x - first).abs() < 0.5,
+                "{name} control starts at {x}, want {first}: {lefts:?}"
+            );
         }
     }
 
@@ -1012,7 +1080,10 @@ mod tests {
                 .size();
             let framed = galley.y + 2.0 * ui.spacing().button_padding.y;
             let reserved = steady_size(ui, SECTIONS[i].1).y;
-            assert!(reserved >= framed, "reserved height {reserved} < framed height {framed}");
+            assert!(
+                reserved >= framed,
+                "reserved height {reserved} < framed height {framed}"
+            );
             checked = true;
         });
         assert!(checked);

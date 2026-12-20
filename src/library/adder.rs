@@ -166,9 +166,12 @@ pub fn start(paths: Vec<PathBuf>, db_path: PathBuf, repaint: egui::Context) -> J
             if cancel.is_set() {
                 break;
             }
-            collect(std::slice::from_ref(p), conn.as_ref(), &|| cancel.is_set(), &|ev| {
-                sink.send(ev)
-            });
+            collect(
+                std::slice::from_ref(p),
+                conn.as_ref(),
+                &|| cancel.is_set(),
+                &|ev| sink.send(ev),
+            );
         }
         sink.send(AddEvent::Done);
     })
@@ -278,8 +281,15 @@ mod tests {
         write_wav(&d.join("a.wav"), 800);
         write_wav(&d.join("b.wav"), 800);
         let sink = RefCell::new(Vec::new());
-        collect(std::slice::from_ref(&d), None, &|| true, &|ev| sink.borrow_mut().push(ev));
-        assert!(!sink.into_inner().iter().any(|e| matches!(e, AddEvent::Tracks(_))));
+        collect(std::slice::from_ref(&d), None, &|| true, &|ev| {
+            sink.borrow_mut().push(ev)
+        });
+        assert!(
+            !sink
+                .into_inner()
+                .iter()
+                .any(|e| matches!(e, AddEvent::Tracks(_)))
+        );
     }
 
     /// Runs `collect` with a cancel that is true only on its `n`th call (1-based);
@@ -300,7 +310,9 @@ mod tests {
     }
 
     fn tracks_sent(ev: &[AddEvent]) -> usize {
-        ev.iter().filter(|e| matches!(e, AddEvent::Tracks(_))).count()
+        ev.iter()
+            .filter(|e| matches!(e, AddEvent::Tracks(_)))
+            .count()
     }
 
     #[test]
@@ -419,8 +431,14 @@ mod tests {
     fn huge_extinf_duration_does_not_overflow() {
         let d = test_dir("adder-huge");
         let list = d.join("l.m3u");
-        std::fs::write(&list, format!("#EXTM3U\n#EXTINF:9223372036854775807,Huge\n{}\n", d.join("gone.mp3").display()))
-            .unwrap();
+        std::fs::write(
+            &list,
+            format!(
+                "#EXTM3U\n#EXTINF:9223372036854775807,Huge\n{}\n",
+                d.join("gone.mp3").display()
+            ),
+        )
+        .unwrap();
         let ev = run(&[list]);
         let tracks: Vec<&Track> = ev
             .iter()
