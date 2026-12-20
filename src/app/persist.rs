@@ -225,7 +225,7 @@ mod tests {
 
     /// Direct writes to `app.cfg` in `src`, each as a short excerpt.
     fn cfg_writes(src: &str) -> Vec<String> {
-        const IN_PLACE: [&str; 18] = [
+        const IN_PLACE: [&str; 28] = [
             "remove",
             "push",
             "insert",
@@ -233,7 +233,9 @@ mod tests {
             "retain",
             "truncate",
             "extend",
+            "extend_from_slice",
             "sort",
+            "sort_unstable",
             "sort_by",
             "dedup",
             "pop",
@@ -244,6 +246,14 @@ mod tests {
             "get_or_insert_with",
             "take",
             "replace",
+            "iter_mut",
+            "as_mut",
+            "get_mut",
+            "first_mut",
+            "last_mut",
+            "reverse",
+            "fill",
+            "resize",
         ];
         fn skip_ws(s: &str, mut i: usize) -> usize {
             while let Some(c) = s[i..].chars().next() {
@@ -254,27 +264,60 @@ mod tests {
             }
             i
         }
+        /// End of the balanced `[...]` group starting at `i` (which holds `[`).
+        fn skip_brackets(s: &str, mut i: usize) -> usize {
+            let mut depth = 0;
+            while let Some(c) = s[i..].chars().next() {
+                i += c.len_utf8();
+                match c {
+                    '[' => depth += 1,
+                    ']' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            i
+        }
         let mut hits = Vec::new();
-        for (at, _) in src.match_indices("app.cfg") {
-            let after = at + "app.cfg".len();
+        for (at, _) in src.match_indices("app") {
+            // `app\n    .cfg`: rustfmt may split the chain before `.cfg`.
+            let cfg = skip_ws(src, at + "app".len());
+            if !src[cfg..].starts_with(".cfg") {
+                continue;
+            }
+            let after = cfg + ".cfg".len();
+            if src[after..]
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
+            {
+                continue;
+            }
             let borrowed = at.checked_sub(5).and_then(|start| src.get(start..at)) == Some("&mut ");
-            // The path: `.ident` parts, with whitespace (newlines too) between them.
+            // The path: `.ident` parts and `[expr]` groups, with whitespace (newlines too) between.
             let rest = &src[after..];
             let mut end = 0;
             let mut last = "";
             loop {
                 let dot = skip_ws(rest, end);
-                if !rest[dot..].starts_with('.') {
+                if rest[dot..].starts_with('.') {
+                    let start = dot + 1;
+                    let len = rest[start..]
+                        .bytes()
+                        .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
+                        .count();
+                    last = &rest[start..start + len];
+                    end = start + len;
+                } else if rest[dot..].starts_with('[') {
+                    end = skip_brackets(rest, dot);
+                } else {
                     end = dot;
                     break;
                 }
-                let start = dot + 1;
-                let len = rest[start..]
-                    .bytes()
-                    .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
-                    .count();
-                last = &rest[start..start + len];
-                end = start + len;
             }
             let tail = &rest[end..];
             let write = if borrowed {
@@ -313,6 +356,11 @@ mod tests {
             "app.cfg.sleep_minutes += 1;",
             "app.cfg.library_roots.remove(i);",
             "app.cfg\n    .window\n    .library_w = Some(w);",
+            "app\n    .cfg\n    .gapless = v;",
+            "row_check(ui, \"x\", &mut app\n    .cfg\n    .gapless)",
+            "app.cfg.eq.bands[i] = v;",
+            "app.cfg.eq.bands[i] += 1.0;",
+            "app.cfg.library_roots.iter_mut()",
         ] {
             assert_eq!(cfg_writes(src).len(), 1, "{src:?}");
         }
