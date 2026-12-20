@@ -1043,4 +1043,62 @@ mod tests {
         let (added, _) = add_library_roots(&mut roots, vec![a]);
         assert!(!added);
     }
+
+    #[test]
+    fn mpris_requests_map_to_dispatch_actions() {
+        let table: [(MprisAction, Option<Action>); 17] = [
+            (MprisAction::PlayPause, Some(Action::TogglePlay)),
+            (MprisAction::Play, Some(Action::Resume)),
+            (MprisAction::Pause, Some(Action::Pause)),
+            (MprisAction::Stop, Some(Action::Stop)),
+            (MprisAction::Next, Some(Action::Next)),
+            (MprisAction::Previous, Some(Action::Prev)),
+            (
+                MprisAction::Seek(3_000_000),
+                Some(Action::SeekOrNext(3_000_000)),
+            ),
+            (
+                MprisAction::Seek(-2_000_000),
+                Some(Action::SeekOrNext(-2_000_000)),
+            ),
+            (
+                MprisAction::SetPosition(1_500_000),
+                Some(Action::SeekTo(Duration::from_millis(1500))),
+            ),
+            (
+                MprisAction::SetPosition(-5),
+                Some(Action::SeekTo(Duration::ZERO)),
+            ),
+            (MprisAction::Volume(0.25), Some(Action::SetVolume(0.25))),
+            (MprisAction::Shuffle(true), Some(Action::SetShuffle(true))),
+            (
+                MprisAction::Repeat(Repeat::One),
+                Some(Action::SetRepeat(Repeat::One)),
+            ),
+            (MprisAction::Raise, None),
+            (MprisAction::Quit, None),
+            (MprisAction::OpenUri("file:///a.mp3".into()), None),
+            (MprisAction::Forward(vec![]), None),
+        ];
+        for (input, expected) in table {
+            assert_eq!(
+                mpris_to_action(&input),
+                expected,
+                "unexpected mapping for {input:?}"
+            );
+        }
+
+        assert_ne!(
+            mpris_to_action(&MprisAction::Play),
+            Some(Action::Play),
+            "MPRIS Play must not restart"
+        );
+        assert!(
+            !matches!(
+                mpris_to_action(&MprisAction::Seek(1)),
+                Some(Action::SeekRel(_))
+            ),
+            "MPRIS Seek must skip past the end"
+        );
+    }
 }
