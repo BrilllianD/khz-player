@@ -1,5 +1,5 @@
 use super::*;
-use crate::audio::shared::{RG_ALBUM, RG_OFF, RG_TRACK};
+use crate::audio::{RG_ALBUM, RG_OFF, RG_TRACK};
 use crate::config::ReplayGainMode;
 use crate::playlist::Repeat;
 
@@ -245,7 +245,7 @@ impl App {
             self.notice(format!("Sleep timer: {mins} min"));
         } else {
             self.sleep = Sleep::Off;
-            self.audio.shared.sleep_gain.store(1.0);
+            self.audio.set_sleep_gain(1.0);
             self.notice("Sleep timer off");
         }
     }
@@ -263,17 +263,17 @@ impl App {
         self.sleep = next;
         match step {
             SleepStep::Idle => {}
-            SleepStep::Gain(g) => self.audio.shared.sleep_gain.store(g),
+            SleepStep::Gain(g) => self.audio.set_sleep_gain(g),
             SleepStep::Pause => {
-                self.audio.shared.sleep_gain.store(0.0);
+                self.audio.set_sleep_gain(0.0);
                 self.t_pause();
                 self.notice("Sleep timer: paused");
             }
             SleepStep::Repause => {
-                self.audio.shared.sleep_gain.store(0.0);
+                self.audio.set_sleep_gain(0.0);
                 self.t_pause();
             }
-            SleepStep::Restore => self.audio.shared.sleep_gain.store(1.0),
+            SleepStep::Restore => self.audio.set_sleep_gain(1.0),
         }
         match self.sleep {
             Sleep::Off => {}
@@ -292,7 +292,7 @@ impl App {
     pub fn set_volume(&mut self, v: f32) {
         let Some(v) = volume_input(v) else { return };
         self.cfg.volume = v;
-        self.audio.shared.volume.store(v);
+        self.audio.set_volume(v);
         if let Some(video) = &self.video {
             video.set_volume(v);
         }
@@ -303,7 +303,7 @@ impl App {
     pub fn set_balance(&mut self, b: f32) {
         let Some(b) = balance_input(b) else { return };
         self.cfg.balance = b;
-        self.audio.shared.balance.store(b);
+        self.audio.set_balance(b);
         self.mark_cfg();
     }
 
@@ -318,13 +318,11 @@ impl App {
     /// Hands the ReplayGain settings to the engine; Auto depends on shuffle.
     pub fn publish_replay_gain(&self) {
         let rg = &self.cfg.replaygain;
-        let sh = &self.audio.shared;
-        sh.rg_mode.store(
+        self.audio.set_replay_gain(
             rg_mode_code(rg.mode, self.cfg.shuffle),
-            std::sync::atomic::Ordering::Relaxed,
+            rg.preamp_db,
+            rg.untagged_db,
         );
-        sh.rg_preamp_db.store(rg.preamp_db);
-        sh.rg_untagged_db.store(rg.untagged_db);
     }
 
     pub fn set_repeat(&mut self, r: crate::playlist::Repeat) {

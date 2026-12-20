@@ -4,7 +4,7 @@ pub mod engine;
 mod mp4;
 pub mod output;
 pub mod resample;
-pub mod shared;
+mod shared;
 pub mod spectrum;
 
 use std::path::PathBuf;
@@ -16,6 +16,7 @@ use crossbeam_channel::{Receiver, Sender};
 
 pub use decoder::TrackInfo;
 use shared::Shared;
+pub use shared::{RG_ALBUM, RG_OFF, RG_TRACK};
 
 use crate::library::ReplayGain;
 
@@ -103,7 +104,7 @@ pub enum Event {
 pub struct AudioHandle {
     pub tx: Sender<Command>,
     pub events: Receiver<Event>,
-    pub shared: Arc<Shared>,
+    shared: Arc<Shared>,
     pub tap: Option<rtrb::Consumer<f32>>,
     pub init_error: Option<String>,
     /// The configured device was not found and the default is in use.
@@ -245,6 +246,43 @@ impl AudioHandle {
         let rate = self.shared.out_rate().max(1) as f64;
         Duration::from_secs_f64(self.shared.position_frames() as f64 / rate)
     }
+
+    /// Stores the output volume; the callback applies it on the next fill.
+    pub fn set_volume(&self, v: f32) {
+        self.shared.volume.store(v);
+    }
+
+    /// Stores the stereo balance; the callback applies it on the next fill.
+    pub fn set_balance(&self, b: f32) {
+        self.shared.balance.store(b);
+    }
+
+    /// Stores the sleep-timer fade multiplied into the volume target.
+    pub fn set_sleep_gain(&self, g: f32) {
+        self.shared.sleep_gain.store(g);
+    }
+
+    /// Hands the EQ curve to the callback.
+    pub fn set_eq(&self, p: &dsp::EqParams) {
+        self.shared.set_eq(p);
+    }
+
+    /// Hands the ReplayGain mode and gains to the engine.
+    pub fn set_replay_gain(&self, mode: u8, preamp_db: f32, untagged_db: f32) {
+        self.shared.rg_mode.store(mode, Ordering::Relaxed);
+        self.shared.rg_preamp_db.store(preamp_db);
+        self.shared.rg_untagged_db.store(untagged_db);
+    }
+
+    /// Output sample rate of the current stream.
+    pub fn out_rate(&self) -> u32 {
+        self.shared.out_rate()
+    }
+
+    /// True when the stream reported a fatal error or never opened.
+    pub fn device_lost(&self) -> bool {
+        self.shared.device_lost.load(Ordering::Acquire)
+    }
 }
 
 struct RepaintOnExit {
@@ -347,6 +385,32 @@ mod tests {
         assert!(!exited.load(Ordering::Acquire));
         drop(guard);
         assert!(exited.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn setters_write_the_engine_atomics() {
+        let h = AudioHandle::without_output(egui::Context::default());
+        h.set_volume(0.25);
+        h.set_balance(-0.5);
+        h.set_sleep_gain(0.75);
+        h.set_replay_gain(shared::RG_ALBUM, 3.0, -2.0);
+        let eq = dsp::EqParams {
+            enabled: true,
+            preamp_db: 1.5,
+            bands_db: [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0],
+        };
+        h.set_eq(&eq);
+
+        assert_eq!(h.shared.volume.load(), 0.25);
+        assert_eq!(h.shared.balance.load(), -0.5);
+        assert_eq!(h.shared.sleep_gain.load(), 0.75);
+        assert_eq!(h.shared.rg_mode.load(Ordering::Relaxed), shared::RG_ALBUM);
+        assert_eq!(h.shared.rg_preamp_db.load(), 3.0);
+        assert_eq!(h.shared.rg_untagged_db.load(), -2.0);
+        assert_eq!(h.shared.eq_params(), eq);
+
+        assert!(h.device_lost());
+        assert_eq!(h.out_rate(), 48000);
     }
 
     #[test]

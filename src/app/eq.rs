@@ -3,7 +3,7 @@ use super::*;
 impl App {
     pub fn push_eq(&self) {
         let e = &self.cfg.eq;
-        self.audio.shared.set_eq(&crate::audio::dsp::EqParams {
+        self.audio.set_eq(&crate::audio::dsp::EqParams {
             enabled: e.enabled,
             preamp_db: e.preamp,
             bands_db: e.bands,

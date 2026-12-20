@@ -180,11 +180,7 @@ impl App {
     /// Reopens the audio output after the device went away or never opened,
     /// at most every `REOPEN_INTERVAL`. The engine keeps its track and state.
     pub(super) fn handle_output_loss(&mut self, now: Instant) {
-        let lost = self
-            .audio
-            .shared
-            .device_lost
-            .load(std::sync::atomic::Ordering::Acquire);
+        let lost = self.audio.device_lost();
         if !lost && self.audio.init_error.is_none() {
             return;
         }

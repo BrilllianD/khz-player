@@ -229,7 +229,7 @@ impl App {
             cfg.output_device.as_deref(),
             ctx.clone(),
         );
-        let spectrum = Spectrum::new(audio.shared.out_rate());
+        let spectrum = Spectrum::new(audio.out_rate());
 
         let mut db_error = None;
         let db = match db::open(&db::default_path()) {
