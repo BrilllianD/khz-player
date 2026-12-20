@@ -30,3 +30,11 @@ why: appstreamcli 1.2.3 --strict fails on the info hint description-first-para-t
 evidence: measured: appstreamcli validate --no-net --strict exit 3 with an info hint before, exit 0 after
 result: open
 
+## 2026-12-20T11:28:23Z — Bronnikov Aleksandr
+
+phase: -
+decision: Guard test redirects stderr as well as stdout when running the staged install.sh (>/dev/null 2>&1); the plan wrote only >/dev/null.
+why: Exit status still decides and a failure prints the explicit FAIL line; update-desktop-database warned about the empty stub desktop file and polluted the otherwise clean guard-test output.
+evidence: measured: first green run printed: Could not parse file ".../prefix/share/applications/khz-player.desktop": Key file does not have group "Desktop Entry"
+result: open
+
