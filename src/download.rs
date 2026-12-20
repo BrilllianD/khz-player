@@ -625,6 +625,10 @@ mod tests {
             progress(Some(50.0), Some(50), Some(100), None, Some(3))
         );
         assert_eq!(
+            parse_line("KHZ|P|50|NA|NA|3"),
+            progress(None, Some(50), None, None, Some(3))
+        );
+        assert_eq!(
             parse_line("KHZ|P|NA|NA|NA|NA|NA"),
             progress(None, None, None, None, None)
         );

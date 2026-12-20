@@ -162,7 +162,7 @@ impl DownloadQueue {
 
     /// Requeues the identical request on a failed or cancelled row; `false` changes nothing.
     pub(super) fn retry(&mut self, id: u64) -> bool {
-        let Some(row) = self.rows.iter().find(|r| r.id == id) else {
+        let Some(row) = self.rows.iter_mut().find(|r| r.id == id) else {
             return false;
         };
         if !matches!(
@@ -172,9 +172,6 @@ impl DownloadQueue {
             return false;
         }
         let Some(req) = self.requests.get(&id).cloned() else {
-            return false;
-        };
-        let Some(row) = self.rows.iter_mut().find(|r| r.id == id) else {
             return false;
         };
         row.state = DownloadState::Queued;
