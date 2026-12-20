@@ -34,3 +34,7 @@ Slice 13 Task 1 committed: 79a64fb refactor: write config through App::update_cf
 
 C3 done: 082b8e6 adds the source-scan key check in src/app/persist.rs (cfg_writes, ui_never_writes_cfg_directly, update_cfg_marks_dirty). The C3 grep prints :0 for all 13 files of src/ui/. Still open in this task: scanner and adder on one job type with progress, terminal event, cancel handle and end-on-disconnect; engine-only atomics hidden outside src/audio. src/ui has no audio.send or audio.shared, one App::modal_open() feeds the gate, and art::find has one call site outside tests (src/app/events.rs:638).
 
+## 2026-12-20T13:00:35Z — Bronnikov Aleksandr
+
+All Done-when items met. Correction to the slice 13 Task 2 comment: scanner and adder already run on job::Job with progress, terminal event, cancel and end-on-disconnect (epic 148 Part C, slice 2), and engine-only atomics are private to src/audio since 463bfb3 (slice 3). Remaining items closed in 0.5.0: art::find has one call site (791ddc6, slice 12); src/ui never writes cfg directly, enforced by the source-scan test in src/app/persist.rs (082b8e6, fix 2225fcd, slice 13). Reviews approved; findings in ~/mem/projects/khz-player/runs/khz-0.5.0/slice-1{2,3}-findings.md.
+
