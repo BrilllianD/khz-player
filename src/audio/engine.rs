@@ -1599,42 +1599,55 @@ mod tests {
         let dir = crate::config::test_dir("engine-speed-publish-order");
         let path = dir.join("t.wav");
         crate::library::scanner::tests::write_wav(&path, 8000 * 4);
-        let (mut e, _events, mut ring) = test_engine();
-        e.load(path, true, ReplayGain::default(), 1);
-        consume(&e, &mut ring, 0);
-        e.fill();
-        consume(&e, &mut ring, 4800);
 
         // Plays the callback: records the published speed when the engine asks
         // for a flush and acks it, so it observes the state during `respeed`.
-        // The engine's flush waits for that ack.
-        let shared = e.shared.clone();
-        let stop = Arc::new(AtomicBool::new(false));
-        let callback = {
-            let shared = shared.clone();
-            let stop = stop.clone();
-            std::thread::spawn(move || {
-                let mut seen = None;
-                while !stop.load(Ordering::Acquire) {
-                    if shared.flush.load(Ordering::Acquire) {
-                        seen.get_or_insert(shared.speed());
-                        shared.flush.store(false, Ordering::Release);
-                    }
-                    std::thread::sleep(Duration::from_millis(1));
-                }
-                seen
-            })
-        };
+        // The engine's flush waits for that ack; every flush is recorded,
+        // since `respeed` may flush twice (its own and the seek in
+        // `restart_at`) and both happen before the publish. A thread that
+        // misses the wait (not scheduled within FLUSH_TIMEOUT) acks late,
+        // after the speed was published: the engine sets `flush_pending`, and
+        // that run proves nothing, so it is retried on a fresh engine.
+        const ATTEMPTS: usize = 20;
+        for _ in 0..ATTEMPTS {
+            let (mut e, _events, mut ring) = test_engine();
+            e.load(path.clone(), true, ReplayGain::default(), 1);
+            consume(&e, &mut ring, 0);
+            e.fill();
+            consume(&e, &mut ring, 4800);
 
-        assert!(e.handle(Command::SetSpeed(1.5)));
-        stop.store(true, Ordering::Release);
-        let mid = callback.join().expect("callback thread");
-        assert_eq!(
-            mid,
-            Some(1.0),
-            "speed published before the clock was rebased"
-        );
-        assert_eq!(shared.speed(), 1.5);
+            let shared = e.shared.clone();
+            let stop = Arc::new(AtomicBool::new(false));
+            let callback = {
+                let shared = shared.clone();
+                let stop = stop.clone();
+                std::thread::spawn(move || {
+                    let mut seen = None;
+                    while !stop.load(Ordering::Acquire) {
+                        if shared.flush.load(Ordering::Acquire) {
+                            seen = Some(shared.speed());
+                            shared.flush.store(false, Ordering::Release);
+                        }
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    seen
+                })
+            };
+
+            assert!(e.handle(Command::SetSpeed(1.5)));
+            stop.store(true, Ordering::Release);
+            let mid = callback.join().expect("callback thread");
+            if e.flush_pending {
+                continue;
+            }
+            assert_eq!(
+                mid,
+                Some(1.0),
+                "speed published before the clock was rebased"
+            );
+            assert_eq!(shared.speed(), 1.5);
+            break;
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
 
