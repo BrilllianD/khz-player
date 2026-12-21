@@ -35,20 +35,41 @@ const FALLBACK_CANDIDATES: usize = 3;
 /// Longest `fc-match` is given before start-up goes on without it.
 const FC_MATCH_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// Why `run_with_timeout` did not return stdout.
+#[derive(Debug)]
+enum RunError {
+    /// The process could not be started, for example a missing binary.
+    Spawn(String),
+    /// The process ran past the limit and was killed.
+    Timeout(Duration),
+    /// Any other failure: wait error, unreadable stdout, non-zero exit.
+    Other(String),
+}
+
+impl std::fmt::Display for RunError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Spawn(e) => write!(f, "cannot run: {e}"),
+            Self::Timeout(limit) => write!(f, "timed out after {limit:?}"),
+            Self::Other(e) => f.write_str(e),
+        }
+    }
+}
+
 /// Runs `cmd` and returns its stdout; kills it and fails past `limit`.
 ///
 /// A thread drains stdout while the child runs, so output larger than the pipe buffer does not
 /// block the child (sorted `fc-match` output can reach that size).
-fn run_with_timeout(mut cmd: Command, limit: Duration) -> Result<Vec<u8>, String> {
+fn run_with_timeout(mut cmd: Command, limit: Duration) -> Result<Vec<u8>, RunError> {
     let mut child = cmd
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
-        .map_err(|e| format!("cannot run: {e}"))?;
+        .map_err(|e| RunError::Spawn(e.to_string()))?;
     let mut so = child
         .stdout
         .take()
-        .ok_or_else(|| "no stdout pipe".to_string())?;
+        .ok_or_else(|| RunError::Other("no stdout pipe".to_string()))?;
     let reader = std::thread::spawn(move || {
         let mut out = Vec::new();
         so.read_to_end(&mut out).map_err(|e| e.to_string())?;
@@ -63,22 +84,23 @@ fn run_with_timeout(mut cmd: Command, limit: Duration) -> Result<Vec<u8>, String
                 let _ = child.kill();
                 let _ = child.wait();
                 let _ = reader.join();
-                return Err(e.to_string());
+                return Err(RunError::Other(e.to_string()));
             }
         }
         if start.elapsed() >= limit {
             let _ = child.kill();
             let _ = child.wait();
             let _ = reader.join();
-            return Err(format!("timed out after {limit:?}"));
+            return Err(RunError::Timeout(limit));
         }
         std::thread::sleep(Duration::from_millis(10));
     };
     let out = reader
         .join()
-        .map_err(|_| "stdout reader panicked".to_string())??;
+        .map_err(|_| RunError::Other("stdout reader panicked".to_string()))?
+        .map_err(RunError::Other)?;
     if !status.success() {
-        return Err(format!("exit {status}"));
+        return Err(RunError::Other(format!("exit {status}")));
     }
     Ok(out)
 }
@@ -98,7 +120,7 @@ fn fc(args: &[&str]) -> Option<String> {
         Ok(out) => String::from_utf8(out).ok(),
         Err(e) => {
             tracing::warn!("fc-match: {e}");
-            if e.starts_with("timed out") || e.starts_with("cannot run") {
+            if matches!(e, RunError::Spawn(_) | RunError::Timeout(_)) {
                 FC_GAVE_UP.store(true, Ordering::Relaxed);
             }
             None
@@ -330,22 +352,29 @@ struct Face {
 }
 
 /// Parses sorted `fc-match` output of `"<file>\t<index>\t<langs>"` lines and keeps the faces
-/// whose `|`-separated langset contains `lang` exactly, in order. Only the low 16 bits of the
-/// index are the face number: fontconfig stores a named-instance number (a variable font
-/// instance) in the upper bits, and egui cannot load those as collection indices.
+/// whose `|`-separated langset contains `lang` exactly, in order, once per masked `(path, index)`.
+/// Only the low 16 bits of the index are the face number: fontconfig stores a named-instance
+/// number (a variable font instance) in the upper bits, and egui cannot load those as collection
+/// indices. Several instances of one face mask to the same pair and would otherwise be loaded
+/// again and again.
 fn lang_faces(out: &str, lang: &str) -> Vec<(PathBuf, u32)> {
-    out.lines()
-        .filter_map(|line| {
-            let mut fields = line.split('\t');
-            let file = fields.next()?;
-            let index = fields.next()?.parse::<u32>().ok()? & 0xFFFF;
-            let langs = fields.next()?;
-            langs
-                .split('|')
-                .any(|l| l == lang)
-                .then(|| (PathBuf::from(file), index))
-        })
-        .collect()
+    let mut faces: Vec<(PathBuf, u32)> = Vec::new();
+    for line in out.lines() {
+        let mut fields = line.split('\t');
+        let Some(file) = fields.next() else { continue };
+        let Some(index) = fields.next().and_then(|i| i.parse::<u32>().ok()) else {
+            continue;
+        };
+        let index = index & 0xFFFF;
+        let Some(langs) = fields.next() else { continue };
+        if langs.split('|').any(|l| l == lang) {
+            let face = (PathBuf::from(file), index);
+            if !faces.contains(&face) {
+                faces.push(face);
+            }
+        }
+    }
+    faces
 }
 
 /// True when face `index` of `bytes` has vector outlines: a `glyf`, `CFF ` or `CFF2` table.
@@ -507,15 +536,22 @@ mod tests {
         sleep.arg("5");
         let t = Instant::now();
         let e = run_with_timeout(sleep, Duration::from_millis(100)).unwrap_err();
-        assert!(e.starts_with("timed out"), "{e}");
+        assert!(matches!(e, RunError::Timeout(_)), "{e:?}");
         assert!(t.elapsed() < Duration::from_secs(1));
         let mut ok = Command::new("printf");
         ok.arg("x");
         assert_eq!(
-            run_with_timeout(ok, Duration::from_secs(5)),
-            Ok(b"x".to_vec())
+            run_with_timeout(ok, Duration::from_secs(5)).unwrap(),
+            b"x".to_vec()
         );
         assert!(run_with_timeout(Command::new("false"), Duration::from_secs(5)).is_err());
+    }
+
+    #[test]
+    fn run_with_timeout_reports_missing_binary() {
+        let missing = Command::new("/nonexistent/khz-fc-match");
+        let e = run_with_timeout(missing, Duration::from_secs(1)).unwrap_err();
+        assert!(matches!(e, RunError::Spawn(_)), "{e:?}");
     }
 
     #[test]
@@ -665,6 +701,18 @@ mod tests {
         assert!(has_outlines(&sfnt(&[b"CFF2"]), 0));
         assert!(!has_outlines(&sfnt(&[b"EBDT", b"EBLC"]), 0));
         assert!(!has_outlines(b"junk", 0));
+
+        let glyf = sfnt(&[b"head", b"glyf"]);
+        let bitmap = sfnt(&[b"EBDT", b"EBLC"]);
+        let first = 12 + 4 * 2;
+        let coll = ttc(
+            2,
+            &[first as u32, (first + glyf.len()) as u32],
+            &[glyf, bitmap].concat(),
+        );
+        assert!(has_outlines(&coll, 0));
+        assert!(!has_outlines(&coll, 1));
+        assert!(!has_outlines(&coll, 2));
     }
 
     #[test]
@@ -715,6 +763,7 @@ mod tests {
         let out = "/usr/share/fonts/liberation/LiberationSans-Regular.ttf\t0\ten|de|fr\n\
 /usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc\t2\tja|zh-cn|ko\n\
 /usr/share/fonts/noto-cjk/NotoSansCJK-VF.ttc\t65536\tja|zh-cn|ko\n\
+/usr/share/fonts/noto-cjk/NotoSansCJK-VF.ttc\t131072\tja|zh-cn|ko\n\
 /x/broken.ttf\tx\tja\n\
 /x/not-arabic.ttf\t0\tbar|mar\n";
         assert_eq!(
