@@ -44,7 +44,7 @@ fn run_with_timeout(mut cmd: Command, limit: Duration) -> Result<Vec<u8>, String
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| format!("cannot run: {e}"))?;
     let mut so = child
         .stdout
         .take()
@@ -83,7 +83,8 @@ fn run_with_timeout(mut cmd: Command, limit: Duration) -> Result<Vec<u8>, String
     Ok(out)
 }
 
-/// Set once an `fc-match` call times out, so the remaining calls do not stack more 2 s waits.
+/// Set once an `fc-match` call times out or cannot be spawned, so the remaining calls neither
+/// stack more 2 s waits nor repeat the spawn warning.
 static FC_GAVE_UP: AtomicBool = AtomicBool::new(false);
 
 /// Runs `fc-match` with `args` and returns its stdout.
@@ -97,7 +98,7 @@ fn fc(args: &[&str]) -> Option<String> {
         Ok(out) => String::from_utf8(out).ok(),
         Err(e) => {
             tracing::warn!("fc-match: {e}");
-            if e.starts_with("timed out") {
+            if e.starts_with("timed out") || e.starts_with("cannot run") {
                 FC_GAVE_UP.store(true, Ordering::Relaxed);
             }
             None
@@ -138,21 +139,16 @@ fn push_unique(dirs: &mut Vec<PathBuf>, p: PathBuf) {
 }
 
 /// Font directories in search order: the XDG data home, `~/.fonts`, then the XDG data dirs,
-/// each with `/fonts` appended. Relative and empty entries are skipped.
+/// each with `/fonts` appended. A relative or empty value counts as unset, per the XDG spec.
 fn font_dirs(
     data_home: Option<OsString>,
     home: Option<PathBuf>,
     data_dirs: Option<OsString>,
 ) -> Vec<PathBuf> {
     let mut dirs = Vec::new();
-    match data_home.filter(|d| !d.is_empty()) {
-        Some(d) => {
-            let d = PathBuf::from(d);
-            if d.is_absolute() {
-                push_unique(&mut dirs, d.join("fonts"));
-            }
-        }
-        None => {
+    match data_home.filter(|d| !d.is_empty()).map(PathBuf::from) {
+        Some(d) if d.is_absolute() => push_unique(&mut dirs, d.join("fonts")),
+        _ => {
             if let Some(home) = &home {
                 push_unique(&mut dirs, home.join(".local/share/fonts"));
             }
@@ -161,13 +157,19 @@ fn font_dirs(
     if let Some(home) = &home {
         push_unique(&mut dirs, home.join(".fonts"));
     }
-    let data_dirs = data_dirs
+    let absolute = |value: &OsString| -> Vec<PathBuf> {
+        std::env::split_paths(value)
+            .filter(|e| !e.as_os_str().is_empty() && e.is_absolute())
+            .collect()
+    };
+    let mut entries = data_dirs
         .filter(|d| !d.is_empty())
-        .unwrap_or_else(|| OsString::from("/usr/local/share:/usr/share"));
-    for entry in std::env::split_paths(&data_dirs) {
-        if entry.as_os_str().is_empty() || entry.is_relative() {
-            continue;
-        }
+        .map(|d| absolute(&d))
+        .unwrap_or_default();
+    if entries.is_empty() {
+        entries = absolute(&OsString::from("/usr/local/share:/usr/share"));
+    }
+    for entry in entries {
         push_unique(&mut dirs, entry.join("fonts"));
     }
     dirs
@@ -328,13 +330,15 @@ struct Face {
 }
 
 /// Parses sorted `fc-match` output of `"<file>\t<index>\t<langs>"` lines and keeps the faces
-/// whose `|`-separated langset contains `lang` exactly, in order.
+/// whose `|`-separated langset contains `lang` exactly, in order. Only the low 16 bits of the
+/// index are the face number: fontconfig stores a named-instance number (a variable font
+/// instance) in the upper bits, and egui cannot load those as collection indices.
 fn lang_faces(out: &str, lang: &str) -> Vec<(PathBuf, u32)> {
     out.lines()
         .filter_map(|line| {
             let mut fields = line.split('\t');
             let file = fields.next()?;
-            let index = fields.next()?.parse::<u32>().ok()?;
+            let index = fields.next()?.parse::<u32>().ok()? & 0xFFFF;
             let langs = fields.next()?;
             langs
                 .split('|')
@@ -344,8 +348,50 @@ fn lang_faces(out: &str, lang: &str) -> Vec<(PathBuf, u32)> {
         .collect()
 }
 
+/// True when face `index` of `bytes` has vector outlines: a `glyf`, `CFF ` or `CFF2` table.
+/// Bitmap-only faces (`.otb`) pass `parseable_at`, but egui has no glyphs to draw from them.
+fn has_outlines(bytes: &[u8], index: u32) -> bool {
+    let base = if bytes.len() >= 12 && &bytes[..4] == b"ttcf" {
+        match be_u32(bytes, 12 + 4 * index as usize) {
+            Some(off) => off as usize,
+            None => return false,
+        }
+    } else {
+        0
+    };
+    (|| {
+        let count_at = base.checked_add(4)?;
+        let count = u16::from_be_bytes(
+            bytes
+                .get(count_at..count_at.checked_add(2)?)?
+                .try_into()
+                .ok()?,
+        );
+        let tag = |i: usize| -> Option<&[u8]> {
+            let at = base.checked_add(12)?.checked_add(i.checked_mul(16)?)?;
+            bytes.get(at..at.checked_add(4)?)
+        };
+        Some(
+            (0..count as usize)
+                .any(|i| tag(i).is_some_and(|t| t == b"glyf" || t == b"CFF " || t == b"CFF2")),
+        )
+    })()
+    .unwrap_or(false)
+}
+
+/// Logs one warning per language, and only when it has candidate failures and none loaded.
+fn warn_fallback_failed(lang: &str, failures: &[String]) {
+    if !failures.is_empty() {
+        tracing::warn!(
+            "fallback font ({lang}): no usable font ({})",
+            failures.join("; ")
+        );
+    }
+}
+
 /// Loads a system face for each language in `FALLBACK_LANGS`, skipping faces already chosen
-/// (or the primary at index 0) and trying at most `FALLBACK_CANDIDATES` per language.
+/// (or the primary at index 0) and trying at most `FALLBACK_CANDIDATES` per language. When no
+/// candidate loads, logs one warning for that language.
 fn find_fallbacks(primary: Option<&Path>) -> Vec<Face> {
     let mut faces: Vec<Face> = Vec::new();
     let mut chosen: Vec<(PathBuf, u32)> = Vec::new();
@@ -359,6 +405,8 @@ fn find_fallbacks(primary: Option<&Path>) -> Vec<Face> {
             continue;
         };
         let mut tried = 0;
+        let mut failures: Vec<String> = Vec::new();
+        let mut loaded = false;
         for (path, index) in lang_faces(&out, lang) {
             if tried >= FALLBACK_CANDIDATES {
                 break;
@@ -371,7 +419,7 @@ fn find_fallbacks(primary: Option<&Path>) -> Vec<Face> {
             }
             tried += 1;
             match load_face(&path, index, false) {
-                Ok(bytes) => {
+                Ok(bytes) if has_outlines(&bytes, index) => {
                     let face = Face {
                         name: format!("fallback-{lang}"),
                         path,
@@ -385,10 +433,15 @@ fn find_fallbacks(primary: Option<&Path>) -> Vec<Face> {
                     );
                     chosen.push((face.path.clone(), face.index));
                     faces.push(face);
+                    loaded = true;
                     break;
                 }
-                Err(r) => tracing::warn!("fallback font ({lang}) {}: {r}", path.display()),
+                Ok(_) => failures.push(format!("{}: no outlines", path.display())),
+                Err(r) => failures.push(format!("{}: {r}", path.display())),
             }
+        }
+        if !loaded {
+            warn_fallback_failed(lang, &failures);
         }
     }
     faces
@@ -533,6 +586,88 @@ mod tests {
     }
 
     #[test]
+    fn relative_xdg_values_fall_back_to_defaults() {
+        let home = PathBuf::from("/home/u");
+        let dirs = font_dirs(
+            Some("rel/data".into()),
+            Some(home.clone()),
+            Some("rel/share".into()),
+        );
+        assert_eq!(
+            dirs,
+            vec![
+                home.join(".local/share/fonts"),
+                home.join(".fonts"),
+                PathBuf::from("/usr/local/share/fonts"),
+                PathBuf::from("/usr/share/fonts"),
+            ]
+        );
+    }
+
+    #[test]
+    fn fallback_failures_log_one_warning_per_language() {
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Clone)]
+        struct Buf(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Buf {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(b);
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Buf {
+            type Writer = Buf;
+            fn make_writer(&'a self) -> Buf {
+                self.clone()
+            }
+        }
+
+        let buf = Buf(Arc::new(Mutex::new(Vec::new())));
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .with_writer(buf.clone())
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            warn_fallback_failed(
+                "ja",
+                &[
+                    "/a.ttf: no outlines".into(),
+                    "/b.ttf: not a TrueType/OpenType font".into(),
+                    "/c.ttf: no such file".into(),
+                ],
+            );
+            warn_fallback_failed("th", &[]);
+        });
+        let log = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+        assert_eq!(log.matches("fallback font (ja)").count(), 1, "{log}");
+        assert!(!log.contains("fallback font (th)"), "{log}");
+    }
+
+    #[test]
+    fn has_outlines_rejects_bitmap_only_faces() {
+        fn sfnt(tags: &[&[u8; 4]]) -> Vec<u8> {
+            let mut v = vec![0, 1, 0, 0];
+            v.extend((tags.len() as u16).to_be_bytes());
+            v.extend([0; 6]);
+            for tag in tags {
+                v.extend(*tag);
+                v.extend([0; 12]);
+            }
+            v
+        }
+        assert!(has_outlines(&sfnt(&[b"head", b"glyf"]), 0));
+        assert!(has_outlines(&sfnt(&[b"CFF "]), 0));
+        assert!(has_outlines(&sfnt(&[b"CFF2"]), 0));
+        assert!(!has_outlines(&sfnt(&[b"EBDT", b"EBLC"]), 0));
+        assert!(!has_outlines(b"junk", 0));
+    }
+
+    #[test]
     fn probe_finds_nested_by_rank() {
         let root = test_dir("font-probe");
         let a = root.join("a");
@@ -579,14 +714,21 @@ mod tests {
     fn lang_faces_filters_by_lang() {
         let out = "/usr/share/fonts/liberation/LiberationSans-Regular.ttf\t0\ten|de|fr\n\
 /usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc\t2\tja|zh-cn|ko\n\
+/usr/share/fonts/noto-cjk/NotoSansCJK-VF.ttc\t65536\tja|zh-cn|ko\n\
 /x/broken.ttf\tx\tja\n\
 /x/not-arabic.ttf\t0\tbar|mar\n";
         assert_eq!(
             lang_faces(out, "ja"),
-            vec![(
-                PathBuf::from("/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc"),
-                2
-            )]
+            vec![
+                (
+                    PathBuf::from("/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc"),
+                    2
+                ),
+                (
+                    PathBuf::from("/usr/share/fonts/noto-cjk/NotoSansCJK-VF.ttc"),
+                    0
+                ),
+            ]
         );
         assert!(lang_faces(out, "ar").is_empty());
     }
