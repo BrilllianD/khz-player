@@ -26,7 +26,7 @@ license=('GPL-3.0-or-later')
 # libEGL/libGL (libglvnd). fc-match (fontconfig) is spawned at run time.
 depends=('alsa-lib' 'fontconfig' 'gcc-libs' 'glibc' 'hicolor-icon-theme' 'libglvnd'
          'libxkbcommon' 'mpv')
-makedepends=('cargo' 'cmake')
+makedepends=('cargo' 'cmake' 'clang')
 optdepends=('pipewire-pulse: named output devices (PulseAudio protocol)'
             'pulseaudio: named output devices without PipeWire'
             'yt-dlp: download URLs (Ctrl+L)'

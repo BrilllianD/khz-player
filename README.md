@@ -82,8 +82,9 @@ The package `khz-player` conflicts with `khz-player-git`.
 
 ## Build and run
 
-Needs Rust 1.98 or newer, plus ALSA development headers (`alsa-lib`), `cmake` and a C
-compiler (the bundled libopus is built from source), `pkg-config`, and libmpv with client
+Needs Rust 1.98 or newer, plus ALSA development headers (`alsa-lib`), `cmake`, a C and
+C++ compiler, libclang (`clang` on Arch, `libclang-dev` on Debian and Ubuntu; the bundled
+libopus and the time-stretch library are built from source), `pkg-config`, and libmpv with client
 API 2, i.e. mpv 0.35 or newer (`mpv` on Arch, `libmpv-dev` on Debian 13 and Ubuntu 24.04+,
 `mpv-devel` on Fedora). Without libmpv, build with
 `cargo build --release --no-default-features` (or add `--no-default-features` to

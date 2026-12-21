@@ -6,6 +6,8 @@ pub mod output;
 pub mod resample;
 mod shared;
 pub mod spectrum;
+#[cfg_attr(not(test), allow(dead_code))]
+pub mod stretch;
 
 use std::path::PathBuf;
 use std::sync::Arc;
