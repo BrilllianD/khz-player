@@ -26,36 +26,59 @@ const NERD_FAMILIES: &[&str] = &[
 /// is depth 0.
 const MAX_DEPTH: usize = 4;
 
+/// Scripts that get a fallback face: Japanese, Thai, Arabic.
+const FALLBACK_LANGS: &[&str] = &["ja", "th", "ar"];
+
+/// How many `fc-match` candidates per language are tried before giving up on it.
+const FALLBACK_CANDIDATES: usize = 3;
+
 /// Longest `fc-match` is given before start-up goes on without it.
 const FC_MATCH_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Runs `cmd` and returns its stdout; kills it and fails past `limit`.
+///
+/// A thread drains stdout while the child runs, so output larger than the pipe buffer does not
+/// block the child (sorted `fc-match` output can reach that size).
 fn run_with_timeout(mut cmd: Command, limit: Duration) -> Result<Vec<u8>, String> {
     let mut child = cmd
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
         .map_err(|e| e.to_string())?;
+    let mut so = child
+        .stdout
+        .take()
+        .ok_or_else(|| "no stdout pipe".to_string())?;
+    let reader = std::thread::spawn(move || {
+        let mut out = Vec::new();
+        so.read_to_end(&mut out).map_err(|e| e.to_string())?;
+        Ok::<Vec<u8>, String>(out)
+    });
     let start = Instant::now();
     let status = loop {
         match child.try_wait() {
             Ok(Some(st)) => break st,
             Ok(None) => {}
-            Err(e) => return Err(e.to_string()),
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = reader.join();
+                return Err(e.to_string());
+            }
         }
         if start.elapsed() >= limit {
             let _ = child.kill();
             let _ = child.wait();
+            let _ = reader.join();
             return Err(format!("timed out after {limit:?}"));
         }
         std::thread::sleep(Duration::from_millis(10));
     };
+    let out = reader
+        .join()
+        .map_err(|_| "stdout reader panicked".to_string())??;
     if !status.success() {
         return Err(format!("exit {status}"));
-    }
-    let mut out = Vec::new();
-    if let Some(mut so) = child.stdout.take() {
-        so.read_to_end(&mut out).map_err(|e| e.to_string())?;
     }
     Ok(out)
 }
@@ -207,10 +230,10 @@ fn be_u32(b: &[u8], at: usize) -> Option<u32> {
     Some(u32::from_be_bytes(s.try_into().ok()?))
 }
 
-/// Mirrors `FontRef::from_index(bytes, 0)` of read-fonts 0.41.0, the only fallible call in
+/// Mirrors `FontRef::from_index(bytes, index)` of read-fonts 0.41.0, the only fallible call in
 /// `FontFace::new` of epaint 0.36.2, which panics on `Err`. An egui upgrade must re-check
 /// `FontFace::new` and this function.
-fn parseable(bytes: &[u8]) -> bool {
+fn parseable_at(bytes: &[u8], index: u32) -> bool {
     const VERSIONS: [u32; 3] = [0x0001_0000, 0x4F54_544F, 0x7472_7565];
     let sfnt_at = |off: usize| {
         off.checked_add(12).is_some_and(|end| end <= bytes.len())
@@ -221,13 +244,22 @@ fn parseable(bytes: &[u8]) -> bool {
         let Some(n) = be_u32(bytes, 8).filter(|&n| n >= 1) else {
             return false;
         };
+        if index >= n {
+            return false;
+        }
         let offsets_end = (n as usize).checked_mul(4).and_then(|l| l.checked_add(12));
         if offsets_end.is_none_or(|end| end > bytes.len()) {
             return false;
         }
-        return be_u32(bytes, 12).is_some_and(|off| sfnt_at(off as usize));
+        return be_u32(bytes, 12 + 4 * index as usize).is_some_and(|off| sfnt_at(off as usize));
     }
-    sfnt_at(0)
+    index == 0 && sfnt_at(0)
+}
+
+/// `parseable_at` for the face index zero; the tests use it to check the mirror.
+#[cfg(test)]
+fn parseable(bytes: &[u8]) -> bool {
+    parseable_at(bytes, 0)
 }
 
 /// Largest font file read; real font files are far smaller.
@@ -237,21 +269,27 @@ fn size_rejection(len: u64) -> Option<&'static str> {
     (len > MAX_FONT_BYTES).then_some("file too large")
 }
 
-/// Reads `path` and returns its bytes when egui can load them, else the reason text.
-fn load(path: &Path) -> Result<Vec<u8>, String> {
+/// Reads `path` and returns its bytes when egui can load face `index` of it, else the reason
+/// text. `limit` applies the 64 MiB size check (the primary font keeps it).
+fn load_face(path: &Path, index: u32, limit: bool) -> Result<Vec<u8>, String> {
     let meta = std::fs::metadata(path).map_err(|e| e.to_string())?;
     if !meta.is_file() {
         return Err("not a regular file".into());
     }
-    if let Some(r) = size_rejection(meta.len()) {
+    if limit && let Some(r) = size_rejection(meta.len()) {
         return Err(r.into());
     }
     let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
-    if parseable(&bytes) {
+    if parseable_at(&bytes, index) {
         Ok(bytes)
     } else {
         Err("not a TrueType/OpenType font".into())
     }
+}
+
+/// Reads face zero of `path` and returns its bytes when egui can load them, else the reason.
+fn load(path: &Path) -> Result<Vec<u8>, String> {
+    load_face(path, 0, true)
 }
 
 /// `Some("Rejected: <reason>")` when `path` cannot be installed, `None` when it can.
@@ -281,11 +319,90 @@ fn find(configured: Option<&Path>, dirs: &[PathBuf]) -> Option<(PathBuf, Vec<u8>
         })
 }
 
-/// Returns true when a Nerd Font was installed (icon glyphs available).
-pub fn install(ctx: &egui::Context, configured: Option<&Path>) -> bool {
+/// A loaded fallback font face.
+struct Face {
+    name: String,
+    path: PathBuf,
+    index: u32,
+    bytes: Vec<u8>,
+}
+
+/// Parses sorted `fc-match` output of `"<file>\t<index>\t<langs>"` lines and keeps the faces
+/// whose `|`-separated langset contains `lang` exactly, in order.
+fn lang_faces(out: &str, lang: &str) -> Vec<(PathBuf, u32)> {
+    out.lines()
+        .filter_map(|line| {
+            let mut fields = line.split('\t');
+            let file = fields.next()?;
+            let index = fields.next()?.parse::<u32>().ok()?;
+            let langs = fields.next()?;
+            langs
+                .split('|')
+                .any(|l| l == lang)
+                .then(|| (PathBuf::from(file), index))
+        })
+        .collect()
+}
+
+/// Loads a system face for each language in `FALLBACK_LANGS`, skipping faces already chosen
+/// (or the primary at index 0) and trying at most `FALLBACK_CANDIDATES` per language.
+fn find_fallbacks(primary: Option<&Path>) -> Vec<Face> {
+    let mut faces: Vec<Face> = Vec::new();
+    let mut chosen: Vec<(PathBuf, u32)> = Vec::new();
+    for lang in FALLBACK_LANGS {
+        let Some(out) = fc(&[
+            "-s",
+            "-f",
+            "%{file}\t%{index}\t%{lang}\n",
+            &format!(":lang={lang}"),
+        ]) else {
+            continue;
+        };
+        let mut tried = 0;
+        for (path, index) in lang_faces(&out, lang) {
+            if tried >= FALLBACK_CANDIDATES {
+                break;
+            }
+            if chosen.contains(&(path.clone(), index)) {
+                continue;
+            }
+            if primary.is_some_and(|p| p == path && index == 0) {
+                continue;
+            }
+            tried += 1;
+            match load_face(&path, index, false) {
+                Ok(bytes) => {
+                    let face = Face {
+                        name: format!("fallback-{lang}"),
+                        path,
+                        index,
+                        bytes,
+                    };
+                    tracing::info!(
+                        "fallback font ({lang}): {} #{}",
+                        face.path.display(),
+                        face.index
+                    );
+                    chosen.push((face.path.clone(), face.index));
+                    faces.push(face);
+                    break;
+                }
+                Err(r) => tracing::warn!("fallback font ({lang}) {}: {r}", path.display()),
+            }
+        }
+    }
+    faces
+}
+
+/// Assembles the egui font definitions: the primary (if any) first in both families, then the
+/// egui defaults, then each fallback in order. The bool says whether the primary is a Nerd Font.
+fn definitions(
+    primary: Option<(PathBuf, Vec<u8>)>,
+    fallbacks: Vec<Face>,
+) -> (FontDefinitions, bool) {
     let mut defs = FontDefinitions::default();
     let mut nerd = false;
-    if let Some((path, bytes)) = find(configured, &system_font_dirs()) {
+    if let Some((path, bytes)) = primary {
         defs.font_data
             .insert("system-mono".into(), Arc::new(FontData::from_owned(bytes)));
         for fam in [FontFamily::Monospace, FontFamily::Proportional] {
@@ -295,8 +412,33 @@ pub fn install(ctx: &egui::Context, configured: Option<&Path>) -> bool {
                 .insert(0, "system-mono".into());
         }
         nerd = path.to_string_lossy().contains("Nerd");
+    }
+    for face in fallbacks {
+        defs.font_data.insert(
+            face.name.clone(),
+            Arc::new(FontData {
+                index: face.index,
+                ..FontData::from_owned(face.bytes)
+            }),
+        );
+        for fam in [FontFamily::Monospace, FontFamily::Proportional] {
+            defs.families
+                .entry(fam)
+                .or_default()
+                .push(face.name.clone());
+        }
+    }
+    (defs, nerd)
+}
+
+/// Returns true when a Nerd Font was installed (icon glyphs available).
+pub fn install(ctx: &egui::Context, configured: Option<&Path>) -> bool {
+    let primary = find(configured, &system_font_dirs());
+    if let Some((path, _)) = &primary {
         tracing::info!("font: {}", path.display());
     }
+    let fallbacks = find_fallbacks(primary.as_ref().map(|(path, _)| path.as_path()));
+    let (defs, nerd) = definitions(primary, fallbacks);
     ctx.set_fonts(defs);
     nerd
 }
@@ -321,6 +463,16 @@ mod tests {
             Ok(b"x".to_vec())
         );
         assert!(run_with_timeout(Command::new("false"), Duration::from_secs(5)).is_err());
+    }
+
+    #[test]
+    fn run_with_timeout_drains_large_output() {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "head -c 200000 /dev/zero"]);
+        let t = Instant::now();
+        let out = run_with_timeout(cmd, Duration::from_secs(5)).unwrap();
+        assert_eq!(out.len(), 200000);
+        assert!(t.elapsed() < Duration::from_secs(1), "{:?}", t.elapsed());
     }
 
     #[test]
@@ -424,6 +576,44 @@ mod tests {
     }
 
     #[test]
+    fn lang_faces_filters_by_lang() {
+        let out = "/usr/share/fonts/liberation/LiberationSans-Regular.ttf\t0\ten|de|fr\n\
+/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc\t2\tja|zh-cn|ko\n\
+/x/broken.ttf\tx\tja\n\
+/x/not-arabic.ttf\t0\tbar|mar\n";
+        assert_eq!(
+            lang_faces(out, "ja"),
+            vec![(
+                PathBuf::from("/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc"),
+                2
+            )]
+        );
+        assert!(lang_faces(out, "ar").is_empty());
+    }
+
+    #[test]
+    fn fallback_renders_japanese() {
+        let ctx = egui::Context::default();
+        let faces = find_fallbacks(None);
+        if !faces.iter().any(|f| f.name == "fallback-ja") {
+            eprintln!("skipped: no Japanese system font found");
+            return;
+        }
+        ctx.set_fonts(definitions(None, faces).0);
+        ctx.run_ui(egui::RawInput::default(), |_| {})
+            .drop_without_applying_deltas();
+        let text = "日本語のタイトル";
+        assert!(
+            ctx.fonts_mut(|f| f.has_glyphs(&egui::FontId::proportional(14.0), text)),
+            "proportional"
+        );
+        assert!(
+            ctx.fonts_mut(|f| f.has_glyphs(&egui::FontId::monospace(14.0), text)),
+            "monospace"
+        );
+    }
+
+    #[test]
     fn missing_configured_path_is_tried_first() {
         let missing = Path::new("/nonexistent/khz-font.ttf");
         assert_eq!(sources(Some(missing), &[]).next().as_deref(), Some(missing));
@@ -479,6 +669,20 @@ mod tests {
         assert!(!parseable(&ttc(1, &[20], &[0, 1, 0, 0, 0, 0])));
         assert!(!parseable(&ttc(1, &[16], &sfnt(b"ttcf"))));
         assert!(parseable(&ttc(1, &[16], &sfnt(&[0, 1, 0, 0]))));
+    }
+
+    #[test]
+    fn parseable_at_checks_index() {
+        let sfnt = |tag: &[u8]| [tag, &[0u8; 8]].concat();
+        let two = ttc(
+            2,
+            &[20, 32],
+            &[sfnt(&[0, 1, 0, 0]), sfnt(&[0, 1, 0, 0])].concat(),
+        );
+        assert!(parseable_at(&two, 0));
+        assert!(parseable_at(&two, 1));
+        assert!(!parseable_at(&two, 2));
+        assert!(!parseable_at(&sfnt(&[0, 1, 0, 0]), 1));
     }
 
     #[test]
