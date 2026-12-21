@@ -332,10 +332,11 @@ impl App {
         if let Some(video) = &self.video {
             video.set_speed(v, false);
         }
-        self.mpris.send(MprisUpdate::Rate(crate::mpris::rate_of(v)));
         // The engine re-anchor emits no Seeked, so clients get a fresh anchor with the
-        // new rate.
+        // new rate. Send it before `Rate`: a client that reads Position in reaction
+        // to the rate change must not see the old anchor.
         self.mpris.send(MprisUpdate::Position(self.position()));
+        self.mpris.send(MprisUpdate::Rate(mpris::rate_of(v)));
         // Give the engine a fresh window to publish the new speed.
         self.ui.speed_wait_since = Some(Instant::now());
     }

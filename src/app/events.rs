@@ -1261,18 +1261,20 @@ mod tests {
     }
 
     /// An MPRIS `Rate` write is filtered (C6), snapped by `speed_for`, and the published value
-    /// is exactly on the 0.05 grid inside `[MinimumRate, MaximumRate]`.
+    /// equals the expected 0.05-grid value inside `[MinimumRate, MaximumRate]`, including a
+    /// non-binary-exact speed such as 1.05.
     #[test]
     fn mpris_rate_reaches_the_grid() {
         let got = |r: f64| {
             mpris_to_action(&MprisAction::SetRate(r)).and_then(|a| playback::speed_for(1.0, a))
         };
         let table = [
-            (1.27, Some(1.25f32)),
-            (1.25, Some(1.25)),
-            (3.0, Some(2.0)),
-            (0.3, Some(0.5)),
-            (1e300, Some(2.0)),
+            (1.27, Some((1.25f32, 1.25))),
+            (1.25, Some((1.25, 1.25))),
+            (1.05, Some((1.05, 1.05))),
+            (3.0, Some((2.0, 2.0))),
+            (0.3, Some((0.5, 0.5))),
+            (1e300, Some((2.0, 2.0))),
             (0.0, None),
             (-0.0, None),
             (-1.0, None),
@@ -1282,28 +1284,23 @@ mod tests {
         ];
         for (r, want) in table {
             let s = got(r);
-            assert_eq!(s, want, "rate {r}");
-            if let Some(s) = s {
-                assert_eq!(mpris::rate_of(s), f64::from(s), "grid for {r}");
-                assert!(
-                    (0.5..=2.0).contains(&mpris::rate_of(s)),
-                    "published range for {r}"
-                );
+            assert_eq!(s, want.map(|(speed, _)| speed), "rate {r}");
+            if let (Some(s), Some((_, rate))) = (s, want) {
+                assert_eq!(mpris::rate_of(s), rate, "published grid for {r}");
+                assert!((0.5..=2.0).contains(&rate), "published range for {r}");
             }
         }
     }
 
-    /// The app's apply paths publish the speed to MPRIS and mpv: `apply_speed` sends `Rate`
-    /// (and a fresh `Position`) after the engine got the speed, start-up sends it, and
-    /// `load_video` gives mpv its speed before every load. Checked on the source text because
-    /// no `App` harness exists.
+    /// The app's apply paths publish the speed to MPRIS and mpv: `apply_speed` sends a fresh
+    /// `Position` and then `Rate` after the engine got the speed, start-up sends `Rate` from
+    /// its own function, and `load_video` gives mpv its speed before every load. Checked on
+    /// the source text because no `App` harness exists.
     #[test]
     fn speed_reaches_mpris_and_mpv() {
         let src = include_str!("playback.rs");
         let body = &src[src.find("fn apply_speed").unwrap()..];
         let body = &body[..body.find("\n    }\n").unwrap()];
-        // Task 1 spells the path `crate::mpris::rate_of`; the plan names it `mpris::rate_of`.
-        let body = body.replace("crate::mpris::", "mpris::");
         for needle in [
             "MprisUpdate::Rate(mpris::rate_of(v))",
             ".set_speed(v, false)",
@@ -1312,14 +1309,22 @@ mod tests {
             assert!(body.contains(needle), "apply_speed lacks {needle}:\n{body}");
         }
         let audio = body.find("self.audio.set_speed(").unwrap();
+        let position = body.find("MprisUpdate::Position(").unwrap();
         let rate = body.find("MprisUpdate::Rate(").unwrap();
         assert!(
             audio < rate,
             "Rate must be published after the engine got the speed:\n{body}"
         );
         assert!(
-            include_str!("mod.rs").contains("MprisUpdate::Rate(mpris::rate_of(app.cfg.speed))"),
-            "start-up does not publish Rate"
+            position < rate,
+            "Position must be published before Rate so clients read the fresh anchor:\n{body}"
+        );
+        let src = include_str!("mod.rs");
+        let body = &src[src.find("pub fn new(").unwrap()..];
+        let body = &body[..body.find("\n    }\n").unwrap()];
+        assert!(
+            body.contains("MprisUpdate::Rate(mpris::rate_of(app.cfg.speed))"),
+            "start-up does not publish Rate:\n{body}"
         );
         let src = include_str!("transport.rs");
         let body = &src[src.find("fn load_video").unwrap()..];
