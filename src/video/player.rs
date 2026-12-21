@@ -191,6 +191,17 @@ impl VideoPlayer {
         }
     }
 
+    pub fn set_speed(&self, speed: f32, pitch_correction: bool) {
+        if self.alive() {
+            Self::log("speed", self.mpv.set_property("speed", f64::from(speed)));
+            Self::log(
+                "audio-pitch-correction",
+                self.mpv
+                    .set_property("audio-pitch-correction", pitch_correction),
+            );
+        }
+    }
+
     pub fn set_device(&self, dev: Option<&str>) {
         if self.alive() {
             Self::log(

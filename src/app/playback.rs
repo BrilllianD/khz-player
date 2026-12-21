@@ -329,6 +329,13 @@ impl App {
         self.update_cfg(|c| c.speed = v);
         self.audio.set_speed(v);
         self.refresh_prefetch();
+        if let Some(video) = &self.video {
+            video.set_speed(v, false);
+        }
+        self.mpris.send(MprisUpdate::Rate(crate::mpris::rate_of(v)));
+        // The engine re-anchor emits no Seeked, so clients get a fresh anchor with the
+        // new rate.
+        self.mpris.send(MprisUpdate::Position(self.position()));
         // Give the engine a fresh window to publish the new speed.
         self.ui.speed_wait_since = Some(Instant::now());
     }

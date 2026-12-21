@@ -278,6 +278,7 @@ impl App {
         }
         self.backend = Backend::Video;
         if let Some(v) = &self.video {
+            v.set_speed(self.cfg.speed, false);
             v.load(&path, play, at);
         }
         self.video_cur = Some(VideoCur {

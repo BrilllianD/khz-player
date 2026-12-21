@@ -740,6 +740,7 @@ fn mpris_to_action(a: &MprisAction) -> Option<Action> {
         MprisAction::Volume(v) => Some(Action::SetVolume(*v as f32)),
         MprisAction::Shuffle(b) => Some(Action::SetShuffle(*b)),
         MprisAction::Repeat(r) => Some(Action::SetRepeat(*r)),
+        MprisAction::SetRate(r) => mpris::rate_request(*r).map(Action::SetSpeed),
         MprisAction::Raise
         | MprisAction::Quit
         | MprisAction::OpenUri(_)
@@ -1200,7 +1201,7 @@ mod tests {
 
     #[test]
     fn mpris_requests_map_to_dispatch_actions() {
-        let table: [(MprisAction, Option<Action>); 17] = [
+        let table: [(MprisAction, Option<Action>); 20] = [
             (MprisAction::PlayPause, Some(Action::TogglePlay)),
             (MprisAction::Play, Some(Action::Resume)),
             (MprisAction::Pause, Some(Action::Pause)),
@@ -1229,6 +1230,9 @@ mod tests {
                 MprisAction::Repeat(Repeat::One),
                 Some(Action::SetRepeat(Repeat::One)),
             ),
+            (MprisAction::SetRate(1.27), Some(Action::SetSpeed(1.27))),
+            (MprisAction::SetRate(0.0), None),
+            (MprisAction::SetRate(-1.0), None),
             (MprisAction::Raise, None),
             (MprisAction::Quit, None),
             (MprisAction::OpenUri("file:///a.mp3".into()), None),

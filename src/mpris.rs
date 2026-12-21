@@ -40,6 +40,10 @@ const OWNER_POLL: Duration = Duration::from_millis(100);
 /// Method-call timeout of the notification connection: a daemon that never replies must not stall `update_loop`.
 const NOTIFY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
+/// MPRIS `MinimumRate` / `MaximumRate`: the speed range of C2.
+const MIN_RATE: f64 = crate::audio::SPEED_MIN as f64;
+const MAX_RATE: f64 = crate::audio::SPEED_MAX as f64;
+
 #[derive(Debug, Clone)]
 pub enum MprisAction {
     PlayPause,
@@ -55,6 +59,8 @@ pub enum MprisAction {
     Volume(f64),
     Shuffle(bool),
     Repeat(Repeat),
+    /// MPRIS `Rate` write, unfiltered.
+    SetRate(f64),
     Raise,
     Quit,
     /// Plain MPRIS `OpenUri` from any client.
@@ -107,6 +113,8 @@ pub enum MprisUpdate {
     Volume(f64),
     Shuffle(bool),
     Repeat(Repeat),
+    /// Published playback speed.
+    Rate(f64),
     Caps(Caps),
     /// Cover of the current track; None clears mpris:artUrl.
     Art(Option<std::path::PathBuf>),
@@ -468,6 +476,18 @@ fn set_position_ok(current: Option<&TrackId>, len: Option<Time>, req: &TrackId, 
     current == Some(req) && pos >= Time::ZERO && len.is_none_or(|l| pos <= l)
 }
 
+/// Speed asked by an MPRIS `Rate` write: `None` for 0, negative, NaN or infinite (C6: no
+/// pause, no change); otherwise `r` as `f32`, saturated at `f32::MAX` (never infinite),
+/// not clamped or snapped (the app's `speed_for` snaps).
+pub fn rate_request(r: f64) -> Option<f32> {
+    (r.is_finite() && r > 0.0).then(|| r.min(f64::from(f32::MAX)) as f32)
+}
+
+/// The `Rate` published for `speed`: on the 0.05 grid in `f64`.
+pub fn rate_of(speed: f32) -> f64 {
+    (f64::from(speed) * 20.0).round() / 20.0
+}
+
 /// True when a relative MPRIS seek of `offset_us` from `pos` reaches the end of the track.
 pub fn seek_past_end(pos: Duration, offset_us: i64, len: Option<Duration>) -> bool {
     let Some(l) = len else { return false };
@@ -544,6 +564,8 @@ async fn serve(
         .can_go_next(false)
         .can_go_previous(false)
         .can_seek(false)
+        .minimum_rate(MIN_RATE)
+        .maximum_rate(MAX_RATE)
         .can_raise(true)
         .can_quit(true)
         .supported_uri_schemes(["file"])
@@ -578,6 +600,8 @@ async fn serve(
         });
         let s = send.clone();
         player.connect_set_volume(move |_, v| s(MprisAction::Volume(v)));
+        let s = send.clone();
+        player.connect_set_rate(move |_, r| s(MprisAction::SetRate(r)));
         let s = send.clone();
         player.connect_set_shuffle(move |_, v| s(MprisAction::Shuffle(v)));
         let s = send.clone();
@@ -671,6 +695,7 @@ async fn serve(
                     player.seeked(time(p)).await
                 }
                 MprisUpdate::Volume(v) => player.set_volume(v).await,
+                MprisUpdate::Rate(r) => player.set_rate(r).await,
                 MprisUpdate::Shuffle(v) => player.set_shuffle(v).await,
                 MprisUpdate::Repeat(r) => player.set_loop_status(loop_status(r)).await,
                 MprisUpdate::Caps(c) => {
@@ -1019,5 +1044,22 @@ mod tests {
         let len = Some(Duration::from_secs(3));
         assert!(seek_past_end(Duration::from_secs(2), 1_000_000, len));
         assert!(!seek_past_end(Duration::from_secs(2), 999_999, len));
+    }
+
+    #[test]
+    fn rate_request_filters() {
+        assert_eq!(rate_request(1.27), Some(1.27f32));
+        assert_eq!(rate_request(2.0), Some(2.0));
+        assert_eq!(rate_request(1e300), Some(f32::MAX));
+        for r in [0.0, -0.0, -1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(rate_request(r), None, "accepted {r}");
+        }
+    }
+
+    #[test]
+    fn rate_of_is_on_the_grid() {
+        for k in 10..=40 {
+            assert_eq!(rate_of(k as f32 / 20.0), f64::from(k) / 20.0, "k = {k}");
+        }
     }
 }

@@ -52,6 +52,9 @@ mod stub {
         pub fn set_volume(&self, _v: f32) {
             match self.never {}
         }
+        pub fn set_speed(&self, _speed: f32, _pitch_correction: bool) {
+            match self.never {}
+        }
         pub fn set_device(&self, _dev: Option<&str>) {
             match self.never {}
         }

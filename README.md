@@ -299,6 +299,10 @@ Settings > Playback has "Notify on track change" (off by default): while the win
 unfocused, each started track shows a desktop notification with title, artist, album and cover.
 It needs a notification daemon such as mako or swaync.
 
+The playback speed is published as MPRIS `Rate` (`MinimumRate` 0.5, `MaximumRate` 2).
+Writing `Rate` sets the speed, rounded to the nearest 0.05 and kept in range; a rate of 0
+or below is ignored.
+
 Running `khz-player FILE…` while it is already open adds the files to the current
 playlist of the running window and raises it. The first file starts playing at once, also
 while another track plays or is paused. MPRIS `OpenUri` (`playerctl open URI`) only appends,
@@ -312,6 +316,8 @@ busctl --user call org.mpris.MediaPlayer2.khz-player /org/mpris/MediaPlayer2 \
     org.mpris.MediaPlayer2.Player PlayPause
 busctl --user get-property org.mpris.MediaPlayer2.khz-player /org/mpris/MediaPlayer2 \
     org.mpris.MediaPlayer2.Player Metadata
+busctl --user set-property org.mpris.MediaPlayer2.khz-player /org/mpris/MediaPlayer2 \
+    org.mpris.MediaPlayer2.Player Rate d 1.25
 ```
 
 ## Omarchy

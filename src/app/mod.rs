@@ -326,6 +326,8 @@ impl App {
         app.push_eq();
         app.publish_replay_gain();
         app.mpris.send(MprisUpdate::Volume(app.cfg.volume as f64));
+        app.mpris
+            .send(MprisUpdate::Rate(mpris::rate_of(app.cfg.speed)));
         app.mpris.send(MprisUpdate::Shuffle(app.cfg.shuffle));
         app.mpris.send(MprisUpdate::Repeat(app.cfg.repeat));
         // The bad file was set aside; write the loaded values back soon so a
