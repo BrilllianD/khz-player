@@ -2092,6 +2092,240 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// An engine in Tempo at `speed`, as the app configures it at start-up.
+    fn tempo_engine(speed: f32) -> (Engine, Receiver<Event>, rtrb::Consumer<f32>) {
+        let (mut e, events, ring) = test_engine();
+        e.handle(Command::SetSpeedMode(SpeedMode::Tempo));
+        e.handle(Command::SetSpeed(speed));
+        (e, events, ring)
+    }
+
+    /// Plays like the realtime callback: acknowledges a flush, then takes up
+    /// to `frames` frames from the ring, appends the left channel to `out` and
+    /// advances `consumed` by as many frames.
+    fn take_left(
+        e: &Engine,
+        ring: &mut rtrb::Consumer<f32>,
+        frames: usize,
+        out: &mut Vec<f32>,
+    ) -> usize {
+        if e.shared.flush.load(Ordering::Acquire) {
+            let n = ring.slots();
+            ring.read_chunk(n).unwrap().commit_all();
+            e.shared.flush.store(false, Ordering::Release);
+        }
+        let mut got = 0;
+        while got < frames {
+            let Ok(left) = ring.pop() else { break };
+            if ring.pop().is_err() {
+                break;
+            }
+            out.push(left);
+            got += 1;
+        }
+        e.shared.consumed.fetch_add(got as u64, Ordering::AcqRel);
+        got
+    }
+
+    /// Plays to the end, collecting the left channel.
+    fn play_all(
+        e: &mut Engine,
+        events: Receiver<Event>,
+        ring: &mut rtrb::Consumer<f32>,
+    ) -> Vec<f32> {
+        let mut out = Vec::new();
+        let mut ended = false;
+        for _ in 0..2000 {
+            e.fill();
+            e.check_progress();
+            if events
+                .try_iter()
+                .any(|ev| matches!(ev, Event::TrackEnded { .. }))
+            {
+                ended = true;
+                break;
+            }
+            take_left(e, ring, 777, &mut out);
+        }
+        assert!(ended, "no TrackEnded");
+        out
+    }
+
+    #[test]
+    fn tempo_keeps_pitch_and_clock() {
+        use crate::audio::stretch::tests::{peak_bin, sine};
+
+        let dir = crate::config::test_dir("engine-tempo-pitch");
+        let path = dir.join("t.wav");
+        write_tone_wav(&path, 48000, 24000, 96000, 1000.0);
+        let (mut e, events, mut ring) = tempo_engine(1.5);
+        e.load(path, true, ReplayGain::default(), 1);
+        consume(&e, &mut ring, 0);
+        events.try_iter().for_each(drop);
+
+        // The silent 0.5 s are 16000 output frames: stop right at the onset.
+        let mut out = Vec::new();
+        for _ in 0..2000 {
+            e.fill();
+            e.check_progress();
+            if out.len() >= 16000 {
+                break;
+            }
+            take_left(&e, &mut ring, (16000 - out.len()).min(777), &mut out);
+        }
+        assert_eq!(out.len(), 16000, "not enough output before the tone");
+        let pos = e.position().as_secs_f64();
+        assert!(
+            (pos - 0.5).abs() <= 0.001,
+            "position {pos} after 16000 frames"
+        );
+
+        out.extend(play_all(&mut e, events, &mut ring));
+
+        // The tone starts at input frame 24000, which is output frame 16000
+        // at 1.5x (C3: the output is aligned to track time).
+        let onset = out.iter().position(|s| s.abs() > 0.1).expect("no tone");
+        assert!((onset as i64 - 16000).abs() <= 480, "onset at {onset}");
+
+        // The stretcher keeps the pitch: same 1 kHz per bin as the sine.
+        let tone = &out[16000..];
+        let want_sine: Vec<f32> = sine(1000.0, 96000, 48000)
+            .iter()
+            .step_by(2)
+            .copied()
+            .collect();
+        let want = peak_bin(&want_sine);
+        let got = peak_bin(tone);
+        assert!(got.abs_diff(want) <= 1, "peak bin {got}, want {want}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn tempo_gapless_pair_is_continuous() {
+        let dir = crate::config::test_dir("engine-tempo-gapless");
+        let [a, b] = ["a.wav", "b.wav"].map(|n| dir.join(n));
+        write_tone_wav(&a, 48000, 0, 48000, 440.0);
+        write_tone_wav(&b, 48000, 0, 48000, 440.0);
+        let (mut e, events, mut ring) = tempo_engine(1.5);
+        e.load(a, true, ReplayGain::default(), 1);
+        consume(&e, &mut ring, 0);
+        let first_pushed = e.shared.track_start.load(Ordering::Acquire);
+        prefetch_now(&mut e, b.clone());
+        events.try_iter().for_each(drop);
+
+        let mut out = Vec::new();
+        let mut mark = None;
+        let mut advanced_pos = None;
+        let mut ended = false;
+        for _ in 0..2000 {
+            e.fill();
+            e.check_progress();
+            for ev in events.try_iter() {
+                match ev {
+                    Event::Advanced { info, token } => {
+                        assert_eq!(info.path, b, "advanced to the wrong track");
+                        assert_eq!(token, 2);
+                    }
+                    Event::TrackEnded { token } => {
+                        assert_eq!(token, 2);
+                        ended = true;
+                    }
+                    _ => {}
+                }
+            }
+            if mark.is_none() {
+                mark = e.transitions.front().map(|&(m, ..)| m);
+            }
+            match mark.filter(|_| advanced_pos.is_none()) {
+                Some(m) => {
+                    if e.shared.track_start.load(Ordering::Acquire) == m {
+                        // The clock restarted at the mark: sample it exactly
+                        // 10 ms (480 output frames) later.
+                        advanced_pos = Some(e.position());
+                    }
+                    let left = (m + 480 - e.consumed()).max(0) as usize;
+                    take_left(&e, &mut ring, left.min(777), &mut out);
+                }
+                None => {
+                    take_left(&e, &mut ring, 777, &mut out);
+                }
+            }
+            if ended {
+                break;
+            }
+        }
+        assert!(ended, "no TrackEnded");
+
+        // The successor's mark is the output frame of A's last input frame:
+        // 48000 input frames at 1.5x, from A's first pushed frame.
+        let mark = mark.expect("no gapless transition");
+        assert!(
+            (mark - first_pushed - 32000).abs() <= 2,
+            "B's mark {mark} (A started at {first_pushed})"
+        );
+        // No gap at the carried boundary: no silent run over 5 ms.
+        let total = out.len();
+        assert!(total > 9600, "only {total} frames");
+        let mut run = 0;
+        let mut worst = 0;
+        for s in &out[4800..total - 4800] {
+            if s.abs() < 0.01 {
+                run += 1;
+                worst = worst.max(run);
+            } else {
+                run = 0;
+            }
+        }
+        assert!(worst <= 240, "silent run of {worst} frames");
+        // B's clock advances from its mark in track time.
+        let pos = advanced_pos.expect("no Advanced");
+        let want = 480.0 * 1.5 / 48000.0;
+        assert!(
+            (pos.as_secs_f64() - want).abs() <= 0.001,
+            "position {pos:?}, want {want}"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn tempo_seek_lands_on_content() {
+        let dir = crate::config::test_dir("engine-tempo-seek");
+        let path = dir.join("t.wav");
+        write_tone_wav(&path, 48000, 24000, 96000, 1000.0);
+        let (mut e, events, mut ring) = tempo_engine(1.5);
+        e.load(path, true, ReplayGain::default(), 1);
+        consume(&e, &mut ring, 0);
+        e.fill();
+        consume(&e, &mut ring, 4800);
+        events.try_iter().for_each(drop);
+
+        assert!(e.handle(Command::Seek(Duration::from_secs_f64(0.4))));
+        let evs: Vec<Event> = events.try_iter().collect();
+        let seeked: Vec<Duration> = evs
+            .iter()
+            .filter_map(|ev| match ev {
+                Event::Seeked { pos, .. } => Some(*pos),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(seeked.len(), 1, "{evs:?}");
+        assert!(
+            (seeked[0].as_secs_f64() - 0.4).abs() <= 0.001,
+            "seeked to {:?}",
+            seeked[0]
+        );
+
+        // The tone starts 0.1 s past the target: 3200 output frames at 1.5x.
+        // A chain still holding pre-seek input would land it later.
+        let out = play_all(&mut e, events, &mut ring);
+        let onset = out
+            .iter()
+            .position(|s| s.abs() > 0.1)
+            .expect("no tone after the seek");
+        assert!((onset as i64 - 3200).abs() <= 480, "onset at {onset}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn seek_at_1_5x_reports_the_track_target() {
         let dir = crate::config::test_dir("engine-seek-1-5x");

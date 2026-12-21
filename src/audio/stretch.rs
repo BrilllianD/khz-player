@@ -141,7 +141,7 @@ impl Stretcher {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use realfft::RealFftPlanner;
 
@@ -149,7 +149,7 @@ mod tests {
     const FFT_LEN: usize = 8192;
 
     /// Stereo sine at `freq`, amplitude 0.5.
-    fn sine(freq: f32, frames: usize, rate: u32) -> Vec<f32> {
+    pub(crate) fn sine(freq: f32, frames: usize, rate: u32) -> Vec<f32> {
         let mut input = Vec::with_capacity(frames * 2);
         for n in 0..frames {
             let s = (2.0 * std::f32::consts::PI * freq * n as f32 / rate as f32).sin() * 0.5;
@@ -160,7 +160,7 @@ mod tests {
     }
 
     /// Index of the strongest FFT bin (bins 1..) of the middle `FFT_LEN` frames.
-    fn peak_bin(left: &[f32]) -> usize {
+    pub(crate) fn peak_bin(left: &[f32]) -> usize {
         let start = (left.len() - FFT_LEN) / 2;
         let mut planner = RealFftPlanner::<f32>::new();
         let r2c = planner.plan_fft_forward(FFT_LEN);
