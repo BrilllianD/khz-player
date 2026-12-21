@@ -592,6 +592,55 @@ mod tests {
     }
 
     #[test]
+    fn families_keep_primary_first_fallback_last() {
+        let defaults = FontDefinitions::default();
+        let hack = defaults.font_data["Hack"].font.to_vec();
+        let ubuntu = defaults.font_data["Ubuntu-Light"].font.to_vec();
+        let (defs, nerd) = definitions(
+            Some(("/x/JetBrainsMonoNerdFont-Regular.ttf".into(), hack)),
+            vec![Face {
+                name: "fallback-ja".into(),
+                path: "/x/NotoSansCJK-Regular.ttc".into(),
+                index: 0,
+                bytes: ubuntu,
+            }],
+        );
+        assert!(nerd);
+        assert_eq!(defs.font_data["fallback-ja"].index, 0);
+        for fam in [FontFamily::Monospace, FontFamily::Proportional] {
+            let mut want = vec!["system-mono".to_string()];
+            want.extend(defaults.families[&fam].iter().cloned());
+            want.push("fallback-ja".to_string());
+            assert_eq!(defs.families[&fam], want, "{fam:?}");
+        }
+
+        let (plain, nerd) = definitions(None, vec![]);
+        assert!(!nerd);
+        for fam in [FontFamily::Monospace, FontFamily::Proportional] {
+            assert_eq!(plain.families[&fam], defaults.families[&fam], "{fam:?}");
+        }
+
+        let ctx = egui::Context::default();
+        ctx.set_fonts(defs);
+        ctx.run_ui(egui::RawInput::default(), |_| {})
+            .drop_without_applying_deltas();
+    }
+
+    #[test]
+    fn font_only_in_user_dir_is_found() {
+        let home = test_dir("font-user-dir");
+        let dir = home.join(".local/share/fonts/nerd");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("JetBrainsMonoNerdFont-Regular.ttf");
+        let hack = FontDefinitions::default().font_data["Hack"].font.to_vec();
+        std::fs::write(&path, hack).unwrap();
+
+        let dirs = font_dirs(None, Some(home), Some("/nonexistent-khz".into()));
+        let found = find(None, &dirs).map(|(p, _)| p);
+        assert_eq!(found, Some(path));
+    }
+
+    #[test]
     fn fallback_renders_japanese() {
         let ctx = egui::Context::default();
         let faces = find_fallbacks(None);
