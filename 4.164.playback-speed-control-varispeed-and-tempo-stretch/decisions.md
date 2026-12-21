@@ -54,3 +54,11 @@ why: at 1.0 both modes are the same output; avoids stretcher latency, CPU and a 
 evidence: inferred: C2 no-op rule for an unchanged speed
 result: open
 
+## 2026-12-21T13:32:42Z — Bronnikov Aleksandr
+
+phase: -
+decision: In Tempo, ReplayGain scales decoded frames before the stretcher, not buf after the resampler
+why: C8 order; a carried chain would otherwise apply the successor's gain to the predecessor's held tail
+evidence: inferred: engine.rs scale on buf at fill end
+result: open
+
