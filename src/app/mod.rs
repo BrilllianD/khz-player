@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 use crossbeam_channel::Receiver;
 use rusqlite::Connection;
 
+use crate::audio::sink_watch::{Follow, SinkWatch};
 use crate::audio::spectrum::Spectrum;
 use crate::audio::{AudioHandle, Event, PlayerState, TrackInfo};
 use crate::config::{Config, Visualization};
@@ -115,6 +116,10 @@ pub struct App {
     last_reopen: Option<Instant>,
     /// The user was told the output is gone; cleared when it is back.
     reopen_failing: bool,
+    /// Polls the pulse default sink while "System default" is selected.
+    sink_watch: SinkWatch,
+    /// The follow decision: the last default sink name a reopen acted on.
+    sink_follow: Follow,
     /// The dead audio engine was reported; never reported twice.
     engine_stop_reported: bool,
     pub spectrum: Spectrum,
@@ -266,6 +271,7 @@ impl App {
 
         let (cover_tx, cover_rx) = crossbeam_channel::unbounded();
         let cover_req = events::start_cover_worker(cover_tx.clone(), ctx.clone());
+        let sink_watch = SinkWatch::spawn(ctx.clone());
         let mut app = Self {
             ctx,
             builtin_presets: eq_presets::builtin(),
@@ -286,6 +292,8 @@ impl App {
             video_error: None,
             last_reopen: None,
             reopen_failing: false,
+            sink_watch,
+            sink_follow: Follow::default(),
             engine_stop_reported: false,
             spectrum,
             state: PlayerState::Stopped,
@@ -628,6 +636,7 @@ impl eframe::App for App {
         let want = self.cover.as_deref().filter(|_| self.cfg.show_cover);
         self.ui.cover_tex.sync(ctx, want);
         self.handle_output_loss(now);
+        self.follow_default_sink(now);
         self.handle_sleep(now);
         self.handle_scan_events();
         self.handle_add_events();

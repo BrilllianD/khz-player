@@ -1,5 +1,6 @@
 use super::playlists::refresh_entries;
 use super::*;
+use crate::audio::sink_watch::Gate;
 use crate::library::art;
 use crate::playlist::Repeat;
 use crate::ui::playlist_panel::ScrollMode;
@@ -235,6 +236,26 @@ impl App {
     /// Moves playback to `cfg.output_device`; the caller has already written it.
     pub fn switch_output(&mut self) {
         self.reopen_output(Instant::now(), true);
+    }
+
+    /// Follows a default-sink change made in a mixer while "System default" is
+    /// selected. `Follow` bounds it to one reopen per observed change.
+    pub(super) fn follow_default_sink(&mut self, now: Instant) {
+        let system_default = self.cfg.output_device.is_none();
+        self.sink_watch.set_active(system_default);
+        let seen = self.sink_watch.latest().map(str::to_owned);
+        let gate = Gate {
+            system_default,
+            video_owns: self.backend == Backend::Video,
+            reopening: self.audio.reopening() || self.audio.device_lost(),
+        };
+        if self
+            .sink_follow
+            .step(seen.as_deref(), self.audio.opened_sink.as_deref(), gate)
+        {
+            tracing::info!("default sink changed to {seen:?}; reopening the output");
+            self.reopen_output(now, true);
+        }
     }
 
     /// Moves on from a track that could not be loaded, unless every track of

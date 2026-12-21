@@ -1887,6 +1887,7 @@ dependencies = [
  "lofty",
  "mpris-server",
  "notify",
+ "pulseaudio",
  "rand",
  "realfft",
  "rfd",

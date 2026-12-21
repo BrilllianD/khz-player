@@ -5,6 +5,7 @@ mod mp4;
 pub mod output;
 pub mod resample;
 mod shared;
+pub mod sink_watch;
 pub mod spectrum;
 pub mod stretch;
 
@@ -152,6 +153,8 @@ pub struct AudioHandle {
     pub init_error: Option<String>,
     /// The configured device was not found and the default is in use.
     pub device_fallback: bool,
+    /// The opened stream's PulseAudio sink name; None when there is no stream.
+    pub opened_sink: Option<String>,
     _output: Option<output::Output>,
     repaint: egui::Context,
     thread: Option<std::thread::JoinHandle<()>>,
@@ -165,10 +168,17 @@ impl AudioHandle {
     pub fn start(volume: f32, balance: f32, device: Option<&str>, repaint: egui::Context) -> Self {
         let shared = Arc::new(Shared::new(volume, balance));
         let opened = output::open(shared.clone(), repaint.clone(), device);
-        let (ring, tap, out, init_error, device_fallback) = match opened {
+        let (ring, tap, out, init_error, device_fallback, opened_sink) = match opened {
             Ok(p) => {
                 shared.out_rate.store(p.rate, Ordering::Relaxed);
-                (p.ring, Some(p.tap), Some(p.output), None, p.fell_back)
+                (
+                    p.ring,
+                    Some(p.tap),
+                    Some(p.output),
+                    None,
+                    p.fell_back,
+                    p.sink,
+                )
             }
             Err(e) => {
                 tracing::error!("audio output unavailable: {e:#}");
@@ -176,10 +186,13 @@ impl AudioHandle {
                 // still work; flushes must not wait for a callback that never runs.
                 shared.device_lost.store(true, Ordering::Release);
                 let (ring, _) = rtrb::RingBuffer::new(2);
-                (ring, None, None, Some(format!("{e:#}")), false)
+                (ring, None, None, Some(format!("{e:#}")), false, None)
             }
         };
-        Self::assemble(shared, ring, tap, out, init_error, device_fallback, repaint)
+        let mut handle =
+            Self::assemble(shared, ring, tap, out, init_error, device_fallback, repaint);
+        handle.opened_sink = opened_sink;
+        handle
     }
 
     /// Starts the one engine thread and builds the handle around it.
@@ -215,6 +228,7 @@ impl AudioHandle {
             tap,
             init_error,
             device_fallback,
+            opened_sink: None,
             _output: output,
             repaint,
             thread: Some(thread),
@@ -247,6 +261,7 @@ impl AudioHandle {
             output::retire(old);
         }
         self.tap = None;
+        self.opened_sink = None;
         // `reopening` keeps the stall watch and flush waits off the old ring
         // until `SetOutput` arrives, however long `open` takes. `device_lost`
         // is cleared before `open`, so an error of the new stream stays set.
@@ -263,6 +278,7 @@ impl AudioHandle {
         };
         self._output = Some(p.output);
         self.tap = Some(p.tap);
+        self.opened_sink = p.sink;
         self.init_error = None;
         self.device_fallback = p.fell_back;
         let sent = self.tx.send(Command::SetOutput {
@@ -343,6 +359,11 @@ impl AudioHandle {
     /// True when the stream reported a fatal error or never opened.
     pub fn device_lost(&self) -> bool {
         self.shared.device_lost.load(Ordering::Acquire)
+    }
+
+    /// True while `reopen` is between retiring the old stream and handing the new one to the engine.
+    pub fn reopening(&self) -> bool {
+        self.shared.reopening.load(Ordering::Acquire)
     }
 }
 

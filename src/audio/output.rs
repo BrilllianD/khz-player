@@ -45,6 +45,8 @@ pub struct OutputParts {
     pub rate: u32,
     /// `device` was asked for and not found: the default device is used.
     pub fell_back: bool,
+    /// Opened device's sink name when its host is PulseAudio, else None.
+    pub sink: Option<String>,
 }
 
 /// `wanted` as a device id of `host`; None when it does not parse or names another host.
@@ -53,6 +55,11 @@ fn wanted_id(wanted: &str, host: cpal::HostId) -> Option<cpal::DeviceId> {
         .parse::<cpal::DeviceId>()
         .ok()
         .filter(|id| id.host() == host)
+}
+
+/// `id`'s sink name when it names a PulseAudio device; other hosts give None.
+fn pulse_sink(id: &cpal::DeviceId) -> Option<String> {
+    (id.host() == cpal::HostId::PulseAudio).then(|| id.id().to_owned())
 }
 
 /// The output device `wanted` names on `host`, else the default one; the flag
@@ -116,6 +123,8 @@ pub fn open(
     let (picked, fell_back) = pick_device(&host, device);
     let device = picked.ok_or_else(|| anyhow!("no default output device (host {host_id})"))?;
     let device_name = device.to_string();
+    // An unreadable id only means the sink is unknown, not that opening fails.
+    let sink = device.id().ok().and_then(|id| pulse_sink(&id));
     let default = device
         .default_output_config()
         .context("default output config")?;
@@ -180,6 +189,7 @@ pub fn open(
             tap: tap_rx,
             rate,
             fell_back,
+            sink,
         });
     }
     Err(anyhow!(
@@ -531,6 +541,18 @@ mod tests {
     #[test]
     fn wanted_id_other_host_is_none() {
         assert!(wanted_id("pulseaudio:alsa_output.x", cpal::HostId::Alsa).is_none());
+    }
+
+    #[test]
+    fn pulse_sink_on_pulse() {
+        let id = cpal::DeviceId::new(cpal::HostId::PulseAudio, "alsa_output.x");
+        assert_eq!(pulse_sink(&id), Some("alsa_output.x".to_owned()));
+    }
+
+    #[test]
+    fn pulse_sink_other_host_is_none() {
+        let id = cpal::DeviceId::new(cpal::HostId::Alsa, "alsa_output.x");
+        assert!(pulse_sink(&id).is_none());
     }
 
     #[test]
