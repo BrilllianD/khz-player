@@ -1,4 +1,4 @@
-status: todo
+status: done
 tags: []
 assignee: null
 created: 2026-12-08T22:23:20Z
@@ -8,3 +8,4 @@ links: []
 related:
 - '141'
 type: feature
+closed: 2026-12-21T14:46:28Z
