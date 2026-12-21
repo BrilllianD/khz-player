@@ -366,22 +366,29 @@ fn playback(app: &mut App, ui: &mut egui::Ui) {
             app.refresh_prefetch();
         }
         row(ui, "Speed", |ui| {
-            let mut s = app.cfg.speed;
-            if ui
-                .add(
-                    egui::Slider::new(&mut s, SPEED_MIN..=SPEED_MAX)
-                        .step_by(f64::from(SPEED_STEP))
-                        .fixed_decimals(2)
-                        .suffix("x"),
-                )
-                .changed()
-            {
+            let mut s = app.ui.speed_drag.unwrap_or(app.cfg.speed);
+            let resp = ui.add(
+                egui::Slider::new(&mut s, SPEED_MIN..=SPEED_MAX)
+                    .step_by(f64::from(SPEED_STEP))
+                    .fixed_decimals(2)
+                    .suffix("x"),
+            );
+            if resp.dragged() {
+                // Show the dragged value; every grid step applied would flush
+                // the ring with a fade.
+                app.ui.speed_drag = Some(s);
+            } else if resp.drag_stopped() {
+                let v = app.ui.speed_drag.take().unwrap_or(s);
+                app.speed_action(Action::SetSpeed(v));
+            } else if resp.changed() {
+                // A click, wheel notch or arrow key: one step, applied now.
                 app.speed_action(Action::SetSpeed(s));
             }
             if ui
                 .add_enabled(app.cfg.speed != 1.0, egui::Button::new("Reset"))
                 .clicked()
             {
+                app.ui.speed_drag = None;
                 app.speed_action(Action::SpeedReset);
             }
         });

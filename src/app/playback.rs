@@ -329,6 +329,8 @@ impl App {
         self.update_cfg(|c| c.speed = v);
         self.audio.set_speed(v);
         self.refresh_prefetch();
+        // Give the engine a fresh window to publish the new speed.
+        self.ui.speed_wait_since = Some(Instant::now());
     }
 
     pub fn set_shuffle(&mut self, on: bool) {

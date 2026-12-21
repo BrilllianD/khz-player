@@ -10,6 +10,11 @@ pub struct UiState {
     pub info_cover: crate::ui::cover::CoverTexture,
     /// While dragging the seek bar: fraction 0..1.
     pub seek_drag: Option<f32>,
+    /// While dragging the speed slider: the value it shows; applied on release.
+    pub speed_drag: Option<f32>,
+    /// When the engine's speed was first seen differing from the configured
+    /// one; bounds how long the UI waits for the engine to publish.
+    pub speed_wait_since: Option<Instant>,
     pub marquee_start: Instant,
     pub library_search: String,
     pub library_cache: crate::ui::library_panel::Cache,
@@ -43,6 +48,8 @@ impl Default for UiState {
             cover_tex: crate::ui::cover::CoverTexture::new("cover"),
             info_cover: crate::ui::cover::CoverTexture::new("info-cover"),
             seek_drag: None,
+            speed_drag: None,
+            speed_wait_since: None,
             marquee_start: Instant::now(),
             library_search: String::new(),
             library_cache: Default::default(),

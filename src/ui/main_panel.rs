@@ -1,6 +1,6 @@
 //! Main window: title strip, time, marquee, spectrum, sliders, transport.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use egui::{Align2, Color32, FontId, Id, Pos2, Rect, Sense, Ui, pos2, vec2};
 
@@ -148,9 +148,16 @@ pub fn show(app: &mut App, ui: &mut Ui) {
         );
     }
     // The engine publishes after its clock rebase, so the frame may come first.
+    // A dead engine never publishes: the repaint requests stop after the wait.
     let speed = app.audio.speed();
-    if speed != app.cfg.speed {
-        ctx.request_repaint_after(Duration::from_millis(50));
+    let cfg_speed = app.cfg.speed;
+    if speed == cfg_speed {
+        app.ui.speed_wait_since = None;
+    } else {
+        let since = *app.ui.speed_wait_since.get_or_insert_with(Instant::now);
+        if let Some(d) = speed_repaint(speed, cfg_speed, since.elapsed()) {
+            ctx.request_repaint_after(d);
+        }
     }
     if let Some(t) = speed_mark(speed)
         && speed_mark_at(ui, speed_pos(digits_r), &t, theme.accent)
@@ -560,6 +567,16 @@ fn wheel_notches(i: &egui::InputState) -> f32 {
 
 const ARMED_FONT: f32 = 9.0;
 
+/// How long the UI waits for the engine to publish a speed change. A dead
+/// engine thread never publishes, so the 50 ms repaint requests stop here.
+const SPEED_PUBLISH_WAIT: Duration = Duration::from_millis(500);
+
+/// Repaint delay while the engine has not published `cfg` yet; `None` once the
+/// speeds agree or the wait has run out.
+fn speed_repaint(engine: f32, cfg: f32, waited: Duration) -> Option<Duration> {
+    (engine != cfg && waited < SPEED_PUBLISH_WAIT).then(|| Duration::from_millis(50))
+}
+
 /// Right end of the sleep / stop-after indicator: in the strip below the digit cells.
 fn armed_pos(digits_r: Rect) -> Pos2 {
     digits_r.right_bottom() + vec2(-8.0, -6.0)
@@ -729,6 +746,22 @@ mod tests {
         assert_eq!(speed_mark(1.25).as_deref(), Some("1.25x"));
         assert_eq!(speed_mark(0.5).as_deref(), Some("0.50x"));
         assert_eq!(speed_mark(2.0).as_deref(), Some("2.00x"));
+    }
+
+    #[test]
+    fn speed_repaint_stops_when_engine_never_publishes() {
+        let wait = Duration::from_millis(50);
+        assert_eq!(speed_repaint(1.0, 1.0, Duration::ZERO), None);
+        assert_eq!(speed_repaint(1.0, 1.25, Duration::ZERO), Some(wait));
+        assert_eq!(
+            speed_repaint(1.0, 1.25, SPEED_PUBLISH_WAIT - Duration::from_millis(1)),
+            Some(wait)
+        );
+        assert_eq!(
+            speed_repaint(1.0, 1.25, SPEED_PUBLISH_WAIT),
+            None,
+            "a dead engine must not keep the UI repainting at 20 Hz"
+        );
     }
 
     #[test]
