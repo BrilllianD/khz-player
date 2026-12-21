@@ -11,7 +11,9 @@ use crossbeam_channel::{Receiver, Sender, select};
 use crate::audio::decoder::{Decoder, TrackInfo};
 use crate::audio::resample::Resampler;
 use crate::audio::shared::Shared;
-use crate::audio::{Command, Event, LoadToken, PlayerState};
+use crate::audio::{
+    Command, Event, LoadToken, PlayerState, frames_to_time, snap_speed, time_to_frames,
+};
 use crate::library::ReplayGain;
 
 const IDLE_WAIT: Duration = Duration::from_millis(5);
@@ -76,11 +78,11 @@ fn scale(buf: &mut [f32], g: f32) {
     }
 }
 
-/// Replaces the resampler with one for the decoder's current rate and
-/// `out_rate`. Buffered input of the old one is dropped; call `finish` first
+/// Replaces the resampler with one for the decoder's current rate, `out_rate`
+/// and `speed`. Buffered input of the old one is dropped; call `finish` first
 /// to keep it.
-fn rebuild_resampler(cur: &mut Current, out_rate: u32) -> anyhow::Result<()> {
-    cur.resampler = Resampler::new(cur.decoder.info.sample_rate, out_rate)?;
+fn rebuild_resampler(cur: &mut Current, out_rate: u32, speed: f32) -> anyhow::Result<()> {
+    cur.resampler = Resampler::new(cur.decoder.info.sample_rate, out_rate, speed)?;
     Ok(())
 }
 
@@ -90,6 +92,8 @@ struct Engine {
     ring: rtrb::Producer<f32>,
     repaint: egui::Context,
     out_rate: u32,
+    /// Speed the clock and resamplers use; snapped to `SPEED_STEP`.
+    speed: f32,
     state: PlayerState,
     /// When `state` last changed.
     state_since: Instant,
@@ -227,6 +231,7 @@ impl Engine {
         repaint: egui::Context,
     ) -> Engine {
         let out_rate = shared.out_rate();
+        let speed = shared.speed();
         let (prefetch_tx, prefetch_rx) = crossbeam_channel::unbounded();
         Engine {
             events,
@@ -234,6 +239,7 @@ impl Engine {
             ring,
             repaint,
             out_rate,
+            speed,
             state: PlayerState::Stopped,
             state_since: Instant::now(),
             cur: None,
@@ -377,14 +383,18 @@ impl Engine {
                 rate,
                 generation,
             } => self.set_output(ring, rate, generation),
+            Command::SetSpeed(speed) => self.set_speed(speed),
             Command::Shutdown => return false,
         }
         true
     }
 
     fn position(&self) -> Duration {
-        let rate = self.out_rate.max(1) as f64;
-        Duration::from_secs_f64(self.shared.position_frames() as f64 / rate)
+        frames_to_time(
+            self.shared.position_frames() as i64,
+            self.out_rate,
+            self.speed,
+        )
     }
 
     /// Like `position`, but while a flush waits for its ack the clock is the
@@ -393,12 +403,12 @@ impl Engine {
         if self.flush_done() {
             return self.position();
         }
-        let frames = (self.pushed_total - self.shared.track_start.load(Ordering::Acquire)).max(0);
-        Duration::from_secs_f64(frames as f64 / self.out_rate.max(1) as f64)
+        let frames = self.pushed_total - self.shared.track_start.load(Ordering::Acquire);
+        frames_to_time(frames, self.out_rate, self.speed)
     }
 
     fn open_current(&mut self, decoder: Decoder, gain: ReplayGain) -> anyhow::Result<()> {
-        let resampler = Resampler::new(decoder.info.sample_rate, self.out_rate)?;
+        let resampler = Resampler::new(decoder.info.sample_rate, self.out_rate, self.speed)?;
         self.cur = Some(Current {
             decoder,
             resampler,
@@ -524,7 +534,7 @@ impl Engine {
         self.flush();
         self.cur.as_mut().expect("current").resampler.reset();
         self.eof = false;
-        let frames = (reached.as_secs_f64() * self.out_rate as f64) as i64;
+        let frames = time_to_frames(reached, self.out_rate, self.speed);
         self.shared
             .track_start
             .store(self.pushed_total - frames, Ordering::Release);
@@ -547,29 +557,50 @@ impl Engine {
         self.shared.out_rate.store(rate, Ordering::Release);
     }
 
+    /// Applies a new playback speed; setting the current one is a no-op.
+    /// The UI keeps the old speed with the old clock until the clock is
+    /// rebased: the speed is published after the rebase, on every exit.
+    fn set_speed(&mut self, speed: f32) {
+        let speed = snap_speed(speed);
+        if speed == self.speed {
+            return;
+        }
+        self.respeed(speed);
+        self.shared.speed.store(speed);
+    }
+
+    /// Re-anchors the clock at the heard position at `speed`: the ring holds
+    /// audio resampled for the old speed, so it is flushed and the resampler
+    /// rebuilt. With no current decoder only the clock is rebased, and the ring
+    /// is kept. The prefetched decoder is dropped; the app announces the next
+    /// track again. The state is kept: paused stays paused.
+    fn respeed(&mut self, speed: f32) {
+        let (pos, decoded) = self.resume_point();
+        self.speed = speed;
+        self.cancel_prefetch();
+        if self.cur.is_none() {
+            self.shared.track_start.store(
+                self.consumed() - time_to_frames(pos, self.out_rate, speed),
+                Ordering::Release,
+            );
+            return;
+        }
+        // A pending successor is current and was never announced: announce it
+        // now, before the flush drops the transitions.
+        while let Some((_, info, gain, token)) = self.transitions.pop_front() {
+            self.advanced(info, gain, token);
+        }
+        self.flush();
+        self.restart_at(pos, decoded);
+    }
+
     fn switch_output(&mut self, ring: rtrb::Producer<f32>, rate: u32, generation: u64) {
         // First: the seek below flushes and must wait for the new callback.
         // A stale `SetOutput` (an older reopen) must not end a newer one.
         if generation == self.shared.reopen_gen.load(Ordering::Acquire) {
             self.shared.reopening.store(false, Ordering::Release);
         }
-        // A pending gapless successor is already the current decoder and none
-        // of it was heard yet: it starts from zero (`seek` announces it).
-        let pos = if self.transitions.is_empty() {
-            self.heard_position()
-        } else {
-            Duration::ZERO
-        };
-        // Where the decoder stands in the current track: ahead of `pos` by what
-        // sat in the old ring and in `buf`, which a failed seek loses.
-        let decoded_end = self.pushed_total + ((self.buf.len() - self.buf_pos) / 2) as i64;
-        let cur_start = match self.transitions.back() {
-            Some(&(mark, ..)) => mark,
-            None => self.shared.track_start.load(Ordering::Acquire),
-        };
-        let decoded = Duration::from_secs_f64(
-            (decoded_end - cur_start).max(0) as f64 / self.out_rate.max(1) as f64,
-        );
+        let (pos, decoded) = self.resume_point();
         self.ring = ring;
         self.out_rate = rate;
         self.cancel_prefetch();
@@ -577,11 +608,38 @@ impl Engine {
         self.buf.clear();
         self.buf_pos = 0;
         self.pushed_total = self.consumed();
+        self.restart_at(pos, decoded);
+    }
+
+    /// The heard position and where the decoder stands in the current track,
+    /// both in track time. A pending gapless successor is already the current
+    /// decoder and none of it was heard yet, so both restart from zero. The
+    /// decoder is ahead of the heard position by what sat in the ring and in
+    /// `buf`, which a failed seek loses.
+    fn resume_point(&mut self) -> (Duration, Duration) {
+        let pos = if self.transitions.is_empty() {
+            self.heard_position()
+        } else {
+            Duration::ZERO
+        };
+        let decoded_end = self.pushed_total + ((self.buf.len() - self.buf_pos) / 2) as i64;
+        let cur_start = match self.transitions.back() {
+            Some(&(mark, ..)) => mark,
+            None => self.shared.track_start.load(Ordering::Acquire),
+        };
+        let decoded = frames_to_time(decoded_end - cur_start, self.out_rate, self.speed);
+        (pos, decoded)
+    }
+
+    /// Rebuilds the resampler and seeks to `pos`; a failed seek resumes at
+    /// `decoded` instead. Keeps the state, and drops the prefetched decoder.
+    fn restart_at(&mut self, pos: Duration, decoded: Duration) {
         let Some(cur) = self.cur.as_mut() else {
             self.transitions.clear();
             return;
         };
-        if let Err(e) = rebuild_resampler(cur, rate) {
+        if let Err(e) = rebuild_resampler(cur, self.out_rate, self.speed) {
+            let rate = self.out_rate;
             tracing::warn!("resampler for {rate} Hz: {e:#}");
             self.stop();
             self.emit(Event::Error {
@@ -592,12 +650,12 @@ impl Engine {
         }
         if !self.seek(pos) {
             // Nothing was flushed or reset. The decoder goes on where it stopped,
-            // so the clock is the decoder position at the new rate. A pending
-            // successor is current and was never announced: announce it now.
+            // so the clock is the decoder position. A pending successor is
+            // current and was never announced: announce it now.
             while let Some((_, info, gain, token)) = self.transitions.pop_front() {
                 self.advanced(info, gain, token);
             }
-            let frames = (decoded.as_secs_f64() * rate as f64) as i64;
+            let frames = time_to_frames(decoded, self.out_rate, self.speed);
             self.shared
                 .track_start
                 .store(self.pushed_total - frames, Ordering::Release);
@@ -725,7 +783,7 @@ impl Engine {
                         let rebuilt = cur
                             .resampler
                             .finish(&mut self.buf)
-                            .and_then(|()| rebuild_resampler(cur, self.out_rate));
+                            .and_then(|()| rebuild_resampler(cur, self.out_rate, self.speed));
                         if let Err(e) = rebuilt {
                             tracing::warn!("resampler rebuild: {e:#}");
                             self.eof = true;
@@ -1492,6 +1550,48 @@ mod tests {
         assert_eq!(e.last_path.as_ref(), Some(&b));
         assert_eq!(e.position(), Duration::ZERO);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn set_speed_to_current_value_does_nothing() {
+        let dir = crate::config::test_dir("engine-speed-noop");
+        let path = dir.join("t.wav");
+        crate::library::scanner::tests::write_wav(&path, 8000 * 2);
+        let (mut e, events, mut ring) = test_engine();
+        e.load(path, true, ReplayGain::default(), 1);
+        consume(&e, &mut ring, 0);
+        e.fill();
+        events.try_iter().for_each(drop);
+        let slots = ring.slots();
+
+        assert!(e.handle(Command::SetSpeed(1.0)));
+        let evs: Vec<Event> = events.try_iter().collect();
+        assert!(evs.is_empty(), "{evs:?}");
+        assert!(!e.shared.flush.load(Ordering::Acquire));
+        assert_eq!(ring.slots(), slots);
+
+        // A value that snaps to the current speed is a no-op too.
+        assert!(e.handle(Command::SetSpeed(1.25)));
+        consume(&e, &mut ring, 0);
+        events.try_iter().for_each(drop);
+        let slots = ring.slots();
+        assert!(e.handle(Command::SetSpeed(1.26)));
+        let evs: Vec<Event> = events.try_iter().collect();
+        assert!(evs.is_empty(), "{evs:?}");
+        assert!(!e.shared.flush.load(Ordering::Acquire));
+        assert_eq!(ring.slots(), slots);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn set_speed_snaps_and_publishes() {
+        let (mut e, _events, _ring) = test_engine();
+        e.handle(Command::SetSpeed(1.27));
+        assert_eq!(e.speed, 1.25);
+        assert_eq!(e.shared.speed(), 1.25);
+        e.handle(Command::SetSpeed(f32::NAN));
+        assert_eq!(e.speed, 1.0);
+        assert_eq!(e.shared.speed(), 1.0);
     }
 
     #[test]
@@ -2419,7 +2519,7 @@ mod tests {
         let out_rate = e.out_rate;
         let cur = e.cur.as_mut().unwrap();
         cur.resampler.finish(&mut e.buf).unwrap();
-        cur.resampler = Resampler::new(16000, out_rate).unwrap();
+        cur.resampler = Resampler::new(16000, out_rate, 1.0).unwrap();
         assert_eq!(cur.resampler.in_rate(), 16000);
         prefetch_now(&mut e, b.clone());
         events.try_iter().for_each(drop);

@@ -31,6 +31,34 @@ pub enum PlayerState {
 /// App-assigned identity of a load; the engine only stores and echoes it.
 pub type LoadToken = u64;
 
+/// Slowest playback speed.
+pub const SPEED_MIN: f32 = 0.5;
+/// Fastest playback speed.
+pub const SPEED_MAX: f32 = 2.0;
+/// Distance between playback speeds from `SPEED_MIN` to `SPEED_MAX`.
+#[cfg_attr(not(test), allow(dead_code))]
+pub const SPEED_STEP: f32 = 0.05;
+
+/// Snaps `x` to a playback speed: non-finite gives 1.0, otherwise it is
+/// clamped to `[SPEED_MIN, SPEED_MAX]` and rounded to the nearest `SPEED_STEP`.
+pub fn snap_speed(x: f32) -> f32 {
+    if !x.is_finite() {
+        return 1.0;
+    }
+    let x = x.clamp(SPEED_MIN, SPEED_MAX);
+    (x * 20.0).round() / 20.0
+}
+
+/// Track time of `frames` output frames played at `speed`; negative frames give zero.
+pub(crate) fn frames_to_time(frames: i64, rate: u32, speed: f32) -> Duration {
+    Duration::from_secs_f64(frames.max(0) as f64 * speed as f64 / rate.max(1) as f64)
+}
+
+/// Output frames that play `t` of track time at `speed` (truncated, like today's casts).
+pub(crate) fn time_to_frames(t: Duration, rate: u32, speed: f32) -> i64 {
+    (t.as_secs_f64() * rate as f64 / speed as f64) as i64
+}
+
 #[derive(Debug)]
 pub enum Command {
     Load {
@@ -60,6 +88,8 @@ pub enum Command {
         rate: u32,
         generation: u64,
     },
+    /// Re-anchors at the heard position and plays at this speed; the engine snaps it.
+    SetSpeed(f32),
     Shutdown,
 }
 
@@ -243,8 +273,23 @@ impl AudioHandle {
     }
 
     pub fn position(&self) -> Duration {
-        let rate = self.shared.out_rate().max(1) as f64;
-        Duration::from_secs_f64(self.shared.position_frames() as f64 / rate)
+        frames_to_time(
+            self.shared.position_frames() as i64,
+            self.shared.out_rate(),
+            self.shared.speed(),
+        )
+    }
+
+    /// Sends a new playback speed; the engine snaps it and re-anchors the clock.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn set_speed(&self, speed: f32) {
+        self.send(Command::SetSpeed(speed));
+    }
+
+    /// Playback speed currently in effect.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn speed(&self) -> f32 {
+        self.shared.speed()
     }
 
     /// Stores the output volume; the callback applies it on the next fill.
@@ -337,6 +382,33 @@ mod tests {
     use super::*;
 
     #[test]
+    fn snap_speed_clamps_rounds_and_rejects_non_finite() {
+        assert_eq!(snap_speed(3.0), 2.0);
+        assert_eq!(snap_speed(0.1), 0.5);
+        // Below the minimum the clamp wins over rounding (C2).
+        assert_eq!(snap_speed(0.37), 0.5);
+        assert_eq!(snap_speed(1.27), 1.25);
+        assert_eq!(snap_speed(1.0 + SPEED_STEP), 1.05);
+        assert_eq!(snap_speed(1.0), 1.0);
+        for x in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(snap_speed(x), 1.0);
+        }
+    }
+
+    #[test]
+    fn frames_and_time_round_trip() {
+        assert_eq!(
+            frames_to_time(48000, 48000, 1.5),
+            Duration::from_millis(1500)
+        );
+        assert_eq!(
+            time_to_frames(Duration::from_millis(1500), 48000, 1.5),
+            48000
+        );
+        assert_eq!(frames_to_time(-5, 48000, 1.5), Duration::ZERO);
+    }
+
+    #[test]
     fn engine_stopped_after_the_thread_ends() {
         let h = AudioHandle::without_output(egui::Context::default());
         assert!(!h.engine_stopped());
@@ -411,6 +483,8 @@ mod tests {
 
         assert!(h.device_lost());
         assert_eq!(h.out_rate(), 48000);
+        assert_eq!(h.speed(), 1.0);
+        h.set_speed(1.0);
     }
 
     #[test]

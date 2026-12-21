@@ -34,6 +34,8 @@ pub struct Shared {
     /// Value of `consumed` that corresponds to position 0 of the current track.
     /// Negative after seeking forward early in the session.
     pub track_start: AtomicI64,
+    /// Playback speed, published by the engine after its clock is rebased.
+    pub speed: AtomicF32,
     /// Engine asks the callback to discard everything buffered; callback clears it.
     pub flush: AtomicBool,
     /// When true the callback fades out and outputs silence without consuming.
@@ -73,6 +75,7 @@ impl Shared {
             out_rate: AtomicU32::new(48000),
             consumed: AtomicU64::new(0),
             track_start: AtomicI64::new(0),
+            speed: AtomicF32::new(1.0),
             flush: AtomicBool::new(false),
             paused: AtomicBool::new(false),
             volume: AtomicF32::new(volume),
@@ -130,6 +133,10 @@ impl Shared {
 
     pub fn out_rate(&self) -> u32 {
         self.out_rate.load(Ordering::Relaxed)
+    }
+
+    pub fn speed(&self) -> f32 {
+        self.speed.load()
     }
 }
 

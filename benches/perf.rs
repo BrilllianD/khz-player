@@ -69,7 +69,7 @@ fn spectrum(c: &mut Criterion) {
 
 fn resample(c: &mut Criterion) {
     let input = sine(1152, 44100);
-    let mut r = Resampler::new(44100, RATE).unwrap();
+    let mut r = Resampler::new(44100, RATE, 1.0).unwrap();
     let mut out = Vec::with_capacity(8192);
     c.bench_function("resample/44k1_to_48k_1152", |b| {
         b.iter(|| {
