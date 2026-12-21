@@ -11,10 +11,15 @@ use std::time::{Duration, Instant};
 
 use crossbeam_channel::Receiver;
 use futures_lite::future::block_on;
-use pulseaudio::{Client, socket_path_from_env};
+use pulseaudio::protocol::ServerInfo;
+use pulseaudio::{Client, ClientError, socket_path_from_env};
 
 /// How often the watcher asks the server for the default sink.
 pub const POLL_INTERVAL: Duration = Duration::from_secs(1);
+
+/// How long a failed connect or `server_info` call stops the watcher from
+/// trying again.
+const RETRY_DELAY: Duration = Duration::from_secs(30);
 
 /// Why following is off this frame; every field except `system_default` names
 /// something that owns the output.
@@ -126,9 +131,30 @@ impl SinkWatch {
 }
 
 /// Asks one owned pulse client for the server's default sink name. Without a
-/// pulse socket, or for 30 s after a failed connect, it answers None.
+/// pulse socket, or for 30 s after a failed connect or `server_info` call, it
+/// answers None.
 fn pulse_query() -> impl FnMut() -> Option<String> + Send {
-    let mut client: Option<Client> = None;
+    pulse_query_with(
+        || socket_path_from_env().is_some(),
+        || Client::from_env(c"khz-player-sink-watch"),
+        |client| block_on(client.server_info()),
+    )
+}
+
+/// `pulse_query` with its environment calls injected, so tests can drive a
+/// server that accepts connections but fails `server_info`.
+fn pulse_query_with<C, Socket, Connect, Info>(
+    mut socket: Socket,
+    mut connect: Connect,
+    mut server_info: Info,
+) -> impl FnMut() -> Option<String> + Send
+where
+    C: Send,
+    Socket: FnMut() -> bool + Send,
+    Connect: FnMut() -> Result<C, ClientError> + Send,
+    Info: FnMut(&C) -> Result<ServerInfo, ClientError> + Send,
+{
+    let mut client: Option<C> = None;
     let mut retry_at: Option<Instant> = None;
     move || {
         let now = Instant::now();
@@ -136,24 +162,27 @@ fn pulse_query() -> impl FnMut() -> Option<String> + Send {
             return None;
         }
         if client.is_none() {
-            socket_path_from_env()?;
-            match Client::from_env(c"khz-player-sink-watch") {
+            if !socket() {
+                return None;
+            }
+            match connect() {
                 Ok(c) => client = Some(c),
                 Err(e) => {
-                    retry_at = Some(now + Duration::from_secs(30));
+                    retry_at = Some(now + RETRY_DELAY);
                     tracing::debug!("pulse client: {e}");
                     return None;
                 }
             }
         }
         let c = client.as_ref()?;
-        match block_on(c.server_info()) {
+        match server_info(c) {
             Ok(info) => info
                 .default_sink_name
                 .and_then(|name| name.to_str().ok().map(str::to_owned)),
             Err(e) => {
-                // The connection is gone: reconnect on the next call.
+                // The connection is gone: reconnect after the backoff.
                 client = None;
+                retry_at = Some(now + RETRY_DELAY);
                 tracing::debug!("pulse server info: {e}");
                 None
             }
@@ -223,6 +252,34 @@ mod tests {
         let idle = calls.load(Ordering::Relaxed);
         thread::sleep(Duration::from_millis(50));
         assert_eq!(calls.load(Ordering::Relaxed), idle);
+    }
+
+    #[test]
+    fn server_info_error_backs_off() {
+        let connects = Arc::new(AtomicUsize::new(0));
+        let infos = Arc::new(AtomicUsize::new(0));
+        let connect_count = Arc::clone(&connects);
+        let info_count = Arc::clone(&infos);
+        let mut query = pulse_query_with(
+            || true,
+            move || {
+                connect_count.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            },
+            move |_client: &()| {
+                info_count.fetch_add(1, Ordering::Relaxed);
+                Err(ClientError::Disconnected)
+            },
+        );
+
+        assert_eq!(query(), None);
+        assert_eq!(infos.load(Ordering::Relaxed), 1);
+        // A server that accepts connections but fails GetServerInfo is not
+        // handshaken again while the backoff runs.
+        assert_eq!(query(), None);
+        assert_eq!(query(), None);
+        assert_eq!(infos.load(Ordering::Relaxed), 1);
+        assert_eq!(connects.load(Ordering::Relaxed), 1);
     }
 
     /// Following is allowed: System default, no video, nothing reopening.
