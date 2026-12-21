@@ -495,11 +495,13 @@ mod tests {
         }
     }
 
-    /// One frame of `frames`: `Keys` runs `collect`, `Text` runs `suspend` (a text field or a
-    /// modal has focus, so the global keys are not handled).
+    /// One frame of `frames`.
     #[derive(Clone)]
     enum Frame {
+        /// The global keys are handled: runs `collect`.
         Keys(Vec<egui::Event>),
+        /// A text field or a modal has focus, so the global keys are not handled: runs
+        /// `suspend`.
         Text(Vec<egui::Event>),
     }
 
