@@ -1062,4 +1062,22 @@ mod tests {
             assert_eq!(rate_of(k as f32 / 20.0), f64::from(k) / 20.0, "k = {k}");
         }
     }
+
+    /// The published speed bounds and both `Rate` directions are wired into `serve`.
+    #[test]
+    fn rate_bounds_and_wiring() {
+        assert_eq!(MIN_RATE, 0.5);
+        assert_eq!(MAX_RATE, 2.0);
+        let src = include_str!("mpris.rs");
+        let src = &src[..src.find("mod tests {").unwrap()];
+        let serve = &src[src.find("async fn serve(").unwrap()..];
+        for needle in [
+            ".minimum_rate(MIN_RATE)",
+            ".maximum_rate(MAX_RATE)",
+            "connect_set_rate(move |_, r| s(MprisAction::SetRate(r)))",
+            "MprisUpdate::Rate(r) => player.set_rate(r).await",
+        ] {
+            assert!(serve.contains(needle), "serve lacks {needle}");
+        }
+    }
 }

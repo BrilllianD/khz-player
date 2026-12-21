@@ -548,4 +548,30 @@ mod tests {
         vp.load(&p, true, Duration::ZERO);
         drop(vp);
     }
+
+    /// mpv keeps the speed and the pitch flag across a load; later changes apply live.
+    #[test]
+    fn speed_survives_load() {
+        let Some(p) = fixture("video-mpv-speed.mp4") else {
+            return;
+        };
+        let vp = player();
+        vp.set_speed(1.5, false);
+        vp.load(&p, false, Duration::ZERO);
+        let mut seen = Vec::new();
+        wait_for(&vp, &mut seen, "Started", |e| {
+            matches!(e, VideoEvent::Started(_)).then_some(())
+        });
+        assert_eq!(vp.mpv.get_property::<f64>("speed"), Ok(1.5));
+        assert_eq!(
+            vp.mpv.get_property::<bool>("audio-pitch-correction"),
+            Ok(false)
+        );
+        vp.set_speed(0.75, true);
+        assert_eq!(vp.mpv.get_property::<f64>("speed"), Ok(0.75));
+        assert_eq!(
+            vp.mpv.get_property::<bool>("audio-pitch-correction"),
+            Ok(true)
+        );
+    }
 }
