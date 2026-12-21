@@ -1,18 +1,30 @@
 //! Picks a system Nerd Font (monospace) and installs it as the primary font.
 
+use std::ffi::OsString;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use egui::{FontData, FontDefinitions, FontFamily};
 
-const CANDIDATES: &[&str] = &[
-    "/usr/share/fonts/TTF/JetBrainsMonoNerdFont-Regular.ttf",
-    "/usr/share/fonts/TTF/CaskaydiaMonoNerdFont-Regular.ttf",
-    "/usr/share/fonts/TTF/JetBrainsMonoNLNerdFont-Regular.ttf",
+const NERD_FILES: &[&str] = &[
+    "JetBrainsMonoNerdFont-Regular.ttf",
+    "CaskaydiaMonoNerdFont-Regular.ttf",
+    "JetBrainsMonoNLNerdFont-Regular.ttf",
 ];
+
+const NERD_FAMILIES: &[&str] = &[
+    "JetBrainsMono Nerd Font",
+    "CaskaydiaMono Nerd Font",
+    "JetBrainsMonoNL Nerd Font",
+];
+
+/// Directory levels below a font directory that `probe` descends into; the directory itself
+/// is depth 0.
+const MAX_DEPTH: usize = 4;
 
 /// Longest `fc-match` is given before start-up goes on without it.
 const FC_MATCH_TIMEOUT: Duration = Duration::from_secs(2);
@@ -48,23 +60,146 @@ fn run_with_timeout(mut cmd: Command, limit: Duration) -> Result<Vec<u8>, String
     Ok(out)
 }
 
-fn fc_match() -> Option<PathBuf> {
+/// Set once an `fc-match` call times out, so the remaining calls do not stack more 2 s waits.
+static FC_GAVE_UP: AtomicBool = AtomicBool::new(false);
+
+/// Runs `fc-match` with `args` and returns its stdout.
+fn fc(args: &[&str]) -> Option<String> {
+    if FC_GAVE_UP.load(Ordering::Relaxed) {
+        return None;
+    }
     let mut cmd = Command::new("fc-match");
-    cmd.args(["-f", "%{file}", "monospace"]);
-    let out = match run_with_timeout(cmd, FC_MATCH_TIMEOUT) {
-        Ok(o) => o,
+    cmd.args(args);
+    match run_with_timeout(cmd, FC_MATCH_TIMEOUT) {
+        Ok(out) => String::from_utf8(out).ok(),
         Err(e) => {
             tracing::warn!("fc-match: {e}");
-            return None;
+            if e.starts_with("timed out") {
+                FC_GAVE_UP.store(true, Ordering::Relaxed);
+            }
+            None
         }
-    };
-    let p = PathBuf::from(String::from_utf8(out).ok()?.trim());
+    }
+}
+
+fn fc_match() -> Option<PathBuf> {
+    let p = PathBuf::from(fc(&["-f", "%{file}", "monospace"])?.trim());
     if p.is_file() {
         Some(p)
     } else {
         tracing::warn!("fc-match: {} is not a file", p.display());
         None
     }
+}
+
+/// Splits `"<file>\t<family>,<family>"` and returns the file only when `want` is one of the
+/// families, so a substitute font does not pass for the requested family.
+fn family_file(out: &str, want: &str) -> Option<PathBuf> {
+    let (file, families) = out.split_once('\t')?;
+    families
+        .split(',')
+        .any(|f| f.trim() == want)
+        .then(|| PathBuf::from(file.trim()))
+}
+
+fn fc_family(want: &str) -> Option<PathBuf> {
+    let out = fc(&["-f", "%{file}\t%{family}", want])?;
+    let p = family_file(&out, want)?;
+    p.is_file().then_some(p)
+}
+
+fn push_unique(dirs: &mut Vec<PathBuf>, p: PathBuf) {
+    if !dirs.contains(&p) {
+        dirs.push(p);
+    }
+}
+
+/// Font directories in search order: the XDG data home, `~/.fonts`, then the XDG data dirs,
+/// each with `/fonts` appended. Relative and empty entries are skipped.
+fn font_dirs(
+    data_home: Option<OsString>,
+    home: Option<PathBuf>,
+    data_dirs: Option<OsString>,
+) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    match data_home.filter(|d| !d.is_empty()) {
+        Some(d) => {
+            let d = PathBuf::from(d);
+            if d.is_absolute() {
+                push_unique(&mut dirs, d.join("fonts"));
+            }
+        }
+        None => {
+            if let Some(home) = &home {
+                push_unique(&mut dirs, home.join(".local/share/fonts"));
+            }
+        }
+    }
+    if let Some(home) = &home {
+        push_unique(&mut dirs, home.join(".fonts"));
+    }
+    let data_dirs = data_dirs
+        .filter(|d| !d.is_empty())
+        .unwrap_or_else(|| OsString::from("/usr/local/share:/usr/share"));
+    for entry in std::env::split_paths(&data_dirs) {
+        if entry.as_os_str().is_empty() || entry.is_relative() {
+            continue;
+        }
+        push_unique(&mut dirs, entry.join("fonts"));
+    }
+    dirs
+}
+
+/// The font directories of this system, in search order.
+fn system_font_dirs() -> Vec<PathBuf> {
+    font_dirs(
+        std::env::var_os("XDG_DATA_HOME"),
+        std::env::var_os("HOME").map(PathBuf::from),
+        std::env::var_os("XDG_DATA_DIRS"),
+    )
+}
+
+fn collect_fonts(dir: &Path, names: &[&str], depth: usize, hits: &mut Vec<(usize, PathBuf)>) {
+    if depth > MAX_DEPTH {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = std::fs::metadata(&path) else {
+            continue;
+        };
+        if meta.is_dir() {
+            collect_fonts(&path, names, depth + 1, hits);
+        } else if meta.is_file() {
+            let rank = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .and_then(|n| names.iter().position(|w| *w == n));
+            if let Some(rank) = rank {
+                hits.push((rank, path));
+            }
+        }
+    }
+}
+
+/// Finds files named in `names` under `dirs`, one directory at a time; within a directory the
+/// hits are ordered by rank in `names` and then by path.
+fn probe(dirs: &[PathBuf], names: &[&str]) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for dir in dirs {
+        let mut hits = Vec::new();
+        collect_fonts(dir, names, 0, &mut hits);
+        hits.sort();
+        for (_, path) in hits {
+            if !out.contains(&path) {
+                out.push(path);
+            }
+        }
+    }
+    out
 }
 
 fn be_u32(b: &[u8], at: usize) -> Option<u32> {
@@ -125,16 +260,17 @@ pub fn rejection(path: &Path) -> Option<String> {
 }
 
 /// Font paths to try, in order: the configured one first (not filtered, so a missing file is
-/// reported), then the known candidates that exist.
-fn sources(configured: Option<&Path>) -> impl Iterator<Item = PathBuf> {
+/// reported), then the Nerd Font files found in `dirs`.
+fn sources(configured: Option<&Path>, dirs: &[PathBuf]) -> impl Iterator<Item = PathBuf> {
     configured
         .map(Path::to_path_buf)
         .into_iter()
-        .chain(CANDIDATES.iter().map(PathBuf::from).filter(|p| p.is_file()))
+        .chain(probe(dirs, NERD_FILES))
 }
 
-fn find(configured: Option<&Path>) -> Option<(PathBuf, Vec<u8>)> {
-    sources(configured)
+fn find(configured: Option<&Path>, dirs: &[PathBuf]) -> Option<(PathBuf, Vec<u8>)> {
+    sources(configured, dirs)
+        .chain(NERD_FAMILIES.iter().filter_map(|f| fc_family(f)))
         .chain(std::iter::once_with(fc_match).flatten())
         .find_map(|p| match load(&p) {
             Ok(bytes) => Some((p, bytes)),
@@ -149,7 +285,7 @@ fn find(configured: Option<&Path>) -> Option<(PathBuf, Vec<u8>)> {
 pub fn install(ctx: &egui::Context, configured: Option<&Path>) -> bool {
     let mut defs = FontDefinitions::default();
     let mut nerd = false;
-    if let Some((path, bytes)) = find(configured) {
+    if let Some((path, bytes)) = find(configured, &system_font_dirs()) {
         defs.font_data
             .insert("system-mono".into(), Arc::new(FontData::from_owned(bytes)));
         for fam in [FontFamily::Monospace, FontFamily::Proportional] {
@@ -188,9 +324,109 @@ mod tests {
     }
 
     #[test]
+    fn font_dirs_follow_xdg() {
+        let home = PathBuf::from("/home/u");
+        let all = font_dirs(
+            Some("/data".into()),
+            Some(home.clone()),
+            Some("/usr/local/share:/usr/share".into()),
+        );
+        assert_eq!(
+            all,
+            vec![
+                PathBuf::from("/data/fonts"),
+                home.join(".fonts"),
+                PathBuf::from("/usr/local/share/fonts"),
+                PathBuf::from("/usr/share/fonts"),
+            ]
+        );
+
+        let no_data_home = font_dirs(
+            None,
+            Some(home.clone()),
+            Some("/usr/local/share:/usr/share".into()),
+        );
+        assert_eq!(no_data_home.first(), Some(&home.join(".local/share/fonts")));
+
+        let no_data_dirs = font_dirs(Some("/data".into()), Some(home.clone()), None);
+        assert_eq!(
+            no_data_dirs,
+            vec![
+                PathBuf::from("/data/fonts"),
+                home.join(".fonts"),
+                PathBuf::from("/usr/local/share/fonts"),
+                PathBuf::from("/usr/share/fonts"),
+            ]
+        );
+
+        let relative = font_dirs(
+            Some("/data".into()),
+            Some(home.clone()),
+            Some("rel/share:/usr/share".into()),
+        );
+        assert!(!relative.contains(&PathBuf::from("rel/share/fonts")));
+
+        let duplicate = font_dirs(
+            Some("/data".into()),
+            Some(home.clone()),
+            Some("/usr/share:/usr/share".into()),
+        );
+        assert_eq!(
+            duplicate
+                .iter()
+                .filter(|d| *d == Path::new("/usr/share/fonts"))
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn probe_finds_nested_by_rank() {
+        let root = test_dir("font-probe");
+        let a = root.join("a");
+        let nested = a.join("b/c/d");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(a.join("CaskaydiaMonoNerdFont-Regular.ttf"), b"").unwrap();
+        std::fs::write(nested.join("JetBrainsMonoNerdFont-Regular.ttf"), b"").unwrap();
+        let too_deep = nested.join("e");
+        std::fs::create_dir_all(&too_deep).unwrap();
+        std::fs::write(too_deep.join("JetBrainsMonoNLNerdFont-Regular.ttf"), b"").unwrap();
+        let second = test_dir("font-probe-second");
+        std::fs::write(second.join("JetBrainsMonoNerdFont-Regular.ttf"), b"").unwrap();
+
+        let got = probe(&[root.clone(), second.clone()], NERD_FILES);
+        assert_eq!(
+            got,
+            vec![
+                nested.join("JetBrainsMonoNerdFont-Regular.ttf"),
+                a.join("CaskaydiaMonoNerdFont-Regular.ttf"),
+                second.join("JetBrainsMonoNerdFont-Regular.ttf"),
+            ]
+        );
+    }
+
+    #[test]
+    fn family_file_rejects_substitute() {
+        assert_eq!(
+            family_file(
+                "/usr/share/fonts/liberation/LiberationSans-Regular.ttf\tLiberation Sans",
+                "JetBrainsMono Nerd Font"
+            ),
+            None
+        );
+        assert_eq!(
+            family_file(
+                "/x/JetBrainsMonoNerdFont-Regular.ttf\tJetBrainsMono Nerd Font,JetBrainsMono NF",
+                "JetBrainsMono Nerd Font"
+            ),
+            Some(PathBuf::from("/x/JetBrainsMonoNerdFont-Regular.ttf"))
+        );
+    }
+
+    #[test]
     fn missing_configured_path_is_tried_first() {
         let missing = Path::new("/nonexistent/khz-font.ttf");
-        assert_eq!(sources(Some(missing)).next().as_deref(), Some(missing));
+        assert_eq!(sources(Some(missing), &[]).next().as_deref(), Some(missing));
     }
 
     #[test]
@@ -202,7 +438,7 @@ mod tests {
             rejection(&p).as_deref(),
             Some("Rejected: not a TrueType/OpenType font")
         );
-        assert_ne!(find(Some(&p)).map(|(q, _)| q), Some(p.clone()));
+        assert_ne!(find(Some(&p), &[]).map(|(q, _)| q), Some(p.clone()));
         let ctx = egui::Context::default();
         install(&ctx, Some(&p));
         ctx.run_ui(egui::RawInput::default(), |ui| {

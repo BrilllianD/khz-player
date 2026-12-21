@@ -243,8 +243,9 @@ fractions.
 Useful keys in `config.toml`:
 
 - `library_roots`: folders to scan (defaults to your music folder).
-- `font_path`: font file to use. khz-player looks for JetBrainsMono Nerd Font by
-  default and uses its icons when found.
+- `font_path`: font file to use. khz-player looks for JetBrainsMono (or CaskaydiaMono)
+  Nerd Font in `~/.local/share/fonts`, `~/.fonts` and the system font folders, then asks
+  fontconfig, and uses its icons when found.
 - `follow_omarchy_theme`: `true` (default) follows the current Omarchy theme; `false`
   uses the Winamp colours.
 - `speed`: playback speed, `0.5` to `2.0` in steps of `0.05` (default `1.0`); kept
