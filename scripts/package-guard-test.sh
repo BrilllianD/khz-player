@@ -42,6 +42,7 @@ make_repo() {
     (
         cd "$1"
         git init -q
+        git config core.excludesFile /dev/null
         printf 'version = "0.1.1"\nrust-version = "1.0"\n' > Cargo.toml
         cp "$src" scripts/package.sh
         : > .gitignore
@@ -122,7 +123,7 @@ d="$root/dirty-untracked-hidden"; make_repo "$d"; (cd "$d" && g tag v0.1.1 && gi
 run_case dirty-untracked-hidden "$d" 1 no "$dirty"
 
 d="$root/no-git"; mkdir -p "$d/scripts"; printf 'version = "0.1.1"\nrust-version = "1.0"\n' > "$d/Cargo.toml"; cp "$src" "$d/scripts/package.sh"
-run_case no-git "$d" 1 no "git"
+GIT_CEILING_DIRECTORIES="$root" run_case no-git "$d" 1 no "package.sh: error: git status failed"
 
 d="$root/no-tag"; make_repo "$d"
 run_case no-tag "$d" 1 no "$notag"

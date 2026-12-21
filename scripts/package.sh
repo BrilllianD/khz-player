@@ -83,8 +83,14 @@ artifacts=()
 
 build_tarball() {
     # Separate assignments: a failing git inside $(...) in an `if` or `[ ]` would not abort.
-    local status head tagged rust name image stage
+    local status head tagged rust name image stage top here
+    # Inherited git env would point git at another repository.
+    unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY
     status=$(git status --porcelain --untracked-files=all) || fail "git status failed"
+    top=$(git rev-parse --show-toplevel) || fail "git rev-parse --show-toplevel failed"
+    top=$(cd -- "$top" && pwd -P) || fail "cannot resolve git toplevel $top"
+    here=$(pwd -P)
+    [ "$top" = "$here" ] || fail "git toplevel $top is not the packaged directory $here"
     head=$(git rev-parse HEAD) || fail "git rev-parse HEAD failed"
     [ -n "$head" ] || fail "HEAD is empty"
     if [ -n "$status" ]; then
