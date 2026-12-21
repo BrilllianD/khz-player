@@ -450,17 +450,42 @@ mod tests {
         }
     }
 
-    /// One context, one frame per entry; actions of all frames concatenated.
-    fn frames(focus: bool, frames: &[Vec<egui::Event>]) -> Vec<Action> {
+    /// One frame of `frames`: `Keys` runs `collect`, `Text` runs `suspend` (a text field or a
+    /// modal has focus, so the global keys are not handled).
+    #[derive(Clone)]
+    enum Frame {
+        Keys(Vec<egui::Event>),
+        Text(Vec<egui::Event>),
+    }
+
+    impl From<Vec<egui::Event>> for Frame {
+        fn from(events: Vec<egui::Event>) -> Self {
+            Frame::Keys(events)
+        }
+    }
+
+    /// One context, one frame per entry; actions of all frames concatenated. A `Keys` frame
+    /// runs `collect`; a `Text` frame runs `suspend` instead.
+    fn frames<F: Clone + Into<Frame>>(focus: bool, frames: &[F]) -> Vec<Action> {
         let ctx = egui::Context::default();
         let mut actions = Vec::new();
-        for events in frames {
+        for frame in frames {
+            let (events, keys) = match frame.clone().into() {
+                Frame::Keys(events) => (events, true),
+                Frame::Text(events) => (events, false),
+            };
             let input = egui::RawInput {
-                events: events.clone(),
+                events,
                 ..Default::default()
             };
-            ctx.run_ui(input, |ui| actions.extend(collect(ui.ctx(), focus)))
-                .drop_without_applying_deltas();
+            ctx.run_ui(input, |ui| {
+                if keys {
+                    actions.extend(collect(ui.ctx(), focus));
+                } else {
+                    suspend(ui.ctx());
+                }
+            })
+            .drop_without_applying_deltas();
         }
         actions
     }
@@ -653,48 +678,23 @@ mod tests {
         }
     }
 
-    /// One context, one frame per entry; `(false, events)` is a frame where `suspend` runs
-    /// instead of `collect` (a text field has focus).
-    fn steps(frames: &[(bool, Vec<egui::Event>)]) -> Vec<Action> {
-        let ctx = egui::Context::default();
-        let mut actions = Vec::new();
-        for (handled, events) in frames {
-            let input = egui::RawInput {
-                events: events.clone(),
-                ..Default::default()
-            };
-            ctx.run_ui(input, |ui| {
-                if *handled {
-                    actions.extend(collect(ui.ctx(), false));
-                } else {
-                    suspend(ui.ctx());
-                }
-            })
-            .drop_without_applying_deltas();
-        }
-        actions
+    fn vp(m: Modifiers) -> Frame {
+        Frame::Keys(vec![key_event(Key::V, true, false, m)])
     }
 
-    fn vp(m: Modifiers) -> (bool, Vec<egui::Event>) {
-        (true, vec![key_event(Key::V, true, false, m)])
+    fn vr(m: Modifiers) -> Frame {
+        Frame::Keys(vec![key_event(Key::V, false, false, m)])
     }
 
-    fn vr(m: Modifiers) -> (bool, Vec<egui::Event>) {
-        (true, vec![key_event(Key::V, false, false, m)])
+    fn mc(m: Modifiers) -> Frame {
+        Frame::Keys(vec![egui::Event::ModifiersChanged(m)])
     }
 
-    fn mc(m: Modifiers) -> (bool, Vec<egui::Event>) {
-        (true, vec![egui::Event::ModifiersChanged(m)])
-    }
-
-    fn paste_with(m: Modifiers) -> (bool, Vec<egui::Event>) {
-        (
-            true,
-            vec![
-                egui::Event::ModifiersChanged(m),
-                egui::Event::Paste("x".into()),
-            ],
-        )
+    fn paste_with(m: Modifiers) -> Frame {
+        Frame::Keys(vec![
+            egui::Event::ModifiersChanged(m),
+            egui::Event::Paste("x".into()),
+        ])
     }
 
     /// F1: plain V held, Ctrl pressed (the autorepeat arrives as Paste), release; a later
@@ -703,17 +703,20 @@ mod tests {
     fn plain_v_held_then_ctrl_v_clears_both_marks() {
         use Action::{Stop, StopAfterCurrent};
         let (c, n) = (Modifiers::CTRL, Modifiers::NONE);
-        let got = steps(&[
-            vp(n),
-            paste_with(c),
-            vr(c),
-            mc(n),
-            mc(c),
-            vr(c),
-            mc(n),
-            vp(n),
-            vr(n),
-        ]);
+        let got = frames(
+            false,
+            &[
+                vp(n),
+                paste_with(c),
+                vr(c),
+                mc(n),
+                mc(c),
+                vr(c),
+                mc(n),
+                vp(n),
+                vr(n),
+            ],
+        );
         assert_eq!(got, [Stop, StopAfterCurrent, StopAfterCurrent, Stop]);
     }
 
@@ -721,13 +724,16 @@ mod tests {
     #[test]
     fn v_released_in_text_field_is_forgotten() {
         let (c, n) = (Modifiers::CTRL, Modifiers::NONE);
-        let got = steps(&[
-            paste_with(c),
-            (false, vec![key_event(Key::V, false, false, c)]),
-            (false, vec![egui::Event::ModifiersChanged(n)]),
-            vp(n),
-            vr(n),
-        ]);
+        let got = frames(
+            false,
+            &[
+                paste_with(c),
+                Frame::Text(vec![key_event(Key::V, false, false, c)]),
+                Frame::Text(vec![egui::Event::ModifiersChanged(n)]),
+                vp(n),
+                vr(n),
+            ],
+        );
         assert_eq!(got, [Action::Stop]);
     }
 
@@ -736,13 +742,16 @@ mod tests {
     #[test]
     fn stale_ctrl_is_forgotten_in_text_field() {
         let (c, n) = (Modifiers::CTRL, Modifiers::NONE);
-        let got = steps(&[
-            mc(c),
-            (false, vec![egui::Event::ModifiersChanged(n)]),
-            (true, vec![egui::Event::Paste("x".into())]),
-            vp(n),
-            vr(n),
-        ]);
+        let got = frames(
+            false,
+            &[
+                mc(c),
+                Frame::Text(vec![egui::Event::ModifiersChanged(n)]),
+                Frame::Keys(vec![egui::Event::Paste("x".into())]),
+                vp(n),
+                vr(n),
+            ],
+        );
         assert_eq!(got, [Action::Stop]);
     }
 
@@ -751,9 +760,9 @@ mod tests {
     fn ctrl_v_needs_exact_alt_and_shift() {
         let (c, n) = (Modifiers::CTRL, Modifiers::NONE);
         for m in [c | Modifiers::SHIFT, c | Modifiers::ALT] {
-            let got = steps(&[paste_with(m), vr(m), mc(n)]);
+            let got = frames(false, &[paste_with(m), vr(m), mc(n)]);
             assert!(got.is_empty(), "with clipboard, {m:?}: {got:?}");
-            let got = steps(&[mc(m), vr(m), mc(n), vp(n), vr(n)]);
+            let got = frames(false, &[mc(m), vr(m), mc(n), vp(n), vr(n)]);
             assert_eq!(got, [Action::Stop], "empty clipboard, {m:?}");
         }
     }
