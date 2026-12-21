@@ -6,8 +6,10 @@ use std::path::{Path, PathBuf};
 use egui::{Id, Modal, RichText};
 
 use crate::app::App;
+use crate::audio::{SPEED_MAX, SPEED_MIN, SPEED_STEP};
 use crate::config::Visualization;
 use crate::dialog::Purpose;
+use crate::shortcuts::Action;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 enum Section {
@@ -363,6 +365,31 @@ fn playback(app: &mut App, ui: &mut egui::Ui) {
             app.update_cfg(|c| c.gapless = gapless);
             app.refresh_prefetch();
         }
+        row(ui, "Speed", |ui| {
+            let mut s = app.cfg.speed;
+            if ui
+                .add(
+                    egui::Slider::new(&mut s, SPEED_MIN..=SPEED_MAX)
+                        .step_by(f64::from(SPEED_STEP))
+                        .fixed_decimals(2)
+                        .suffix("x"),
+                )
+                .changed()
+            {
+                app.speed_action(Action::SetSpeed(s));
+            }
+            if ui
+                .add_enabled(app.cfg.speed != 1.0, egui::Button::new("Reset"))
+                .clicked()
+            {
+                app.speed_action(Action::SpeedReset);
+            }
+        });
+        hint(
+            ui,
+            "] faster, [ slower, Backspace resets. Pitch follows the speed.",
+            dim,
+        );
         let mut video_on = app.cfg.video.enabled;
         if row_check(ui, "Video window", &mut video_on) {
             app.set_video_enabled(video_on);

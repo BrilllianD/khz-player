@@ -36,7 +36,6 @@ pub const SPEED_MIN: f32 = 0.5;
 /// Fastest playback speed.
 pub const SPEED_MAX: f32 = 2.0;
 /// Distance between playback speeds from `SPEED_MIN` to `SPEED_MAX`.
-#[cfg_attr(not(test), allow(dead_code))]
 pub const SPEED_STEP: f32 = 0.05;
 
 /// Snaps `x` to a playback speed: non-finite gives 1.0, otherwise it is
@@ -281,13 +280,11 @@ impl AudioHandle {
     }
 
     /// Sends a new playback speed; the engine snaps it and re-anchors the clock.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn set_speed(&self, speed: f32) {
         self.send(Command::SetSpeed(speed));
     }
 
     /// Playback speed currently in effect.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn speed(&self) -> f32 {
         self.shared.speed()
     }

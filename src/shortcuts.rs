@@ -68,6 +68,12 @@ pub enum Action {
     NextPlaylist,
     /// Ctrl+PgUp: previous playlist tab, wrapping to the last.
     PrevPlaylist,
+    /// `]` / `[`: speed up / down by this many `SPEED_STEP`s.
+    SpeedDelta(i8),
+    /// Backspace or a click on the speed mark: back to 1.0.
+    SpeedReset,
+    /// Settings slider and MPRIS SetRate (Slice 3): absolute speed, snapped by the app.
+    SetSpeed(f32),
 }
 
 /// Matching is exact on Alt and Shift (see `binding_matches`), so no two rows of a table match
@@ -104,6 +110,9 @@ const BINDINGS: &[(Modifiers, Key, Action)] = &[
     (Modifiers::CTRL, Key::F, Action::FocusLibrarySearch),
     (Modifiers::CTRL, Key::PageDown, Action::NextPlaylist),
     (Modifiers::CTRL, Key::PageUp, Action::PrevPlaylist),
+    (Modifiers::NONE, Key::CloseBracket, Action::SpeedDelta(1)),
+    (Modifiers::NONE, Key::OpenBracket, Action::SpeedDelta(-1)),
+    (Modifiers::NONE, Key::Backspace, Action::SpeedReset),
 ];
 
 /// Consumed before BINDINGS while the playlist has focus (set by a click in it): the cursor

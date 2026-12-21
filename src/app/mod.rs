@@ -230,6 +230,7 @@ impl App {
             cfg.output_device.as_deref(),
             ctx.clone(),
         );
+        audio.set_speed(cfg.speed);
         let spectrum = Spectrum::new(audio.out_rate());
 
         let mut db_error = None;
@@ -434,6 +435,9 @@ impl App {
 
     pub fn dispatch(&mut self, ctx: &egui::Context, a: Action) {
         match a {
+            Action::SpeedDelta(_) | Action::SpeedReset | Action::SetSpeed(_) => {
+                self.speed_action(a)
+            }
             Action::Prev => self.prev(),
             Action::Play => self.play(),
             Action::PauseToggle => match self.state {

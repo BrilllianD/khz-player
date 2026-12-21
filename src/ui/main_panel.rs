@@ -147,6 +147,16 @@ pub fn show(app: &mut App, ui: &mut Ui) {
             theme.text_dim,
         );
     }
+    // The engine publishes after its clock rebase, so the frame may come first.
+    let speed = app.audio.speed();
+    if speed != app.cfg.speed {
+        ctx.request_repaint_after(Duration::from_millis(50));
+    }
+    if let Some(t) = speed_mark(speed)
+        && speed_mark_at(ui, speed_pos(digits_r), &t, theme.accent)
+    {
+        app.dispatch(&ctx, Action::SpeedReset);
+    }
     if app.state == PlayerState::Paused {
         ctx.request_repaint_after(Duration::from_millis(500));
     }
@@ -555,6 +565,30 @@ fn armed_pos(digits_r: Rect) -> Pos2 {
     digits_r.right_bottom() + vec2(-8.0, -6.0)
 }
 
+/// Text of the speed mark: none at exactly normal speed.
+fn speed_mark(speed: f32) -> Option<String> {
+    (speed != 1.0).then(|| format!("{speed:.2}x"))
+}
+
+/// Left end of the playback-speed mark: the other side of the strip from `armed_pos`.
+fn speed_pos(digits_r: Rect) -> Pos2 {
+    digits_r.left_bottom() + vec2(8.0, -6.0)
+}
+
+/// Paints the speed mark in the LCD strip; true when it was clicked.
+fn speed_mark_at(ui: &mut Ui, pos: Pos2, text: &str, color: Color32) -> bool {
+    let rect = ui.painter().text(
+        pos,
+        Align2::LEFT_CENTER,
+        text,
+        FontId::monospace(ARMED_FONT),
+        color,
+    );
+    ui.interact(rect.expand(2.0), Id::new("speed-mark"), Sense::click())
+        .on_hover_text("Playback speed: click or Backspace resets to 1.00x")
+        .clicked()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -687,6 +721,83 @@ mod tests {
             row(running(None)),
             row(running(Some("Retrying (1/3)")))
         ]));
+    }
+
+    #[test]
+    fn speed_mark_text() {
+        assert_eq!(speed_mark(1.0), None);
+        assert_eq!(speed_mark(1.25).as_deref(), Some("1.25x"));
+        assert_eq!(speed_mark(0.5).as_deref(), Some("0.50x"));
+        assert_eq!(speed_mark(2.0).as_deref(), Some("2.00x"));
+    }
+
+    #[test]
+    fn speed_mark_click_wins_over_digits() {
+        let ctx = egui::Context::default();
+        let digits_r = Rect::from_min_size(pos2(10.0, 30.0), vec2(180.0, 60.0));
+        let theme = crate::theme::Theme::winamp();
+        let mark = speed_pos(digits_r) + vec2(6.0, 0.0);
+        let cells = widgets::lcd_digits_rect("0:07", digits_r).center();
+        let frame = |events: Vec<egui::Event>| {
+            let mut out = (false, false);
+            ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(digits_r.expand(100.0)),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    let digits = widgets::digits(ui, digits_r, "0:07", &theme);
+                    let mark_clicked =
+                        speed_mark_at(ui, speed_pos(digits_r), "1.25x", theme.accent);
+                    out = (mark_clicked, digits.clicked());
+                },
+            )
+            .drop_without_applying_deltas();
+            out
+        };
+        let button = |pos: Pos2, pressed: bool| {
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]
+        };
+        // Let the widget rects settle so hit testing sees them.
+        for _ in 0..3 {
+            frame(Vec::new());
+        }
+        assert!(!frame(button(mark, true)).0);
+        let (mark_clicked, digits_clicked) = frame(button(mark, false));
+        assert!(mark_clicked, "the speed mark takes the click");
+        assert!(!digits_clicked, "the digits do not");
+        assert!(!frame(button(cells, true)).0);
+        let (mark_clicked, digits_clicked) = frame(button(cells, false));
+        assert!(!mark_clicked, "the speed mark ignores the digit cells");
+        assert!(digits_clicked, "the digits take that click");
+
+        // The widest armed label stays clear of the speed mark in the same strip.
+        let size = |text: &str| {
+            ctx.fonts_mut(|f| {
+                f.layout_no_wrap(
+                    text.to_owned(),
+                    FontId::monospace(ARMED_FONT),
+                    Color32::WHITE,
+                )
+            })
+            .size()
+            .x
+        };
+        let mark_right = speed_pos(digits_r).x + size("0.50x");
+        let armed_left = armed_pos(digits_r).x - size("STOP AFTER SLEEP 480m");
+        assert!(
+            mark_right < armed_left,
+            "mark {mark_right} armed {armed_left}"
+        );
     }
 
     #[test]

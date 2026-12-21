@@ -143,6 +143,8 @@ only the Arch package, with no Docker, from a dirty or untagged tree.
 | `Ctrl+P` | Open the settings |
 | `Ctrl+F` | Focus the library search (shows the library when hidden) |
 | `Ctrl+PgDn` `Ctrl+PgUp` | Next / previous playlist (wraps around) |
+| `]` `[` | Speed up / down by 0.05 (0.5x to 2x; pitch follows) |
+| `Backspace` | Normal speed (1x) |
 | `Tab` `Shift+Tab` | Move keyboard focus through the buttons, EQ sliders and presets; `↑` `↓` move a focused slider, `Space` `Enter` press a focused button; `Esc` or a click returns the keys to the player |
 | `J` | Jump to a track by name |
 | `↑` `↓` `PgUp` `PgDn` `Ctrl+Home` `Ctrl+End` (jump dialog) | Select a track, move by a page, go to the first / last hit |
@@ -182,6 +184,7 @@ keys to the player.
 - Drag tracks to reorder them; a selection moves as one block.
 - Shift-click and Ctrl-click select ranges and single tracks.
 - Click the time display to switch between elapsed and remaining.
+- Click the speed mark (for example 1.25x, shown under the time when the speed is not 1x) to return to normal speed.
 - Hover over the seek bar to see the time under the pointer.
 - Scroll over the volume bar to change volume; double-click the balance bar to center it.
 - Drag the title strip to move the window.
@@ -243,6 +246,8 @@ Useful keys in `config.toml`:
   default and uses its icons when found.
 - `follow_omarchy_theme`: `true` (default) follows the current Omarchy theme; `false`
   uses the Winamp colours.
+- `speed`: playback speed, `0.5` to `2.0` in steps of `0.05` (default `1.0`); kept
+  across tracks and restarts.
 - `[download]`: `folder` (default: `<first library folder>/Downloads`), `keep_video` (default
   `false`, the prompt checkbox default), `max_height` (default `1080`, 144 to 4320) and
   `playlist` (default `false`: a playlist URL downloads only the linked item).
@@ -250,7 +255,7 @@ Useful keys in `config.toml`:
   player's own engine).
 
 `Ctrl+P` (or the gear in the title bar) opens the settings window. It has five
-sections: Library (library folders, rescan, re-read all tags, clear cover cache), Playback (gapless, sleep timer, "Play video in a separate window", "Notify on track change"), Audio (ReplayGain, output device), Appearance (theme,
+sections: Library (library folders, rescan, re-read all tags, clear cover cache), Playback (speed, gapless, sleep timer, "Play video in a separate window", "Notify on track change"), Audio (ReplayGain, output device), Appearance (theme,
 animation frame rate, remaining-time display, show cover, visualization, double size, font file)
 and Downloads (folder, keep video default, highest video height, whole playlists, tool versions).
 

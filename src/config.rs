@@ -203,6 +203,8 @@ pub struct Config {
     pub animation_fps: u32,
     /// Announce the next track to the engine so it starts without a gap.
     pub gapless: bool,
+    /// Playback speed, 0.5 to 2.0 in steps of 0.05; 1.0 is normal.
+    pub speed: f32,
     /// Sleep timer length in minutes (Ctrl+S).
     pub sleep_minutes: u32,
     /// Desktop notification on each started track while the window is unfocused.
@@ -253,6 +255,7 @@ impl Default for Config {
             follow_omarchy_theme: true,
             animation_fps: 30,
             gapless: true,
+            speed: 1.0,
             sleep_minutes: 30,
             notify_track_change: false,
             show_cover: false,
@@ -441,6 +444,7 @@ impl Config {
         let d = Self::default();
         self.volume = in_range(self.volume, 0.0, 1.0, d.volume);
         self.balance = in_range(self.balance, -1.0, 1.0, 0.0);
+        self.speed = crate::audio::snap_speed(self.speed);
         self.animation_fps = self.animation_fps.clamp(10, 60);
         self.sleep_minutes = self.sleep_minutes.clamp(1, 480);
         self.output_device = self.output_device.take().filter(|s| !s.trim().is_empty());
@@ -475,6 +479,7 @@ impl Config {
         };
         note("volume", !same(before.volume, self.volume));
         note("balance", !same(before.balance, self.balance));
+        note("speed", !same(before.speed, self.speed));
         note("animation_fps", before.animation_fps != self.animation_fps);
         note("sleep_minutes", before.sleep_minutes != self.sleep_minutes);
         note("eq.preamp", !same(before.eq.preamp, self.eq.preamp));
@@ -782,6 +787,7 @@ mod tests {
             "show_playlist",
             "shuffle",
             "sleep_minutes",
+            "speed",
             "time_remaining",
             "video.enabled",
             "visualization",
@@ -832,6 +838,7 @@ mod tests {
             follow_omarchy_theme: false,
             animation_fps: 45,
             gapless: false,
+            speed: 1.25,
             sleep_minutes: 90,
             notify_track_change: true,
             show_cover: false,

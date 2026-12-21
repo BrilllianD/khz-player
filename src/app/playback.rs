@@ -1,5 +1,5 @@
 use super::*;
-use crate::audio::{RG_ALBUM, RG_OFF, RG_TRACK};
+use crate::audio::{RG_ALBUM, RG_OFF, RG_TRACK, SPEED_STEP, snap_speed};
 use crate::config::ReplayGainMode;
 use crate::playlist::Repeat;
 
@@ -312,6 +312,25 @@ impl App {
         self.mark_cfg();
     }
 
+    /// Applies a speed action (keys, settings, indicator, MPRIS in Slice 3).
+    pub fn speed_action(&mut self, a: Action) {
+        if let Some(v) = speed_for(self.cfg.speed, a) {
+            self.apply_speed(v);
+        }
+    }
+
+    /// `v` is on the grid. Equal to `cfg.speed`: nothing. Otherwise
+    /// `update_cfg(|c| c.speed = v)`, `self.audio.set_speed(v)`, `self.refresh_prefetch()`,
+    /// in that order. Slice 3 adds its MPRIS and mpv calls here.
+    fn apply_speed(&mut self, v: f32) {
+        if v == self.cfg.speed {
+            return;
+        }
+        self.update_cfg(|c| c.speed = v);
+        self.audio.set_speed(v);
+        self.refresh_prefetch();
+    }
+
     pub fn set_shuffle(&mut self, on: bool) {
         self.cfg.shuffle = on;
         self.mpris.send(MprisUpdate::Shuffle(on));
@@ -354,6 +373,16 @@ fn rg_mode_code(mode: ReplayGainMode, shuffle: bool) -> u8 {
         ReplayGainMode::Album => RG_ALBUM,
         ReplayGainMode::Auto if shuffle => RG_TRACK,
         ReplayGainMode::Auto => RG_ALBUM,
+    }
+}
+
+/// The speed `a` asks for from `cur`, on the grid; `None` when `a` is no speed action.
+pub(crate) fn speed_for(cur: f32, a: Action) -> Option<f32> {
+    match a {
+        Action::SpeedDelta(n) => Some(snap_speed(cur + f32::from(n) * SPEED_STEP)),
+        Action::SpeedReset => Some(1.0),
+        Action::SetSpeed(x) => Some(snap_speed(x)),
+        _ => None,
     }
 }
 
