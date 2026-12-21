@@ -1,0 +1,17 @@
+{
+  "schemaVersion": 1,
+  "id": "brillliand.khz-player",
+  "name": "khz-player",
+  "version": "1.0.0",
+  "author": "brillliand",
+  "description": "Control khz-player from the bar and a hotkey panel",
+  "kinds": ["bar-widget"],
+  "entryPoints": { "barWidget": "BarWidget.qml" },
+  "barWidget": {
+    "displayName": "khz-player",
+    "description": "Play/pause and the current track",
+    "category": "Media",
+    "allowMultiple": false,
+    "defaultSection": "right"
+  }
+}

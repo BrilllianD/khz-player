@@ -309,6 +309,34 @@ busctl --user get-property org.mpris.MediaPlayer2.khz-player /org/mpris/MediaPla
     org.mpris.MediaPlayer2.Player Metadata
 ```
 
+## Omarchy
+
+An Omarchy shell plugin shows play/pause and the current title in the bar and opens a
+control panel from a hotkey. It only ever talks to the `khz-player` MPRIS player: with
+khz-player not running the widget takes no space and leaves other players alone.
+
+Install it from a checkout, then put the widget on the bar:
+
+```sh
+contrib/omarchy-plugin/install.sh
+omarchy bar put brillliand.khz-player --section right
+```
+
+`install.sh --enable` does both steps. The script installs into
+`~/.config/omarchy/plugins/brillliand.khz-player/` and never edits the Hyprland config.
+
+To open the panel from a hotkey, add this line to `~/.config/hypr/bindings.lua`:
+
+```lua
+o.bind("SUPER + ALT + M", "khz-player", { panel = "brillliand.khz-player" })
+```
+
+Clicking the play/pause glyph toggles playback; clicking the title opens the panel with
+the cover, title, artist, time, seek, transport and volume. While it is open: `Z`
+previous, `X` play, `C` pause/resume, `V` stop, `B` next, `Space` play/pause,
+`←`/`→` seek 5 s, `↑`/`↓` volume, `[`/`]` slower/faster, `Escape` close. The speed keys
+change khz-player's MPRIS `Rate`, which it publishes from 0.6.0 on.
+
 ## Logging
 
 ```sh
