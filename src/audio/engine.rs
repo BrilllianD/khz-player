@@ -2288,6 +2288,68 @@ mod tests {
     }
 
     #[test]
+    fn tempo_gapless_mark_across_rates() {
+        // The carried chain with the resampler active: both tracks at 44.1 kHz
+        // played to a 48 kHz output. The successor's mark follows the Global
+        // constraints formula, not what the chain emitted so far: the stretcher
+        // still holds A's last input frames.
+        let dir = crate::config::test_dir("engine-tempo-gapless-rates");
+        let [a, b] = ["a.wav", "b.wav"].map(|n| dir.join(n));
+        write_tone_wav(&a, 44100, 0, 44100, 440.0);
+        write_tone_wav(&b, 44100, 0, 44100, 440.0);
+        let (mut e, events, mut ring) = tempo_engine(1.5);
+        e.load(a, true, ReplayGain::default(), 1);
+        consume(&e, &mut ring, 0);
+        assert_eq!(e.out_rate, 48000);
+        let cur = e.cur.as_ref().expect("current");
+        assert_eq!(cur.resampler.in_rate(), 44100, "resampler bypassed");
+        assert!(cur.tempo.is_some(), "not in the Tempo chain");
+        let first_pushed = e.shared.track_start.load(Ordering::Acquire);
+        prefetch_now(&mut e, b.clone());
+        events.try_iter().for_each(drop);
+
+        let mut mark = None;
+        let mut advanced = false;
+        let mut discarded = Vec::new();
+        for _ in 0..2000 {
+            e.fill();
+            e.check_progress();
+            for ev in events.try_iter() {
+                match ev {
+                    Event::Advanced { info, token } => {
+                        assert_eq!(info.path, b, "advanced to the wrong track");
+                        assert_eq!(token, 2);
+                        advanced = true;
+                    }
+                    Event::TrackEnded { token } => {
+                        panic!("ended at {token} instead of carrying the chain")
+                    }
+                    _ => {}
+                }
+            }
+            if mark.is_none() {
+                mark = e.transitions.front().map(|&(m, ..)| m);
+            }
+            // The audio itself is checked by tempo_gapless_pair_is_continuous.
+            take_left(&e, &mut ring, 777, &mut discarded);
+            discarded.clear();
+            if advanced {
+                break;
+            }
+        }
+        assert!(advanced, "no gapless transition");
+
+        // A is 44100 input frames at 1.5x: round(44100 * 48000 / (44100 * 1.5))
+        // = 32000 output frames at 48 kHz.
+        let mark = mark.expect("no gapless mark");
+        assert!(
+            (mark - first_pushed - 32000).abs() <= 2,
+            "B's mark {mark} (A started at {first_pushed})"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn tempo_seek_lands_on_content() {
         let dir = crate::config::test_dir("engine-tempo-seek");
         let path = dir.join("t.wav");
