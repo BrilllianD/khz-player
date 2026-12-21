@@ -1595,6 +1595,50 @@ mod tests {
     }
 
     #[test]
+    fn speed_is_published_only_after_the_clock_is_rebased() {
+        let dir = crate::config::test_dir("engine-speed-publish-order");
+        let path = dir.join("t.wav");
+        crate::library::scanner::tests::write_wav(&path, 8000 * 4);
+        let (mut e, _events, mut ring) = test_engine();
+        e.load(path, true, ReplayGain::default(), 1);
+        consume(&e, &mut ring, 0);
+        e.fill();
+        consume(&e, &mut ring, 4800);
+
+        // Plays the callback: records the published speed when the engine asks
+        // for a flush and acks it, so it observes the state during `respeed`.
+        // The engine's flush waits for that ack.
+        let shared = e.shared.clone();
+        let stop = Arc::new(AtomicBool::new(false));
+        let callback = {
+            let shared = shared.clone();
+            let stop = stop.clone();
+            std::thread::spawn(move || {
+                let mut seen = None;
+                while !stop.load(Ordering::Acquire) {
+                    if shared.flush.load(Ordering::Acquire) {
+                        seen.get_or_insert(shared.speed());
+                        shared.flush.store(false, Ordering::Release);
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                seen
+            })
+        };
+
+        assert!(e.handle(Command::SetSpeed(1.5)));
+        stop.store(true, Ordering::Release);
+        let mid = callback.join().expect("callback thread");
+        assert_eq!(
+            mid,
+            Some(1.0),
+            "speed published before the clock was rebased"
+        );
+        assert_eq!(shared.speed(), 1.5);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn clock_and_length_at_1_5x() {
         let dir = crate::config::test_dir("engine-clock-1-5x");
         let path = dir.join("t.wav");

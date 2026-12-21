@@ -510,7 +510,6 @@ mod tests {
         assert!(h.device_lost());
         assert_eq!(h.out_rate(), 48000);
         assert_eq!(h.speed(), 1.0);
-        h.set_speed(1.0);
     }
 
     #[test]
