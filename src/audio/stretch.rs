@@ -18,6 +18,10 @@ pub struct Stretcher {
     /// Output frames dropped to compensate the library latency.
     delay: u64,
     scratch: Vec<f32>,
+    /// Zero padding fed at `finish`; kept to reuse its allocation.
+    zeros: Vec<f32>,
+    /// `finish`'s tail buffer; kept to reuse its allocation.
+    tail: Vec<f32>,
 }
 
 impl Stretcher {
@@ -33,6 +37,8 @@ impl Stretcher {
             out: 0,
             delay: 0,
             scratch: Vec::new(),
+            zeros: Vec::new(),
+            tail: Vec::new(),
         };
         st.reset();
         st
@@ -69,13 +75,19 @@ impl Stretcher {
         let pad = self.inner.input_latency()
             + (self.inner.output_latency() as f64 * self.tempo).ceil() as usize
             + 2;
-        let zeros = vec![0.0; pad * self.channels];
-        let mut tail = Vec::new();
+        // Both buffers live on the struct so the once-per-track call reuses
+        // their allocations instead of making two Vecs each time.
+        let mut zeros = std::mem::take(&mut self.zeros);
+        zeros.resize(pad * self.channels, 0.0);
+        let mut tail = std::mem::take(&mut self.tail);
+        tail.clear();
         self.feed(&zeros, &mut tail);
         let need = expected.saturating_sub(delivered) as usize;
         let take = need.min(tail.len() / self.channels);
         out.extend_from_slice(&tail[..take * self.channels]);
         self.out = delivered + take as u64;
+        self.zeros = zeros;
+        self.tail = tail;
         if self.out < expected {
             let missing = (expected - self.out) as usize;
             out.resize(out.len() + missing * self.channels, 0.0);
@@ -258,6 +270,37 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn finish_reuses_its_buffers() {
+        let input = sine(440.0, RATE as usize, RATE);
+        let mut st = Stretcher::new(2, RATE);
+        st.set_tempo(1.5);
+        let mut out = Vec::new();
+        for piece in input.chunks(1152 * 2) {
+            st.process(piece, &mut out);
+        }
+        st.finish(&mut out);
+        assert!(
+            st.zeros.capacity() > 0,
+            "finish did not keep the zeros buffer"
+        );
+        assert!(
+            st.tail.capacity() > 0,
+            "finish did not keep the tail buffer"
+        );
+        let zeros = (st.zeros.capacity(), st.zeros.as_ptr());
+        let tail = (st.tail.capacity(), st.tail.as_ptr());
+
+        st.reset();
+        let mut out = Vec::new();
+        for piece in input.chunks(1152 * 2) {
+            st.process(piece, &mut out);
+        }
+        st.finish(&mut out);
+        assert_eq!((st.zeros.capacity(), st.zeros.as_ptr()), zeros);
+        assert_eq!((st.tail.capacity(), st.tail.as_ptr()), tail);
     }
 
     #[test]

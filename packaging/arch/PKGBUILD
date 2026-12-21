@@ -7,7 +7,7 @@ arch=('x86_64')
 url='https://github.com/BrilllianD/khz-player'
 license=('GPL-3.0-or-later')
 depends=('alsa-lib' 'gcc-libs' 'glibc' 'hicolor-icon-theme' 'libglvnd' 'libxkbcommon' 'mpv')
-makedepends=('cargo' 'cmake' 'git')
+makedepends=('cargo' 'cmake' 'git' 'clang')
 optdepends=('pipewire-pulse: named output devices (PulseAudio protocol)'
             'pulseaudio: named output devices without PipeWire'
             'yt-dlp: download URLs (Ctrl+L)'
