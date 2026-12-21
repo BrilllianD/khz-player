@@ -233,6 +233,10 @@ struct VState {
     /// V is held by a Ctrl+V (a Paste arrived while Ctrl was down) until the
     /// next V release.
     v_ctrl: bool,
+    /// V is held by a press that toggles nothing (a Ctrl+Shift/Alt+V Paste, or a press made or
+    /// held while shortcuts were suspended). Until its release its autorepeats are swallowed
+    /// and the release is no toggle.
+    v_mute: bool,
     /// Modifiers as far as the event walk knows.
     mods: Modifiers,
 }
@@ -243,9 +247,47 @@ fn exact_ctrl(m: Modifiers) -> bool {
 }
 
 /// Call instead of `collect` in a frame where shortcuts are not handled (text field focus,
-/// modal): events of those frames are missed, so the held-V marks and modifiers are forgotten.
+/// modal): the events of those frames are not handled, but a V held across them is kept as
+/// muted and the modifiers are read from the input.
 pub fn suspend(ctx: &egui::Context) {
-    ctx.data_mut(|d| d.remove_temp::<VState>(egui::Id::new(V_STATE_ID)));
+    let id = egui::Id::new(V_STATE_ID);
+    let old = ctx.data(|d| d.get_temp::<VState>(id)).unwrap_or_default();
+    let mut mute = old.v_down || old.v_ctrl || old.v_mute;
+    let mut mods = old.mods;
+    ctx.input(|i| {
+        for event in &i.events {
+            match event {
+                egui::Event::ModifiersChanged(m) => mods = *m,
+                egui::Event::Paste(_) if mods.ctrl || mods.command => mute = true,
+                egui::Event::Key {
+                    key: Key::V,
+                    pressed,
+                    modifiers,
+                    ..
+                } => {
+                    mute = *pressed;
+                    mods = *modifiers;
+                }
+                egui::Event::Key { modifiers, .. } => mods = *modifiers,
+                egui::Event::WindowFocused(false) => {
+                    mute = false;
+                    mods = Modifiers::NONE;
+                }
+                _ => {}
+            }
+        }
+    });
+    let mods = ctx.input(|i| i.modifiers);
+    ctx.data_mut(|d| {
+        d.insert_temp(
+            id,
+            VState {
+                mods,
+                v_mute: mute,
+                ..Default::default()
+            },
+        );
+    });
 }
 
 const V_STATE_ID: &str = "khz.shortcuts.v_state";
@@ -259,7 +301,8 @@ const V_STATE_ID: &str = "khz.shortcuts.v_state";
 /// with an empty clipboard) and drops the Key event. A Paste while Ctrl is
 /// down marks V as held by Ctrl+V until its release, so V autorepeats after
 /// Ctrl goes up do not stop. A V release with no plain V press before it is
-/// still a Ctrl+V, unless Alt or Shift is in play. `VState` (egui temp data) holds these marks.
+/// still a Ctrl+V, unless Alt or Shift is in play. A Paste under Ctrl with Alt or Shift mutes
+/// the V until its release. `VState` (egui temp data) holds these marks.
 pub fn collect(ctx: &egui::Context, playlist_focus: bool) -> Vec<Action> {
     let id = egui::Id::new(V_STATE_ID);
     let mut s = ctx.data(|d| d.get_temp::<VState>(id)).unwrap_or_default();
@@ -274,11 +317,15 @@ pub fn collect(ctx: &egui::Context, playlist_focus: bool) -> Vec<Action> {
                 s.v_ctrl = true;
                 true
             }
+            egui::Event::Paste(_) if s.mods.ctrl || s.mods.command => {
+                s.v_mute = true;
+                true
+            }
             egui::Event::Key {
                 key: Key::V,
                 pressed: true,
                 ..
-            } if s.v_ctrl => false,
+            } if s.v_ctrl || s.v_mute => false,
             egui::Event::Key {
                 key: Key::V,
                 pressed: true,
@@ -297,13 +344,11 @@ pub fn collect(ctx: &egui::Context, playlist_focus: bool) -> Vec<Action> {
             } => {
                 // Alt or Shift in play: not a Ctrl+V, so the unmatched release is no toggle.
                 let odd = s.mods.alt || s.mods.shift || modifiers.alt || modifiers.shift;
-                if s.v_ctrl {
-                    stop_after = true;
-                } else if !s.v_down {
-                    stop_after = !odd;
-                }
+                let qualifies = s.v_ctrl || (!s.v_mute && !s.v_down && !odd);
+                stop_after |= qualifies;
                 s.v_ctrl = false;
                 s.v_down = false;
+                s.v_mute = false;
                 s.mods = *modifiers;
                 false
             }
@@ -765,6 +810,69 @@ mod tests {
             let got = frames(false, &[mc(m), vr(m), mc(n), vp(n), vr(n)]);
             assert_eq!(got, [Action::Stop], "empty clipboard, {m:?}");
         }
+    }
+
+    /// Item 1: Ctrl held while shortcuts are suspended, then the Paste arrives after focus
+    /// returns; its release still toggles stop-after once.
+    #[test]
+    fn suspend_keeps_held_ctrl() {
+        let (c, n) = (Modifiers::CTRL, Modifiers::NONE);
+        let got = frames(
+            false,
+            &[
+                Frame::Text(vec![egui::Event::ModifiersChanged(c)]),
+                Frame::Keys(vec![egui::Event::Paste("x".into())]),
+                mc(n),
+                vp(n),
+                vr(n),
+            ],
+        );
+        assert_eq!(got, [Action::StopAfterCurrent], "Ctrl held across suspend");
+    }
+
+    /// Item 2: Ctrl+Shift+V and Ctrl+Alt+V arrive as a Paste and must toggle nothing; only the
+    /// plain V tap after their release stops.
+    #[test]
+    fn modified_paste_mutes_v_until_release() {
+        use Action::Stop;
+        let (c, n) = (Modifiers::CTRL, Modifiers::NONE);
+        for m in [c | Modifiers::SHIFT, c | Modifiers::ALT] {
+            let got = frames(false, &[paste_with(m), mc(n), vp(n), vr(n), vp(n), vr(n)]);
+            assert_eq!(got, [Stop], "final tap only, {m:?}");
+            let got = frames(false, &[paste_with(m), mc(n), vr(n)]);
+            assert!(got.is_empty(), "no toggle on release, {m:?}");
+        }
+    }
+
+    /// Item 3: a V that is pressed or held while shortcuts are suspended is muted until its
+    /// release.
+    #[test]
+    fn v_held_across_suspend_toggles_nothing() {
+        let (c, n) = (Modifiers::CTRL, Modifiers::NONE);
+        let got = frames(false, &[vp(n), Frame::Text(Vec::new()), vr(n)]);
+        assert_eq!(got, [Action::Stop], "held over a suspended frame");
+
+        let got = frames(
+            false,
+            &[Frame::Text(vec![key_event(Key::V, true, false, n)]), vr(n)],
+        );
+        assert!(got.is_empty(), "pressed in a suspended frame");
+
+        let got = frames(
+            false,
+            &[
+                Frame::Text(vec![
+                    egui::Event::ModifiersChanged(c),
+                    egui::Event::Paste("x".into()),
+                ]),
+                mc(n),
+                vp(n),
+                vr(n),
+                vp(n),
+                vr(n),
+            ],
+        );
+        assert_eq!(got, [Action::Stop], "Ctrl+V paste while suspended");
     }
 
     #[test]
