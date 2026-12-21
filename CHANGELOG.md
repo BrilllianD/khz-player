@@ -1,5 +1,34 @@
 # Changelog
 
+## 0.5.0 — 2026-12-21
+
+Library views and multi-select, keyboard reach across the window, a clearer downloads dialog,
+and video that comes back when it is switched on again mid-track.
+
+- The library panel has five views, picked in its header: Artist > Album > Track, Album list,
+  Folder tree, Track list (sortable by column, click again to reverse) and Genre > Artist >
+  Album. The view, sort and search query are kept across switches and restarts.
+- Library rows can be multi-selected with Ctrl+click and Shift+click; "Add selection to
+  playlist", "Enqueue selection" and a double click on a selected row add every selected track
+  once, in tree order.
+- The library tree takes keyboard focus on click (accent border): cursor keys, Shift to extend
+  the selection, Home, End, PgUp, PgDn, and Enter to append the selection.
+- Ctrl+F opens the library with the caret in search, Ctrl+PgUp and Ctrl+PgDn switch playlist
+  tabs (wrapping), Tab reaches the EQ sliders and Up and Down move them, and the jump dialog
+  accepts PgUp, PgDn, Ctrl+Home and Ctrl+End.
+- Downloads show a progress bar with size, speed and time left, an activity indicator in the
+  main window title strip that opens the Jobs dialog, the real yt-dlp error as the failure
+  cause, retry warnings as state, a Retry button and per-row details.
+- Turning Settings > Video back on during a video track reopens the mpv window at the current
+  position, playing or paused as before.
+- The library database moves to schema 7 and records when each track was added (taken from the
+  file time for existing tracks); 0.4.0 refuses the upgraded database with a clear message.
+- AppStream metainfo is installed by the tarball, `install.sh` and the Arch packages, so
+  software centres list the player; the desktop file no longer claims folders.
+- Internal cleanup with no behaviour change: UI state split out of `App`, settings written
+  through one setter, one cover pipeline, MPRIS actions routed through the shortcut actions,
+  and the whole tree formatted with `cargo fmt` (checked in CI).
+
 ## 0.4.0 — 2026-12-17
 
 Native Opus playback, downloads with yt-dlp, video in a separate mpv window, ReplayGain, a
