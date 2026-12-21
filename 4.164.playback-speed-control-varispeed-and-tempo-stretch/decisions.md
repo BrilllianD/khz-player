@@ -22,3 +22,11 @@ why: Exact for every 0.05 step with no new dependency; changing new() makes the 
 evidence: measured: cargo test --lib resample, speed_scales_length_and_pitch gives exactly 32000 frames at 1.5x and 96000 at 0.5x from 44100 input
 result: open
 
+## 2026-12-21T12:10:22Z — Bronnikov Aleksandr
+
+phase: -
+decision: snap_speed clamps to SPEED_MIN before rounding, so 0.37 snaps to 0.5, not the 0.35 written in slice-01 Task 1 step 1
+why: C2 in outline-constraints.md fixes clamp-then-round; 0.35 is below the 0.5 minimum and unreachable under that rule, so the plan's expected value was inconsistent
+evidence: measured: cargo test --lib audio::tests::snap_speed_clamps_rounds_and_rejects_non_finite passes with 0.5
+result: open
+
