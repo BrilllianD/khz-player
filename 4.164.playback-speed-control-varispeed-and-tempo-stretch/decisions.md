@@ -46,3 +46,11 @@ why: finish+reset per track gives a ~60 ms window dip at every gapless boundary 
 evidence: inferred: stretch.rs finish pads zeros and reset restarts the STFT history; slice-04 report: input/output latency 2880 frames at 48 kHz
 result: open
 
+## 2026-12-21T13:32:42Z — Bronnikov Aleksandr
+
+phase: -
+decision: Tempo chain only when mode is Tempo and speed != 1.0; at 1.0 a mode change only stores the mode
+why: at 1.0 both modes are the same output; avoids stretcher latency, CPU and a needless flush
+evidence: inferred: C2 no-op rule for an unchanged speed
+result: open
+
