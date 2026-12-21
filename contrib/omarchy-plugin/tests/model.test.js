@@ -127,6 +127,12 @@ test("clampPosition keeps a seek inside the track", () => {
   assert.equal(Model.clampPosition(150, 100), 100)
 })
 
+test("clampPosition stays finite without a usable length", () => {
+  assert.equal(Model.clampPosition(50, NaN), 50)
+  assert.equal(Model.clampPosition(50, Infinity), 50)
+  assert.equal(Model.clampPosition(-1, NaN), 0)
+})
+
 test("artSource keeps local files and drops everything else", () => {
   assert.equal(Model.artSource("file:///a.jpg"), "file:///a.jpg")
   assert.equal(Model.artSource("https://x/a.jpg"), "")

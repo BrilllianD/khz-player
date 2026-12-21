@@ -83,7 +83,7 @@ BarWidget {
       id: playButton
       bar: root.bar
       text: root.player && root.player.isPlaying ? "\u{F03E4}" : "\u{F040A}"
-      tooltipText: strings.t("tooltip.panel")
+      tooltipText: strings.t("tooltip.playPause")
       onPressed: function() {
         if (root.player && root.player.canTogglePlaying) root.player.togglePlaying()
       }

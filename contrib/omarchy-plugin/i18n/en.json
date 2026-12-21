@@ -1,5 +1,5 @@
 {
-  "tooltip.panel": "khz-player",
+  "tooltip.playPause": "Play/pause",
   "panel.notRunning": "khz-player is not running",
   "panel.volume": "Volume",
   "panel.speed": "%1x"

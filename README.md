@@ -323,7 +323,8 @@ omarchy bar put brillliand.khz-player --section right
 ```
 
 `install.sh --enable` does both steps. The script installs into
-`~/.config/omarchy/plugins/brillliand.khz-player/` and never edits the Hyprland config.
+`$XDG_CONFIG_HOME/omarchy/plugins/brillliand.khz-player/` (`$XDG_CONFIG_HOME` defaults to
+`~/.config`) and never edits the Hyprland config.
 
 To open the panel from a hotkey, add this line to `~/.config/hypr/bindings.lua`:
 

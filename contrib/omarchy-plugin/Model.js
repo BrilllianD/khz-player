@@ -132,11 +132,14 @@ function rateStep(rate, steps, minRate, maxRate) {
   return x
 }
 
-// A seek target inside the track.
+// A seek target inside the track. A non-finite length has no usable upper
+// bound, so only the lower bound applies and the result stays finite.
 function clampPosition(seconds, length) {
   var value = Number(seconds)
   if (!isFinite(value)) return 0
-  return Math.max(0, Math.min(Number(length), value))
+  var max = Number(length)
+  if (!isFinite(max)) return Math.max(0, value)
+  return Math.max(0, Math.min(max, value))
 }
 
 if (typeof module !== "undefined") module.exports = {
