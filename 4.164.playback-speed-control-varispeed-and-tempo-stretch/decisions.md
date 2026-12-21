@@ -37,28 +37,3 @@ decision: The publish-after-rebase rule has no deterministic unit test: storing 
 why: respeed reads only self.speed, and the published value is read by the UI outside these unit tests; a thread-based sampler would race on scheduling
 evidence: inferred: planted store-order defect, cargo test --lib engine::tests::set_speed stayed 2 passed; reported as a concern
 result: open
-
-## 2026-12-21T13:32:42Z — Bronnikov Aleksandr
-
-phase: -
-decision: Tempo gapless: a same-rate successor takes over the predecessor's Stretcher and Resampler (no finish/reset); its mark is out_end + round(fed*out/(in*tempo)) - emitted
-why: finish+reset per track gives a ~60 ms window dip at every gapless boundary in Tempo; carrying the chain keeps one continuous stream
-evidence: inferred: stretch.rs finish pads zeros and reset restarts the STFT history; slice-04 report: input/output latency 2880 frames at 48 kHz
-result: open
-
-## 2026-12-21T13:32:42Z — Bronnikov Aleksandr
-
-phase: -
-decision: Tempo chain only when mode is Tempo and speed != 1.0; at 1.0 a mode change only stores the mode
-why: at 1.0 both modes are the same output; avoids stretcher latency, CPU and a needless flush
-evidence: inferred: C2 no-op rule for an unchanged speed
-result: open
-
-## 2026-12-21T13:32:42Z — Bronnikov Aleksandr
-
-phase: -
-decision: In Tempo, ReplayGain scales decoded frames before the stretcher, not buf after the resampler
-why: C8 order; a carried chain would otherwise apply the successor's gain to the predecessor's held tail
-evidence: inferred: engine.rs scale on buf at fill end
-result: open
-
