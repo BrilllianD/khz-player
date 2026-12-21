@@ -875,6 +875,66 @@ mod tests {
         assert_eq!(got, [Action::Stop], "Ctrl+V paste while suspended");
     }
 
+    /// Item 4: a release that does not qualify never lowers a stop-after that a valid Ctrl+V
+    /// release queued in the same frame; a plain V tap afterwards still stops.
+    #[test]
+    fn unmatched_release_keeps_queued_stop_after() {
+        use Action::{Stop, StopAfterCurrent};
+        use egui::Event::ModifiersChanged;
+        let (c, n) = (Modifiers::CTRL, Modifiers::NONE);
+        let cs = c | Modifiers::SHIFT;
+        type Case = (&'static str, Vec<Frame>, Vec<Action>);
+        let cases: Vec<Case> = vec![
+            (
+                "(a) unmatched release after the valid one",
+                vec![
+                    paste_with(c),
+                    Frame::Keys(vec![
+                        key_event(Key::V, false, false, c),
+                        ModifiersChanged(cs),
+                        key_event(Key::V, false, false, cs),
+                    ]),
+                    mc(n),
+                ],
+                vec![StopAfterCurrent, Stop],
+            ),
+            (
+                "(b) muted release after the valid one",
+                vec![
+                    paste_with(c),
+                    Frame::Keys(vec![
+                        key_event(Key::V, false, false, c),
+                        ModifiersChanged(cs),
+                        egui::Event::Paste("x".into()),
+                        key_event(Key::V, false, false, cs),
+                    ]),
+                    mc(n),
+                ],
+                vec![StopAfterCurrent, Stop],
+            ),
+            (
+                "(c) valid release after the unmatched one",
+                vec![
+                    Frame::Keys(vec![
+                        ModifiersChanged(cs),
+                        key_event(Key::V, false, false, cs),
+                        ModifiersChanged(c),
+                        egui::Event::Paste("x".into()),
+                        key_event(Key::V, false, false, c),
+                    ]),
+                    mc(n),
+                ],
+                vec![StopAfterCurrent, Stop],
+            ),
+        ];
+        for (name, prefix, want) in cases {
+            let all: Vec<_> = prefix.into_iter().chain([vp(n), vr(n)]).collect();
+            for focus in [false, true] {
+                assert_eq!(frames(focus, &all), want, "{name}, playlist focus {focus}");
+            }
+        }
+    }
+
     #[test]
     fn modified_keys_need_their_binding() {
         let (n, c, sh, alt) = (
