@@ -30,3 +30,11 @@ why: C2 in outline-constraints.md fixes clamp-then-round; 0.35 is below the 0.5 
 evidence: measured: cargo test --lib audio::tests::snap_speed_clamps_rounds_and_rejects_non_finite passes with 0.5
 result: open
 
+## 2026-12-21T12:10:22Z — Bronnikov Aleksandr
+
+phase: -
+decision: The publish-after-rebase rule has no deterministic unit test: storing shared.speed before respeed keeps the step 5 checks green
+why: respeed reads only self.speed, and the published value is read by the UI outside these unit tests; a thread-based sampler would race on scheduling
+evidence: inferred: planted store-order defect, cargo test --lib engine::tests::set_speed stayed 2 passed; reported as a concern
+result: open
+
