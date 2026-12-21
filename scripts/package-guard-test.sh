@@ -112,6 +112,7 @@ run_flags() {
 
 dirty="package.sh: error: working tree is not clean"
 notag="package.sh: error: tag v0.1.1 does not point at HEAD"
+notop="is not the packaged directory"
 
 d="$root/dirty-modified"; make_repo "$d"; (cd "$d" && g tag v0.1.1 && echo "# x" >> Cargo.toml)
 run_case dirty-modified "$d" 1 no "$dirty"
@@ -140,6 +141,20 @@ run_case lightweight-tag-ok "$d" 97 yes
 
 d="$root/annotated-tag-ok"; make_repo "$d"; (cd "$d" && g tag -a -m r v0.1.1)
 run_case annotated-tag-ok "$d" 97 yes
+
+# The guard checks the packaged directory's own repository.
+p="$root/parent"; mkdir -p "$p/pkg/scripts"
+printf 'version = "0.1.1"\nrust-version = "1.0"\n' > "$p/pkg/Cargo.toml"
+cp "$src" "$p/pkg/scripts/package.sh"
+(cd "$p" && git init -q && git config core.excludesFile /dev/null && git add -A && g commit -q -m init && g tag v0.1.1)
+run_case parent-repo "$p/pkg" 1 no "$notop"
+
+o="$root/gitdir-other"; make_repo "$o"; (cd "$o" && g tag v0.1.1)
+d="$root/gitdir-pkg"; make_repo "$d"
+GIT_DIR="$o/.git" run_case inherited-gitdir "$d" 1 no "$notag"
+
+d="$root/symlink-target"; make_full_repo "$d"; ln -s "$d" "$root/symlink-link"
+run_flags symlink-ok "$root/symlink-link" 0 yes no "" DOCKER_OK=1 -- --no-arch
 
 # Flags.
 d="$root/flag-unknown"; make_full_repo "$d"
