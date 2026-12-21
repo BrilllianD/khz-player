@@ -409,6 +409,32 @@ mod tests {
     }
 
     #[test]
+    fn position_is_track_time_at_speed() {
+        let h = AudioHandle::without_output(egui::Context::default());
+        h.shared.out_rate.store(48000, Ordering::Relaxed);
+        h.shared.speed.store(1.5);
+        h.shared.consumed.store(48000, Ordering::Release);
+        h.shared.track_start.store(0, Ordering::Release);
+        let pos = h.position().as_secs_f64();
+        assert!((pos - 1.5).abs() <= 1e-6, "position {pos}");
+        assert_eq!(h.speed(), 1.5);
+    }
+
+    #[test]
+    fn set_speed_reaches_the_engine() {
+        let h = AudioHandle::without_output(egui::Context::default());
+        h.set_speed(1.27);
+        let start = std::time::Instant::now();
+        while h.speed() != 1.25 {
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "speed not applied"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[test]
     fn engine_stopped_after_the_thread_ends() {
         let h = AudioHandle::without_output(egui::Context::default());
         assert!(!h.engine_stopped());

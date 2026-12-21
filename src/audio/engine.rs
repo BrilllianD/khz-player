@@ -1595,6 +1595,218 @@ mod tests {
     }
 
     #[test]
+    fn clock_and_length_at_1_5x() {
+        let dir = crate::config::test_dir("engine-clock-1-5x");
+        let path = dir.join("t.wav");
+        crate::library::scanner::tests::write_wav(&path, 8000);
+        let (mut e, events, mut ring) = test_engine();
+        assert!(e.handle(Command::SetSpeed(1.5)));
+        e.load(path, true, ReplayGain::default(), 1);
+        consume(&e, &mut ring, 0);
+        e.fill();
+        events.try_iter().for_each(drop);
+        consume(&e, &mut ring, 4800);
+
+        let pos = e.position().as_secs_f64();
+        assert!((pos - 0.15).abs() <= 1e-6, "position {pos}");
+        let shared_pos = frames_to_time(
+            e.shared.position_frames() as i64,
+            e.shared.out_rate(),
+            e.shared.speed(),
+        );
+        assert_eq!(shared_pos, e.position());
+
+        let mut ended = false;
+        for _ in 0..1000 {
+            e.fill();
+            e.check_progress();
+            if events
+                .try_iter()
+                .any(|ev| matches!(ev, Event::TrackEnded { .. }))
+            {
+                ended = true;
+                break;
+            }
+            consume(&e, &mut ring, 777);
+        }
+        assert!(ended, "no TrackEnded");
+        assert!(
+            (e.pushed_total - 32000).abs() <= 2,
+            "pushed {}",
+            e.pushed_total
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn seek_at_1_5x_reports_the_track_target() {
+        let dir = crate::config::test_dir("engine-seek-1-5x");
+        let path = dir.join("t.wav");
+        crate::library::scanner::tests::write_wav(&path, 8000 * 4);
+        let (mut e, events, mut ring) = test_engine();
+        e.handle(Command::SetSpeed(1.5));
+        e.load(path, true, ReplayGain::default(), 1);
+        consume(&e, &mut ring, 0);
+        events.try_iter().for_each(drop);
+
+        assert!(e.handle(Command::Seek(Duration::from_secs(2))));
+        let seeked: Vec<Duration> = events
+            .try_iter()
+            .filter_map(|ev| match ev {
+                Event::Seeked { pos, .. } => Some(pos),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(seeked.len(), 1);
+        let got = seeked[0].as_secs_f64();
+        assert!((got - 2.0).abs() <= 0.001, "seeked to {got}");
+        let pos = e.position().as_secs_f64();
+        assert!((pos - 2.0).abs() <= 0.001, "position {pos}");
+
+        consume(&e, &mut ring, 0);
+        e.fill();
+        consume(&e, &mut ring, 4800);
+        let pos = e.position().as_secs_f64();
+        assert!((pos - 2.15).abs() <= 0.001, "position {pos}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn gapless_successor_at_1_5x_starts_at_zero() {
+        let dir = crate::config::test_dir("engine-gapless-1-5x");
+        let [a, b] = ["a.wav", "b.wav"].map(|n| dir.join(n));
+        crate::library::scanner::tests::write_wav_rate(&a, 8000, 8000);
+        crate::library::scanner::tests::write_wav_rate(&b, 8000, 8000);
+        let (mut e, events, mut ring) = test_engine();
+        assert_eq!(e.out_rate, 48000);
+        e.handle(Command::SetSpeed(1.5));
+        e.load(a, true, ReplayGain::default(), 1);
+        consume(&e, &mut ring, 0);
+        prefetch_now(&mut e, b.clone());
+        events.try_iter().for_each(drop);
+
+        let mut mark = None;
+        let mut advanced_at = None;
+        let mut advanced_pos = None;
+        let mut ended = 0;
+        for _ in 0..1000 {
+            e.fill();
+            if mark.is_none() {
+                mark = e.transitions.front().map(|&(m, ..)| m);
+            }
+            let consumed = e.consumed();
+            e.check_progress();
+            for ev in events.try_iter() {
+                match ev {
+                    Event::Advanced { info, token } => {
+                        assert_eq!(info.path, b);
+                        assert_eq!(token, 2);
+                        assert!(advanced_at.is_none(), "Advanced twice");
+                        advanced_at = Some(consumed);
+                        advanced_pos = Some(e.position());
+                    }
+                    Event::TrackEnded { token } => {
+                        assert_eq!(token, 2);
+                        ended += 1;
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(m) = mark {
+                // Fires on the first check at or past the mark, never before.
+                assert_eq!(
+                    advanced_at.is_some(),
+                    consumed >= m,
+                    "consumed {consumed}, mark {m}"
+                );
+            }
+            if ended > 0 {
+                break;
+            }
+            consume(&e, &mut ring, 777);
+        }
+        let mark = mark.expect("no gapless transition");
+        let advanced_at = advanced_at.expect("no Advanced");
+        let advanced_pos = advanced_pos.expect("no Advanced");
+        assert!(advanced_at >= mark && advanced_at < mark + 777);
+        assert_eq!(ended, 1);
+        // B starts at zero: its first frame is the position the check reports.
+        assert!(
+            advanced_pos.as_secs_f64() < 777.0 * 1.5 / 48000.0,
+            "position {advanced_pos:?}"
+        );
+        // A and B resampled to 48 kHz at 1.5x: 8000 input frames give 32000.
+        assert!((mark - 32000).abs() <= 2, "A pushed {mark} frames");
+        assert!(
+            (e.pushed_total - mark - 32000).abs() <= 2,
+            "B pushed {} frames",
+            e.pushed_total - mark
+        );
+        assert_eq!(e.consumed(), e.pushed_total);
+        assert_eq!(ring.slots(), 0);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn speed_change_keeps_the_heard_position() {
+        let dir = crate::config::test_dir("engine-speed-anchor");
+        let path = dir.join("t.wav");
+        crate::library::scanner::tests::write_wav(&path, 8000 * 4);
+        let (mut e, events, mut ring) = test_engine();
+        e.load(path, true, ReplayGain::default(), 1);
+        consume(&e, &mut ring, 0);
+        e.fill();
+        consume(&e, &mut ring, 4800);
+        e.handle(Command::Pause);
+        events.try_iter().for_each(drop);
+
+        assert!(e.handle(Command::SetSpeed(1.5)));
+        let evs: Vec<Event> = events.try_iter().collect();
+        let seeked: Vec<Duration> = evs
+            .iter()
+            .filter_map(|ev| match ev {
+                Event::Seeked { pos, .. } => Some(*pos),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(seeked.len(), 1);
+        let got = seeked[0].as_secs_f64();
+        assert!((got - 0.1).abs() <= 0.001, "seeked to {got}");
+        assert!(
+            !evs.iter().any(|ev| matches!(ev, Event::StateChanged(_))),
+            "{evs:?}"
+        );
+        assert_eq!(e.state, PlayerState::Paused);
+        let pos = e.position().as_secs_f64();
+        assert!((pos - 0.1).abs() <= 0.001, "position {pos}");
+        assert_eq!(e.shared.speed(), 1.5);
+        assert!(e.next.is_none());
+
+        e.handle(Command::Play);
+        consume(&e, &mut ring, 0);
+        e.fill();
+        consume(&e, &mut ring, 4800);
+        let pos = e.position().as_secs_f64();
+        assert!((pos - 0.25).abs() <= 0.001, "position {pos}");
+        std::fs::remove_dir_all(dir).unwrap();
+
+        // A pending successor is current: the speed change announces it and
+        // restarts the track at zero.
+        let dir = crate::config::test_dir("engine-speed-anchor-window");
+        let (mut e, events, mut ring) = test_engine();
+        let [_, b] = into_gapless_window(&mut e, &events, &mut ring, &dir);
+        assert!(e.handle(Command::SetSpeed(1.5)));
+        let evs: Vec<Event> = events.try_iter().collect();
+        assert!(
+            matches!(evs.first(), Some(Event::Advanced { info, .. }) if info.path == b),
+            "{evs:?}"
+        );
+        assert!(e.transitions.is_empty());
+        assert_eq!(e.position(), Duration::ZERO);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn stale_set_output_keeps_newer_reopen_pending() {
         let (mut e, _events, _old_rx) = test_engine();
         e.shared.reopen_gen.store(2, Ordering::Release);
