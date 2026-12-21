@@ -1281,6 +1281,46 @@ mod tests {
     }
 
     #[test]
+    fn speed_snaps_on_load() {
+        let cases: [(&str, f32); 6] = [
+            ("speed = 3.0\n", 2.0),
+            ("speed = 1.37\n", 1.35),
+            ("speed = 0.37\n", 0.5),
+            ("speed = nan\n", 1.0),
+            ("speed = -inf\n", 1.0),
+            ("", 1.0),
+        ];
+        for (text, want) in cases {
+            let mut c: Config = toml::from_str(text).unwrap();
+            let changed = c.clamp();
+            assert_eq!(c.speed, want, "{text:?} loads {want}");
+            let want_changed: &[&str] = if text.is_empty() { &[] } else { &["speed"] };
+            assert_eq!(changed, want_changed, "{text:?} clamp notice");
+        }
+
+        let dir = test_dir("config-speed-clamp");
+        let path = dir.join("config.toml");
+        std::fs::write(&path, "speed = 3.0\n").unwrap();
+        let (c, err) = Config::load_from(&path);
+        assert_eq!(c.speed, 2.0);
+        assert!(
+            err.as_deref()
+                .is_some_and(|e| e.ends_with("pulled into range: speed")),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn grid_speeds_load_silently() {
+        for k in 10..=40 {
+            let text = format!("speed = {}\n", f64::from(k) / 20.0);
+            let mut c: Config = toml::from_str(&text).unwrap();
+            assert!(c.clamp().is_empty(), "{text:?} reported a change");
+            assert_eq!(c.speed, k as f32 / 20.0, "{text:?}");
+        }
+    }
+
+    #[test]
     fn fallback_dir_is_absolute() {
         assert!(fallback_dir().is_absolute());
         assert_eq!(

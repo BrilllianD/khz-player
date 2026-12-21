@@ -405,6 +405,7 @@ fn balance_input(b: f32) -> Option<f32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::audio::{SPEED_MAX, SPEED_MIN};
     use crate::library::Track;
 
     fn pl3(current: usize) -> Playlist {
@@ -491,6 +492,40 @@ mod tests {
         assert_eq!(balance_input(0.03), Some(0.0));
         assert_eq!(balance_input(-7.0), Some(-1.0));
         assert_eq!(balance_input(0.5), Some(0.5));
+    }
+
+    #[test]
+    fn speed_keys_walk_the_grid() {
+        let mut cur = 1.0;
+        for step in 1..=25 {
+            cur = speed_for(cur, Action::SpeedDelta(1)).unwrap();
+            assert_eq!(snap_speed(cur), cur, "step {step} left the grid");
+            assert!(cur <= SPEED_MAX, "step {step} passed the maximum");
+            if step == 20 {
+                assert_eq!(cur, 2.0, "20 steps up reach the maximum");
+            }
+            if step == 25 {
+                assert_eq!(cur, 2.0, "the maximum holds after 25 steps");
+            }
+        }
+
+        let mut cur = 1.0;
+        for step in 1..=15 {
+            cur = speed_for(cur, Action::SpeedDelta(-1)).unwrap();
+            assert_eq!(snap_speed(cur), cur, "step {step} left the grid");
+            assert!(cur >= SPEED_MIN, "step {step} passed the minimum");
+            if step == 10 {
+                assert_eq!(cur, 0.5, "10 steps down reach the minimum");
+            }
+            if step == 15 {
+                assert_eq!(cur, 0.5, "the minimum holds after 15 steps");
+            }
+        }
+
+        assert_eq!(speed_for(1.7, Action::SpeedReset), Some(1.0));
+        assert_eq!(speed_for(1.0, Action::SetSpeed(1.27)), Some(1.25));
+        assert_eq!(speed_for(1.0, Action::SetSpeed(f32::NAN)), Some(1.0));
+        assert_eq!(speed_for(1.0, Action::Stop), None);
     }
 
     fn secs(n: u64) -> Duration {

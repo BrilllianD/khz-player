@@ -503,6 +503,30 @@ mod tests {
     }
 
     #[test]
+    fn speed_keys_map_to_actions() {
+        let n = Modifiers::NONE;
+        for focus in [false, true] {
+            assert_eq!(press(focus, n, Key::CloseBracket), [Action::SpeedDelta(1)]);
+            assert_eq!(press(focus, n, Key::OpenBracket), [Action::SpeedDelta(-1)]);
+            assert_eq!(press(focus, n, Key::Backspace), [Action::SpeedReset]);
+        }
+        assert!(press(false, Modifiers::SHIFT, Key::CloseBracket).is_empty());
+        // egui marks only the second press of a held key as a repeat, so send both frames.
+        let held = frames(
+            false,
+            &[
+                vec![key_event(Key::CloseBracket, true, false, n)],
+                vec![key_event(Key::CloseBracket, true, true, n)],
+            ],
+        );
+        assert_eq!(
+            held,
+            [Action::SpeedDelta(1)],
+            "a held speed key fires once: {held:?}"
+        );
+    }
+
+    #[test]
     fn ctrl_v_survives_early_ctrl_release() {
         use egui::Event::{ModifiersChanged as MC, Paste, WindowFocused};
         let (c, n) = (Modifiers::CTRL, Modifiers::NONE);
@@ -963,6 +987,9 @@ mod tests {
             egui::Event::ModifiersChanged(n),
             key_event(Key::Space, true, false, n),
             key_event(Key::Z, true, false, n),
+            key_event(Key::CloseBracket, true, false, n),
+            key_event(Key::OpenBracket, true, false, n),
+            key_event(Key::Backspace, true, false, n),
         ]
     }
 
@@ -993,6 +1020,9 @@ mod tests {
                 Action::FocusLibrarySearch,
                 Action::NextPlaylist,
                 Action::PrevPlaylist,
+                Action::SpeedDelta(1),
+                Action::SpeedDelta(-1),
+                Action::SpeedReset,
             ],
             "the same presses must fire without focus"
         );
