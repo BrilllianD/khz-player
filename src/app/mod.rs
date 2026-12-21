@@ -230,6 +230,7 @@ impl App {
             cfg.output_device.as_deref(),
             ctx.clone(),
         );
+        audio.set_speed_mode(cfg.speed_mode);
         audio.set_speed(cfg.speed);
         let spectrum = Spectrum::new(audio.out_rate());
 

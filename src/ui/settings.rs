@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use egui::{Id, Modal, RichText};
 
 use crate::app::App;
-use crate::audio::{SPEED_MAX, SPEED_MIN, SPEED_STEP};
+use crate::audio::{SPEED_MAX, SPEED_MIN, SPEED_STEP, SpeedMode};
 use crate::config::Visualization;
 use crate::dialog::Purpose;
 use crate::shortcuts::Action;
@@ -392,9 +392,34 @@ fn playback(app: &mut App, ui: &mut egui::Ui) {
                 app.speed_action(Action::SpeedReset);
             }
         });
+        let mut mode = app.cfg.speed_mode;
+        row(ui, "Speed mode", |ui| {
+            let shown = match mode {
+                SpeedMode::Varispeed => "Varispeed (pitch follows)",
+                SpeedMode::Tempo => "Tempo (keeps pitch)",
+            };
+            egui::ComboBox::from_id_salt("speed-mode")
+                .selected_text(shown)
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(
+                        &mut mode,
+                        SpeedMode::Varispeed,
+                        "Varispeed (pitch follows)",
+                    );
+                    ui.selectable_value(&mut mode, SpeedMode::Tempo, "Tempo (keeps pitch)");
+                });
+        });
+        if mode != app.cfg.speed_mode {
+            app.set_speed_mode(mode);
+        }
         hint(
             ui,
-            "] faster, [ slower, Backspace resets. Pitch follows the speed.",
+            match app.cfg.speed_mode {
+                SpeedMode::Varispeed => {
+                    "] faster, [ slower, Backspace resets. Pitch follows the speed."
+                }
+                SpeedMode::Tempo => "] faster, [ slower, Backspace resets. Pitch stays.",
+            },
             dim,
         );
         let mut video_on = app.cfg.video.enabled;

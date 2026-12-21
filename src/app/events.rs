@@ -1303,7 +1303,7 @@ mod tests {
         let body = &body[..body.find("\n    }\n").unwrap()];
         for needle in [
             "MprisUpdate::Rate(mpris::rate_of(v))",
-            ".set_speed(v, false)",
+            ".set_speed(v, self.cfg.speed_mode == SpeedMode::Tempo)",
             "MprisUpdate::Position(",
         ] {
             assert!(body.contains(needle), "apply_speed lacks {needle}:\n{body}");
@@ -1319,6 +1319,21 @@ mod tests {
             position < rate,
             "Position must be published before Rate so clients read the fresh anchor:\n{body}"
         );
+
+        // A mode change reaches the engine and mpv, and refreshes the anchor.
+        let body = &src[src.find("pub fn set_speed_mode").unwrap()..];
+        let body = &body[..body.find("\n    }\n").unwrap()];
+        for needle in [
+            "self.audio.set_speed_mode(",
+            ".set_speed(",
+            "MprisUpdate::Position(",
+        ] {
+            assert!(
+                body.contains(needle),
+                "set_speed_mode lacks {needle}:\n{body}"
+            );
+        }
+
         let src = include_str!("mod.rs");
         let body = &src[src.find("pub fn new(").unwrap()..];
         let body = &body[..body.find("\n    }\n").unwrap()];

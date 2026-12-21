@@ -1,5 +1,5 @@
 use super::*;
-use crate::audio::{RG_ALBUM, RG_OFF, RG_TRACK, SPEED_STEP, snap_speed};
+use crate::audio::{RG_ALBUM, RG_OFF, RG_TRACK, SPEED_STEP, SpeedMode, snap_speed};
 use crate::config::ReplayGainMode;
 use crate::playlist::Repeat;
 
@@ -330,7 +330,7 @@ impl App {
         self.audio.set_speed(v);
         self.refresh_prefetch();
         if let Some(video) = &self.video {
-            video.set_speed(v, false);
+            video.set_speed(v, self.cfg.speed_mode == SpeedMode::Tempo);
         }
         // The engine re-anchor emits no Seeked, so clients get a fresh anchor with the
         // new rate. Send it before `Rate`: a client that reads Position in reaction
@@ -339,6 +339,23 @@ impl App {
         self.mpris.send(MprisUpdate::Rate(mpris::rate_of(v)));
         // Give the engine a fresh window to publish the new speed.
         self.ui.speed_wait_since = Some(Instant::now());
+    }
+
+    /// Stores the speed mode; equal to `cfg.speed_mode`: nothing. Otherwise
+    /// `update_cfg`, `self.audio.set_speed_mode(m)`, `self.refresh_prefetch()`,
+    /// mpv's pitch flag and a fresh MPRIS anchor, in that order.
+    pub fn set_speed_mode(&mut self, m: SpeedMode) {
+        if m == self.cfg.speed_mode {
+            return;
+        }
+        self.update_cfg(|c| c.speed_mode = m);
+        self.audio.set_speed_mode(m);
+        self.refresh_prefetch();
+        if let Some(video) = &self.video {
+            video.set_speed(self.cfg.speed, m == SpeedMode::Tempo);
+        }
+        // Like a speed change, the engine re-anchors without emitting Seeked.
+        self.mpris.send(MprisUpdate::Position(self.position()));
     }
 
     pub fn set_shuffle(&mut self, on: bool) {

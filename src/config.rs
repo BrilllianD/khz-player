@@ -205,6 +205,8 @@ pub struct Config {
     pub gapless: bool,
     /// Playback speed, 0.5 to 2.0 in steps of 0.05; 1.0 is normal.
     pub speed: f32,
+    /// How a speed other than 1.0 affects pitch: resample (Varispeed) or time-stretch (Tempo).
+    pub speed_mode: crate::audio::SpeedMode,
     /// Sleep timer length in minutes (Ctrl+S).
     pub sleep_minutes: u32,
     /// Desktop notification on each started track while the window is unfocused.
@@ -256,6 +258,7 @@ impl Default for Config {
             animation_fps: 30,
             gapless: true,
             speed: 1.0,
+            speed_mode: crate::audio::SpeedMode::Varispeed,
             sleep_minutes: 30,
             notify_track_change: false,
             show_cover: false,
@@ -788,6 +791,7 @@ mod tests {
             "shuffle",
             "sleep_minutes",
             "speed",
+            "speed_mode",
             "time_remaining",
             "video.enabled",
             "visualization",
@@ -839,6 +843,7 @@ mod tests {
             animation_fps: 45,
             gapless: false,
             speed: 1.25,
+            speed_mode: crate::audio::SpeedMode::Tempo,
             sleep_minutes: 90,
             notify_track_change: true,
             show_cover: false,
@@ -1318,6 +1323,29 @@ mod tests {
             assert!(c.clamp().is_empty(), "{text:?} reported a change");
             assert_eq!(c.speed, k as f32 / 20.0, "{text:?}");
         }
+    }
+
+    #[test]
+    fn speed_mode_loads() {
+        use crate::audio::SpeedMode;
+        let dir = test_dir("config-speed-mode");
+        let path = dir.join("config.toml");
+
+        std::fs::write(&path, "speed_mode = \"tempo\"\n").unwrap();
+        let (c, msg) = Config::load_from(&path);
+        assert_eq!(c.speed_mode, SpeedMode::Tempo);
+        assert_eq!(msg, None);
+
+        std::fs::write(&path, "speed_mode = \"chipmunk\"\n").unwrap();
+        let (c, msg) = Config::load_from(&path);
+        assert_eq!(c.speed_mode, SpeedMode::Varispeed);
+        assert!(
+            msg.as_deref().is_some_and(|m| m.contains("speed_mode")),
+            "{msg:?}"
+        );
+
+        let c: Config = toml::from_str("volume = 0.5\n").unwrap();
+        assert_eq!(c.speed_mode, SpeedMode::Varispeed);
     }
 
     #[test]

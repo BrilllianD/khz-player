@@ -11,8 +11,9 @@ use crossbeam_channel::{Receiver, Sender, select};
 use crate::audio::decoder::{Decoder, TrackInfo};
 use crate::audio::resample::Resampler;
 use crate::audio::shared::Shared;
+use crate::audio::stretch::Stretcher;
 use crate::audio::{
-    Command, Event, LoadToken, PlayerState, frames_to_time, snap_speed, time_to_frames,
+    Command, Event, LoadToken, PlayerState, SpeedMode, frames_to_time, snap_speed, time_to_frames,
 };
 use crate::library::ReplayGain;
 
@@ -69,6 +70,20 @@ struct Current {
     resampler: Resampler,
     /// Tags of this track; `Shared` turns them into a factor on every `fill`.
     gain: ReplayGain,
+    /// Set while a Tempo chain plays this track; `None` is the varispeed path.
+    tempo: Option<TempoChain>,
+}
+
+/// State of the stretcher shared by the current track and a same-rate gapless
+/// successor: the successor keeps feeding it, so the boundary is continuous.
+struct TempoChain {
+    stretch: Stretcher,
+    /// Decoder frames given to the stretcher since its last reset.
+    fed: u64,
+    /// Frames the resampler appended to the buffer since then.
+    emitted: u64,
+    /// End of stream reached and the tail not yet drained.
+    held: bool,
 }
 
 /// Multiplies every sample by `g`.
@@ -78,12 +93,77 @@ fn scale(buf: &mut [f32], g: f32) {
     }
 }
 
-/// Replaces the resampler with one for the decoder's current rate, `out_rate`
-/// and `speed`. Buffered input of the old one is dropped; call `finish` first
-/// to keep it.
-fn rebuild_resampler(cur: &mut Current, out_rate: u32, speed: f32) -> anyhow::Result<()> {
-    cur.resampler = Resampler::new(cur.decoder.info.sample_rate, out_rate, speed)?;
+/// Builds the per-track chain for `in_rate` and `out_rate`. Tempo at a speed
+/// other than 1.0 stretches at the decoder rate and resamples at speed 1.0;
+/// every other case is the varispeed path.
+fn build_chain(
+    in_rate: u32,
+    out_rate: u32,
+    speed: f32,
+    mode: SpeedMode,
+) -> anyhow::Result<(Resampler, Option<TempoChain>)> {
+    if mode == SpeedMode::Tempo && speed != 1.0 {
+        let mut stretch = Stretcher::new(2, in_rate);
+        stretch.set_tempo(speed);
+        let tempo = TempoChain {
+            stretch,
+            fed: 0,
+            emitted: 0,
+            held: false,
+        };
+        Ok((Resampler::new(in_rate, out_rate, 1.0)?, Some(tempo)))
+    } else {
+        Ok((Resampler::new(in_rate, out_rate, speed)?, None))
+    }
+}
+
+/// Replaces the chain with one for the decoder's current rate, `out_rate`,
+/// `speed` and `mode`. Buffered input of the old one is dropped; call
+/// `drain_chain` first to keep it.
+fn rebuild_chain(
+    cur: &mut Current,
+    out_rate: u32,
+    speed: f32,
+    mode: SpeedMode,
+) -> anyhow::Result<()> {
+    let (resampler, tempo) = build_chain(cur.decoder.info.sample_rate, out_rate, speed, mode)?;
+    cur.resampler = resampler;
+    cur.tempo = tempo;
     Ok(())
+}
+
+/// Clears the stretcher state: the next input behaves like a new chain.
+fn reset_chain(cur: &mut Current) {
+    if let Some(t) = cur.tempo.as_mut() {
+        t.stretch.reset();
+        t.fed = 0;
+        t.emitted = 0;
+        t.held = false;
+    }
+}
+
+/// Pushes the end-of-stream tail of `cur`'s chain into `buf`: the stretcher's
+/// tail and the resampler's buffered input, then resets the chain. Varispeed
+/// drains only the resampler.
+fn drain_chain(
+    cur: &mut Current,
+    buf: &mut Vec<f32>,
+    stretched: &mut Vec<f32>,
+) -> anyhow::Result<()> {
+    match cur.tempo.as_mut() {
+        Some(t) => {
+            stretched.clear();
+            t.stretch.finish(stretched);
+            cur.resampler.process(stretched, buf)?;
+            cur.resampler.finish(buf)?;
+            t.stretch.reset();
+            t.fed = 0;
+            t.emitted = 0;
+            t.held = false;
+            Ok(())
+        }
+        None => cur.resampler.finish(buf),
+    }
 }
 
 struct Engine {
@@ -94,6 +174,8 @@ struct Engine {
     out_rate: u32,
     /// Speed the clock and resamplers use; snapped to `SPEED_STEP`.
     speed: f32,
+    /// How a non-unit speed affects pitch; drives the chain and mpv.
+    mode: SpeedMode,
     state: PlayerState,
     /// When `state` last changed.
     state_since: Instant,
@@ -120,6 +202,8 @@ struct Engine {
     buf: Vec<f32>,
     buf_pos: usize,
     scratch: Vec<f32>,
+    /// Output of the stretcher, before the resampler.
+    stretched: Vec<f32>,
     /// Frames pushed to the ring, in the callback's `consumed` domain.
     pushed_total: i64,
     /// A flush was sent and the callback has not acked it yet: nothing may be
@@ -240,6 +324,7 @@ impl Engine {
             repaint,
             out_rate,
             speed,
+            mode: SpeedMode::Varispeed,
             state: PlayerState::Stopped,
             state_since: Instant::now(),
             cur: None,
@@ -256,6 +341,7 @@ impl Engine {
             buf: Vec::with_capacity(16384),
             buf_pos: 0,
             scratch: Vec::with_capacity(16384),
+            stretched: Vec::with_capacity(16384),
             pushed_total: 0,
             flush_pending: false,
             transitions: VecDeque::new(),
@@ -384,6 +470,7 @@ impl Engine {
                 generation,
             } => self.set_output(ring, rate, generation),
             Command::SetSpeed(speed) => self.set_speed(speed),
+            Command::SetSpeedMode(mode) => self.set_speed_mode(mode),
             Command::Shutdown => return false,
         }
         true
@@ -408,11 +495,17 @@ impl Engine {
     }
 
     fn open_current(&mut self, decoder: Decoder, gain: ReplayGain) -> anyhow::Result<()> {
-        let resampler = Resampler::new(decoder.info.sample_rate, self.out_rate, self.speed)?;
+        let (resampler, tempo) = build_chain(
+            decoder.info.sample_rate,
+            self.out_rate,
+            self.speed,
+            self.mode,
+        )?;
         self.cur = Some(Current {
             decoder,
             resampler,
             gain,
+            tempo,
         });
         self.eof = false;
         Ok(())
@@ -532,7 +625,9 @@ impl Engine {
             self.advanced(info, gain, token);
         }
         self.flush();
-        self.cur.as_mut().expect("current").resampler.reset();
+        let cur = self.cur.as_mut().expect("current");
+        cur.resampler.reset();
+        reset_chain(cur);
         self.eof = false;
         let frames = time_to_frames(reached, self.out_rate, self.speed);
         self.shared
@@ -567,6 +662,18 @@ impl Engine {
         }
         self.respeed(speed);
         self.shared.speed.store(speed);
+    }
+
+    /// Applies a new speed mode; setting the current one is a no-op. The chain
+    /// changes only at a speed other than 1.0, so only then the clock is rebased.
+    fn set_speed_mode(&mut self, mode: SpeedMode) {
+        if mode == self.mode {
+            return;
+        }
+        self.mode = mode;
+        if self.speed != 1.0 {
+            self.respeed(self.speed);
+        }
     }
 
     /// Re-anchors the clock at the heard position at `speed`: the ring holds
@@ -631,14 +738,14 @@ impl Engine {
         (pos, decoded)
     }
 
-    /// Rebuilds the resampler and seeks to `pos`; a failed seek resumes at
+    /// Rebuilds the chain and seeks to `pos`; a failed seek resumes at
     /// `decoded` instead. Keeps the state, and drops the prefetched decoder.
     fn restart_at(&mut self, pos: Duration, decoded: Duration) {
         let Some(cur) = self.cur.as_mut() else {
             self.transitions.clear();
             return;
         };
-        if let Err(e) = rebuild_resampler(cur, self.out_rate, self.speed) {
+        if let Err(e) = rebuild_chain(cur, self.out_rate, self.speed, self.mode) {
             let rate = self.out_rate;
             tracing::warn!("resampler for {rate} Hz: {e:#}");
             self.stop();
@@ -763,6 +870,30 @@ impl Engine {
                 return;
             }
             if self.eof {
+                // A Tempo chain still holds the tail unless the prefetched
+                // successor has the same rate and can carry the chain on.
+                let carry = self.cur.as_ref().is_some_and(|c| {
+                    c.tempo.as_ref().is_some_and(|t| t.held)
+                        && self.next.as_ref().is_some_and(|(_, d, ..)| {
+                            d.info.sample_rate == c.decoder.info.sample_rate
+                        })
+                });
+                if !carry {
+                    let held = self
+                        .cur
+                        .as_ref()
+                        .is_some_and(|c| c.tempo.as_ref().is_some_and(|t| t.held));
+                    if held {
+                        let cur = self.cur.as_mut().expect("held chain");
+                        if let Err(e) = drain_chain(cur, &mut self.buf, &mut self.stretched) {
+                            tracing::warn!("chain drain: {e:#}");
+                            if let Some(t) = cur.tempo.as_mut() {
+                                t.held = false;
+                            }
+                        }
+                        continue;
+                    }
+                }
                 if self.next.is_some() {
                     self.switch_to_next();
                     continue;
@@ -773,34 +904,62 @@ impl Engine {
                 return;
             };
             let g = self.shared.rg_factor(&cur.gain);
+            let tempo_mode = cur.tempo.is_some();
             let start = self.buf.len();
             self.scratch.clear();
             match guard(|| cur.decoder.next_frames(&mut self.scratch)) {
                 Ok(true) => {
                     // Chained streams may change rate mid-track: flush the
-                    // old rate's tail, then resample the rest at the new rate.
+                    // old rate's tail, then rebuild the chain at the new rate.
                     if cur.decoder.info.sample_rate != cur.resampler.in_rate() {
-                        let rebuilt = cur
-                            .resampler
-                            .finish(&mut self.buf)
-                            .and_then(|()| rebuild_resampler(cur, self.out_rate, self.speed));
+                        let rebuilt = drain_chain(cur, &mut self.buf, &mut self.stretched)
+                            .and_then(|()| {
+                                rebuild_chain(cur, self.out_rate, self.speed, self.mode)
+                            });
                         if let Err(e) = rebuilt {
                             tracing::warn!("resampler rebuild: {e:#}");
                             self.eof = true;
-                            if g != 1.0 {
+                            if g != 1.0 && !tempo_mode {
                                 scale(&mut self.buf[start..], g);
                             }
                             continue;
                         }
                     }
-                    if let Err(e) = cur.resampler.process(&self.scratch, &mut self.buf) {
-                        tracing::warn!("resampler: {e:#}");
-                        self.eof = true;
+                    match cur.tempo.as_mut() {
+                        Some(t) => {
+                            // ReplayGain goes on the decoded frames, before the
+                            // stretcher: it must not scale the same audio twice.
+                            if g != 1.0 {
+                                scale(&mut self.scratch, g);
+                            }
+                            t.stretch.process(&self.scratch, &mut self.stretched);
+                            t.fed += (self.scratch.len() / 2) as u64;
+                            let before = self.buf.len();
+                            if let Err(e) = cur.resampler.process(&self.stretched, &mut self.buf) {
+                                tracing::warn!("resampler: {e:#}");
+                                self.eof = true;
+                            }
+                            t.emitted += ((self.buf.len() - before) / 2) as u64;
+                            self.stretched.clear();
+                        }
+                        None => {
+                            if let Err(e) = cur.resampler.process(&self.scratch, &mut self.buf) {
+                                tracing::warn!("resampler: {e:#}");
+                                self.eof = true;
+                            }
+                        }
                     }
                 }
                 Ok(false) => {
-                    if let Err(e) = cur.resampler.finish(&mut self.buf) {
-                        tracing::warn!("resampler finish: {e:#}");
+                    match cur.tempo.as_mut() {
+                        // The stretcher's tail is drained once the successor
+                        // question is settled, in the `eof` branch above.
+                        Some(t) => t.held = true,
+                        None => {
+                            if let Err(e) = cur.resampler.finish(&mut self.buf) {
+                                tracing::warn!("resampler finish: {e:#}");
+                            }
+                        }
                     }
                     self.eof = true;
                 }
@@ -814,7 +973,7 @@ impl Engine {
                     self.eof = true;
                 }
             }
-            if g != 1.0 {
+            if g != 1.0 && !tempo_mode {
                 scale(&mut self.buf[start..], g);
             }
         }
@@ -826,9 +985,42 @@ impl Engine {
         };
         let info = decoder.info.clone();
         // All frames of the previous track (pushed or still buffered) precede this mark.
-        let mark = self.pushed_total + ((self.buf.len() - self.buf_pos) / 2) as i64;
+        let out_end = self.pushed_total + ((self.buf.len() - self.buf_pos) / 2) as i64;
+        // A held Tempo chain at the same rate is carried over. The stretcher
+        // still holds the predecessor's last input frames, so the successor
+        // starts at the output frame of the predecessor's last input frame,
+        // not at everything emitted so far.
+        let carried = self.cur.as_ref().and_then(|c| {
+            let t = c.tempo.as_ref().filter(|t| t.held)?;
+            if c.decoder.info.sample_rate != decoder.info.sample_rate {
+                return None;
+            }
+            let in_rate = c.decoder.info.sample_rate as f64;
+            Some(
+                out_end
+                    + (t.fed as f64 * self.out_rate as f64 / (in_rate * self.speed as f64)).round()
+                        as i64
+                    - t.emitted as i64,
+            )
+        });
+        if let Some(mark) = carried {
+            let old = self.cur.take().expect("carried chain needs a current");
+            let mut tempo = old.tempo;
+            if let Some(t) = tempo.as_mut() {
+                t.held = false;
+            }
+            self.cur = Some(Current {
+                decoder,
+                resampler: old.resampler,
+                gain,
+                tempo,
+            });
+            self.eof = false;
+            self.transitions.push_back((mark, info, gain, token));
+            return;
+        }
         match self.open_current(decoder, gain) {
-            Ok(()) => self.transitions.push_back((mark, info, gain, token)),
+            Ok(()) => self.transitions.push_back((out_end, info, gain, token)),
             Err(e) => {
                 tracing::warn!("gapless switch failed: {e:#}");
                 self.eof = true;
@@ -883,6 +1075,10 @@ impl Engine {
             && self.next.is_none()
             && self.buf_pos >= self.buf.len()
             && consumed >= self.pushed_total
+            && !self
+                .cur
+                .as_ref()
+                .is_some_and(|c| c.tempo.as_ref().is_some_and(|t| t.held))
         {
             self.cur = None;
             self.eof = false;
@@ -1691,6 +1887,207 @@ mod tests {
             (e.pushed_total - 32000).abs() <= 2,
             "pushed {}",
             e.pushed_total
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Mono 16-bit PCM WAV: `silent` zero frames, then `tone` frames of a `freq`
+    /// Hz sine at 0.5 amplitude.
+    fn write_tone_wav(path: &std::path::Path, rate: u32, silent: u32, tone: u32, freq: f32) {
+        let frames = silent + tone;
+        let data_len = frames * 2;
+        let mut b = Vec::new();
+        b.extend_from_slice(b"RIFF");
+        b.extend_from_slice(&(36 + data_len).to_le_bytes());
+        b.extend_from_slice(b"WAVEfmt ");
+        b.extend_from_slice(&16u32.to_le_bytes());
+        b.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        b.extend_from_slice(&1u16.to_le_bytes()); // mono
+        b.extend_from_slice(&rate.to_le_bytes());
+        b.extend_from_slice(&(rate * 2).to_le_bytes()); // byte rate
+        b.extend_from_slice(&2u16.to_le_bytes());
+        b.extend_from_slice(&16u16.to_le_bytes());
+        b.extend_from_slice(b"data");
+        b.extend_from_slice(&data_len.to_le_bytes());
+        for n in 0..frames {
+            let s = if n < silent {
+                0.0
+            } else {
+                2.0 * std::f32::consts::PI * freq * (n - silent) as f32 / rate as f32
+            };
+            b.extend_from_slice(&((s.sin() * 0.5 * i16::MAX as f32) as i16).to_le_bytes());
+        }
+        std::fs::write(path, b).unwrap();
+    }
+
+    #[test]
+    fn tempo_chain_only_off_unit_speed() {
+        let dir = crate::config::test_dir("engine-tempo-chain");
+        let path = dir.join("t.wav");
+        crate::library::scanner::tests::write_wav(&path, 8000 * 2);
+        let (mut e, _events, mut ring) = test_engine();
+        e.load(path, true, ReplayGain::default(), 1);
+        consume(&e, &mut ring, 0);
+
+        e.handle(Command::SetSpeed(1.5));
+        assert!(e.cur.as_ref().unwrap().tempo.is_none());
+        e.handle(Command::SetSpeed(1.0));
+        e.handle(Command::SetSpeedMode(SpeedMode::Tempo));
+        assert_eq!(e.mode, SpeedMode::Tempo);
+        assert!(
+            e.cur.as_ref().unwrap().tempo.is_none(),
+            "Tempo at 1.0 has no stretcher"
+        );
+
+        e.handle(Command::SetSpeed(1.5));
+        let tempo = e.cur.as_ref().unwrap().tempo.as_ref().expect("tempo chain");
+        assert_eq!(tempo.stretch.tempo(), 1.5);
+
+        e.handle(Command::SetSpeedMode(SpeedMode::Varispeed));
+        assert!(e.cur.as_ref().unwrap().tempo.is_none());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn speed_mode_change_reanchors_only_off_unit_speed() {
+        // At 1.0 both modes are the same chain: the mode is only stored.
+        let dir = crate::config::test_dir("engine-mode-unit");
+        let path = dir.join("t.wav");
+        crate::library::scanner::tests::write_wav(&path, 8000 * 2);
+        let (mut e, events, mut ring) = test_engine();
+        e.load(path, true, ReplayGain::default(), 1);
+        consume(&e, &mut ring, 0);
+        e.fill();
+        consume(&e, &mut ring, 4800);
+        events.try_iter().for_each(drop);
+
+        assert!(e.handle(Command::SetSpeedMode(SpeedMode::Tempo)));
+        let evs: Vec<Event> = events.try_iter().collect();
+        assert!(evs.is_empty(), "{evs:?}");
+        assert!(!e.shared.flush.load(Ordering::Acquire));
+        assert_eq!(e.mode, SpeedMode::Tempo);
+        assert_eq!(e.state, PlayerState::Playing);
+        std::fs::remove_dir_all(dir).unwrap();
+
+        // Off unit speed it re-anchors like a speed change.
+        let dir = crate::config::test_dir("engine-mode-anchor");
+        let [a, b] = ["a.wav", "b.wav"].map(|n| dir.join(n));
+        crate::library::scanner::tests::write_wav(&a, 8000 * 4);
+        crate::library::scanner::tests::write_wav_rate(&b, 8000, 8000);
+        let (mut e, events, mut ring) = test_engine();
+        e.handle(Command::SetSpeed(1.5));
+        e.load(a, true, ReplayGain::default(), 1);
+        consume(&e, &mut ring, 0);
+        e.fill();
+        consume(&e, &mut ring, 4800);
+        e.handle(Command::Pause);
+        prefetch_now(&mut e, b);
+        events.try_iter().for_each(drop);
+
+        assert!(e.handle(Command::SetSpeedMode(SpeedMode::Tempo)));
+        let evs: Vec<Event> = events.try_iter().collect();
+        let seeked: Vec<Duration> = evs
+            .iter()
+            .filter_map(|ev| match ev {
+                Event::Seeked { pos, .. } => Some(*pos),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(seeked.len(), 1, "{evs:?}");
+        let got = seeked[0].as_secs_f64();
+        // 4800 output frames at 1.5x are 0.15 s of track time (C3).
+        assert!((got - 0.15).abs() <= 0.001, "seeked to {got}");
+        assert!(
+            !evs.iter().any(|ev| matches!(ev, Event::StateChanged(_))),
+            "{evs:?}"
+        );
+        assert_eq!(e.state, PlayerState::Paused);
+        assert_eq!(e.mode, SpeedMode::Tempo);
+        assert!(e.next.is_none(), "prefetched successor not dropped");
+
+        // The same mode twice is a no-op. Ack the seek's flush first.
+        consume(&e, &mut ring, 0);
+        events.try_iter().for_each(drop);
+        assert!(e.handle(Command::SetSpeedMode(SpeedMode::Tempo)));
+        let evs: Vec<Event> = events.try_iter().collect();
+        assert!(evs.is_empty(), "{evs:?}");
+        assert!(!e.shared.flush.load(Ordering::Acquire));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn tempo_track_end_drains_the_tail() {
+        let dir = crate::config::test_dir("engine-tempo-end");
+        let path = dir.join("t.wav");
+        crate::library::scanner::tests::write_wav_rate(&path, 16000, 8000);
+        let (mut e, events, mut ring) = test_engine();
+        e.handle(Command::SetSpeedMode(SpeedMode::Tempo));
+        e.handle(Command::SetSpeed(1.5));
+        e.load(path, true, ReplayGain::default(), 1);
+        consume(&e, &mut ring, 0);
+        events.try_iter().for_each(drop);
+
+        let mut ended = false;
+        for _ in 0..2000 {
+            e.fill();
+            e.check_progress();
+            if events
+                .try_iter()
+                .any(|ev| matches!(ev, Event::TrackEnded { .. }))
+            {
+                ended = true;
+                break;
+            }
+            consume(&e, &mut ring, 777);
+        }
+        assert!(ended, "no TrackEnded");
+        let want = (16000.0f64 / 1.5 * 48000.0 / 8000.0).round() as i64;
+        assert!(
+            (e.pushed_total - want).abs() <= 2,
+            "pushed {} frames, want {want}",
+            e.pushed_total
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn tempo_gain_applied_once() {
+        let dir = crate::config::test_dir("engine-tempo-gain");
+        let path = dir.join("t.wav");
+        write_tone_wav(&path, 48000, 0, 96000, 440.0);
+        let (mut e, _events, mut ring) = test_engine();
+        let gain = gain_db(-6.0);
+        e.shared
+            .rg_mode
+            .store(crate::audio::RG_TRACK, Ordering::Relaxed);
+        e.handle(Command::SetSpeedMode(SpeedMode::Tempo));
+        e.handle(Command::SetSpeed(1.5));
+        e.load(path, true, gain, 1);
+        consume(&e, &mut ring, 0);
+
+        let mut out = Vec::new();
+        for _ in 0..2000 {
+            e.fill();
+            while let Ok(s) = ring.pop() {
+                out.push(s);
+            }
+            // `out` holds every frame popped so far.
+            e.shared
+                .consumed
+                .store(out.len() as u64 / 2, Ordering::Release);
+            if e.eof && ring.slots() == 0 {
+                break;
+            }
+        }
+        let left: Vec<f32> = out.iter().step_by(2).copied().collect();
+        assert!(left.len() > 4, "no output");
+        let mid = &left[left.len() / 4..left.len() * 3 / 4];
+        let rms = (mid.iter().map(|s| s * s).sum::<f32>() / mid.len() as f32).sqrt();
+        let factor = e.shared.rg_factor(&gain);
+        let want = 0.5 / std::f32::consts::SQRT_2 * factor;
+        assert!(
+            (rms - want).abs() <= want * 0.10,
+            "rms {rms}, want {want} (factor {factor})"
         );
         std::fs::remove_dir_all(dir).unwrap();
     }

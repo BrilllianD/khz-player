@@ -1,5 +1,5 @@
 use super::*;
-use crate::audio::{Command, LoadToken};
+use crate::audio::{Command, LoadToken, SpeedMode};
 use crate::library::ReplayGain;
 
 /// Which backend plays the current track.
@@ -278,7 +278,7 @@ impl App {
         }
         self.backend = Backend::Video;
         if let Some(v) = &self.video {
-            v.set_speed(self.cfg.speed, false);
+            v.set_speed(self.cfg.speed, self.cfg.speed_mode == SpeedMode::Tempo);
             v.load(&path, play, at);
         }
         self.video_cur = Some(VideoCur {

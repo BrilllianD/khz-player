@@ -53,6 +53,8 @@ impl Stretcher {
         self.reset();
     }
 
+    /// Tempo used by the tests; the engine keeps its own copy.
+    #[allow(dead_code)]
     pub fn tempo(&self) -> f32 {
         self.tempo as f32
     }
@@ -112,6 +114,8 @@ impl Stretcher {
     /// `process`, `round(out_frames * tempo) + latency_frames()` equals the input
     /// frames fed since the last reset within 2 frames (once more than
     /// `latency_frames()` were fed).
+    /// Used by the tests that check the hold; the engine's mark uses its counters.
+    #[allow(dead_code)]
     pub fn latency_frames(&self) -> usize {
         (self.delay as f64 * self.tempo).round() as usize
     }

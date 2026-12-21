@@ -6,7 +6,6 @@ pub mod output;
 pub mod resample;
 mod shared;
 pub mod spectrum;
-#[cfg_attr(not(test), allow(dead_code))]
 pub mod stretch;
 
 use std::path::PathBuf;
@@ -15,6 +14,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use crossbeam_channel::{Receiver, Sender};
+use serde::{Deserialize, Serialize};
 
 pub use decoder::TrackInfo;
 use shared::Shared;
@@ -60,6 +60,16 @@ pub(crate) fn time_to_frames(t: Duration, rate: u32, speed: f32) -> i64 {
     (t.as_secs_f64() * rate as f64 / speed as f64) as i64
 }
 
+/// How a non-unit speed affects pitch: varispeed resamples, so the pitch
+/// follows; tempo time-stretches at the decoder rate, so the pitch stays.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SpeedMode {
+    #[default]
+    Varispeed,
+    Tempo,
+}
+
 #[derive(Debug)]
 pub enum Command {
     Load {
@@ -91,6 +101,8 @@ pub enum Command {
     },
     /// Re-anchors at the heard position and plays at this speed; the engine snaps it.
     SetSpeed(f32),
+    /// Plays through the time-stretcher in Tempo; re-anchors like SetSpeed when the chain changes.
+    SetSpeedMode(SpeedMode),
     Shutdown,
 }
 
@@ -284,6 +296,11 @@ impl AudioHandle {
     /// Sends a new playback speed; the engine snaps it and re-anchors the clock.
     pub fn set_speed(&self, speed: f32) {
         self.send(Command::SetSpeed(speed));
+    }
+
+    /// Sends a new speed mode; the engine re-anchors when that changes the chain.
+    pub fn set_speed_mode(&self, mode: SpeedMode) {
+        self.send(Command::SetSpeedMode(mode));
     }
 
     /// Playback speed currently in effect.
