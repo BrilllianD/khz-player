@@ -17,6 +17,12 @@ pub struct Stretcher {
     out: u64,
     /// Output frames dropped to compensate the library latency.
     delay: u64,
+    /// Map anchor: output frame `seg_out` carries input frame `seg_in`.
+    seg_out: f64,
+    seg_in: f64,
+    /// Pacing anchor: `raw` output frames were requested for `fed` input frames.
+    pace_raw: u64,
+    pace_fed: u64,
     scratch: Vec<f32>,
     /// Zero padding fed at `finish`; kept to reuse its allocation.
     zeros: Vec<f32>,
@@ -36,6 +42,10 @@ impl Stretcher {
             raw: 0,
             out: 0,
             delay: 0,
+            seg_out: 0.0,
+            seg_in: 0.0,
+            pace_raw: 0,
+            pace_fed: 0,
             scratch: Vec::new(),
             zeros: Vec::new(),
             tail: Vec::new(),
@@ -51,6 +61,30 @@ impl Stretcher {
         self.tempo = tempo as f64;
         debug_assert!(tempo.is_finite() && tempo > 0.0);
         self.reset();
+    }
+
+    /// Changes the tempo from here on, keeping the library state: no reset, so
+    /// the analysis history and phase carry over and the change is gapless.
+    /// Returns `o_break`: the output frame where the new mapping starts. The
+    /// blocks already synthesised keep the old mapping for
+    /// `output_latency()` frames. Precondition: output was emitted since the
+    /// last reset (`debug_assert`).
+    pub fn change_tempo(&mut self, tempo: f32) -> u64 {
+        debug_assert!(tempo.is_finite() && tempo > 0.0);
+        debug_assert!(self.out > 0);
+        let o_break = self.out + self.inner.output_latency() as u64;
+        self.seg_in += (o_break as f64 - self.seg_out) * self.tempo;
+        self.seg_out = o_break as f64;
+        self.pace_raw = self.raw;
+        self.pace_fed = self.fed;
+        self.tempo = tempo as f64;
+        o_break
+    }
+
+    /// Stretched output frames that all real input since the last reset maps
+    /// to under the piecewise map. `finish` delivers `expected_out().round()`.
+    pub fn expected_out(&self) -> f64 {
+        self.seg_out + (self.real as f64 - self.seg_in) / self.tempo
     }
 
     /// Tempo used by the tests; the engine keeps its own copy.
@@ -70,9 +104,9 @@ impl Stretcher {
     }
 
     /// End of stream: appends the tail so that the total since the last reset is
-    /// exactly `round(input_frames / tempo)` frames. Call `reset` before reuse.
+    /// exactly `expected_out().round()` frames. Call `reset` before reuse.
     pub fn finish(&mut self, out: &mut Vec<f32>) {
-        let expected = (self.real as f64 / self.tempo).round() as u64;
+        let expected = self.expected_out().round() as u64;
         let delivered = self.out;
         let pad = self.inner.input_latency()
             + (self.inner.output_latency() as f64 * self.tempo).ceil() as usize
@@ -107,13 +141,18 @@ impl Stretcher {
         self.out = 0;
         self.delay = self.inner.output_latency() as u64
             + (self.inner.input_latency() as f64 / self.tempo).round() as u64;
+        self.seg_out = 0.0;
+        self.seg_in = 0.0;
+        self.pace_raw = 0;
+        self.pace_fed = 0;
         self.scratch.clear();
     }
 
     /// Input frames held inside the stretcher at steady state: after any
     /// `process`, `round(out_frames * tempo) + latency_frames()` equals the input
     /// frames fed since the last reset within 2 frames (once more than
-    /// `latency_frames()` were fed).
+    /// `latency_frames()` were fed). Holds only without a `change_tempo` since
+    /// the last reset.
     /// Used by the tests that check the hold; the engine's mark uses its counters.
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn latency_frames(&self) -> usize {
@@ -123,7 +162,8 @@ impl Stretcher {
     /// Feeds `input` to `inner` and appends the output frames past `delay`.
     fn feed(&mut self, input: &[f32], out: &mut Vec<f32>) {
         self.fed += (input.len() / self.channels) as u64;
-        let target = (self.fed as f64 / self.tempo).floor() as u64;
+        let target =
+            self.pace_raw + ((self.fed - self.pace_fed) as f64 / self.tempo).floor() as u64;
         let frames = target.saturating_sub(self.raw) as usize;
         if frames == 0 {
             // Too little input for one output frame: keep it in the library.
@@ -231,6 +271,50 @@ pub(crate) mod tests {
             onset.abs_diff(expected) <= 480,
             "onset {onset}, expected {expected}"
         );
+    }
+
+    #[test]
+    fn change_tempo_bends_the_map() {
+        // 2 s of silence, then 1 s of tone. The change comes after 1 s of input,
+        // while the tone has not reached the output yet.
+        const Z: usize = 96000;
+        for (t1, t2) in [(1.5f32, 0.75f32), (1.5, 1.45), (0.75, 2.0)] {
+            let mut input = vec![0.0; Z * 2];
+            input.extend_from_slice(&sine(440.0, RATE as usize, RATE));
+            let mut st = Stretcher::new(2, RATE);
+            st.set_tempo(t1);
+            let mut out = Vec::new();
+            for piece in input[..48000 * 2].chunks(1152 * 2) {
+                st.process(piece, &mut out);
+            }
+            let o_break = st.change_tempo(t2);
+            for piece in input[48000 * 2..].chunks(1152 * 2) {
+                st.process(piece, &mut out);
+            }
+            let expected = st.expected_out().round() as usize;
+            st.finish(&mut out);
+
+            let left: Vec<f32> = out.iter().step_by(2).copied().collect();
+            assert_eq!(
+                left.len(),
+                expected,
+                "({t1}, {t2}): {} frames, expected {expected}",
+                left.len()
+            );
+            let onset = left
+                .iter()
+                .position(|x| x.abs() > 0.25)
+                .expect("no tone in the output");
+            // Output `o_break` still plays input `o_break * t1`; the tone at
+            // input Z then plays `(Z - i_break) / t2` output frames later.
+            let i_break = o_break as f64 * t1 as f64;
+            let predicted = o_break as f64 + (Z as f64 - i_break) / t2 as f64;
+            assert!(
+                (onset as f64 - predicted).abs() <= 480.0,
+                "({t1}, {t2}): onset {onset}, predicted {predicted:.0} \
+                 (o_break {o_break}, i_break {i_break:.0})"
+            );
+        }
     }
 
     #[test]

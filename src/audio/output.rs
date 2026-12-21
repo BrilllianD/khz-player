@@ -386,6 +386,31 @@ where
     )
 }
 
+/// A callback closure for tests: it fills `data` from `ring` through the real
+/// fade, EQ, tap and gain path, at `rate` and stereo. The spectrum tap goes to
+/// a private ring that the closure keeps open.
+#[cfg(test)]
+pub(crate) fn test_callback(
+    shared: Arc<Shared>,
+    ring: rtrb::Consumer<f32>,
+    rate: u32,
+) -> impl FnMut(&mut [f32]) + Send + 'static {
+    let (tap_tx, tap_rx) = rtrb::RingBuffer::<f32>::new(TAP_CAPACITY);
+    let mut st = CallbackState::new(
+        shared,
+        ring,
+        tap_tx,
+        rate,
+        2,
+        Arc::new(AtomicBool::new(false)),
+    );
+    move |data: &mut [f32]| {
+        // Kept open so the tap writes do not count as overflow to a dead ring.
+        let _tap = &tap_rx;
+        st.fill(data);
+    }
+}
+
 struct CallbackState {
     shared: Arc<Shared>,
     ring: rtrb::Consumer<f32>,

@@ -78,12 +78,19 @@ struct Current {
 /// successor: the successor keeps feeding it, so the boundary is continuous.
 struct TempoChain {
     stretch: Stretcher,
-    /// Decoder frames given to the stretcher since its last reset.
-    fed: u64,
-    /// Frames the resampler appended to the buffer since then.
+    /// Frames the resampler appended to the buffer since its last reset.
     emitted: u64,
     /// End of stream reached and the tail not yet drained.
     held: bool,
+}
+
+/// A tempo change made in place: from output frame `mark` on, track time
+/// `track_start` plays at `speed`. Until the callback reaches `mark`, the
+/// published clock keeps the old anchor.
+struct SpeedMark {
+    mark: i64,
+    track_start: i64,
+    speed: f32,
 }
 
 /// Multiplies every sample by `g`.
@@ -107,7 +114,6 @@ fn build_chain(
         stretch.set_tempo(speed);
         let tempo = TempoChain {
             stretch,
-            fed: 0,
             emitted: 0,
             held: false,
         };
@@ -136,7 +142,6 @@ fn rebuild_chain(
 fn reset_chain(cur: &mut Current) {
     if let Some(t) = cur.tempo.as_mut() {
         t.stretch.reset();
-        t.fed = 0;
         t.emitted = 0;
         t.held = false;
     }
@@ -157,7 +162,6 @@ fn drain_chain(
             cur.resampler.process(stretched, buf)?;
             cur.resampler.finish(buf)?;
             t.stretch.reset();
-            t.fed = 0;
             t.emitted = 0;
             t.held = false;
             Ok(())
@@ -211,6 +215,8 @@ struct Engine {
     flush_pending: bool,
     /// Gapless transitions waiting to become audible: (consumed mark, info, gain, token).
     transitions: VecDeque<(i64, TrackInfo, ReplayGain, LoadToken)>,
+    /// In-place tempo changes waiting to become audible, in mark order.
+    speed_marks: VecDeque<SpeedMark>,
     /// Current decoder hit end of stream and nothing follows.
     eof: bool,
     /// Xrun count at the last log line, and when it was written.
@@ -345,6 +351,7 @@ impl Engine {
             pushed_total: 0,
             flush_pending: false,
             transitions: VecDeque::new(),
+            speed_marks: VecDeque::new(),
             eof: false,
             last_xruns: 0,
             last_xrun_log: Instant::now(),
@@ -379,6 +386,35 @@ impl Engine {
         self.flush_pending = self.shared.flush.load(Ordering::Acquire);
         self.pushed_total = self.consumed();
         self.transitions.clear();
+        self.speed_marks.clear();
+    }
+
+    /// Anchors the clock at `track_start` for the current chain speed: pending
+    /// in-place tempo changes are dropped and the speed is published (C2: after
+    /// the rebase, never before).
+    fn rebase(&mut self, track_start: i64) {
+        self.speed_marks.clear();
+        self.shared
+            .track_start
+            .store(track_start, Ordering::Release);
+        self.shared.speed.store(self.speed);
+    }
+
+    /// Applies the in-place tempo changes whose audio reached the callback:
+    /// `track_start` first, then the speed, so the UI never pairs the old frame
+    /// count with the new speed (C2).
+    fn apply_speed_marks(&mut self) {
+        let consumed = self.consumed();
+        while let Some(m) = self.speed_marks.front() {
+            if m.mark > consumed {
+                break;
+            }
+            let m = self.speed_marks.pop_front().expect("front");
+            self.shared
+                .track_start
+                .store(m.track_start, Ordering::Release);
+            self.shared.speed.store(m.speed);
+        }
     }
 
     /// True when no flush is waiting for its ack. On a late ack the callback
@@ -480,13 +516,14 @@ impl Engine {
         frames_to_time(
             self.shared.position_frames() as i64,
             self.out_rate,
-            self.speed,
+            self.shared.speed(),
         )
     }
 
     /// Like `position`, but while a flush waits for its ack the clock is the
     /// last seek target: old audio still playing is not part of the new track.
     fn heard_position(&mut self) -> Duration {
+        self.apply_speed_marks();
         if self.flush_done() {
             return self.position();
         }
@@ -523,9 +560,7 @@ impl Engine {
         });
         match opened {
             Ok(info) => {
-                self.shared
-                    .track_start
-                    .store(self.pushed_total, Ordering::Release);
+                self.rebase(self.pushed_total);
                 self.last_path = Some(info.path.clone());
                 self.last_gain = gain;
                 self.last_token = token;
@@ -559,9 +594,7 @@ impl Engine {
         self.cur = None;
         self.cancel_prefetch();
         self.eof = false;
-        self.shared
-            .track_start
-            .store(self.pushed_total, Ordering::Release);
+        self.rebase(self.pushed_total);
         self.set_state(PlayerState::Stopped);
     }
 
@@ -630,9 +663,7 @@ impl Engine {
         reset_chain(cur);
         self.eof = false;
         let frames = time_to_frames(reached, self.out_rate, self.speed);
-        self.shared
-            .track_start
-            .store(self.pushed_total - frames, Ordering::Release);
+        self.rebase(self.pushed_total - frames);
         self.emit(Event::Seeked {
             pos: reached,
             token: self.last_token,
@@ -660,8 +691,66 @@ impl Engine {
         if speed == self.speed {
             return;
         }
+        if self.respeed_in_place(speed) {
+            return;
+        }
         self.respeed(speed);
         self.shared.speed.store(speed);
+    }
+
+    /// Changes the stretcher tempo in place when a Tempo chain is playing and
+    /// producing output (C2 amendment, yman 184): no flush, no seek, no
+    /// `Seeked`; the ring, `buf` and the prefetched decoder are kept. The clock
+    /// is rebased and the speed published when `consumed` reaches the mark.
+    /// Every other speed change returns false and takes the flush re-anchor.
+    fn respeed_in_place(&mut self, speed: f32) -> bool {
+        if self.mode != SpeedMode::Tempo
+            || self.speed == 1.0
+            || speed == 1.0
+            || self.state != PlayerState::Playing
+            || self.eof
+            || !self.transitions.is_empty()
+            || !self.flush_done()
+        {
+            return false;
+        }
+        if !self
+            .cur
+            .as_ref()
+            .and_then(|c| c.tempo.as_ref())
+            .is_some_and(|t| !t.held && t.emitted > 0)
+        {
+            return false;
+        }
+        self.apply_speed_marks();
+        let (in_rate, o_break, emitted) = {
+            let cur = self.cur.as_mut().expect("eligible chain");
+            let t = cur.tempo.as_mut().expect("eligible chain");
+            let in_rate = cur.decoder.info.sample_rate;
+            (in_rate, t.stretch.change_tempo(speed), t.emitted)
+        };
+        // Output frame of the change: the chain's start plus the stretcher's
+        // output position there (resampled to the output rate), minus what the
+        // resampler already appended past it.
+        let out_end = self.pushed_total + ((self.buf.len() - self.buf_pos) / 2) as i64;
+        let mark = out_end - emitted as i64
+            + (o_break as f64 * self.out_rate as f64 / in_rate as f64).round() as i64;
+        // The track time at the mark follows the last anchor: a pending mark's
+        // or the published one's; the chain speed is the newest (C3).
+        let (ts_a, s_a) = self
+            .speed_marks
+            .back()
+            .map(|m| (m.track_start, m.speed))
+            .unwrap_or((self.shared.track_start.load(Ordering::Acquire), self.speed));
+        let t = frames_to_time(mark - ts_a, self.out_rate, s_a);
+        let track_start = mark - time_to_frames(t, self.out_rate, speed);
+        self.speed_marks.push_back(SpeedMark {
+            mark,
+            track_start,
+            speed,
+        });
+        self.speed = speed;
+        true
     }
 
     /// Applies a new speed mode; setting the current one is a no-op. The chain
@@ -686,10 +775,7 @@ impl Engine {
         self.speed = speed;
         self.cancel_prefetch();
         if self.cur.is_none() {
-            self.shared.track_start.store(
-                self.consumed() - time_to_frames(pos, self.out_rate, speed),
-                Ordering::Release,
-            );
+            self.rebase(self.consumed() - time_to_frames(pos, self.out_rate, speed));
             return;
         }
         // A pending successor is current and was never announced: announce it
@@ -730,9 +816,10 @@ impl Engine {
             Duration::ZERO
         };
         let decoded_end = self.pushed_total + ((self.buf.len() - self.buf_pos) / 2) as i64;
-        let cur_start = match self.transitions.back() {
-            Some(&(mark, ..)) => mark,
-            None => self.shared.track_start.load(Ordering::Acquire),
+        let cur_start = match (self.transitions.back(), self.speed_marks.back()) {
+            (Some(&(mark, ..)), _) => mark,
+            (None, Some(m)) => m.track_start,
+            (None, None) => self.shared.track_start.load(Ordering::Acquire),
         };
         let decoded = frames_to_time(decoded_end - cur_start, self.out_rate, self.speed);
         (pos, decoded)
@@ -763,9 +850,7 @@ impl Engine {
                 self.advanced(info, gain, token);
             }
             let frames = time_to_frames(decoded, self.out_rate, self.speed);
-            self.shared
-                .track_start
-                .store(self.pushed_total - frames, Ordering::Release);
+            self.rebase(self.pushed_total - frames);
         }
     }
 
@@ -933,7 +1018,6 @@ impl Engine {
                                 scale(&mut self.scratch, g);
                             }
                             t.stretch.process(&self.scratch, &mut self.stretched);
-                            t.fed += (self.scratch.len() / 2) as u64;
                             let before = self.buf.len();
                             if let Err(e) = cur.resampler.process(&self.stretched, &mut self.buf) {
                                 tracing::warn!("resampler: {e:#}");
@@ -998,8 +1082,7 @@ impl Engine {
             let in_rate = c.decoder.info.sample_rate as f64;
             Some(
                 out_end
-                    + (t.fed as f64 * self.out_rate as f64 / (in_rate * self.speed as f64)).round()
-                        as i64
+                    + (t.stretch.expected_out() * self.out_rate as f64 / in_rate).round() as i64
                     - t.emitted as i64,
             )
         });
@@ -1061,6 +1144,7 @@ impl Engine {
 
     fn check_progress(&mut self) {
         self.log_xruns();
+        self.apply_speed_marks();
         let consumed = self.consumed();
         while let Some(&(mark, ..)) = self.transitions.front() {
             if consumed < mark {
@@ -2100,6 +2184,134 @@ mod tests {
         (e, events, ring)
     }
 
+    /// Runs the engine against the real output callback at real time: plays a
+    /// 4 s tone at 1.5x in `mode`, switches to `to` after 0.75 s of audio and
+    /// records the left channel. Returns the recording and the frame index at
+    /// which `to` was sent.
+    fn realtime_speed_change(mode: SpeedMode, to: f32) -> (Vec<f32>, usize) {
+        let dir = crate::config::test_dir("engine-realtime-speed");
+        let path = dir.join("t.wav");
+        write_tone_wav(&path, 48000, 0, 48000 * 4, 440.0);
+
+        let shared = Arc::new(Shared::new(1.0, 0.0));
+        let (ring_tx, ring_rx) = rtrb::RingBuffer::new(TEST_RING);
+        let rec = Arc::new(std::sync::Mutex::new(Vec::<f32>::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let cb = {
+            let mut cb = crate::audio::output::test_callback(shared.clone(), ring_rx, 48000);
+            let rec = rec.clone();
+            let stop = stop.clone();
+            std::thread::spawn(move || {
+                let mut data = vec![0.0f32; 2048];
+                let start = Instant::now();
+                let mut frames = 0u64;
+                while !stop.load(Ordering::Acquire) {
+                    cb(&mut data);
+                    rec.lock().unwrap().extend(data.iter().step_by(2).copied());
+                    frames += 1024;
+                    // Absolute deadlines: a late wake-up does not shift the clock.
+                    let deadline = start + Duration::from_secs_f64(frames as f64 / 48000.0);
+                    if let Some(left) = deadline.checked_duration_since(Instant::now()) {
+                        std::thread::sleep(left);
+                    }
+                }
+            })
+        };
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let (ev_tx, _events) = crossbeam_channel::unbounded();
+        let eng = {
+            let s = shared.clone();
+            std::thread::spawn(move || run(rx, ev_tx, s, ring_tx, egui::Context::default()))
+        };
+
+        tx.send(Command::SetSpeedMode(mode)).unwrap();
+        tx.send(Command::SetSpeed(1.5)).unwrap();
+        tx.send(Command::Load {
+            path,
+            play: true,
+            gain: ReplayGain::default(),
+            token: 1,
+        })
+        .unwrap();
+        let recorded = || rec.lock().unwrap().len();
+        wait_until(|| recorded() >= 36000, 5);
+        let at = recorded();
+        tx.send(Command::SetSpeed(to)).unwrap();
+        wait_until(|| recorded() >= at + 36000, 5);
+        stop.store(true, Ordering::Release);
+        tx.send(Command::Shutdown).unwrap();
+        eng.join().unwrap();
+        cb.join().unwrap();
+        let rec = Arc::try_unwrap(rec).unwrap().into_inner().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+        (rec, at)
+    }
+
+    fn rms(xs: &[f32]) -> f32 {
+        (xs.iter().map(|x| x * x).sum::<f32>() / xs.len() as f32).sqrt()
+    }
+
+    /// Worst 480-frame window ratio to the level just before `at` and the
+    /// longest run of near-silence over the 0.7 s after it:
+    /// `(window index, ratio, silent frames)`.
+    fn change_glitch(rec: &[f32], at: usize) -> (usize, f32, usize) {
+        let steady = rms(&rec[at - 9600..at]);
+        let mut worst = (0usize, f32::INFINITY);
+        for (i, w) in rec[at..at + 33600].as_chunks::<480>().0.iter().enumerate() {
+            let ratio = rms(w) / steady;
+            if ratio < worst.1 {
+                worst = (i, ratio);
+            }
+        }
+        let (mut run, mut longest) = (0, 0);
+        for s in &rec[at..at + 33600] {
+            if s.abs() < 0.02 {
+                run += 1;
+                longest = longest.max(run);
+            } else {
+                run = 0;
+            }
+        }
+        (worst.0, worst.1, longest)
+    }
+
+    #[test]
+    fn tempo_speed_change_plays_through_the_callback() {
+        // Every run measures before any assert, so the numbers of both
+        // directions and of the Varispeed reference are printed even on failure.
+        let mut measured = Vec::new();
+        for (mode, to) in [
+            (SpeedMode::Tempo, 1.45f32),
+            (SpeedMode::Tempo, 1.55),
+            // Printed only: Varispeed keeps the flush re-anchor (C2).
+            (SpeedMode::Varispeed, 1.45),
+        ] {
+            let (rec, at) = realtime_speed_change(mode, to);
+            let (window, ratio, run) = change_glitch(&rec, at);
+            println!(
+                "{mode:?} 1.5 -> {to}: worst window {window} ratio {ratio:.3}, \
+                 longest silent run {run} frames ({:.1} ms)",
+                run as f64 * 1000.0 / 48000.0
+            );
+            measured.push((mode, to, window, ratio, run));
+        }
+
+        for &(mode, to, window, ratio, run) in &measured {
+            if mode != SpeedMode::Tempo {
+                continue;
+            }
+            assert!(
+                ratio >= 0.8,
+                "tempo 1.5 -> {to}: window {window} at {ratio:.3} of the steady level"
+            );
+            assert!(
+                run <= 24,
+                "tempo 1.5 -> {to}: silent run of {run} frames ({:.1} ms)",
+                run as f64 * 1000.0 / 48000.0
+            );
+        }
+    }
+
     /// Plays like the realtime callback: acknowledges a flush, then takes up
     /// to `frames` frames from the ring, appends the left channel to `out` and
     /// advances `consumed` by as many frames.
@@ -2149,6 +2361,300 @@ mod tests {
         }
         assert!(ended, "no TrackEnded");
         out
+    }
+
+    /// Plays `frames` output frames in real-time-ish steps: fill, consume.
+    fn play_frames(e: &mut Engine, ring: &mut rtrb::Consumer<f32>, frames: i64) {
+        let target = e.consumed() + frames;
+        while e.consumed() < target {
+            e.fill();
+            let need = (target - e.consumed()) as usize;
+            assert!(
+                consume(e, ring, need) > 0,
+                "ring starved at {}",
+                e.consumed()
+            );
+        }
+    }
+
+    #[test]
+    fn tempo_speed_change_in_place_keeps_ring_and_clock() {
+        let dir = crate::config::test_dir("engine-speed-in-place");
+        let path = dir.join("t.wav");
+        write_tone_wav(&path, 48000, 0, 48000 * 4, 440.0);
+        let (mut e, events, mut ring) = tempo_engine(1.5);
+        e.load(path, true, ReplayGain::default(), 1);
+        consume(&e, &mut ring, 0);
+        // 0.5 s of track time at 1.5x, then leave the ring full.
+        play_frames(&mut e, &mut ring, 16000);
+        e.fill();
+        let slots = ring.slots();
+        events.try_iter().for_each(drop);
+        let t0 = e.position().as_secs_f64();
+        let c0 = e.consumed();
+        let ts_old = e.shared.track_start.load(Ordering::Acquire);
+
+        assert!(e.handle(Command::SetSpeed(1.45)));
+        assert!(!e.shared.flush.load(Ordering::Acquire), "flush requested");
+        assert_eq!(ring.slots(), slots, "ring changed");
+        let evs: Vec<Event> = events.try_iter().collect();
+        assert!(
+            !evs.iter().any(|ev| matches!(ev, Event::Seeked { .. })),
+            "{evs:?}"
+        );
+        assert_eq!(e.shared.speed(), 1.5, "published before the mark");
+        assert_eq!(e.speed, 1.45);
+        assert_eq!(e.speed_marks.len(), 1);
+        let mark = e.speed_marks.front().unwrap().mark;
+        assert!(
+            mark > e.pushed_total,
+            "mark {mark} not ahead of pushed {}",
+            e.pushed_total
+        );
+        // Track time at the mark under the old mapping.
+        let t_m = frames_to_time(mark - ts_old, e.out_rate, 1.5).as_secs_f64();
+
+        let mut after = 0;
+        for _ in 0..1000 {
+            e.fill();
+            consume(&e, &mut ring, 480);
+            e.check_progress();
+            let c = e.consumed();
+            let pos = e.position().as_secs_f64();
+            if c < mark {
+                let want = t0 + (c - c0) as f64 * 1.5 / 48000.0;
+                assert!(
+                    (pos - want).abs() <= 0.001,
+                    "before the mark: consumed {c}, position {pos}, want {want}"
+                );
+                assert_eq!(e.shared.speed(), 1.5);
+            } else {
+                let want = t_m + (c - mark) as f64 * 1.45 / 48000.0;
+                assert!(
+                    (pos - want).abs() <= 0.001,
+                    "after the mark: consumed {c}, position {pos}, want {want}"
+                );
+                assert_eq!(e.shared.speed(), 1.45);
+                after += 1;
+                if after > 20 {
+                    break;
+                }
+            }
+        }
+        assert!(after > 0, "the mark was never applied");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn tempo_speed_change_in_place_lands_on_content() {
+        let dir = crate::config::test_dir("engine-speed-in-place-content");
+        let path = dir.join("t.wav");
+        // 1.5 s of silence, then 2 s of tone.
+        write_tone_wav(&path, 48000, 72000, 96000, 1000.0);
+        let (mut e, events, mut ring) = tempo_engine(1.5);
+        e.load(path, true, ReplayGain::default(), 1);
+        consume(&e, &mut ring, 0);
+        // 0.6 s of track time at 1.5x.
+        play_frames(&mut e, &mut ring, 19200);
+        e.fill();
+        events.try_iter().for_each(drop);
+        let ts_old = e.shared.track_start.load(Ordering::Acquire);
+
+        assert!(e.handle(Command::SetSpeed(0.75)));
+        let evs: Vec<Event> = events.try_iter().collect();
+        assert!(
+            !evs.iter().any(|ev| matches!(ev, Event::Seeked { .. })),
+            "{evs:?}"
+        );
+        let mark = e.speed_marks.front().expect("no speed mark").mark;
+        let t_m = frames_to_time(mark - ts_old, e.out_rate, 1.5);
+        let want = mark + time_to_frames(Duration::from_secs_f64(1.5) - t_m, 48000, 0.75);
+
+        let base = e.consumed() as usize;
+        let mut out = Vec::new();
+        while (base + out.len()) as i64 <= want + 4800 {
+            e.fill();
+            e.check_progress();
+            take_left(&e, &mut ring, 777, &mut out);
+        }
+        let onset = out
+            .iter()
+            .position(|s| s.abs() > 0.1)
+            .expect("no tone after the change");
+        let at = (base + onset) as i64;
+        assert!(
+            (at - want).abs() <= 480,
+            "tone at {at}, the clock reads 1.5 s at {want} (mark {mark})"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn tempo_gapless_after_in_place_change() {
+        let dir = crate::config::test_dir("engine-in-place-gapless");
+        let [a, b] = ["a.wav", "b.wav"].map(|n| dir.join(n));
+        write_tone_wav(&a, 48000, 0, 48000, 440.0);
+        write_tone_wav(&b, 48000, 0, 48000, 440.0);
+        let (mut e, events, mut ring) = tempo_engine(1.5);
+        e.load(a, true, ReplayGain::default(), 1);
+        consume(&e, &mut ring, 0);
+        let first_pushed = e.shared.track_start.load(Ordering::Acquire);
+        prefetch_now(&mut e, b.clone());
+        // 0.3 s of track time at 1.5x.
+        play_frames(&mut e, &mut ring, 9600);
+        e.fill();
+        events.try_iter().for_each(drop);
+
+        assert!(e.handle(Command::SetSpeed(1.25)));
+        let m = e.speed_marks.front().expect("no speed mark").mark;
+        let i_break = (m - first_pushed) as f64 * 1.5;
+        let want_b = m + ((48000.0 - i_break) / 1.25).round() as i64;
+
+        let mut b_mark = None;
+        for _ in 0..2000 {
+            e.fill();
+            if let Some(&(mark, ..)) = e.transitions.front() {
+                b_mark = Some(mark);
+                break;
+            }
+            consume(&e, &mut ring, 777);
+        }
+        let b_mark = b_mark.expect("B never became next");
+        assert!(
+            (b_mark - want_b).abs() <= 2,
+            "B's mark {b_mark}, want {want_b} (in-place mark {m}, first pushed {first_pushed})"
+        );
+
+        // Reach B's first frame exactly, then read the clock 480 frames later.
+        while e.consumed() < b_mark {
+            e.fill();
+            let need = (b_mark - e.consumed()) as usize;
+            assert!(consume(&e, &mut ring, need) > 0, "ring starved");
+        }
+        e.check_progress();
+        assert_eq!(e.shared.track_start.load(Ordering::Acquire), b_mark);
+        consume(&e, &mut ring, 480);
+        e.check_progress();
+        let pos = e.position().as_secs_f64();
+        let want = 480.0 * 1.25 / 48000.0;
+        assert!(
+            (pos - want).abs() <= 0.001,
+            "position {pos} 480 frames into B, want {want}"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn in_place_speed_change_only_when_eligible() {
+        // Paused: still the flush re-anchor.
+        let dir = crate::config::test_dir("engine-in-place-ineligible");
+        let tone = dir.join("t.wav");
+        write_tone_wav(&tone, 48000, 0, 48000 * 4, 440.0);
+        let (mut e, events, mut ring) = tempo_engine(1.5);
+        e.load(tone.clone(), true, ReplayGain::default(), 1);
+        consume(&e, &mut ring, 0);
+        e.fill();
+        consume(&e, &mut ring, 4800);
+        e.handle(Command::Pause);
+        events.try_iter().for_each(drop);
+        assert!(e.handle(Command::SetSpeed(1.45)));
+        assert!(e.shared.flush.load(Ordering::Acquire), "paused: no flush");
+        assert!(
+            events
+                .try_iter()
+                .any(|ev| matches!(ev, Event::Seeked { .. })),
+            "paused: no Seeked"
+        );
+        assert!(e.speed_marks.is_empty(), "paused: speed mark");
+
+        // Varispeed: still the flush re-anchor.
+        let (mut e, events, mut ring) = test_engine();
+        e.handle(Command::SetSpeed(1.5));
+        e.load(tone.clone(), true, ReplayGain::default(), 1);
+        consume(&e, &mut ring, 0);
+        e.fill();
+        consume(&e, &mut ring, 4800);
+        events.try_iter().for_each(drop);
+        assert!(e.handle(Command::SetSpeed(1.45)));
+        assert!(
+            e.shared.flush.load(Ordering::Acquire),
+            "varispeed: no flush"
+        );
+        assert!(
+            events
+                .try_iter()
+                .any(|ev| matches!(ev, Event::Seeked { .. })),
+            "varispeed: no Seeked"
+        );
+        assert!(e.speed_marks.is_empty(), "varispeed: speed mark");
+
+        // A crossing of 1.0: still the flush re-anchor.
+        let (mut e, events, mut ring) = tempo_engine(1.5);
+        e.load(tone.clone(), true, ReplayGain::default(), 1);
+        consume(&e, &mut ring, 0);
+        e.fill();
+        consume(&e, &mut ring, 4800);
+        events.try_iter().for_each(drop);
+        assert!(e.handle(Command::SetSpeed(1.0)));
+        assert!(e.shared.flush.load(Ordering::Acquire), "1.0: no flush");
+        assert!(
+            events
+                .try_iter()
+                .any(|ev| matches!(ev, Event::Seeked { .. })),
+            "1.0: no Seeked"
+        );
+        assert!(e.speed_marks.is_empty(), "1.0: speed mark");
+
+        // A pending gapless transition: still the flush re-anchor.
+        let [a, b] = ["a.wav", "b.wav"].map(|n| dir.join(n));
+        write_tone_wav(&a, 48000, 0, 48000, 440.0);
+        write_tone_wav(&b, 48000, 0, 48000, 440.0);
+        let (mut e, events, mut ring) = tempo_engine(1.5);
+        e.load(a, true, ReplayGain::default(), 1);
+        consume(&e, &mut ring, 0);
+        prefetch_now(&mut e, b.clone());
+        for _ in 0..2000 {
+            e.fill();
+            if !e.transitions.is_empty() {
+                break;
+            }
+            consume(&e, &mut ring, 777);
+        }
+        assert!(!e.transitions.is_empty(), "no pending transition");
+        events.try_iter().for_each(drop);
+        assert!(e.handle(Command::SetSpeed(1.45)));
+        assert!(
+            e.shared.flush.load(Ordering::Acquire),
+            "pending transition: no flush"
+        );
+        let evs: Vec<Event> = events.try_iter().collect();
+        assert!(
+            evs.iter().any(|ev| matches!(ev, Event::Seeked { .. })),
+            "{evs:?}"
+        );
+        assert!(e.speed_marks.is_empty(), "pending transition: speed mark");
+
+        // A seek drops a pending speed mark and publishes the chain speed.
+        let (mut e, events, mut ring) = tempo_engine(1.5);
+        e.load(tone, true, ReplayGain::default(), 1);
+        consume(&e, &mut ring, 0);
+        e.fill();
+        consume(&e, &mut ring, 4800);
+        e.fill();
+        assert!(e.handle(Command::SetSpeed(1.45)));
+        assert_eq!(e.speed_marks.len(), 1);
+        assert_eq!(e.shared.speed(), 1.5);
+        events.try_iter().for_each(drop);
+        assert!(e.handle(Command::Seek(Duration::from_secs(1))));
+        assert!(e.speed_marks.is_empty(), "seek kept the speed mark");
+        assert_eq!(e.shared.speed(), 1.45);
+        assert!(
+            events
+                .try_iter()
+                .any(|ev| matches!(ev, Event::Seeked { .. })),
+            "no Seeked after the seek"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
