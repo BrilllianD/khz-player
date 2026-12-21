@@ -224,4 +224,146 @@ mod tests {
         thread::sleep(Duration::from_millis(50));
         assert_eq!(calls.load(Ordering::Relaxed), idle);
     }
+
+    /// Following is allowed: System default, no video, nothing reopening.
+    const OPEN: Gate = Gate {
+        system_default: true,
+        video_owns: false,
+        reopening: false,
+    };
+
+    /// A `Follow` whose first observation was `acted`.
+    fn primed(acted: Option<&str>) -> Follow {
+        let mut follow = Follow::default();
+        if let Some(acted) = acted {
+            assert!(!follow.step(Some(acted), Some(acted), OPEN));
+        }
+        follow
+    }
+
+    #[test]
+    fn follow_first_observation_never_reopens() {
+        let mut follow = Follow::default();
+        assert!(!follow.step(Some("A"), Some("B"), OPEN));
+        assert!(!follow.step(Some("A"), Some("B"), OPEN));
+    }
+
+    #[test]
+    fn follow_table() {
+        #[allow(clippy::type_complexity)]
+        let rows: Vec<(
+            &str,
+            Option<&str>,
+            Option<&str>,
+            Option<&str>,
+            Gate,
+            bool,
+            Option<&str>,
+        )> = vec![
+            (
+                "seen None keeps acted",
+                Some("A"),
+                None,
+                Some("A"),
+                OPEN,
+                false,
+                Some("A"),
+            ),
+            (
+                "unchanged name",
+                Some("A"),
+                Some("A"),
+                Some("B"),
+                OPEN,
+                false,
+                Some("A"),
+            ),
+            (
+                "changed name with open gate",
+                Some("A"),
+                Some("B"),
+                Some("A"),
+                OPEN,
+                true,
+                Some("B"),
+            ),
+            (
+                "changed name with opened == seen",
+                Some("A"),
+                Some("B"),
+                Some("B"),
+                OPEN,
+                false,
+                Some("B"),
+            ),
+            (
+                "changed name, not System default",
+                Some("A"),
+                Some("B"),
+                Some("A"),
+                Gate {
+                    system_default: false,
+                    ..OPEN
+                },
+                false,
+                Some("A"),
+            ),
+            (
+                "changed name, video owns",
+                Some("A"),
+                Some("B"),
+                Some("A"),
+                Gate {
+                    video_owns: true,
+                    ..OPEN
+                },
+                false,
+                Some("A"),
+            ),
+            (
+                "changed name, reopening",
+                Some("A"),
+                Some("B"),
+                Some("A"),
+                Gate {
+                    reopening: true,
+                    ..OPEN
+                },
+                false,
+                Some("A"),
+            ),
+            (
+                "changed name, no opened sink",
+                Some("A"),
+                Some("B"),
+                None,
+                OPEN,
+                true,
+                Some("B"),
+            ),
+        ];
+
+        for (name, acted_before, seen, opened, gate, expect_reopen, acted_after) in rows {
+            let mut follow = primed(acted_before);
+            assert_eq!(
+                follow.step(seen, opened, gate),
+                expect_reopen,
+                "{name}: first step"
+            );
+            assert!(!follow.step(seen, opened, gate), "{name}: second step");
+            assert_eq!(follow.acted.as_deref(), acted_after, "{name}: acted");
+        }
+    }
+
+    #[test]
+    fn follow_fires_after_gate_opens() {
+        let mut follow = primed(Some("A"));
+        let video = Gate {
+            video_owns: true,
+            ..OPEN
+        };
+        assert!(!follow.step(Some("B"), Some("A"), video));
+        assert!(follow.step(Some("B"), Some("A"), OPEN));
+        assert!(!follow.step(Some("B"), Some("A"), OPEN));
+    }
 }
