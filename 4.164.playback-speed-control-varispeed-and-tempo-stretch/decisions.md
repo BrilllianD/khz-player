@@ -38,3 +38,11 @@ why: respeed reads only self.speed, and the published value is read by the UI ou
 evidence: inferred: planted store-order defect, cargo test --lib engine::tests::set_speed stayed 2 passed; reported as a concern
 result: open
 
+## 2026-12-21T13:32:42Z — Bronnikov Aleksandr
+
+phase: -
+decision: Tempo gapless: a same-rate successor takes over the predecessor's Stretcher and Resampler (no finish/reset); its mark is out_end + round(fed*out/(in*tempo)) - emitted
+why: finish+reset per track gives a ~60 ms window dip at every gapless boundary in Tempo; carrying the chain keeps one continuous stream
+evidence: inferred: stretch.rs finish pads zeros and reset restarts the STFT history; slice-04 report: input/output latency 2880 frames at 48 kHz
+result: open
+
