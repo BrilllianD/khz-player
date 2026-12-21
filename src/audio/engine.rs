@@ -574,7 +574,9 @@ impl Engine {
             Err(e) => {
                 tracing::warn!("cannot play {}: {e:#}", path.display());
                 // Nothing audible: Play must not retry the failed file while
-                // the app still names the previous track.
+                // the app still names the previous track. The flush dropped a
+                // pending speed mark, so publish the chain speed here.
+                self.rebase(self.pushed_total);
                 self.last_path = None;
                 self.last_gain = gain;
                 self.last_token = token;
@@ -3156,7 +3158,31 @@ mod tests {
         assert_eq!(e.state, PlayerState::Stopped);
     }
 
-    /// Plays like the realtime callback: acknowledges a flush, then takes up
+    #[test]
+    fn load_failure_with_a_pending_speed_mark_publishes_the_chain_speed() {
+        let dir = crate::config::test_dir("engine-speed-mark-load-failure");
+        let path = dir.join("t.wav");
+        write_tone_wav(&path, 48000, 0, 48000 * 4, 440.0);
+        let (mut e, _events, mut ring) = tempo_engine(1.5);
+        e.load(path, true, ReplayGain::default(), 1);
+        consume(&e, &mut ring, 0);
+        play_frames(&mut e, &mut ring, 4800);
+        e.fill();
+        assert!(e.handle(Command::SetSpeed(1.45)));
+        assert_eq!(e.speed_marks.len(), 1);
+        assert_eq!(e.shared.speed(), 1.5, "published before the mark");
+
+        e.load(
+            PathBuf::from("/nonexistent/khz-test.mp3"),
+            true,
+            ReplayGain::default(),
+            2,
+        );
+        assert!(e.speed_marks.is_empty(), "the mark survived the flush");
+        assert_eq!(e.state, PlayerState::Stopped);
+        assert_eq!(e.shared.speed(), 1.45, "stale published speed");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
     /// to `frames` frames from the ring and advances `consumed` by as many.
     fn consume(e: &Engine, ring: &mut rtrb::Consumer<f32>, frames: usize) -> usize {
         if e.shared.flush.load(Ordering::Acquire) {
