@@ -9,6 +9,8 @@ use std::io::{Read, Seek, SeekFrom};
 use symphonia::core::io::MediaSource;
 
 const FREE: &[u8; 4] = b"free";
+/// Largest read of a sample or edit table, whatever size the file claims for it.
+const BLOCK: usize = 64 * 1024;
 
 struct BoxHead {
     kind: [u8; 4],
@@ -208,6 +210,9 @@ fn track_id<R: Read + Seek>(r: &mut R, trak: &BoxHead) -> Option<u32> {
 /// Total size of the trak's samples from `stsz`: one common size or a table of them.
 fn sample_bytes<R: Read + Seek>(r: &mut R, trak: &BoxHead) -> Option<u64> {
     let stsz = descend(r, trak, &[b"mdia", b"minf", b"stbl", b"stsz"])?;
+    if field::<1, _>(r, &stsz, 0)? != [0] {
+        return None;
+    }
     let size = u32::from_be_bytes(field(r, &stsz, 4)?);
     let count = u32::from_be_bytes(field(r, &stsz, 8)?);
     if count == 0 {
@@ -220,14 +225,21 @@ fn sample_bytes<R: Read + Seek>(r: &mut R, trak: &BoxHead) -> Option<u64> {
     if table > (stsz.end - stsz.start - stsz.header).checked_sub(12)? {
         return None;
     }
-    let mut bytes = vec![0u8; usize::try_from(table).ok()?];
     r.seek(SeekFrom::Start(stsz.start + stsz.header + 12))
         .ok()?;
-    r.read_exact(&mut bytes).ok()?;
-    let (entries, _) = bytes.as_chunks::<4>();
-    entries.iter().try_fold(0u64, |sum, &e| {
-        sum.checked_add(u64::from(u32::from_be_bytes(e)))
-    })
+    let mut block = vec![0u8; BLOCK];
+    let (mut left, mut sum) = (table, 0u64);
+    while left > 0 {
+        let n = left.min(BLOCK as u64);
+        let bytes = &mut block[..n as usize];
+        r.read_exact(bytes).ok()?;
+        let (entries, _) = bytes.as_chunks::<4>();
+        sum = entries.iter().try_fold(sum, |sum, &e| {
+            sum.checked_add(u64::from(u32::from_be_bytes(e)))
+        })?;
+        left -= n;
+    }
+    Some(sum)
 }
 
 /// The trak's edit list when it is one segment of the media at rate 1, after any empty edits.
@@ -246,30 +258,37 @@ fn edit<R: Read + Seek>(r: &mut R, trak: &BoxHead, movie_scale: u32) -> Option<E
     if table > (elst.end - elst.start - elst.header).checked_sub(8)? {
         return None;
     }
-    let mut bytes = vec![0u8; usize::try_from(table).ok()?];
     r.seek(SeekFrom::Start(elst.start + elst.header + 8)).ok()?;
-    r.read_exact(&mut bytes).ok()?;
+    let mut block = vec![0u8; BLOCK];
+    let per_block = BLOCK as u64 / entry;
+    let mut left = count;
     let mut found = None;
-    for e in bytes.chunks_exact(entry as usize) {
-        let (duration, media_time, rate) = if v1 {
-            (
-                u64::from_be_bytes(e[0..8].try_into().ok()?),
-                i64::from_be_bytes(e[8..16].try_into().ok()?),
-                i16::from_be_bytes(e[16..18].try_into().ok()?),
-            )
-        } else {
-            (
-                u64::from(u32::from_be_bytes(e[0..4].try_into().ok()?)),
-                i64::from(i32::from_be_bytes(e[4..8].try_into().ok()?)),
-                i16::from_be_bytes(e[8..10].try_into().ok()?),
-            )
-        };
-        if media_time == -1 {
-            continue;
+    while left > 0 {
+        let n = left.min(per_block);
+        let bytes = &mut block[..(n * entry) as usize];
+        r.read_exact(bytes).ok()?;
+        for e in bytes.chunks_exact(entry as usize) {
+            let (duration, media_time, rate) = if v1 {
+                (
+                    u64::from_be_bytes(e[0..8].try_into().ok()?),
+                    i64::from_be_bytes(e[8..16].try_into().ok()?),
+                    i16::from_be_bytes(e[16..18].try_into().ok()?),
+                )
+            } else {
+                (
+                    u64::from(u32::from_be_bytes(e[0..4].try_into().ok()?)),
+                    i64::from(i32::from_be_bytes(e[4..8].try_into().ok()?)),
+                    i16::from_be_bytes(e[8..10].try_into().ok()?),
+                )
+            };
+            if media_time == -1 {
+                continue;
+            }
+            if found.replace((duration, media_time, rate)).is_some() {
+                return None;
+            }
         }
-        if found.replace((duration, media_time, rate)).is_some() {
-            return None;
-        }
+        left -= n;
     }
     let (duration, media_time, 1) = found? else {
         return None;
@@ -487,6 +506,102 @@ mod tests {
         assert_eq!(bytes_of(&bx(b"stsz", &[0u8; 8])), None);
         assert_eq!(bytes_of(&stsz(0, 4, &[100, 200, 300])), None);
         assert_eq!(bytes_of(&stsz(0, u32::MAX, &[100])), None);
+    }
+
+    /// `data` followed by zeros up to `len`, noting the largest read asked of it.
+    struct Sparse {
+        data: Vec<u8>,
+        len: u64,
+        pos: u64,
+        largest: usize,
+    }
+
+    impl Read for Sparse {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.largest = self.largest.max(buf.len());
+            let n = (buf.len() as u64).min(self.len.saturating_sub(self.pos)) as usize;
+            for (i, b) in buf[..n].iter_mut().enumerate() {
+                *b = self.data.get(self.pos as usize + i).copied().unwrap_or(0);
+            }
+            self.pos += n as u64;
+            Ok(n)
+        }
+    }
+
+    impl Seek for Sparse {
+        fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+            let SeekFrom::Start(n) = pos else {
+                return Err(std::io::ErrorKind::Unsupported.into());
+            };
+            self.pos = n;
+            Ok(n)
+        }
+    }
+
+    /// `file` whose boxes of `kinds` claim `tail` more bytes than it holds; they read as zeros.
+    fn sparse(mut file: Vec<u8>, kinds: &[&[u8; 4]], tail: u32) -> Sparse {
+        for kind in kinds {
+            let at = file.windows(4).position(|w| w == *kind).unwrap() - 4;
+            let size = u32::from_be_bytes(file[at..at + 4].try_into().unwrap()) + tail;
+            file[at..at + 4].copy_from_slice(&size.to_be_bytes());
+        }
+        Sparse {
+            len: file.len() as u64 + u64::from(tail),
+            data: file,
+            pos: 0,
+            largest: 0,
+        }
+    }
+
+    #[test]
+    fn huge_edit_list_is_read_in_small_blocks() {
+        let count = 4_000_000u32;
+        let mut list = elst(0, &[(1000, 1024, 1)]);
+        list[12..16].copy_from_slice(&count.to_be_bytes());
+        // `edts` goes last, so that the sparse tail of the file belongs to the list.
+        let mut h = vec![0u8; 8];
+        h.extend_from_slice(b"soun");
+        h.extend_from_slice(&[0u8; 12]);
+        let mut mdia = timed(b"mdhd", 0, 48000);
+        mdia.extend(bx(b"hdlr", &h));
+        let mut body = timed(b"tkhd", 0, 2);
+        body.extend(bx(b"mdia", &mdia));
+        body.extend(bx(b"edts", &list));
+        let f = movie(0, &bx(b"trak", &body));
+        let kinds: &[&[u8; 4]] = &[b"moov", b"trak", b"edts", b"elst"];
+        let mut f = sparse(f, kinds, (count - 1) * 12);
+        let len = f.len;
+        assert_eq!(audio_traks(&mut f, len), [no_edit()]);
+        assert!(f.largest <= 64 * 1024, "read of {} bytes", f.largest);
+    }
+
+    #[test]
+    fn edit_after_many_empty_edits_is_found() {
+        let mut entries = vec![(1, -1, 1); 1000];
+        entries.push((1000, 1024, 1));
+        for version in [0, 1] {
+            assert_eq!(edit_of(version, &entries), ONE_SECOND);
+        }
+    }
+
+    #[test]
+    fn large_size_table_is_summed_in_bounded_blocks() {
+        let sizes: Vec<u32> = (0..50_000).map(|i| i % 1000 + 1).collect();
+        let list = elst(0, &[(1000, 1024, 1)]);
+        let table = stsz(0, sizes.len() as u32, &sizes);
+        let f = movie(0, &sampled_trak(b"soun", 0, &list, &table));
+        let mut f = sparse(f, &[], 0);
+        let len = f.len;
+        let want = sizes.iter().map(|&s| u64::from(s)).sum();
+        assert_eq!(audio_traks(&mut f, len)[0].sample_bytes, Some(want));
+        assert!(f.largest <= 64 * 1024, "read of {} bytes", f.largest);
+    }
+
+    #[test]
+    fn unknown_stsz_version_gives_no_sample_bytes() {
+        let mut table = stsz(50, 4, &[]);
+        table[8] = 1;
+        assert_eq!(bytes_of(&table), None);
     }
 
     const ONE_SECOND: Option<Edit> = Some(Edit {

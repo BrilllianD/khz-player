@@ -219,9 +219,9 @@ pub struct Decoder {
     tmp: Vec<f32>,
     /// After an accurate seek, frames before this timestamp are dropped.
     skip_until: Option<Timestamp>,
-    /// Links of a chained Ogg file; `None` for everything else.
     /// Set for an mp4 track with an edit list; positions count from `edit.start`.
     edit: Option<Window>,
+    /// Links of a chained Ogg file; `None` for everything else.
     chain: Option<Vec<OggLink>>,
     /// Index into `chain` of the link the reader is in; 0 when not chained.
     link: usize,
@@ -350,7 +350,12 @@ impl Decoder {
             .clone();
         let trak = mp4.iter().find(|t| t.id == track_id);
         // Without a time base the ticks of an edit cannot be placed.
-        let edit = time_base.and_then(|_| Window::new(trak?.edit?));
+        let edit = time_base
+            .and_then(|_| Window::new(trak?.edit?))
+            .map(|w| match track.duration {
+                Some(d) => w.clamped(d.get()),
+                None => w,
+            });
         let secs = match edit {
             Some(w) => {
                 let ticks = match w.end {
@@ -381,9 +386,19 @@ impl Decoder {
         let decoder = codecs()
             .make_audio_decoder(&params, &AudioDecoderOptions::default())
             .map_err(|e| anyhow!("unsupported codec: {e}"))?;
-        // An mp4's sample table leaves out video, cover art and the container.
-        let bytes = trak.and_then(|t| t.sample_bytes).unwrap_or(size);
-        let kbps = duration
+        // An mp4's sample table leaves out video, cover art and the container. It counts the
+        // whole media, also what an edit crops away.
+        let (bytes, span) = match trak.and_then(|t| t.sample_bytes) {
+            Some(bytes) => {
+                let media = time_base
+                    .zip(track.duration)
+                    .and_then(|(tb, d)| tb.calc_duration(d))
+                    .and_then(|t| Duration::try_from_secs_f64(t.as_secs_f64()).ok());
+                (bytes, media.or(duration))
+            }
+            None => (size, duration),
+        };
+        let kbps = span
             .filter(|d| d.as_secs_f64() > 0.5)
             .map(|d| (bytes as f64 * 8.0 / d.as_secs_f64() / 1000.0).round() as u32)
             .filter(|&k| k > 0);
@@ -670,6 +685,15 @@ impl Window {
             None => None,
         };
         Some(Window { start, end })
+    }
+
+    /// Ends the window no later than `media`, the length of the track in ticks.
+    fn clamped(self, media: u64) -> Self {
+        let media = i64::try_from(media).unwrap_or(i64::MAX).max(self.start);
+        Window {
+            end: self.end.map(|e| e.min(media)),
+            ..self
+        }
     }
 }
 
@@ -1477,6 +1501,54 @@ mod tests {
             full.info.kbps.is_some_and(|k| k > 0),
             "{:?}",
             full.info.kbps
+        );
+    }
+
+    /// Copy of the mp4 at `p` with the duration of its one-entry `elst` mapped by `f`.
+    fn with_segment_duration(p: &Path, name: &str, f: impl Fn(u32) -> u32) -> PathBuf {
+        let mut bytes = std::fs::read(p).unwrap();
+        let at = bytes.windows(4).rposition(|w| w == b"elst").unwrap() + 4;
+        // Version 0 and one entry.
+        assert_eq!(bytes[at..at + 8], [0, 0, 0, 0, 0, 0, 0, 1]);
+        let old = u32::from_be_bytes(bytes[at + 8..at + 12].try_into().unwrap());
+        bytes[at + 8..at + 12].copy_from_slice(&f(old).to_be_bytes());
+        let out = p.with_file_name(name);
+        std::fs::write(&out, bytes).unwrap();
+        out
+    }
+
+    #[test]
+    fn edit_longer_than_the_media_reports_the_media_duration() {
+        let Some(p) = sine_fixture("aac", "1", "over.m4a") else {
+            return;
+        };
+        let over = with_segment_duration(&p, "over-patched.m4a", |_| i32::MAX as u32);
+        let frames = decode_all(&mut Decoder::open(&over).unwrap());
+        let duration = Decoder::open(&over).unwrap().info.duration;
+        for p in [p, over] {
+            let _ = std::fs::remove_file(p);
+        }
+        // All 49152 media frames but the 1024 of priming.
+        assert_eq!(frames, 48128);
+        assert!(near(duration.unwrap(), 48128.0 / 48000.0), "{duration:?}");
+    }
+
+    #[test]
+    fn mp4_kbps_of_a_cropped_track_is_the_media_bitrate() {
+        let Some(p) = sine_fixture("aac", "10", "crop.m4a") else {
+            return;
+        };
+        let cropped = with_segment_duration(&p, "crop-patched.m4a", |d| d / 10);
+        let full = Decoder::open(&p).unwrap().info;
+        let crop = Decoder::open(&cropped).unwrap().info;
+        for p in [p, cropped] {
+            let _ = std::fs::remove_file(p);
+        }
+        assert!(near(crop.duration.unwrap(), 1.0), "{:?}", crop.duration);
+        let (full, crop) = (full.kbps.unwrap(), crop.kbps.unwrap());
+        assert!(
+            crop.abs_diff(full) <= full / 50 + 1,
+            "{crop} against {full}"
         );
     }
 

@@ -4858,6 +4858,9 @@ mod tests {
             }
             take_left(&e, &mut ring, 777, &mut out);
         }
+        for p in [a, b] {
+            let _ = std::fs::remove_file(p);
+        }
         assert!(ended, "no TrackEnded");
 
         // A pushes exactly its own samples before B's mark, then B all of its own.
@@ -4881,8 +4884,5 @@ mod tests {
             }
         }
         assert!(worst <= 48, "silent run of {worst} frames");
-        for p in [a, b] {
-            std::fs::remove_file(p).unwrap();
-        }
     }
 }
