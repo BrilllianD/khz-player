@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- The system media controls keep the cover and the playback position when the tags of the playing
+  track are re-read, and one failed capability update no longer skips the others.
 - The bitrate shown for M4A and MP4 files with a readable audio sample size table (`stsz`)
   counts only the audio, not the video, cover art or container, so a video file no longer shows
   the video bitrate. Fragmented MP4 files, files with a compact table (`stz2`) and tracks of

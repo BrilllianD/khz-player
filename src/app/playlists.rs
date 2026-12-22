@@ -171,14 +171,7 @@ impl App {
     pub(super) fn after_entries_refreshed(&mut self, r: Refreshed) {
         if let Some(fresh) = r.now {
             if let Some(info) = &self.now {
-                self.mpris.send(MprisUpdate::Track {
-                    id: self.track_counter,
-                    title: fresh.display_title(),
-                    artist: fresh.artist.clone(),
-                    album: fresh.album.clone(),
-                    length: info.duration.or(fresh.duration()),
-                    path: info.path.clone(),
-                });
+                self.mpris.send(self.mpris_track(&fresh, info));
             }
             self.now_track = Some(fresh);
             self.sync_title();

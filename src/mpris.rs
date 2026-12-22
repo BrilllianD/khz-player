@@ -3,6 +3,7 @@
 use std::ffi::OsString;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, Sender};
@@ -519,6 +520,55 @@ fn track_metadata(
     b.url(file_url(path)).build()
 }
 
+/// Metadata after a `Track` or `Art` update of `prev`, and whether Position goes back to 0;
+/// `None` for every other update. A `Track` with the current id is a tag refresh: it keeps
+/// the cover and Position.
+pub(crate) fn apply_update(prev: &Metadata, u: &MprisUpdate) -> Option<(Metadata, bool)> {
+    match u {
+        MprisUpdate::Track {
+            id,
+            title,
+            artist,
+            album,
+            length,
+            path,
+        } => {
+            let mut m = track_metadata(
+                *id,
+                title.clone(),
+                artist.clone(),
+                album.clone(),
+                *length,
+                path,
+            );
+            let same = prev.trackid().is_some() && prev.trackid() == m.trackid();
+            if same {
+                m.set_art_url(prev.art_url());
+            }
+            Some((m, !same))
+        }
+        MprisUpdate::Art(art) => {
+            let mut m = prev.clone();
+            m.set_art_url(art.as_deref().map(file_url));
+            Some((m, false))
+        }
+        _ => None,
+    }
+}
+
+/// A boxed step of `attempt_all`.
+type Step<'a, E> = Pin<Box<dyn Future<Output = Result<(), E>> + 'a>>;
+
+/// Awaits every step in order, then returns the first error.
+async fn attempt_all<E>(steps: Vec<Step<'_, E>>) -> Result<(), E> {
+    let mut res = Ok(());
+    for step in steps {
+        let r = step.await;
+        res = res.and(r);
+    }
+    res
+}
+
 pub fn start(repaint: egui::Context) -> Mpris {
     let (up_tx, up_rx) = async_channel::unbounded::<MprisUpdate>();
     let (act_tx, act_rx) = crossbeam_channel::unbounded::<MprisAction>();
@@ -632,23 +682,18 @@ async fn serve(
                         })
                         .await
                 }
-                MprisUpdate::Track {
-                    id,
-                    title,
-                    artist,
-                    album,
-                    length,
-                    path,
-                } => {
-                    player.set_position(Time::ZERO);
-                    player
-                        .set_metadata(track_metadata(id, title, artist, album, length, &path))
-                        .await
-                }
-                MprisUpdate::Art(art) => {
-                    let mut m = player.metadata().clone(); // Ref dropped before the await
-                    m.set_art_url(art.map(|p| file_url(&p)));
-                    player.set_metadata(m).await
+                MprisUpdate::Track { .. } | MprisUpdate::Art(_) => {
+                    // The `Ref` of the current metadata is dropped before the await.
+                    let next = apply_update(&player.metadata(), &u);
+                    match next {
+                        Some((m, reset)) => {
+                            if reset {
+                                player.set_position(Time::ZERO);
+                            }
+                            player.set_metadata(m).await
+                        }
+                        None => Ok(()),
+                    }
                 }
                 MprisUpdate::Notify {
                     summary,
@@ -699,13 +744,13 @@ async fn serve(
                 MprisUpdate::Shuffle(v) => player.set_shuffle(v).await,
                 MprisUpdate::Repeat(r) => player.set_loop_status(loop_status(r)).await,
                 MprisUpdate::Caps(c) => {
-                    async {
-                        player.set_can_play(c.play).await?;
-                        player.set_can_pause(c.play).await?;
-                        player.set_can_seek(c.seek).await?;
-                        player.set_can_go_next(c.next).await?;
-                        player.set_can_go_previous(c.prev).await
-                    }
+                    attempt_all(vec![
+                        Box::pin(player.set_can_play(c.play)),
+                        Box::pin(player.set_can_pause(c.play)),
+                        Box::pin(player.set_can_seek(c.seek)),
+                        Box::pin(player.set_can_go_next(c.next)),
+                        Box::pin(player.set_can_go_previous(c.prev)),
+                    ])
                     .await
                 }
             };
@@ -815,6 +860,59 @@ mod tests {
         assert_eq!(notify_body(None, Some("B")), "B");
         assert_eq!(notify_body(Some(""), None), "");
         assert_eq!(notify_body(None, None), "");
+    }
+
+    #[test]
+    fn track_refresh_keeps_art_and_position() {
+        let track = |id, title: &str| MprisUpdate::Track {
+            id,
+            title: title.into(),
+            artist: None,
+            album: None,
+            length: None,
+            path: PathBuf::from("/m/a.mp3"),
+        };
+        let cover = Path::new("/c/x.jpg");
+        let mut m = Metadata::new();
+        let mut fold = |u: MprisUpdate| {
+            let (next, reset) = apply_update(&m, &u).expect("metadata update");
+            m = next;
+            (m.clone(), reset)
+        };
+        let (first, reset) = fold(track(1, "a"));
+        assert!(reset);
+        assert_eq!(first.art_url(), None);
+        let (_, reset) = fold(MprisUpdate::Art(Some(cover.into())));
+        assert!(!reset);
+        let (refreshed, reset) = fold(track(1, "b"));
+        assert_eq!(refreshed.art_url(), Some(file_url(cover)));
+        assert_eq!(refreshed.title(), Some("b"));
+        assert!(!reset);
+        let (next, reset) = fold(track(2, "c"));
+        assert_eq!(next.art_url(), None);
+        assert!(reset);
+        assert!(apply_update(&next, &MprisUpdate::Status(PlayerState::Playing)).is_none());
+    }
+
+    #[test]
+    fn caps_setters_all_attempted() {
+        let calls = std::cell::Cell::new(0u32);
+        let step = |r: Result<(), u32>| -> Step<'_, u32> {
+            let calls = &calls;
+            Box::pin(async move {
+                calls.set(calls.get() + 1);
+                r
+            })
+        };
+        let steps = vec![
+            step(Ok(())),
+            step(Err(2)),
+            step(Ok(())),
+            step(Err(4)),
+            step(Ok(())),
+        ];
+        assert_eq!(futures_lite::future::block_on(attempt_all(steps)), Err(2));
+        assert_eq!(calls.get(), 5);
     }
 
     #[test]

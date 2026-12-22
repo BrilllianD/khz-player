@@ -315,6 +315,18 @@ impl App {
         }
     }
 
+    /// MPRIS metadata of the playing track `t`, under the current track id.
+    pub(super) fn mpris_track(&self, t: &Track, info: &TrackInfo) -> MprisUpdate {
+        MprisUpdate::Track {
+            id: self.track_counter,
+            title: t.display_title(),
+            artist: t.artist.clone(),
+            album: t.album.clone(),
+            length: info.duration.or(t.duration()),
+            path: info.path.clone(),
+        }
+    }
+
     pub(super) fn on_track_started(&mut self, info: TrackInfo, gapless: bool) {
         self.load_failures = 0;
         self.failed.remove(&info.path);
@@ -335,14 +347,7 @@ impl App {
             .cloned()
             .unwrap_or_else(|| self.track_for(&info.path));
         self.track_counter += 1;
-        self.mpris.send(MprisUpdate::Track {
-            id: self.track_counter,
-            title: track.display_title(),
-            artist: track.artist.clone(),
-            album: track.album.clone(),
-            length: info.duration.or(track.duration()),
-            path: info.path.clone(),
-        });
+        self.mpris.send(self.mpris_track(&track, &info));
         self.request_cover(CoverSlot::Now, info.path.clone());
         self.auto_eq_for(&info.path);
         self.now_track = Some(track);
