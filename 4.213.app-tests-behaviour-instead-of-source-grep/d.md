@@ -6,3 +6,7 @@ RY11 (preset save test lists the dir) done in Slice 1 (fe086bd); rest of 213 in 
 
 Slice 4: App test harness landed (c723841, 9af093d): App::for_test without devices or threads.
 
+## 2026-12-22T23:33:25Z — Bronnikov Aleksandr
+
+Slice 9 started (plan slice-9.md)
+
