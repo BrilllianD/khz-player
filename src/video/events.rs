@@ -186,9 +186,15 @@ impl Mapper {
 }
 
 /// mpv's software volume is cubic (`(volume/100)^3`), so the cube root of the engine's
-/// gain gives mpv a volume with the same loudness.
-pub(crate) fn mpv_volume(v: f32) -> f64 {
-    100.0 * (channel_gains(v, 0.0).0 as f64).cbrt()
+/// gain gives mpv a volume with the same loudness. The sleep-fade gain multiplies the
+/// engine amplitude before the cube root; a non-finite gain counts as 1.0.
+pub fn mpv_sleep_volume(volume: f32, gain: f32) -> f64 {
+    let g = if gain.is_finite() {
+        gain.clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    100.0 * (channel_gains(volume, 0.0).0 as f64 * g as f64).cbrt()
 }
 
 /// Maps a cpal device id (`pulseaudio:<sink>`, `alsa:<dev>`) to an mpv `audio-device` name.
@@ -410,15 +416,34 @@ mod tests {
 
     #[test]
     fn volume_endpoints() {
-        assert_eq!(mpv_volume(0.0), 0.0);
-        assert_eq!(mpv_volume(f32::NAN), 0.0);
-        assert!((mpv_volume(1.0) - 100.0).abs() < 1e-4);
+        assert_eq!(mpv_sleep_volume(0.0, 1.0), 0.0);
+        assert_eq!(mpv_sleep_volume(f32::NAN, 1.0), 0.0);
+        assert!((mpv_sleep_volume(1.0, 1.0) - 100.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn sleep_volume_for_mpv() {
+        let v = 0.8;
+        let plain = 100.0 * (channel_gains(v, 0.0).0 as f64).cbrt();
+        assert_eq!(mpv_sleep_volume(v, 1.0), plain);
+        assert_eq!(mpv_sleep_volume(v, 0.0), 0.0);
+        let faded: Vec<f64> = [1.0, 0.64, 0.25, 0.0]
+            .iter()
+            .map(|&g| mpv_sleep_volume(v, g))
+            .collect();
+        assert!(faded.windows(2).all(|w| w[0] > w[1]), "{faded:?}");
+        let amp = ((mpv_sleep_volume(v, 0.25) / 100.0).powi(3)) as f32;
+        assert!(
+            (amp - channel_gains(v, 0.0).0 * 0.25).abs() < 1e-5,
+            "{amp}"
+        );
+        assert_eq!(mpv_sleep_volume(v, f32::NAN), plain);
     }
 
     #[test]
     fn volume_cubic_matches_engine_gain() {
         for v in [0.1f32, 0.5, 0.9] {
-            let g = ((mpv_volume(v) / 100.0).powi(3)) as f32;
+            let g = ((mpv_sleep_volume(v, 1.0) / 100.0).powi(3)) as f32;
             assert!((g - channel_gains(v, 0.0).0).abs() < 1e-5, "{v}");
         }
     }

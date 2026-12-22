@@ -11,7 +11,7 @@ use crossbeam_channel::{Receiver, Sender};
 use libmpv2::events::{Event, PropertyData};
 use libmpv2::{Format, Mpv, mpv_end_file_reason, mpv_error};
 
-use super::events::{EndReason, Mapper, Raw, VideoEvent, mpv_audio_device, mpv_secs, mpv_volume};
+use super::events::{EndReason, Mapper, Raw, VideoEvent, mpv_audio_device, mpv_secs, mpv_sleep_volume};
 use super::hypr;
 
 const WAIT_SECS: f64 = 0.5;
@@ -185,9 +185,10 @@ impl VideoPlayer {
         }
     }
 
-    pub fn set_volume(&self, v: f32) {
+    pub fn set_volume(&self, v: f32, sleep_gain: f32) {
         if self.alive() {
-            Self::log("volume", self.mpv.set_property("volume", mpv_volume(v)));
+            let volume = mpv_sleep_volume(v, sleep_gain);
+            Self::log("volume", self.mpv.set_property("volume", volume));
         }
     }
 

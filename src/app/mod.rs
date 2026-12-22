@@ -129,6 +129,8 @@ pub struct App {
     /// Stop when the current track ends; cleared when it fires.
     stop_after: bool,
     sleep: playback::Sleep,
+    /// Sleep-fade gain of the engine and mpv; written only by `set_sleep_gain`.
+    sleep_gain: f32,
     /// Tag info of the loaded track (for the marquee).
     pub now_track: Option<Track>,
     track_counter: u64,
@@ -299,6 +301,7 @@ impl App {
             now: None,
             stop_after: false,
             sleep: playback::Sleep::Off,
+            sleep_gain: 1.0,
             now_track: None,
             track_counter: 0,
             cover: None,

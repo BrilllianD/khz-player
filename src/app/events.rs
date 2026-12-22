@@ -34,18 +34,7 @@ impl App {
                 Event::Seeked { pos, .. } => self.mpris.send(MprisUpdate::Seeked(pos)),
                 Event::LoadFailed {
                     path, msg, play, ..
-                } => {
-                    let name = path.file_name().unwrap_or_default().to_string_lossy();
-                    self.toast(format!("{name}: {msg}"));
-                    self.failed.insert(path.clone());
-                    // The engine forgot the failed file; Play reloads the shown row.
-                    self.now = None;
-                    self.now_track = None;
-                    self.sync_title();
-                    if play {
-                        self.skip_failed(&path);
-                    }
-                }
+                } => self.on_load_failed(&path, msg, play),
                 Event::Error { path, msg } => {
                     let name = path
                         .as_ref()
@@ -105,11 +94,30 @@ impl App {
         }
     }
 
+    /// A file of either backend failed to load: report it, stop showing it and, when the
+    /// load asked to play, skip on.
+    pub(super) fn on_load_failed(&mut self, path: &Path, msg: String, play: bool) {
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        self.toast(format!("{name}: {msg}"));
+        self.failed.insert(path.to_path_buf());
+        // The backend forgot the failed file; Play reloads the shown row.
+        self.now = None;
+        self.now_track = None;
+        self.sync_title();
+        if play {
+            self.skip_failed(path);
+        }
+    }
+
     pub(super) fn handle_video_events(&mut self) {
         let evs = match &self.video {
             Some(v) => v.poll(),
             None => return,
         };
+        self.apply_video_events(evs);
+    }
+
+    pub(super) fn apply_video_events(&mut self, evs: Vec<VideoEvent>) {
         for ev in evs {
             let cur_path = self.video_cur.as_ref().map(|c| c.path.clone());
             if self.backend != Backend::Video || !video_event_applies(&ev, cur_path.as_deref()) {
@@ -154,17 +162,13 @@ impl App {
                     path,
                     error: Some(msg),
                 } => {
-                    let name = path.file_name().unwrap_or_default().to_string_lossy();
-                    self.toast(format!("{name}: {msg}"));
-                    self.failed.insert(path.clone());
                     let play = self.video_cur.as_mut().is_some_and(|c| {
                         c.loaded = false;
                         c.play
                     });
                     self.set_state(PlayerState::Stopped);
-                    if play {
-                        self.skip_failed(&path);
-                    }
+                    // Last, so the skip to the next row runs on the stopped state.
+                    self.on_load_failed(&path, msg, play);
                 }
                 VideoEvent::WindowClosed => {
                     self.video = None;
@@ -831,6 +835,31 @@ mod routing_tests {
         assert!(!engine_stop_due(h.engine_stopped(), &mut reported));
         assert!(!engine_stop_due(h.engine_stopped(), &mut reported));
         assert_eq!(ENGINE_STOPPED_MSG, "Audio engine stopped");
+    }
+
+    #[test]
+    fn video_load_error_clears_now() {
+        let (mut app, _ports) = App::for_test(Config::default(), None);
+        let path = PathBuf::from("/m/v.mkv");
+        app.on_track_started(info("/m/v.mkv"), false);
+        app.backend = Backend::Video;
+        app.video_cur = Some(transport::VideoCur {
+            path: path.clone(),
+            gain: Default::default(),
+            loaded: true,
+            play: false,
+            initial: PlayerState::Playing,
+        });
+        app.apply_video_events(vec![VideoEvent::Ended {
+            path: path.clone(),
+            error: Some("bad".into()),
+        }]);
+        assert!(app.now.is_none());
+        assert!(app.now_track.is_none());
+        assert!(app.state == PlayerState::Stopped);
+        assert!(app.failed.contains(&path));
+        let toast = app.ui.toasts.last().map(|t| t.0.as_str());
+        assert_eq!(toast, Some("v.mkv: bad"));
     }
 
     #[test]

@@ -238,7 +238,7 @@ impl App {
         }
         match VideoPlayer::new(self.ctx.clone()) {
             Ok(v) => {
-                v.set_volume(self.cfg.volume);
+                v.set_volume(self.cfg.volume, self.sleep_gain);
                 v.set_device(self.cfg.output_device.as_deref());
                 self.video = Some(v);
                 true

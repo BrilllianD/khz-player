@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- The sleep timer now fades the volume of video playback too, and a video that fails to load no
+  longer stays named as the playing track in the window title and track display.
 - The system media controls keep the cover and the playback position when the tags of the playing
   track are re-read, and one failed capability update no longer skips the others.
 - The bitrate shown for M4A and MP4 files with a readable audio sample size table (`stsz`)

@@ -49,7 +49,7 @@ mod stub {
         pub fn seek_rel(&self, _ms: i64) {
             match self.never {}
         }
-        pub fn set_volume(&self, _v: f32) {
+        pub fn set_volume(&self, _v: f32, _sleep_gain: f32) {
             match self.never {}
         }
         pub fn set_speed(&self, _speed: f32, _pitch_correction: bool) {

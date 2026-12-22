@@ -250,7 +250,7 @@ impl App {
             self.notice(format!("Sleep timer: {mins} min"));
         } else {
             self.sleep = Sleep::Off;
-            self.audio.set_sleep_gain(1.0);
+            self.set_sleep_gain(1.0);
             self.notice("Sleep timer off");
         }
     }
@@ -263,22 +263,31 @@ impl App {
         armed_label(self.stop_after, self.sleep, Instant::now())
     }
 
+    /// The one path for the fade gain, so the engine and mpv cannot differ.
+    fn set_sleep_gain(&mut self, g: f32) {
+        self.sleep_gain = g;
+        self.audio.set_sleep_gain(g);
+        if let Some(video) = &self.video {
+            video.set_volume(self.cfg.volume, g);
+        }
+    }
+
     pub(super) fn handle_sleep(&mut self, now: Instant) {
         let (next, step) = sleep_step(self.sleep, now, self.state == PlayerState::Playing);
         self.sleep = next;
         match step {
             SleepStep::Idle => {}
-            SleepStep::Gain(g) => self.audio.set_sleep_gain(g),
+            SleepStep::Gain(g) => self.set_sleep_gain(g),
             SleepStep::Pause => {
-                self.audio.set_sleep_gain(0.0);
+                self.set_sleep_gain(0.0);
                 self.t_pause();
                 self.notice("Sleep timer: paused");
             }
             SleepStep::Repause => {
-                self.audio.set_sleep_gain(0.0);
+                self.set_sleep_gain(0.0);
                 self.t_pause();
             }
-            SleepStep::Restore => self.audio.set_sleep_gain(1.0),
+            SleepStep::Restore => self.set_sleep_gain(1.0),
         }
         match self.sleep {
             Sleep::Off => {}
@@ -299,7 +308,7 @@ impl App {
         self.cfg.volume = v;
         self.audio.set_volume(v);
         if let Some(video) = &self.video {
-            video.set_volume(v);
+            video.set_volume(v, self.sleep_gain);
         }
         self.mpris.send(MprisUpdate::Volume(v as f64));
         self.mark_cfg();
@@ -440,6 +449,26 @@ mod tests {
         p.add((0..3).map(|i| Track::from_path(PathBuf::from(format!("/m/{i}.mp3")))));
         p.set_current(current);
         p
+    }
+
+    #[test]
+    fn sleep_fade_and_volume_keep_one_gain() {
+        let (mut app, ports) = App::for_test(Config::default(), None);
+        app.set_state(PlayerState::Playing);
+        let t0 = Instant::now();
+        app.sleep = Sleep::Armed { deadline: t0 };
+        app.handle_sleep(t0);
+        app.handle_sleep(t0 + Duration::from_secs(5));
+        assert_eq!(app.sleep_gain, 0.25);
+        assert_eq!(ports.shared.sleep_gain.load(), 0.25);
+
+        app.set_volume(0.6);
+        assert_eq!(app.sleep_gain, 0.25);
+        assert_eq!(ports.shared.sleep_gain.load(), 0.25);
+
+        app.toggle_sleep();
+        assert_eq!(app.sleep_gain, 1.0);
+        assert_eq!(ports.shared.sleep_gain.load(), 1.0);
     }
 
     #[test]
