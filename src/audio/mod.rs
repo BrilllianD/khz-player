@@ -248,9 +248,7 @@ impl AudioHandle {
     /// A handle with no output and no engine thread; the test owns the command receiver,
     /// sets the clock through the `Shared`, and replaces `events` if it feeds engine events.
     #[cfg(test)]
-    pub(crate) fn for_test(
-        repaint: egui::Context,
-    ) -> (Self, Receiver<Command>, Arc<Shared>) {
+    pub(crate) fn for_test(repaint: egui::Context) -> (Self, Receiver<Command>, Arc<Shared>) {
         let shared = Arc::new(Shared::new(1.0, 0.0));
         let (tx, rx) = crossbeam_channel::unbounded();
         let (ev_tx, ev_rx) = crossbeam_channel::unbounded();
@@ -278,8 +276,7 @@ impl AudioHandle {
     /// A handle without an engine thread (tests) only stops through `exited`; production has
     /// `None` only inside `Drop`.
     pub fn engine_stopped(&self) -> bool {
-        self.exited.load(Ordering::Acquire)
-            || self.thread.as_ref().is_some_and(|t| t.is_finished())
+        self.exited.load(Ordering::Acquire) || self.thread.as_ref().is_some_and(|t| t.is_finished())
     }
 
     /// Opens `device`, or the default, again after a device loss or a failed start
