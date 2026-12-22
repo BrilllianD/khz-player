@@ -178,8 +178,14 @@ fn sweep_leftovers(cache: &Path, own_pid: u32) {
             continue;
         };
         let parts: Vec<&str> = name.split('.').collect();
-        let foreign = matches!(parts.as_slice(),
-            ["", .., pid, _, "tmp"] if pid.parse::<u32>().is_ok_and(|p| p != own_pid));
+        let foreign = match parts.as_slice() {
+            ["", _, pid, seq, "tmp"] | ["", _, _, pid, seq, "tmp"] => {
+                pid.parse::<u32>().is_ok_and(|p| p != own_pid)
+                    && !seq.is_empty()
+                    && seq.bytes().all(|b| b.is_ascii_digit())
+            }
+            _ => false,
+        };
         if foreign
             && path.is_file()
             && let Err(e) = fs::remove_file(&path)
@@ -324,6 +330,7 @@ mod tests {
             mine.as_str(),
             ".abc.jpg.1.0.tmp",
             mine_cover.as_str(),
+            ".notes.123.amended.tmp",
             "abc.jpg",
             "notes.tmp",
         ] {
@@ -339,6 +346,7 @@ mod tests {
         let mut want = vec![
             mine,
             mine_cover,
+            ".notes.123.amended.tmp".to_string(),
             "abc.jpg".to_string(),
             "notes.tmp".to_string(),
         ];

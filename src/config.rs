@@ -704,25 +704,71 @@ fn tmp_path(path: &Path) -> PathBuf {
     path.with_file_name(format!(".{name}.{}.{n}.tmp", std::process::id()))
 }
 
+/// Directories from the deepest missing ancestor of `dir` up to `dir`, in the
+/// order `create_dir_all` will create them.
+fn missing_dirs(dir: &Path) -> Vec<PathBuf> {
+    let mut missing = Vec::new();
+    let mut cur = dir;
+    while !cur.as_os_str().is_empty() && std::fs::symlink_metadata(cur).is_err() {
+        missing.push(cur.to_path_buf());
+        let Some(parent) = cur.parent() else { break };
+        cur = parent;
+    }
+    missing.reverse();
+    missing
+}
+
 /// Writes through a temporary file and a rename, so a crash never leaves a
 /// half-written file behind.
 pub fn write_atomic(path: &Path, bytes: impl AsRef<[u8]>) -> anyhow::Result<()> {
-    if let Some(dir) = path.parent() {
+    write_atomic_with(path, bytes.as_ref(), true)
+}
+
+/// Like `write_atomic`, but does not create a missing parent directory: the
+/// write fails with `NotFound` instead.
+pub fn write_atomic_in_existing_dir(path: &Path, bytes: impl AsRef<[u8]>) -> anyhow::Result<()> {
+    write_atomic_with(path, bytes.as_ref(), false)
+}
+
+fn write_atomic_with(path: &Path, bytes: &[u8], create_dirs: bool) -> anyhow::Result<()> {
+    let mut created = Vec::new();
+    if create_dirs && let Some(dir) = path.parent() {
+        created = missing_dirs(dir);
         std::fs::create_dir_all(dir)?;
     }
-    write_via(&tmp_path(path), path, bytes.as_ref())
+    write_via(&tmp_path(path), path, bytes, &created)
+}
+
+/// Syncs a directory, logging failures.
+fn sync_dir(dir: &Path) {
+    let dir = if dir.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        dir
+    };
+    match std::fs::File::open(dir).and_then(|d| d.sync_all()) {
+        Ok(()) => trace("dir_sync"),
+        Err(e) => tracing::warn!("could not sync directory {}: {e}", dir.display()),
+    }
 }
 
 /// Writes `bytes` to `tmp` (which must not exist), syncs it, renames it onto
-/// `path` and syncs the parent directory. Removes `tmp` on failure only when
-/// this call created it.
-fn write_via(tmp: &Path, path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
+/// `path`, syncs the parent directory and the parent of each directory
+/// `create_dir_all` created. Removes `tmp` on failure only when this call
+/// created it.
+fn write_via(tmp: &Path, path: &Path, bytes: &[u8], created_dirs: &[PathBuf]) -> anyhow::Result<()> {
     use std::io::Write;
     let mut f = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(tmp)?;
-    let res = f.write_all(bytes).and_then(|()| f.sync_all());
+    let res = f
+        .write_all(bytes)
+        .and_then(|()| match std::fs::symlink_metadata(path) {
+            Ok(meta) if meta.file_type().is_file() => f.set_permissions(meta.permissions()),
+            _ => Ok(()),
+        })
+        .and_then(|()| f.sync_all());
     if let Err(e) = res {
         let _ = std::fs::remove_file(tmp);
         return Err(e.into());
@@ -738,9 +784,11 @@ fn write_via(tmp: &Path, path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
         .parent()
         .filter(|d| !d.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
-    match std::fs::File::open(dir).and_then(|d| d.sync_all()) {
-        Ok(()) => trace("dir_sync"),
-        Err(e) => tracing::warn!("could not sync directory {}: {e}", dir.display()),
+    sync_dir(dir);
+    for created in created_dirs {
+        if let Some(parent) = created.parent() {
+            sync_dir(parent);
+        }
     }
     Ok(())
 }
@@ -765,7 +813,28 @@ mod tests {
         SYNC_TRACE.with(|t| t.borrow_mut().clear());
         write_atomic(&p, "x").unwrap();
         let steps = SYNC_TRACE.with(|t| t.borrow().clone());
+        let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(steps, ["file_sync", "rename", "dir_sync"]);
+    }
+
+    #[test]
+    fn write_atomic_syncs_parents_of_created_dirs() {
+        let dir = test_dir("atomic-mkdir");
+        let p = dir.join("a/b/config.toml");
+        SYNC_TRACE.with(|t| t.borrow_mut().clear());
+        write_atomic(&p, "x").unwrap();
+        let steps = SYNC_TRACE.with(|t| t.borrow().clone());
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(
+            steps,
+            [
+                "file_sync",
+                "rename",
+                "dir_sync",
+                "dir_sync",
+                "dir_sync"
+            ]
+        );
     }
 
     #[test]
@@ -773,7 +842,7 @@ mod tests {
         let d = test_dir("atomic-tmp-exists");
         let tmp = d.join(".x.tmp");
         std::fs::write(&tmp, "other").unwrap();
-        assert!(write_via(&tmp, &d.join("x"), b"new").is_err());
+        assert!(write_via(&tmp, &d.join("x"), b"new", &[]).is_err());
         assert_eq!(std::fs::read_to_string(&tmp).unwrap(), "other");
     }
 

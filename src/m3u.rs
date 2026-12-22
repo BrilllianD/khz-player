@@ -137,18 +137,7 @@ pub fn render(tracks: &[Track], base_dir: Option<&Path>) -> Vec<u8> {
 }
 
 pub fn write(path: &Path, tracks: &[Track]) -> anyhow::Result<()> {
-    let dir = path
-        .parent()
-        .filter(|d| !d.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    if !dir.is_dir() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::NotFound,
-            format!("{} does not exist", dir.display()),
-        )
-        .into());
-    }
-    crate::config::write_atomic(path, render(tracks, path.parent()))
+    crate::config::write_atomic_in_existing_dir(path, render(tracks, path.parent()))
 }
 
 fn has_drive(b: &[u8]) -> bool {
@@ -348,6 +337,19 @@ mod tests {
         assert!(res.is_err());
         assert!(!missing.exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn export_keeps_existing_file_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = crate::config::test_dir("m3u-mode");
+        let f = dir.join("private.m3u");
+        std::fs::write(&f, "#EXTM3U\nold.mp3\n").unwrap();
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o600)).unwrap();
+        write(&f, &[Track::from_path("/new.mp3".into())]).unwrap();
+        let mode = std::fs::metadata(&f).unwrap().permissions().mode() & 0o777;
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(mode, 0o600);
     }
 
     #[test]
