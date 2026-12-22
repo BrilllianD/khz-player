@@ -523,7 +523,7 @@ fn track_metadata(
 /// Metadata after a `Track` or `Art` update of `prev`, and whether Position goes back to 0;
 /// `None` for every other update. A `Track` with the current id is a tag refresh: it keeps
 /// the cover and Position.
-pub(crate) fn apply_update(prev: &Metadata, u: &MprisUpdate) -> Option<(Metadata, bool)> {
+fn apply_update(prev: &Metadata, u: &MprisUpdate) -> Option<(Metadata, bool)> {
     match u {
         MprisUpdate::Track {
             id,
@@ -554,6 +554,41 @@ pub(crate) fn apply_update(prev: &Metadata, u: &MprisUpdate) -> Option<(Metadata
         }
         _ => None,
     }
+}
+
+/// Where `publish_metadata` reads and writes: the MPRIS player, or a recorder in tests.
+pub(crate) trait MetadataSink {
+    fn metadata(&self) -> Metadata;
+    fn reset_position(&self);
+    async fn set_metadata(&self, m: Metadata) -> mpris_server::zbus::Result<()>;
+}
+
+impl MetadataSink for Player {
+    fn metadata(&self) -> Metadata {
+        Player::metadata(self).clone()
+    }
+
+    fn reset_position(&self) {
+        self.set_position(Time::ZERO);
+    }
+
+    async fn set_metadata(&self, m: Metadata) -> mpris_server::zbus::Result<()> {
+        Player::set_metadata(self, m).await
+    }
+}
+
+/// Publishes a `Track` or `Art` update as `apply_update` decides; does nothing for others.
+pub(crate) async fn publish_metadata(
+    sink: &impl MetadataSink,
+    u: &MprisUpdate,
+) -> mpris_server::zbus::Result<()> {
+    let Some((m, reset)) = apply_update(&sink.metadata(), u) else {
+        return Ok(());
+    };
+    if reset {
+        sink.reset_position();
+    }
+    sink.set_metadata(m).await
 }
 
 /// A boxed step of `attempt_all`.
@@ -683,17 +718,7 @@ async fn serve(
                         .await
                 }
                 MprisUpdate::Track { .. } | MprisUpdate::Art(_) => {
-                    // The `Ref` of the current metadata is dropped before the await.
-                    let next = apply_update(&player.metadata(), &u);
-                    match next {
-                        Some((m, reset)) => {
-                            if reset {
-                                player.set_position(Time::ZERO);
-                            }
-                            player.set_metadata(m).await
-                        }
-                        None => Ok(()),
-                    }
+                    publish_metadata(&player, &u).await
                 }
                 MprisUpdate::Notify {
                     summary,

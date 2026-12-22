@@ -862,19 +862,58 @@ mod routing_tests {
         assert_eq!(toast, Some("v.mkv: bad"));
     }
 
-    /// Folds the App's queued MPRIS updates into `m` through the production rule and returns
-    /// the Position reset flag of every `Track` update.
-    fn fold(ports: &crate::app::TestPorts, m: &mut mpris_server::Metadata) -> Vec<bool> {
+    /// Stands in for the MPRIS player: keeps the published metadata and notes a Position reset.
+    #[derive(Default)]
+    struct Recorder {
+        metadata: std::cell::RefCell<mpris_server::Metadata>,
+        reset: std::cell::Cell<bool>,
+    }
+
+    impl crate::mpris::MetadataSink for Recorder {
+        fn metadata(&self) -> mpris_server::Metadata {
+            self.metadata.borrow().clone()
+        }
+
+        fn reset_position(&self) {
+            self.reset.set(true);
+        }
+
+        async fn set_metadata(&self, m: mpris_server::Metadata) -> mpris_server::zbus::Result<()> {
+            *self.metadata.borrow_mut() = m;
+            Ok(())
+        }
+    }
+
+    /// Publishes the App's queued MPRIS updates to `player` as `serve` does and returns, for
+    /// every `Track` update, whether Position was reset.
+    fn fold(ports: &crate::app::TestPorts, player: &Recorder) -> Vec<bool> {
         let mut resets = Vec::new();
         for u in std::iter::from_fn(|| ports.mpris.try_recv().ok()) {
-            if let Some((next, reset)) = crate::mpris::apply_update(m, &u) {
-                *m = next;
-                if matches!(u, MprisUpdate::Track { .. }) {
-                    resets.push(reset);
-                }
+            futures_lite::future::block_on(crate::mpris::publish_metadata(player, &u))
+                .expect("recorder never fails");
+            let reset = player.reset.take();
+            if matches!(u, MprisUpdate::Track { .. }) {
+                resets.push(reset);
+            } else {
+                assert!(!reset, "only a Track update resets Position");
             }
         }
         resets
+    }
+
+    /// Runs one egui pass and returns the window titles the App asked for since the last one.
+    fn titles(app: &App) -> Vec<String> {
+        let mut out = app.ctx.run_ui(Default::default(), |_| {});
+        // Nothing paints in a test; egui panics on a dropped, unapplied texture delta.
+        out.textures_delta.clear();
+        out.viewport_output[&egui::ViewportId::ROOT]
+            .commands
+            .iter()
+            .filter_map(|c| match c {
+                egui::ViewportCommand::Title(t) => Some(t.clone()),
+                _ => None,
+            })
+            .collect()
     }
 
     #[test]
@@ -887,7 +926,8 @@ mod routing_tests {
         list.set_current(0);
         app.playlists = vec![list];
         app.playing_list = 0;
-        let mut m = mpris_server::Metadata::new();
+        let player = Recorder::default();
+        let m = || player.metadata.borrow().clone();
 
         // A tag refresh of the playing track keeps the cover and the position.
         app.on_track_started(info("/m/a.opus"), false);
@@ -898,24 +938,32 @@ mod routing_tests {
             changed: false,
             now: Some(fresh),
         });
-        let resets = fold(&ports, &mut m);
-        assert_eq!(m.title(), Some("new"));
-        assert_eq!(m.art_url().as_deref(), Some("file:///c/a.jpg"));
+        let resets = fold(&ports, &player);
+        assert_eq!(m().title(), Some("new"));
+        assert_eq!(m().art_url().as_deref(), Some("file:///c/a.jpg"));
         assert_eq!(resets, [true, false]);
         let title = app.now_track.as_ref().and_then(|t| t.title.as_deref());
         assert_eq!(title, Some("new"));
+        assert_eq!(titles(&app).last().unwrap(), "new - khz-player");
 
         // The next track drops the old cover and starts at zero.
         app.on_track_started(info("/m/b.opus"), false);
-        let resets = fold(&ports, &mut m);
-        assert_eq!(m.art_url(), None);
+        let resets = fold(&ports, &player);
+        assert_eq!(m().art_url(), None);
         assert_eq!(resets, [true]);
+        assert_eq!(titles(&app).last().unwrap(), "b - khz-player");
 
-        // A failed load stops showing the track; MPRIS gets no new metadata (D13).
+        // A failed load stops showing the track; MPRIS keeps its metadata and cover (D13).
+        app.on_cover_ready(Path::new("/m/b.opus"), Some("/c/b.jpg".into()));
+        assert!(fold(&ports, &player).is_empty());
+        let before = m();
+        assert_eq!(before.art_url().as_deref(), Some("file:///c/b.jpg"));
         app.on_load_failed(Path::new("/m/b.opus"), "x".into(), false);
         assert!(app.now.is_none());
         assert!(app.now_track.is_none());
-        assert!(fold(&ports, &mut m).is_empty());
+        assert!(fold(&ports, &player).is_empty());
+        assert_eq!(m(), before);
+        assert_eq!(titles(&app), ["khz-player"]);
 
         // A volume change in the middle of the sleep fade keeps the fade gain.
         app.set_state(PlayerState::Playing);

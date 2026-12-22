@@ -11,7 +11,9 @@ use crossbeam_channel::{Receiver, Sender};
 use libmpv2::events::{Event, PropertyData};
 use libmpv2::{Format, Mpv, mpv_end_file_reason, mpv_error};
 
-use super::events::{EndReason, Mapper, Raw, VideoEvent, mpv_audio_device, mpv_secs, mpv_sleep_volume};
+use super::events::{
+    EndReason, Mapper, Raw, VideoEvent, mpv_audio_device, mpv_secs, mpv_sleep_volume,
+};
 use super::hypr;
 
 const WAIT_SECS: f64 = 0.5;
