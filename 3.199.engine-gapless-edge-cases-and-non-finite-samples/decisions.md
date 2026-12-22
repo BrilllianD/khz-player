@@ -14,3 +14,11 @@ why: keeps the failed-seek-changes-nothing invariant and the documented reopen f
 evidence: inferred: engine.rs:607-675, docs/design.md:116
 result: open
 
+## 2026-12-22T19:40:17Z — Bronnikov Aleksandr
+
+phase: -
+decision: RY27: callback maps non-finite to 0.0 right after the ring pop, before EQ
+why: a NaN entering EQ poisons filter state for the rest of the chunk
+evidence: inferred: recheck-g2 RY27, dsp.rs:96-102
+result: open
+
