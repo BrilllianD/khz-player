@@ -22,3 +22,11 @@ why: engine test helpers (test_engine, prefetch_now, take_left) are private to e
 evidence: measured: engine.rs:1507,1540,2320 helpers inside mod tests at :1197
 result: open
 
+## 2026-12-22T22:18:26Z — Bronnikov Aleksandr
+
+phase: -
+decision: The mp4 bitrate divides by the track's full duration as Symphonia reports it (the stts total), not by a separately parsed mdhd duration
+why: It is the length of the samples that stsz sums, equals mdhd in well-formed files, and needs no second parser
+evidence: inferred: symphonia-format-isomp4 0.6.1 demuxer.rs:308-315 builds Track.duration from stts.total_duration for non-fragmented files
+result: open
+
