@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- The bitrate shown for M4A and MP4 files counts only the audio, not the video, cover art or
+  container, so a video file no longer shows the video bitrate.
 - AAC in M4A and MP4 files no longer plays the encoder's priming silence and end padding, so
   gapless AAC tracks join without a gap and the length and seek positions count from the first
   real sample.

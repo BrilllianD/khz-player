@@ -1,7 +1,8 @@
 //! Hides the non-audio tracks of an mp4 from Symphonia. Its mp4 reader seeks every track on
 //! each seek and fails the whole seek when a shorter track (chapters, video) has no sample at
 //! the target, so the `trak` boxes of such tracks are served as `free` boxes, which it skips.
-//! Also reads the audio traks' edit lists, which Symphonia parses but does not apply.
+//! Also reads the audio traks' edit lists, which Symphonia parses but does not apply, and the
+//! total size of their samples.
 
 use std::io::{Read, Seek, SeekFrom};
 
@@ -120,6 +121,8 @@ pub(crate) struct AudioTrak {
     /// `tkhd` track_ID.
     pub id: u32,
     pub edit: Option<Edit>,
+    /// Sum of the `stsz` sample sizes; `None` without a readable non-empty `stsz`.
+    pub sample_bytes: Option<u64>,
 }
 
 /// Every `soun` trak of a non-fragmented mp4, in file order. Empty when the file is not one or
@@ -150,7 +153,12 @@ fn scan_audio_traks<R: Read + Seek>(r: &mut R, len: u64) -> Option<Vec<AudioTrak
             continue;
         };
         let edit = movie_scale.and_then(|movie| edit(r, &b, movie));
-        traks.push(AudioTrak { id, edit });
+        let sample_bytes = sample_bytes(r, &b);
+        traks.push(AudioTrak {
+            id,
+            edit,
+            sample_bytes,
+        });
     }
     Some(traks)
 }
@@ -195,6 +203,31 @@ fn timescale<R: Read + Seek>(r: &mut R, b: &BoxHead) -> Option<u32> {
 fn track_id<R: Read + Seek>(r: &mut R, trak: &BoxHead) -> Option<u32> {
     let tkhd = descend(r, trak, &[b"tkhd"])?;
     after_times(r, &tkhd)
+}
+
+/// Total size of the trak's samples from `stsz`: one common size or a table of them.
+fn sample_bytes<R: Read + Seek>(r: &mut R, trak: &BoxHead) -> Option<u64> {
+    let stsz = descend(r, trak, &[b"mdia", b"minf", b"stbl", b"stsz"])?;
+    let size = u32::from_be_bytes(field(r, &stsz, 4)?);
+    let count = u32::from_be_bytes(field(r, &stsz, 8)?);
+    if count == 0 {
+        return None;
+    }
+    if size != 0 {
+        return Some(u64::from(size) * u64::from(count));
+    }
+    let table = u64::from(count) * 4;
+    if table > (stsz.end - stsz.start - stsz.header).checked_sub(12)? {
+        return None;
+    }
+    let mut bytes = vec![0u8; usize::try_from(table).ok()?];
+    r.seek(SeekFrom::Start(stsz.start + stsz.header + 12))
+        .ok()?;
+    r.read_exact(&mut bytes).ok()?;
+    let (entries, _) = bytes.as_chunks::<4>();
+    entries.iter().try_fold(0u64, |sum, &e| {
+        sum.checked_add(u64::from(u32::from_be_bytes(e)))
+    })
 }
 
 /// The trak's edit list when it is one segment of the media at rate 1, after any empty edits.
@@ -365,13 +398,30 @@ mod tests {
         bx(b"elst", &b)
     }
 
+    /// `stsz` with a common `size`, or with `table` when `size` is 0.
+    fn stsz(size: u32, count: u32, table: &[u32]) -> Vec<u8> {
+        let mut b = vec![0u8; 4];
+        b.extend_from_slice(&size.to_be_bytes());
+        b.extend_from_slice(&count.to_be_bytes());
+        for e in table {
+            b.extend_from_slice(&e.to_be_bytes());
+        }
+        bx(b"stsz", &b)
+    }
+
     /// Trak id 2 with media timescale 48000 and the given handler and `elst` box.
     fn edited_trak(handler: &[u8; 4], version: u8, elst: &[u8]) -> Vec<u8> {
+        sampled_trak(handler, version, elst, &[])
+    }
+
+    /// `edited_trak` with `stbl` as the content of its sample table.
+    fn sampled_trak(handler: &[u8; 4], version: u8, elst: &[u8], stbl: &[u8]) -> Vec<u8> {
         let mut h = vec![0u8; 8];
         h.extend_from_slice(handler);
         h.extend_from_slice(&[0u8; 12]);
         let mut mdia = timed(b"mdhd", version, 48000);
         mdia.extend(bx(b"hdlr", &h));
+        mdia.extend(bx(b"minf", &bx(b"stbl", stbl)));
         let mut body = timed(b"tkhd", version, 2);
         body.extend(bx(b"edts", elst));
         body.extend(bx(b"mdia", &mdia));
@@ -400,6 +450,43 @@ mod tests {
         assert_eq!(traks.len(), 1);
         assert_eq!(traks[0].id, 2);
         traks[0].edit
+    }
+
+    /// What `edited_trak` scans to when its edit is not honoured.
+    fn no_edit() -> AudioTrak {
+        AudioTrak {
+            id: 2,
+            edit: None,
+            sample_bytes: None,
+        }
+    }
+
+    fn bytes_of(stbl: &[u8]) -> Option<u64> {
+        let list = elst(0, &[(1000, 1024, 1)]);
+        let traks = audio(&movie(0, &sampled_trak(b"soun", 0, &list, stbl)));
+        assert_eq!(traks.len(), 1);
+        traks[0].sample_bytes
+    }
+
+    #[test]
+    fn sample_bytes_sums_the_size_table() {
+        assert_eq!(bytes_of(&stsz(0, 3, &[100, 200, 300])), Some(600));
+    }
+
+    #[test]
+    fn sample_bytes_multiplies_a_uniform_size() {
+        assert_eq!(bytes_of(&stsz(50, 4, &[])), Some(200));
+    }
+
+    #[test]
+    fn unusable_stsz_gives_no_sample_bytes() {
+        assert_eq!(bytes_of(&stsz(0, 0, &[])), None);
+        assert_eq!(bytes_of(&stsz(50, 0, &[])), None);
+        assert_eq!(bytes_of(&[]), None);
+        assert_eq!(bytes_of(&bx(b"stz2", &[0u8; 16])), None);
+        assert_eq!(bytes_of(&bx(b"stsz", &[0u8; 8])), None);
+        assert_eq!(bytes_of(&stsz(0, 4, &[100, 200, 300])), None);
+        assert_eq!(bytes_of(&stsz(0, u32::MAX, &[100])), None);
     }
 
     const ONE_SECOND: Option<Edit> = Some(Edit {
@@ -447,7 +534,7 @@ mod tests {
         let mut list = elst(0, &[(1000, 1024, 1)]);
         list[12..16].copy_from_slice(&u32::MAX.to_be_bytes());
         let traks = audio(&movie(0, &edited_trak(b"soun", 0, &list)));
-        assert_eq!(traks, [AudioTrak { id: 2, edit: None }]);
+        assert_eq!(traks, [no_edit()]);
     }
 
     #[test]
@@ -455,7 +542,7 @@ mod tests {
         let list = elst(0, &[(1000, 1024, 1)]);
         let mut f = bx(b"ftyp", b"isom0000");
         f.extend(bx(b"moov", &edited_trak(b"soun", 0, &list)));
-        assert_eq!(audio(&f), [AudioTrak { id: 2, edit: None }]);
+        assert_eq!(audio(&f), [no_edit()]);
     }
 
     #[test]

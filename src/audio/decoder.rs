@@ -34,7 +34,7 @@ pub struct TrackInfo {
     pub sample_rate: u32,
     pub channels: usize,
     pub duration: Option<Duration>,
-    /// Average bitrate in kbps estimated from file size and duration.
+    /// Average bitrate in kbps over the duration: of the audio samples for mp4, else of the file.
     pub kbps: Option<u32>,
     pub codec: String,
 }
@@ -348,11 +348,9 @@ impl Decoder {
             .and_then(|p| p.audio())
             .ok_or_else(|| anyhow!("no audio codec parameters"))?
             .clone();
+        let trak = mp4.iter().find(|t| t.id == track_id);
         // Without a time base the ticks of an edit cannot be placed.
-        let edit = time_base.and_then(|_| {
-            let edit = mp4.iter().find(|t| t.id == track_id)?.edit?;
-            Window::new(edit)
-        });
+        let edit = time_base.and_then(|_| Window::new(trak?.edit?));
         let secs = match edit {
             Some(w) => {
                 let ticks = match w.end {
@@ -383,9 +381,11 @@ impl Decoder {
         let decoder = codecs()
             .make_audio_decoder(&params, &AudioDecoderOptions::default())
             .map_err(|e| anyhow!("unsupported codec: {e}"))?;
+        // An mp4's sample table leaves out video, cover art and the container.
+        let bytes = trak.and_then(|t| t.sample_bytes).unwrap_or(size);
         let kbps = duration
             .filter(|d| d.as_secs_f64() > 0.5)
-            .map(|d| (size as f64 * 8.0 / d.as_secs_f64() / 1000.0).round() as u32)
+            .map(|d| (bytes as f64 * 8.0 / d.as_secs_f64() / 1000.0).round() as u32)
             .filter(|&k| k > 0);
         let codec = path
             .extension()
@@ -1358,6 +1358,21 @@ mod tests {
         let _ = std::fs::remove_file(&p);
         assert!(frames.abs_diff(192_000) <= 1, "{frames}");
         assert!(near(d.info.duration.unwrap(), 4.0), "{:?}", d.info.duration);
+    }
+
+    #[test]
+    fn mp4_kbps_counts_only_the_audio_stream() {
+        let Some(p) = fixtures::mp4_extra_tracks("kbps-video.mp4") else {
+            return;
+        };
+        let d = Decoder::open(&p).unwrap();
+        let _ = std::fs::remove_file(&p);
+        // ffprobe: the AAC stream is 123 kbps.
+        assert!(
+            d.info.kbps.is_some_and(|k| (98..=148).contains(&k)),
+            "{:?}",
+            d.info.kbps
+        );
     }
 
     fn wav_2s(name: &str) -> PathBuf {
