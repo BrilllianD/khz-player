@@ -352,6 +352,27 @@ fn library(app: &mut App, ui: &mut egui::Ui) {
     }
 }
 
+/// The speed slider's apply rule (D7), returning the new held value and the value to apply.
+/// A drag shows the value and holds it; the release applies it once; a click, wheel notch or
+/// arrow key applies at once.
+pub(crate) fn slider_apply(
+    dragged: bool,
+    drag_stopped: bool,
+    changed: bool,
+    held: Option<f32>,
+    s: f32,
+) -> (Option<f32>, Option<f32>) {
+    if dragged {
+        (Some(s), None)
+    } else if drag_stopped {
+        (None, Some(held.unwrap_or(s)))
+    } else if changed {
+        (held, Some(s))
+    } else {
+        (held, None)
+    }
+}
+
 fn playback(app: &mut App, ui: &mut egui::Ui) {
     let dim = app.theme.text_dim;
     let video_hint = match app.video_error() {
@@ -373,16 +394,16 @@ fn playback(app: &mut App, ui: &mut egui::Ui) {
                     .fixed_decimals(2)
                     .suffix("x"),
             );
-            if resp.dragged() {
-                // Show the dragged value; every grid step applied would flush
-                // the ring with a fade.
-                app.ui.speed_drag = Some(s);
-            } else if resp.drag_stopped() {
-                let v = app.ui.speed_drag.take().unwrap_or(s);
+            let (held, apply) = slider_apply(
+                resp.dragged(),
+                resp.drag_stopped(),
+                resp.changed(),
+                app.ui.speed_drag,
+                s,
+            );
+            app.ui.speed_drag = held;
+            if let Some(v) = apply {
                 app.speed_action(Action::SetSpeed(v));
-            } else if resp.changed() {
-                // A click, wheel notch or arrow key: one step, applied now.
-                app.speed_action(Action::SetSpeed(s));
             }
             if ui
                 .add_enabled(app.cfg.speed != 1.0, egui::Button::new("Reset"))
@@ -705,6 +726,24 @@ mod tests {
     use egui::{Event, PointerButton, Pos2, Rect};
 
     const SCREEN: egui::Vec2 = egui::vec2(798.0, 1048.0);
+
+    #[test]
+    fn speed_slider_rule() {
+        // (dragged, drag_stopped, changed, held, slider value) -> (held, apply)
+        let cases = [
+            ((true, false, false, None, 1.3), (Some(1.3), None)),
+            ((true, false, false, Some(1.2), 1.3), (Some(1.3), None)),
+            ((false, true, false, Some(1.5), 1.0), (None, Some(1.5))),
+            ((false, true, false, None, 1.1), (None, Some(1.1))),
+            ((false, false, true, None, 0.95), (None, Some(0.95))),
+            ((false, false, false, Some(1.2), 1.0), (Some(1.2), None)),
+        ];
+        for (input, want) in cases {
+            let (dragged, stopped, changed, held, s) = input;
+            let got = slider_apply(dragged, stopped, changed, held, s);
+            assert_eq!(got, want, "{input:?}");
+        }
+    }
 
     /// Index and width of the widest `SECTIONS` label: only hovering it can widen the list.
     fn widest(ctx: &egui::Context) -> (usize, f32) {
