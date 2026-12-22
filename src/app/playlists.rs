@@ -710,4 +710,43 @@ mod tests {
         assert_eq!(cycled(0, 1, true), 0);
         assert_eq!(cycled(0, 0, false), 0);
     }
+
+    #[test]
+    fn deleting_playing_list_drops_prefetch() {
+        // Lists A, B, C with B visible; deletes B while `playing_list` is playing.
+        let delete_b = |playing_list: usize| {
+            let mut cfg = crate::config::Config::default();
+            cfg.video.enabled = false;
+            let (mut app, ports) = App::for_test(cfg, None);
+            app.playlists = ["A", "B", "C"]
+                .iter()
+                .enumerate()
+                .map(|(i, name)| {
+                    let mut pl = Playlist::new(*name);
+                    pl.add([crate::library::Track::from_path(PathBuf::from(format!(
+                        "/m/{i}.mp3"
+                    )))]);
+                    pl
+                })
+                .collect();
+            app.active = 1;
+            app.playing_list = playing_list;
+            app.delete_playlist(1);
+            (app, ports.commands.try_iter().collect::<Vec<_>>())
+        };
+
+        let (app, got) = delete_b(1);
+        assert!(
+            matches!(got[..], [crate::audio::Command::PrefetchNext(None)]),
+            "{got:?}"
+        );
+        let names: Vec<&str> = app.playlists.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, ["A", "C"]);
+        assert_eq!((app.active, app.playing_list), (1, 1));
+        assert!(app.cfg_changed.is_some());
+
+        let (app, got) = delete_b(0);
+        assert!(got.is_empty(), "{got:?}");
+        assert_eq!(app.playing_list, 0);
+    }
 }

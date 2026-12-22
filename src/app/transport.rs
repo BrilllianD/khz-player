@@ -610,4 +610,21 @@ mod tests {
             assert_eq!(backend_for(a, b, c), want, "{a} {b} {c}");
         }
     }
+
+    #[test]
+    fn stop_on_engine_sends_stop_only() {
+        let mut cfg = crate::config::Config::default();
+        cfg.video.enabled = false;
+        let (mut app, ports) = App::for_test(cfg, None);
+        assert_eq!(app.backend, Backend::Engine);
+        assert!(app.video_cur.is_none());
+        app.state = PlayerState::Playing;
+
+        app.t_stop();
+        let got: Vec<Command> = ports.commands.try_iter().collect();
+        assert!(matches!(got[..], [Command::Stop]), "{got:?}");
+        assert!(ports.mpris.try_recv().is_err());
+        // The engine's `StateChanged` sets the state.
+        assert_eq!(app.state, PlayerState::Playing);
+    }
 }

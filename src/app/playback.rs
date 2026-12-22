@@ -841,4 +841,109 @@ mod tests {
             Some("STOP AFTER SLEEP")
         );
     }
+
+    fn engine_app() -> (App, crate::app::TestPorts) {
+        let mut cfg = Config::default();
+        cfg.video.enabled = false;
+        App::for_test(cfg, None)
+    }
+
+    fn list_of(n: usize) -> Playlist {
+        let mut pl = Playlist::new("A");
+        pl.add((0..n).map(|i| Track::from_path(PathBuf::from(format!("/m/{i}.mp3")))));
+        pl
+    }
+
+    fn sent(ports: &crate::app::TestPorts) -> Vec<Command> {
+        ports.commands.try_iter().collect()
+    }
+
+    /// `prev` on row 1 of three, in `state`, `secs` seconds into the track.
+    fn prev_at(state: PlayerState, secs: u64) -> (Vec<Command>, Option<usize>) {
+        let (mut app, ports) = engine_app();
+        let mut pl = list_of(3);
+        pl.set_current(1);
+        app.playlists = vec![pl];
+        app.active = 0;
+        app.playing_list = 0;
+        app.state = state;
+        ports
+            .shared
+            .consumed
+            .store(secs * 48_000, std::sync::atomic::Ordering::Release);
+        app.prev();
+        (sent(&ports), app.playlists[0].current)
+    }
+
+    #[test]
+    fn prev_restarts_after_five_seconds() {
+        let (got, current) = prev_at(PlayerState::Playing, 6);
+        assert!(
+            matches!(got[..], [Command::Seek(d)] if d == Duration::ZERO),
+            "{got:?}"
+        );
+        assert_eq!(current, Some(1));
+
+        for (state, secs) in [(PlayerState::Playing, 5), (PlayerState::Paused, 6)] {
+            let (got, current) = prev_at(state, secs);
+            assert!(
+                matches!(&got[..], [Command::Load { path, play: true, .. }]
+                    if path == &PathBuf::from("/m/0.mp3")),
+                "{state:?} {secs}s: {got:?}"
+            );
+            assert_eq!(current, Some(0), "{state:?} {secs}s");
+        }
+    }
+
+    #[test]
+    fn play_from_stopped_starts_target_row() {
+        // `play` with nothing loaded, on a list with the given current and cursor rows.
+        let play = |current: usize, cursor: Option<usize>| {
+            let (mut app, ports) = engine_app();
+            let mut pl = list_of(3);
+            pl.current = Some(current);
+            pl.cursor = cursor;
+            app.playlists = vec![pl];
+            app.active = 0;
+            app.state = PlayerState::Stopped;
+            app.now = None;
+            app.play();
+            (sent(&ports), app.playlists[0].current)
+        };
+        for (current, cursor, want) in [(0, Some(2), 2), (1, None, 1)] {
+            let (got, now_current) = play(current, cursor);
+            assert!(
+                matches!(&got[..], [Command::Load { path, play: true, .. }]
+                    if path == &PathBuf::from(format!("/m/{want}.mp3"))),
+                "{got:?}"
+            );
+            assert_eq!(now_current, Some(want));
+        }
+
+        // A loaded, paused track resumes instead of loading.
+        let (mut app, ports) = engine_app();
+        app.playlists = vec![list_of(3)];
+        app.active = 0;
+        app.state = PlayerState::Paused;
+        app.now = Some(crate::audio::decoder::TrackInfo {
+            path: "/m/0.mp3".into(),
+            sample_rate: 48_000,
+            channels: 2,
+            duration: None,
+            kbps: None,
+            codec: String::new(),
+        });
+        app.play();
+        let got = sent(&ports);
+        assert!(matches!(got[..], [Command::Play]), "{got:?}");
+
+        let (mut app, ports) = engine_app();
+        app.playlists = vec![list_of(0)];
+        app.active = 0;
+        app.state = PlayerState::Stopped;
+        app.now = None;
+        app.play();
+        let got = sent(&ports);
+        assert!(got.is_empty(), "{got:?}");
+    }
 }
