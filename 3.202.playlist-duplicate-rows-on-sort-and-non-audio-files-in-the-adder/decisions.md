@@ -6,3 +6,11 @@ why: D18 default; keeps blocking probe off the common audio path and keeps the e
 evidence: inferred: src/library/adder.rs:108-142, src/library/tags.rs:26,299, recheck-g4.md RY17
 result: open
 
+## 2026-12-22T20:31:12Z — Bronnikov Aleksandr
+
+phase: -
+decision: Sort and randomize permute a Vec<usize> of row indices and remap current, cursor and queue through one private permute helper shared with move_selected; resume_at stays cleared and selection cleared as today
+why: RY16 fix sketch; move_selected already maps by index, one helper avoids a second remap copy
+evidence: inferred: src/playlist.rs:305-361
+result: open
+
