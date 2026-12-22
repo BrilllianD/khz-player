@@ -3615,6 +3615,151 @@ mod tests {
     }
 
     #[test]
+    fn gapless_pair_through_the_real_callback_is_continuous() {
+        let dir = crate::config::test_dir("engine-gapless-pair-callback");
+        let [a, b] = ["a.wav", "b.wav"].map(|n| dir.join(n));
+        // 480 Hz at 48 kHz: 100 frames per cycle, so A ends on a whole cycle
+        // and B continues the sine seamlessly (passthrough resampler).
+        write_tone_wav(&a, 48000, 0, 48000, 480.0);
+        write_tone_wav(&b, 48000, 0, 48000, 480.0);
+        let (mut e, events, ring) = test_engine();
+        let mut cb = crate::audio::output::test_callback(e.shared.clone(), ring, 48000);
+        let mut data = vec![0.0f32; 1024 * 2];
+        e.load(a, true, ReplayGain::default(), 1);
+        prefetch_now(&mut e, b);
+
+        let mut heard: Vec<f32> = Vec::with_capacity(96000);
+        let mut advanced = Vec::new();
+        let mut ended = false;
+        for _ in 0..1000 {
+            e.fill();
+            e.check_progress();
+            let consumed = e.consumed();
+            for ev in events.try_iter() {
+                match ev {
+                    Event::Advanced { info, token } => {
+                        assert_eq!(token, 2);
+                        assert_eq!(info.path, dir.join("b.wav"));
+                        advanced.push(consumed);
+                    }
+                    Event::TrackEnded { token } => {
+                        assert_eq!(token, 2);
+                        ended = true;
+                    }
+                    _ => {}
+                }
+            }
+            assert_eq!(
+                e.shared.play_until.load(Ordering::Acquire),
+                u64::MAX,
+                "play_until set during a normal gapless transition"
+            );
+            if ended {
+                break;
+            }
+            let before = e.shared.consumed.load(Ordering::Acquire);
+            cb(&mut data);
+            let after = e.shared.consumed.load(Ordering::Acquire);
+            for i in 0..(after - before) as usize {
+                heard.push(data[i * 2]);
+            }
+            assert_eq!(e.shared.play_until.load(Ordering::Acquire), u64::MAX);
+        }
+        assert_eq!(heard.len(), 96000, "missing or extra frames at the join");
+        assert!(ended, "no TrackEnded");
+        assert_eq!(advanced.len(), 1, "Advanced seen at {advanced:?}");
+        assert!(
+            advanced[0] >= 48000,
+            "Advanced at {}, before the mark 48000",
+            advanced[0]
+        );
+
+        for w in heard[1000..95000].windows(3) {
+            assert!(
+                !w.iter().all(|s| s.abs() < 1e-3),
+                "silent gap in the gapless output at {:?}",
+                w
+            );
+        }
+        let join_max = (47900..48100)
+            .map(|k| (heard[k + 1] - heard[k]).abs())
+            .fold(0.0f32, f32::max);
+        let ref_max = (10000..20000)
+            .map(|k| (heard[k + 1] - heard[k]).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            join_max <= 1.5 * ref_max,
+            "click at the join: delta {join_max}, reference max {ref_max}"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn load_after_revoke_is_audible() {
+        let dir = crate::config::test_dir("engine-load-after-revoke");
+        let [a, b, c] = ["a.wav", "b.wav", "c.wav"].map(|n| dir.join(n));
+        write_tone_wav(&a, 48000, 0, 24000, 440.0);
+        write_tone_wav(&b, 48000, 0, 48000, 440.0);
+        write_tone_wav(&c, 48000, 0, 48000, 440.0);
+        let (mut e, events, ring) = test_engine();
+        let mut cb = crate::audio::output::test_callback(e.shared.clone(), ring, 48000);
+        let mut data = vec![0.0f32; 1024 * 2];
+        e.load(a, true, ReplayGain::default(), 1);
+        prefetch_now(&mut e, b);
+        for _ in 0..1000 {
+            e.fill();
+            if !e.transitions.is_empty() {
+                break;
+            }
+            e.check_progress();
+            cb(&mut data);
+        }
+        assert!(!e.transitions.is_empty(), "no gapless switch");
+        e.handle(Command::PrefetchNext(None));
+
+        let mut ended = false;
+        for _ in 0..2000 {
+            e.fill();
+            e.check_progress();
+            for ev in events.try_iter() {
+                match ev {
+                    Event::TrackEnded { token } => {
+                        assert_eq!(token, 1);
+                        ended = true;
+                    }
+                    Event::Advanced { .. } => panic!("Advanced after revoke"),
+                    _ => {}
+                }
+            }
+            if ended {
+                break;
+            }
+            cb(&mut data);
+        }
+        assert!(ended, "no TrackEnded for the revoked successor");
+
+        e.load(c, true, ReplayGain::default(), 3);
+        let mut loud = 0;
+        for _ in 0..24 {
+            e.fill();
+            e.check_progress();
+            cb(&mut data);
+            for i in 0..data.len() / 2 {
+                if data[i * 2].abs() > 0.01 {
+                    loud += 1;
+                }
+            }
+        }
+        assert!(loud >= 20000, "only {loud} audible frames after load");
+        assert_eq!(
+            e.shared.play_until.load(Ordering::Acquire),
+            u64::MAX,
+            "play_until not cleared after the revoke flush"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn repeated_prefetch_updates_gain_without_reopening() {
         let dir = crate::config::test_dir("engine-gain-reprefetch");
         let b = dir.join("b.wav");
