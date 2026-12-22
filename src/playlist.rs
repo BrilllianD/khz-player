@@ -140,29 +140,6 @@ impl Playlist {
         }
     }
 
-    /// Re-targets the queue after a reorder: `paths` are the queued tracks'
-    /// paths, taken before it. Each maps to its first row; misses and
-    /// duplicates drop out.
-    fn requeue_by_paths(&mut self, paths: Vec<std::path::PathBuf>) {
-        let mut queue = VecDeque::new();
-        for p in paths {
-            if let Some(i) = self.tracks.iter().position(|t| t.path == p)
-                && !queue.contains(&i)
-            {
-                queue.push_back(i);
-            }
-        }
-        self.queue = queue;
-    }
-
-    fn queued_paths(&self) -> Vec<std::path::PathBuf> {
-        self.queue
-            .iter()
-            .filter_map(|&q| self.tracks.get(q))
-            .map(|t| t.path.clone())
-            .collect()
-    }
-
     pub fn add(&mut self, tracks: impl IntoIterator<Item = Track>) {
         self.tracks.extend(tracks);
         self.invalidate_shuffle();
@@ -301,26 +278,42 @@ impl Playlist {
         self.remove(&dups);
     }
 
-    /// Reorders tracks with `cmp`, keeping `current` on the same track.
+    /// Reorders tracks with `cmp`, keeping current, cursor and queue on their rows.
     pub fn sort_by<F>(&mut self, mut cmp: F)
     where
         F: FnMut(&Track, &Track) -> std::cmp::Ordering,
     {
-        self.reorder_by_path(|tracks| tracks.sort_by(|a, b| cmp(a, b)));
+        let mut order: Vec<usize> = (0..self.len()).collect();
+        order.sort_by(|&a, &b| cmp(&self.tracks[a], &self.tracks[b]));
+        self.reorder(order);
     }
 
-    /// Reorders the tracks with `reorder`, keeping current, cursor and queue on their tracks.
-    fn reorder_by_path(&mut self, reorder: impl FnOnce(&mut Vec<Track>)) {
-        let cur_path = self.current_track().map(|t| t.path.clone());
-        let cursor_path = self
-            .cursor
-            .and_then(|c| self.tracks.get(c))
-            .map(|t| t.path.clone());
-        let queued = self.queued_paths();
-        reorder(&mut self.tracks);
-        self.requeue_by_paths(queued);
-        self.current = cur_path.and_then(|p| self.tracks.iter().position(|t| t.path == p));
-        self.cursor = cursor_path.and_then(|p| self.tracks.iter().position(|t| t.path == p));
+    /// Moves the tracks into `order` (`order[new] = old`) and takes current,
+    /// queue and cursor along; out-of-range entries drop out. Returns
+    /// `new_pos` (`new_pos[old] = new`).
+    fn permute(&mut self, order: &[usize]) -> Vec<usize> {
+        let mut new_pos = vec![0; order.len()];
+        for (new, &old) in order.iter().enumerate() {
+            new_pos[old] = new;
+        }
+        let mut old: Vec<Option<Track>> = std::mem::take(&mut self.tracks)
+            .into_iter()
+            .map(Some)
+            .collect();
+        self.tracks = order
+            .iter()
+            .map(|&i| old[i].take().expect("index used once"))
+            .collect();
+        let at = |i: usize| new_pos.get(i).copied();
+        self.current = self.current.and_then(at);
+        self.queue = self.queue.iter().copied().filter_map(at).collect();
+        self.cursor = self.cursor.and_then(at);
+        new_pos
+    }
+
+    /// `permute` for a whole-list reorder, which drops selection and resume point.
+    fn reorder(&mut self, order: Vec<usize>) {
+        self.permute(&order);
         self.resume_at = None;
         self.selected.clear();
         self.anchor = None;
@@ -343,22 +336,8 @@ impl Playlist {
         if order.iter().enumerate().all(|(new, &old)| new == old) {
             return false;
         }
-        let mut new_pos = vec![0; n];
-        for (new, &old) in order.iter().enumerate() {
-            new_pos[old] = new;
-        }
-        let mut old: Vec<Option<Track>> = std::mem::take(&mut self.tracks)
-            .into_iter()
-            .map(Some)
-            .collect();
-        self.tracks = order
-            .iter()
-            .map(|&i| old[i].take().expect("index used once"))
-            .collect();
+        let new_pos = self.permute(&order);
         let at = |i: usize| new_pos.get(i).copied();
-        self.current = self.current.and_then(at);
-        self.queue = self.queue.iter().copied().filter_map(at).collect();
-        self.cursor = self.cursor.filter(|&c| c < n).map(|c| new_pos[c]);
         self.resume_at = self.resume_at.map(|r| if r < n { new_pos[r] } else { r });
         self.anchor = self.anchor.and_then(at);
         self.selected = self.selected.iter().copied().filter_map(at).collect();
@@ -430,9 +409,11 @@ impl Playlist {
         self.dirty = true;
     }
 
-    /// Shuffles the track order, keeping current, cursor and queue on their tracks.
+    /// Shuffles the track order, keeping current, cursor and queue on their rows.
     pub fn randomize(&mut self) {
-        self.reorder_by_path(|tracks| tracks.shuffle(&mut rand::rng()));
+        let mut order: Vec<usize> = (0..self.len()).collect();
+        order.shuffle(&mut rand::rng());
+        self.reorder(order);
     }
 
     /// Applies a row click to cursor, selection and anchor.
@@ -1522,6 +1503,47 @@ mod tests {
         for _ in 0..20 {
             p.randomize();
             check(&p);
+        }
+    }
+
+    #[test]
+    fn sort_keeps_current_on_the_playing_duplicate() {
+        let mut p = Playlist::new("t");
+        p.add([("/a", "a0"), ("/b", "b"), ("/a", "a2")].map(|(path, title)| {
+            let mut t = Track::from_path(PathBuf::from(path));
+            t.title = Some(title.into());
+            t
+        }));
+        p.set_current(2);
+        p.cursor = Some(2);
+        p.enqueue(0);
+        p.enqueue(2);
+        p.sort_by(|a, b| a.path.cmp(&b.path));
+        assert_eq!(p.current, Some(1));
+        assert_eq!(p.cursor, Some(1));
+        assert_eq!(p.queue, VecDeque::from([0, 1]));
+        assert_eq!(p.tracks[1].title.as_deref(), Some("a2"));
+    }
+
+    #[test]
+    fn randomize_keeps_rows_with_duplicates() {
+        let mut p = Playlist::new("t");
+        p.add((0..8).map(|i| {
+            let mut t = Track::from_path(PathBuf::from(["/x", "/y"][i % 2]));
+            t.title = Some(format!("t{i}"));
+            t
+        }));
+        p.set_current(5);
+        p.cursor = Some(3);
+        p.enqueue(1);
+        p.enqueue(7);
+        let title = |p: &Playlist, i: usize| p.tracks[i].title.clone().unwrap();
+        for _ in 0..20 {
+            p.randomize();
+            assert_eq!(title(&p, p.current.unwrap()), "t5");
+            assert_eq!(title(&p, p.cursor.unwrap()), "t3");
+            let queued: Vec<String> = p.queue.iter().map(|&q| title(&p, q)).collect();
+            assert_eq!(queued, ["t1", "t7"]);
         }
     }
 }

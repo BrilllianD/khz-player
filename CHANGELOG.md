@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Sort and Randomize keep the playing row, the cursor and queued rows on the same entry when a
+  track appears more than once; two queued copies stay queued.
 - The sleep timer now fades the volume of video playback too, and a video that fails to load no
   longer stays named as the playing track in the window title and track display.
 - The system media controls keep the cover and the playback position when the tags of the playing
