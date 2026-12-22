@@ -388,16 +388,12 @@ impl Decoder {
             .map_err(|e| anyhow!("unsupported codec: {e}"))?;
         // An mp4's sample table leaves out video, cover art and the container. It counts the
         // whole media, also what an edit crops away.
-        let (bytes, span) = match trak.and_then(|t| t.sample_bytes) {
-            Some(bytes) => {
-                let media = time_base
-                    .zip(track.duration)
-                    .and_then(|(tb, d)| tb.calc_duration(d))
-                    .and_then(|t| Duration::try_from_secs_f64(t.as_secs_f64()).ok());
-                (bytes, media.or(duration))
-            }
-            None => (size, duration),
-        };
+        let media = time_base
+            .zip(track.duration)
+            .and_then(|(tb, d)| tb.calc_duration(d))
+            .and_then(|t| Duration::try_from_secs_f64(t.as_secs_f64()).ok());
+        let (bytes, span) =
+            bitrate_source(trak.and_then(|t| t.sample_bytes), media, size, duration);
         let kbps = span
             .filter(|d| d.as_secs_f64() > 0.5)
             .map(|d| (bytes as f64 * 8.0 / d.as_secs_f64() / 1000.0).round() as u32)
@@ -729,6 +725,20 @@ fn sanitize(s: &mut [f32]) {
         } else {
             *x = 0.0;
         }
+    }
+}
+
+/// The byte count and time span that the average bitrate divides: the sample bytes over the whole
+/// media, which they count, else the file size over the playback duration.
+fn bitrate_source(
+    sample_bytes: Option<u64>,
+    media: Option<Duration>,
+    size: u64,
+    duration: Option<Duration>,
+) -> (u64, Option<Duration>) {
+    match (sample_bytes, media) {
+        (Some(bytes), Some(media)) => (bytes, Some(media)),
+        _ => (size, duration),
     }
 }
 
@@ -1502,6 +1512,15 @@ mod tests {
             "{:?}",
             full.info.kbps
         );
+    }
+
+    #[test]
+    fn sample_bytes_are_never_divided_by_the_edited_duration() {
+        let media = Some(Duration::from_secs(100));
+        let edited = Some(Duration::from_secs(10));
+        assert_eq!(bitrate_source(Some(800), media, 900, edited), (800, media));
+        assert_eq!(bitrate_source(Some(800), None, 900, edited), (900, edited));
+        assert_eq!(bitrate_source(None, media, 900, edited), (900, edited));
     }
 
     /// Copy of the mp4 at `p` with the duration of its one-entry `elst` mapped by `f`.

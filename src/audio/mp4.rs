@@ -585,6 +585,16 @@ mod tests {
     }
 
     #[test]
+    fn edit_in_a_later_block_is_found() {
+        // More than one read block of either version: 5461 v0 entries, 3276 v1.
+        let mut entries = vec![(1, -1, 1); 6000];
+        entries.push((1000, 1024, 1));
+        for version in [0, 1] {
+            assert_eq!(edit_of(version, &entries), ONE_SECOND);
+        }
+    }
+
+    #[test]
     fn large_size_table_is_summed_in_bounded_blocks() {
         let sizes: Vec<u32> = (0..50_000).map(|i| i % 1000 + 1).collect();
         let list = elst(0, &[(1000, 1024, 1)]);
