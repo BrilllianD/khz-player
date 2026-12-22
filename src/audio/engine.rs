@@ -605,43 +605,49 @@ impl Engine {
     /// a candidate and makes it current only once the seek succeeded, so a
     /// failed seek leaves the successor and its transition in place. A failed
     /// reopen falls back to seeking the successor.
-    fn seek_heard(&mut self, pos: Duration) -> bool {
+    fn seek_heard(&mut self, pos: Duration) {
         let Some(path) = self
             .last_path
             .clone()
             .filter(|_| !self.transitions.is_empty())
         else {
-            return self.seek(pos);
+            self.seek(pos);
+            return;
         };
         let mut d = match guard(|| (self.reopen)(&path)) {
             Ok(d) => d,
             Err(e) => {
                 tracing::warn!("reopen {}: {e:#}", path.display());
-                return self.seek(pos);
+                self.seek(pos);
+                return;
             }
         };
         let target = seek_target(pos, d.info.duration);
         let reached = match guard(|| d.seek(target)) {
             Ok(reached) => reached,
             Err(e) => {
-                tracing::warn!("seek: {e:#}");
-                self.emit(Event::Error {
-                    path: None,
-                    msg: format!("{e:#}"),
-                });
-                return false;
+                self.emit_seek_error(&e);
+                return;
             }
         };
         if let Err(e) = self.open_current(d, self.last_gain) {
             tracing::warn!("reopen {}: {e:#}", path.display());
-            return self.seek(pos);
+            self.seek(pos);
+            return;
         }
         let (_, info, gain, token) = self.transitions.pop_front().expect("front");
         self.transitions.clear();
         self.cancel_prefetch();
         self.prefetch(Some((info.path, gain, token)));
         self.seeked(reached);
-        true
+    }
+
+    fn emit_seek_error(&mut self, e: &anyhow::Error) {
+        tracing::warn!("seek: {e:#}");
+        self.emit(Event::Error {
+            path: None,
+            msg: format!("{e:#}"),
+        });
     }
 
     /// Seeks the current track; every target is clamped to 0.5 s before the
@@ -649,7 +655,7 @@ impl Engine {
     /// the clock and pending transitions stay as they were. Returns success.
     fn seek(&mut self, pos: Duration) -> bool {
         // Also the drain after a revoked successor (< 0.3 s): Seek, SeekRelMs and
-        // Play are silent no-ops there.
+        // Play reach this through `seek_heard` and are silent no-ops there.
         let Some(cur) = self.cur.as_mut() else {
             return false;
         };
@@ -658,11 +664,7 @@ impl Engine {
         let reached = match guard(|| cur.decoder.seek(target)) {
             Ok(reached) => reached,
             Err(e) => {
-                tracing::warn!("seek: {e:#}");
-                self.emit(Event::Error {
-                    path: None,
-                    msg: format!("{e:#}"),
-                });
+                self.emit_seek_error(&e);
                 return false;
             }
         };
@@ -3618,28 +3620,35 @@ mod tests {
     fn gapless_pair_through_the_real_callback_is_continuous() {
         let dir = crate::config::test_dir("engine-gapless-pair-callback");
         let [a, b] = ["a.wav", "b.wav"].map(|n| dir.join(n));
-        // 480 Hz at 48 kHz: 100 frames per cycle, so A ends on a whole cycle
-        // and B continues the sine seamlessly (passthrough resampler).
+        // 480 and 240 Hz at 48 kHz are whole cycles per file: A ends on a whole
+        // cycle and B starts at phase 0, so the join is smooth, while the two
+        // tracks remain distinguishable by waveform.
         write_tone_wav(&a, 48000, 0, 48000, 480.0);
-        write_tone_wav(&b, 48000, 0, 48000, 480.0);
+        write_tone_wav(&b, 48000, 0, 48000, 240.0);
         let (mut e, events, ring) = test_engine();
         let mut cb = crate::audio::output::test_callback(e.shared.clone(), ring, 48000);
         let mut data = vec![0.0f32; 1024 * 2];
         e.load(a, true, ReplayGain::default(), 1);
+        // The load's flush waits for the first callback to acknowledge it.
+        cb(&mut data);
+        assert!(data.iter().all(|&s| s == 0.0), "audio during load flush");
         prefetch_now(&mut e, b);
 
         let mut heard: Vec<f32> = Vec::with_capacity(96000);
         let mut advanced = Vec::new();
+        let mut crossed_at = None;
         let mut ended = false;
         for _ in 0..1000 {
             e.fill();
             e.check_progress();
             let consumed = e.consumed();
+            let mut advanced_now = false;
             for ev in events.try_iter() {
                 match ev {
                     Event::Advanced { info, token } => {
                         assert_eq!(token, 2);
                         assert_eq!(info.path, dir.join("b.wav"));
+                        advanced_now = true;
                         advanced.push(consumed);
                     }
                     Event::TrackEnded { token } => {
@@ -3648,6 +3657,13 @@ mod tests {
                     }
                     _ => {}
                 }
+            }
+            if consumed >= 48000 && crossed_at.is_none() {
+                crossed_at = Some(consumed);
+                assert!(
+                    advanced_now,
+                    "Advanced missing on the first check_progress at/after mark 48000 (consumed {consumed})"
+                );
             }
             assert_eq!(
                 e.shared.play_until.load(Ordering::Acquire),
@@ -3660,6 +3676,12 @@ mod tests {
             let before = e.shared.consumed.load(Ordering::Acquire);
             cb(&mut data);
             let after = e.shared.consumed.load(Ordering::Acquire);
+            let want = (96000usize.saturating_sub(before as usize)).min(1024);
+            assert_eq!(
+                (after - before) as usize,
+                want,
+                "callback underrun at frame {before}"
+            );
             for i in 0..(after - before) as usize {
                 heard.push(data[i * 2]);
             }
@@ -3668,12 +3690,30 @@ mod tests {
         assert_eq!(heard.len(), 96000, "missing or extra frames at the join");
         assert!(ended, "no TrackEnded");
         assert_eq!(advanced.len(), 1, "Advanced seen at {advanced:?}");
-        assert!(
-            advanced[0] >= 48000,
-            "Advanced at {}, before the mark 48000",
-            advanced[0]
+        assert_eq!(
+            Some(advanced[0]),
+            crossed_at,
+            "Advanced not reported on the first check_progress at/after mark 48000"
         );
 
+        let sample = |freq: f32, n: usize| {
+            0.5 * (2.0 * std::f32::consts::PI * freq * n as f32 / 48000.0).sin()
+        };
+        for (&s, n) in heard[2000..47000].iter().zip(2000..47000) {
+            assert!(
+                (s - sample(480.0, n)).abs() < 2e-3,
+                "A frame {n}: {s} vs {}",
+                sample(480.0, n)
+            );
+        }
+        for (&s, n) in heard[49000..94000].iter().zip(49000..94000) {
+            let b = n - 48000;
+            assert!(
+                (s - sample(240.0, b)).abs() < 2e-3,
+                "B frame {b}: {s} vs {}",
+                sample(240.0, b)
+            );
+        }
         for w in heard[1000..95000].windows(3) {
             assert!(
                 !w.iter().all(|s| s.abs() < 1e-3),
@@ -4681,23 +4721,39 @@ mod tests {
         e: &mut Engine,
         events: &Receiver<Event>,
         ring: &mut rtrb::Consumer<f32>,
+        min_frames: usize,
     ) -> Vec<f32> {
         let mut out = Vec::new();
         let mut ended = false;
         for _ in 0..5000 {
             e.fill();
             e.check_progress();
-            if events
-                .try_iter()
-                .any(|ev| matches!(ev, Event::TrackEnded { .. }))
-            {
-                ended = true;
+            for ev in events.try_iter() {
+                match ev {
+                    Event::TrackEnded { token } => {
+                        assert_eq!(token, 1);
+                        ended = true;
+                    }
+                    Event::Error { path, msg } => {
+                        panic!("playback error for {path:?}: {msg}")
+                    }
+                    Event::LoadFailed { path, msg, .. } => {
+                        panic!("load failed for {}: {msg}", path.display())
+                    }
+                    _ => {}
+                }
+            }
+            if ended {
                 break;
             }
             take_left(e, ring, 777, &mut out);
         }
         assert!(ended, "no TrackEnded");
-        assert!(!out.is_empty(), "no samples taken");
+        assert!(
+            out.len() >= min_frames,
+            "only {} frames, need at least {min_frames}",
+            out.len()
+        );
         out
     }
 
@@ -4714,7 +4770,7 @@ mod tests {
         );
         let (mut e, events, mut ring) = test_engine();
         e.load(p, true, ReplayGain::default(), 1);
-        let out = float_wav_to_end(&mut e, &events, &mut ring);
+        let out = float_wav_to_end(&mut e, &events, &mut ring, 96000);
         std::fs::remove_dir_all(dir).unwrap();
         assert!(
             out.iter().all(|s| s.is_finite()),
@@ -4729,7 +4785,7 @@ mod tests {
         write_float_tone_wav(&p, 44100, 44100 * 2, 440.0, &[(22050, 1e20)]);
         let (mut e, events, mut ring) = test_engine();
         e.load(p, true, ReplayGain::default(), 1);
-        let out = float_wav_to_end(&mut e, &events, &mut ring);
+        let out = float_wav_to_end(&mut e, &events, &mut ring, 96000);
         std::fs::remove_dir_all(dir).unwrap();
         assert!(
             out.iter()
@@ -4751,7 +4807,7 @@ mod tests {
         );
         let (mut e, events, mut ring) = tempo_engine(1.5);
         e.load(p, true, ReplayGain::default(), 1);
-        let out = float_wav_to_end(&mut e, &events, &mut ring);
+        let out = float_wav_to_end(&mut e, &events, &mut ring, 64000);
         std::fs::remove_dir_all(dir).unwrap();
         assert!(
             out.iter().all(|s| s.is_finite()),

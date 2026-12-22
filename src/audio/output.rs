@@ -411,6 +411,9 @@ pub(crate) fn test_callback(
     }
 }
 
+#[cfg(test)]
+type CallbackHook = Box<dyn FnMut(&Shared) + Send>;
+
 struct CallbackState {
     shared: Arc<Shared>,
     ring: rtrb::Consumer<f32>,
@@ -424,6 +427,10 @@ struct CallbackState {
     gain: (f32, f32),
     gain_step: f32,
     retired: Arc<AtomicBool>,
+    #[cfg(test)]
+    before_pop: Option<CallbackHook>,
+    #[cfg(test)]
+    before_flush_ack: Option<CallbackHook>,
 }
 
 impl CallbackState {
@@ -450,6 +457,10 @@ impl CallbackState {
             gain,
             gain_step: 1.0 / (rate as f32 * GAIN_RAMP_SECONDS).max(1.0),
             retired,
+            #[cfg(test)]
+            before_pop: None,
+            #[cfg(test)]
+            before_flush_ack: None,
         }
     }
 
@@ -485,15 +496,24 @@ impl CallbackState {
         }
 
         let work = &mut self.work[..frames * 2];
+        let consumed = shared.consumed.load(Ordering::Acquire);
         let until = shared
             .play_until
             .load(Ordering::Acquire)
-            .saturating_sub(shared.consumed.load(Ordering::Acquire));
+            .saturating_sub(consumed);
         let avail = (self.ring.slots() / 2)
             .min(frames)
             .min(until.min(frames as u64) as usize);
+        #[cfg(test)]
+        if let Some(hook) = self.before_pop.as_mut() {
+            hook(shared);
+        }
         let (got, _) = self.ring.pop_partial_slice(&mut work[..avail * 2]);
-        let got = got.len() / 2;
+        // Re-check the limit after popping: a revoke that landed between the
+        // load and the pop may have lowered it. Frames popped past it belong
+        // to the revoked successor and are dropped.
+        let limit = shared.play_until.load(Ordering::Acquire);
+        let got = (got.len() / 2).min(limit.saturating_sub(consumed).min(frames as u64) as usize);
         work[got * 2..].fill(0.0);
         for s in &mut work[..got * 2] {
             if !s.is_finite() {
@@ -557,6 +577,10 @@ impl CallbackState {
         self.fade = 0.0;
         self.eq.reset();
         self.shared.play_until.store(u64::MAX, Ordering::Release);
+        #[cfg(test)]
+        if let Some(hook) = self.before_flush_ack.as_mut() {
+            hook(&self.shared);
+        }
         self.shared.flush.store(false, Ordering::Release);
     }
 }
@@ -808,15 +832,55 @@ mod tests {
     }
 
     #[test]
+    fn fill_honors_limit_set_between_load_and_pop() {
+        let shared = Arc::new(Shared::new(1.0, 0.0));
+        let (ring, mut st) = playing_tone(&shared);
+        // playing_tone has consumed 256 frames. The limit arrives after the
+        // callback computed `avail` and before it pops.
+        st.before_pop = Some(Box::new(|shared| {
+            shared.play_until.store(356, Ordering::Release);
+        }));
+
+        let mut out = vec![1.0f32; 200 * 2];
+        st.fill(&mut out);
+
+        assert_eq!(shared.consumed.load(Ordering::Acquire), 356);
+        for i in 0..100 {
+            assert!((out[i * 2] - tone(256 + i)).abs() < 1e-3, "frame {i}");
+        }
+        assert!(out[100 * 2..].iter().all(|&s| s == 0.0));
+        assert_eq!(
+            ring.slots(),
+            8192 - (4096 - 456) * 2,
+            "popped frames not dropped"
+        );
+    }
+
+    #[test]
     fn flush_ack_clears_play_until() {
         let shared = Arc::new(Shared::new(1.0, 0.0));
         let (_ring, mut st) = playing_tone(&shared);
         shared.play_until.store(300, Ordering::Release);
         shared.flush.store(true, Ordering::Release);
+        let hooked = Arc::new(AtomicBool::new(false));
+        let flag = hooked.clone();
+        st.before_flush_ack = Some(Box::new(move |shared| {
+            assert!(
+                shared.flush.load(Ordering::Acquire),
+                "flush acknowledged before play_until was cleared"
+            );
+            assert_eq!(
+                shared.play_until.load(Ordering::Acquire),
+                u64::MAX,
+                "play_until not cleared before the flush acknowledgement"
+            );
+            flag.store(true, Ordering::Release);
+        }));
 
         let mut out = vec![1.0f32; (FADE_FRAMES + 224) * 2];
         st.fill(&mut out);
 
+        assert!(hooked.load(Ordering::Acquire), "flush ack hook never ran");
         assert_eq!(shared.play_until.load(Ordering::Acquire), u64::MAX);
         assert!(!shared.flush.load(Ordering::Acquire));
     }
