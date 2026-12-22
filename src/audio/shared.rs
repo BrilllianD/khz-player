@@ -31,6 +31,10 @@ pub struct Shared {
     pub out_rate: AtomicU32,
     /// Frames taken from the ring by the callback since startup (monotonic).
     pub consumed: AtomicU64,
+    /// Frame in the `consumed` domain at which the callback stops taking
+    /// frames from the ring; `u64::MAX` means no limit. Set by the engine when
+    /// it revokes a gapless successor, reset by the callback's flush ack.
+    pub play_until: AtomicU64,
     /// Value of `consumed` that corresponds to position 0 of the current track.
     /// Negative after seeking forward early in the session.
     pub track_start: AtomicI64,
@@ -74,6 +78,7 @@ impl Shared {
         Self {
             out_rate: AtomicU32::new(48000),
             consumed: AtomicU64::new(0),
+            play_until: AtomicU64::new(u64::MAX),
             track_start: AtomicI64::new(0),
             speed: AtomicF32::new(1.0),
             flush: AtomicBool::new(false),

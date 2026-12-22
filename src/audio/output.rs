@@ -485,7 +485,13 @@ impl CallbackState {
         }
 
         let work = &mut self.work[..frames * 2];
-        let avail = (self.ring.slots() / 2).min(frames);
+        let until = shared
+            .play_until
+            .load(Ordering::Acquire)
+            .saturating_sub(shared.consumed.load(Ordering::Acquire));
+        let avail = (self.ring.slots() / 2)
+            .min(frames)
+            .min(until.min(frames as u64) as usize);
         let (got, _) = self.ring.pop_partial_slice(&mut work[..avail * 2]);
         let got = got.len() / 2;
         work[got * 2..].fill(0.0);
@@ -550,6 +556,7 @@ impl CallbackState {
         }
         self.fade = 0.0;
         self.eq.reset();
+        self.shared.play_until.store(u64::MAX, Ordering::Release);
         self.shared.flush.store(false, Ordering::Release);
     }
 }
@@ -777,6 +784,41 @@ mod tests {
                 "flush state after call {call}"
             );
         }
+    }
+
+    #[test]
+    fn fill_stops_at_play_until() {
+        let shared = Arc::new(Shared::new(1.0, 0.0));
+        let (ring, mut st) = playing_tone(&shared);
+        shared.play_until.store(256 + 100, Ordering::Release);
+
+        let mut out = vec![1.0f32; 200 * 2];
+        st.fill(&mut out);
+
+        assert_eq!(shared.consumed.load(Ordering::Acquire), 356);
+        for i in 0..100 {
+            assert!((out[i * 2] - tone(256 + i)).abs() < 1e-3, "frame {i}");
+        }
+        assert!(out[100 * 2..].iter().all(|&s| s == 0.0));
+        assert_eq!(
+            ring.slots(),
+            8192 - (4096 - 356) * 2,
+            "ring frames lost before the mark"
+        );
+    }
+
+    #[test]
+    fn flush_ack_clears_play_until() {
+        let shared = Arc::new(Shared::new(1.0, 0.0));
+        let (_ring, mut st) = playing_tone(&shared);
+        shared.play_until.store(300, Ordering::Release);
+        shared.flush.store(true, Ordering::Release);
+
+        let mut out = vec![1.0f32; (FADE_FRAMES + 224) * 2];
+        st.fill(&mut out);
+
+        assert_eq!(shared.play_until.load(Ordering::Acquire), u64::MAX);
+        assert!(!shared.flush.load(Ordering::Acquire));
     }
 
     #[test]

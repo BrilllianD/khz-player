@@ -889,6 +889,9 @@ impl Engine {
             if let Some(&(mark, ..)) = self.transitions.front() {
                 // The successor is already decoding: revoke it. The predecessor
                 // ends at its last frame, through the EOF branch of `check_progress`.
+                self.shared
+                    .play_until
+                    .store(mark.max(0) as u64, Ordering::Release);
                 self.transitions.clear();
                 self.cur = None;
                 self.eof = true;
@@ -1184,6 +1187,9 @@ impl Engine {
                 .as_ref()
                 .is_some_and(|c| c.tempo.as_ref().is_some_and(|t| t.held))
         {
+            if self.shared.play_until.load(Ordering::Acquire) != u64::MAX {
+                self.flush();
+            }
             self.cur = None;
             self.eof = false;
             self.set_state(PlayerState::Stopped);
@@ -3530,6 +3536,81 @@ mod tests {
         assert_eq!(ended, 1);
         assert_eq!(e.state, PlayerState::Stopped);
         assert_eq!(e.last_path.as_ref(), Some(&a));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn revoked_successor_plays_no_frame_after_the_mark() {
+        let dir = crate::config::test_dir("engine-window-revoke-callback");
+        let [a, b] = ["a.wav", "b.wav"].map(|n| dir.join(n));
+        write_tone_wav(&a, 48000, 0, 24000, 440.0);
+        write_tone_wav(&b, 48000, 0, 48000, 440.0);
+        let (mut e, events, ring) = test_engine();
+        let mut cb = crate::audio::output::test_callback(e.shared.clone(), ring, 48000);
+        let mut data = vec![0.0f32; 1024 * 2];
+        e.load(a, true, ReplayGain::default(), 1);
+        prefetch_now(&mut e, b);
+        for _ in 0..1000 {
+            e.fill();
+            if !e.transitions.is_empty() {
+                break;
+            }
+            e.check_progress();
+            cb(&mut data);
+        }
+        let mark = e.transitions.front().map(|&(m, ..)| m).expect("mark");
+        e.handle(Command::PrefetchNext(None));
+        assert_eq!(
+            e.shared.play_until.load(Ordering::Acquire),
+            mark.max(0) as u64,
+            "revoke did not set play_until"
+        );
+
+        let mut ended = false;
+        for _ in 0..2000 {
+            e.fill();
+            e.check_progress();
+            for ev in events.try_iter() {
+                match ev {
+                    Event::TrackEnded { token } => {
+                        assert_eq!(token, 1);
+                        ended = true;
+                    }
+                    Event::Advanced { .. } => panic!("Advanced after revoke"),
+                    _ => {}
+                }
+            }
+            let before = e.shared.consumed.load(Ordering::Acquire);
+            cb(&mut data);
+            let after = e.shared.consumed.load(Ordering::Acquire);
+            assert!(after <= mark as u64, "consumed {after} past mark {mark}");
+            for i in 0..data.len() / 2 {
+                if before + i as u64 >= mark as u64 {
+                    assert_eq!(
+                        (data[i * 2], data[i * 2 + 1]),
+                        (0.0, 0.0),
+                        "frame {} at/past mark {mark} is audible",
+                        before + i as u64
+                    );
+                }
+            }
+            if ended {
+                break;
+            }
+        }
+        assert!(ended, "no TrackEnded");
+        for _ in 0..10 {
+            e.check_progress();
+            data.fill(1.0);
+            cb(&mut data);
+            assert!(
+                data.iter().all(|&s| s == 0.0),
+                "audio after TrackEnded: {:?}",
+                &data[..data.len().min(8)]
+            );
+        }
+        assert_eq!(e.shared.play_until.load(Ordering::Acquire), u64::MAX);
+        assert!(!e.shared.flush.load(Ordering::Acquire));
         std::fs::remove_dir_all(dir).unwrap();
     }
 
