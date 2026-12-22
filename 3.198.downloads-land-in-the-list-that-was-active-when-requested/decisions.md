@@ -6,3 +6,11 @@ why: running, waiting and retry all address the row by the same id, so one map c
 evidence: inferred: src/app/downloads.rs:58-82 requests map keyed by id; retry reuses the id (:164-181)
 result: open
 
+## 2026-12-22T20:13:55Z — Bronnikov Aleksandr
+
+phase: -
+decision: A download whose list was deleted falls back to the list active when its next file arrives, shows one notice, and its stored target is pinned to that list
+why: D4 default; pinning gives exactly one notice per row and keeps later files and a retry in the same list
+evidence: inferred: D4 accepted 2026-12-22; retarget gives Dropped (src/app/playlists.rs:507-512)
+result: open
+
