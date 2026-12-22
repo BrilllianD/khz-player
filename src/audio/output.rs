@@ -430,6 +430,8 @@ struct CallbackState {
     #[cfg(test)]
     before_pop: Option<CallbackHook>,
     #[cfg(test)]
+    after_commit: Option<CallbackHook>,
+    #[cfg(test)]
     before_flush_ack: Option<CallbackHook>,
 }
 
@@ -459,6 +461,8 @@ impl CallbackState {
             retired,
             #[cfg(test)]
             before_pop: None,
+            #[cfg(test)]
+            after_commit: None,
             #[cfg(test)]
             before_flush_ack: None,
         }
@@ -513,15 +517,30 @@ impl CallbackState {
         // load and the pop may have lowered it. Frames popped past it belong
         // to the revoked successor and are dropped.
         let limit = shared.play_until.load(Ordering::Acquire);
-        let got = (got.len() / 2).min(limit.saturating_sub(consumed).min(frames as u64) as usize);
+        let mut got = (got.len() / 2).min(limit.saturating_sub(consumed).min(frames as u64) as usize);
+        if got > 0 {
+            // The commit point: a revoke store that precedes this in the
+            // total order is seen by the load below; one ordered after it
+            // crossed a mark the frames were already committed before.
+            shared.consumed.fetch_add(got as u64, Ordering::SeqCst);
+        }
+        #[cfg(test)]
+        if let Some(hook) = self.after_commit.as_mut() {
+            hook(shared);
+        }
+        let limit = shared.play_until.load(Ordering::SeqCst);
+        let kept = (limit.saturating_sub(consumed) as usize).min(got);
+        if kept < got {
+            shared
+                .consumed
+                .fetch_sub((got - kept) as u64, Ordering::SeqCst);
+            got = kept;
+        }
         work[got * 2..].fill(0.0);
         for s in &mut work[..got * 2] {
             if !s.is_finite() {
                 *s = 0.0;
             }
-        }
-        if got > 0 {
-            shared.consumed.fetch_add(got as u64, Ordering::AcqRel);
         }
 
         let params = shared.eq_params();
@@ -839,6 +858,31 @@ mod tests {
         // callback computed `avail` and before it pops.
         st.before_pop = Some(Box::new(|shared| {
             shared.play_until.store(356, Ordering::Release);
+        }));
+
+        let mut out = vec![1.0f32; 200 * 2];
+        st.fill(&mut out);
+
+        assert_eq!(shared.consumed.load(Ordering::Acquire), 356);
+        for i in 0..100 {
+            assert!((out[i * 2] - tone(256 + i)).abs() < 1e-3, "frame {i}");
+        }
+        assert!(out[100 * 2..].iter().all(|&s| s == 0.0));
+        assert_eq!(
+            ring.slots(),
+            8192 - (4096 - 456) * 2,
+            "popped frames not dropped"
+        );
+    }
+
+    #[test]
+    fn fill_honors_limit_set_between_second_load_and_commit() {
+        let shared = Arc::new(Shared::new(1.0, 0.0));
+        let (ring, mut st) = playing_tone(&shared);
+        // playing_tone has consumed 256 frames. The limit arrives after the
+        // callback's second play_until load and before its consumed commit.
+        st.after_commit = Some(Box::new(|shared| {
+            shared.play_until.store(356, Ordering::SeqCst);
         }));
 
         let mut out = vec![1.0f32; 200 * 2];

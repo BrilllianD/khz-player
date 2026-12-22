@@ -893,7 +893,7 @@ impl Engine {
                 // ends at its last frame, through the EOF branch of `check_progress`.
                 self.shared
                     .play_until
-                    .store(mark.max(0) as u64, Ordering::Release);
+                    .store(mark.max(0) as u64, Ordering::SeqCst);
                 self.transitions.clear();
                 self.cur = None;
                 self.eof = true;
@@ -3699,14 +3699,14 @@ mod tests {
         let sample = |freq: f32, n: usize| {
             0.5 * (2.0 * std::f32::consts::PI * freq * n as f32 / 48000.0).sin()
         };
-        for (&s, n) in heard[2000..47000].iter().zip(2000..47000) {
+        for (&s, n) in heard[2000..48000].iter().zip(2000..48000) {
             assert!(
                 (s - sample(480.0, n)).abs() < 2e-3,
                 "A frame {n}: {s} vs {}",
                 sample(480.0, n)
             );
         }
-        for (&s, n) in heard[49000..94000].iter().zip(49000..94000) {
+        for (&s, n) in heard[48000..96000].iter().zip(48000..96000) {
             let b = n - 48000;
             assert!(
                 (s - sample(240.0, b)).abs() < 2e-3,
