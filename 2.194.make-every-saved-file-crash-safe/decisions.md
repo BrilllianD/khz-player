@@ -22,3 +22,11 @@ why: routing through the fsyncing writer does not repair covers already left at 
 evidence: measured: src/library/art.rs:104 is_file() hit
 result: open
 
+## 2026-12-22T19:39:52Z — Bronnikov Aleksandr
+
+phase: -
+decision: A failed directory fsync in write_via is logged with tracing::warn and the save still returns Ok
+why: The renamed file is already in place; returning Err would toast a false save failure. A failed file sync, write or rename still removes the temp and returns Err.
+evidence: measured: src/config.rs write_via dir sync arm, d9aaf07; write_via_syncs_file_then_dir passes
+result: open
+
