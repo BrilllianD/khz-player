@@ -1509,11 +1509,13 @@ mod tests {
     #[test]
     fn sort_keeps_current_on_the_playing_duplicate() {
         let mut p = Playlist::new("t");
-        p.add([("/a", "a0"), ("/b", "b"), ("/a", "a2")].map(|(path, title)| {
-            let mut t = Track::from_path(PathBuf::from(path));
-            t.title = Some(title.into());
-            t
-        }));
+        p.add(
+            [("/a", "a0"), ("/b", "b"), ("/a", "a2")].map(|(path, title)| {
+                let mut t = Track::from_path(PathBuf::from(path));
+                t.title = Some(title.into());
+                t
+            }),
+        );
         p.set_current(2);
         p.cursor = Some(2);
         p.enqueue(0);
