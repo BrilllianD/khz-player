@@ -278,6 +278,7 @@ impl App {
         for r in &mut self.add_queue {
             r.target = retarget(r.target, idx);
         }
+        self.dl.queue.retarget(idx);
         let (active, playing_list, was_playing) =
             lists_after_delete(self.active, self.playing_list, idx, self.playlists.len());
         self.active = active;
@@ -503,8 +504,8 @@ fn add_plays(play: bool, played: bool) -> bool {
     play && !played
 }
 
-/// The add target after list `removed` was deleted.
-fn retarget(t: AddTarget, removed: usize) -> AddTarget {
+/// The add or download target after list `removed` was deleted.
+pub(super) fn retarget(t: AddTarget, removed: usize) -> AddTarget {
     match t {
         AddTarget::List(i) if i == removed => AddTarget::Dropped,
         AddTarget::List(i) if i > removed => AddTarget::List(i - 1),

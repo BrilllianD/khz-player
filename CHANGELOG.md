@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- A downloaded file goes to the playlist that was open when the download was requested, not to
+  the one open when the file arrives. If that playlist was deleted meanwhile, the file goes to the
+  current one and a notice says so.
 - Quitting during a download now stops the yt-dlp process group and removes its temporary
   directory within 1.5 seconds; leftover `job-*` temporary directories from an earlier session
   are removed at start-up.

@@ -2,6 +2,7 @@
 
 use std::collections::{HashMap, VecDeque};
 
+use super::playlists::{self, AddTarget};
 use super::*;
 use crate::download::{self, DownloadEvent, Request, ToolStatus, Tools};
 use crate::job::{self, Terminal};
@@ -48,6 +49,9 @@ pub struct DownloadRow {
     pub files: Vec<PathBuf>,
 }
 
+pub(super) const DOWNLOAD_LIST_GONE: &str =
+    "The playlist of a download was deleted: its files go to the current playlist";
+
 pub(super) struct Queued {
     pub(super) id: u64,
     pub(super) req: Request,
@@ -62,10 +66,12 @@ pub(super) struct DownloadQueue {
     next_id: u64,
     /// Every request ever pushed, by row id, so a failed row can be retried unchanged.
     requests: HashMap<u64, Request>,
+    /// The playlist each row's files go to, by row id; kept for retries.
+    targets: HashMap<u64, AddTarget>,
 }
 
 impl DownloadQueue {
-    pub(super) fn push(&mut self, req: Request) -> u64 {
+    pub(super) fn push(&mut self, req: Request, target: AddTarget) -> u64 {
         self.next_id += 1;
         let id = self.next_id;
         self.rows.push(DownloadRow {
@@ -77,8 +83,24 @@ impl DownloadQueue {
             files: Vec::new(),
         });
         self.requests.insert(id, req.clone());
+        self.targets.insert(id, target);
         self.waiting.push_back(Queued { id, req });
         id
+    }
+
+    pub(super) fn target(&self, id: u64) -> Option<AddTarget> {
+        self.targets.get(&id).copied()
+    }
+
+    pub(super) fn set_target(&mut self, id: u64, t: AddTarget) {
+        self.targets.insert(id, t);
+    }
+
+    /// Shifts every row's target after list `removed` was deleted.
+    pub(super) fn retarget(&mut self, removed: usize) {
+        for t in self.targets.values_mut() {
+            *t = playlists::retarget(*t, removed);
+        }
     }
 
     /// Next waiting request; `None` while one runs. Marks its row running.
@@ -278,14 +300,24 @@ pub(super) struct Running {
     warned_outside: bool,
 }
 
+/// A download "started" in a test: no yt-dlp runs, the test sends its events on `tx`.
+#[cfg(test)]
+pub(super) struct FakeStart {
+    pub(super) id: u64,
+    pub(super) req: Request,
+    pub(super) tx: crossbeam_channel::Sender<DownloadEvent>,
+}
+
 #[derive(Default)]
 pub(super) struct Downloads {
-    queue: DownloadQueue,
+    pub(super) queue: DownloadQueue,
     running: Option<Running>,
     /// Library-root files waiting for the scan to end before they are upserted.
     pending: Vec<Track>,
     probe: Option<Job<Probed>>,
     tools: Option<ToolStatus>,
+    #[cfg(test)]
+    pub(super) started: Vec<FakeStart>,
 }
 
 impl App {
@@ -311,7 +343,7 @@ impl App {
             playlist: self.cfg.download.playlist,
             max_height: self.cfg.download.max_height,
         };
-        self.dl.queue.push(req);
+        self.dl.queue.push(req, AddTarget::List(self.active));
         self.start_next_download();
     }
 
@@ -392,18 +424,31 @@ impl App {
             return;
         }
         if let Some(q) = self.dl.queue.pop_next() {
-            let job = download::start(
-                q.req,
-                Tools::default(),
-                download::temp_root(),
-                self.ctx.clone(),
-            );
+            let job = self.spawn_download(q.id, q.req);
             self.dl.running = Some(Running {
                 id: q.id,
                 job,
                 warned_outside: false,
             });
         }
+    }
+
+    #[cfg(not(test))]
+    fn spawn_download(&mut self, _id: u64, req: Request) -> Job<DownloadEvent> {
+        download::start(
+            req,
+            Tools::default(),
+            download::temp_root(),
+            self.ctx.clone(),
+        )
+    }
+
+    /// Tests never run yt-dlp: the start is recorded for the test to drive.
+    #[cfg(test)]
+    fn spawn_download(&mut self, id: u64, req: Request) -> Job<DownloadEvent> {
+        let (tx, job) = job::fake();
+        self.dl.started.push(FakeStart { id, req, tx });
+        job
     }
 
     pub(super) fn handle_download_events(&mut self) {
@@ -415,7 +460,7 @@ impl App {
                 match item {
                     Poll::Event(DownloadEvent::File(p)) => {
                         self.dl.queue.apply(id, &DownloadEvent::File(p.clone()));
-                        self.download_file(p);
+                        self.download_file(id, p);
                     }
                     Poll::Event(ev) => {
                         if let DownloadEvent::Failed(m) = &ev {
@@ -453,9 +498,23 @@ impl App {
         self.flush_download_pending();
     }
 
-    fn download_file(&mut self, path: PathBuf) {
+    /// The list row `id`'s files go to. A deleted target falls back to the active
+    /// list with one notice, and the row stays on that list.
+    fn download_list(&mut self, id: u64) -> usize {
+        if let Some(AddTarget::List(i)) = self.dl.queue.target(id)
+            && i < self.playlists.len()
+        {
+            return i;
+        }
+        self.dl.queue.set_target(id, AddTarget::List(self.active));
+        self.notice(DOWNLOAD_LIST_GONE);
+        self.active
+    }
+
+    fn download_file(&mut self, id: u64, path: PathBuf) {
         let t = tags::read(&path);
-        self.playlists[self.active].add([t.clone()]);
+        let list = self.download_list(id);
+        self.playlists[list].add([t.clone()]);
         self.after_playlist_edit();
         let roots = self.expanded_roots();
         if inside_root(&path, &roots) {
@@ -515,6 +574,8 @@ fn upsert_each(db: &Connection, tracks: &[Track]) -> (usize, Vec<(PathBuf, rusql
 mod tests {
     use super::*;
     use crate::library::Meta;
+
+    const T: AddTarget = AddTarget::List(0);
 
     fn track(p: &str, title: &str) -> Track {
         Track {
@@ -595,9 +656,9 @@ mod tests {
     #[test]
     fn queue_runs_one_at_a_time_fifo() {
         let mut q = DownloadQueue::default();
-        assert_eq!(q.push(req("a")), 1);
-        q.push(req("b"));
-        q.push(req("c"));
+        assert_eq!(q.push(req("a"), T), 1);
+        q.push(req("b"), T);
+        q.push(req("c"), T);
         assert_eq!(q.pop_next().map(|x| x.id), Some(1));
         assert!(q.pop_next().is_none());
         q.apply(1, &done());
@@ -608,7 +669,7 @@ mod tests {
     #[test]
     fn events_in_any_order() {
         let mut q = DownloadQueue::default();
-        let id = q.push(req("a"));
+        let id = q.push(req("a"), T);
         q.pop_next();
         q.apply(id, &prog(10.0));
         q.apply(id, &DownloadEvent::File(PathBuf::from("/d/x.opus")));
@@ -629,7 +690,7 @@ mod tests {
                 retry: None,
             }
         );
-        let id2 = q.push(req("b"));
+        let id2 = q.push(req("b"), T);
         q.apply(id, &done());
         q.pop_next();
         q.apply(id2, &prog(1.0));
@@ -640,7 +701,7 @@ mod tests {
     fn terminal_states() {
         let mut q = DownloadQueue::default();
         for u in ["a", "b", "c"] {
-            q.push(req(u));
+            q.push(req(u), T);
         }
         q.pop_next();
         q.apply(1, &DownloadEvent::Failed("boom".into()));
@@ -660,9 +721,9 @@ mod tests {
     #[test]
     fn cancel_waiting_skips_request() {
         let mut q = DownloadQueue::default();
-        q.push(req("a"));
-        q.push(req("b"));
-        q.push(req("c"));
+        q.push(req("a"), T);
+        q.push(req("b"), T);
+        q.push(req("c"), T);
         q.pop_next();
         assert!(q.cancel_waiting(2));
         assert_eq!(q.rows()[1].state, DownloadState::Cancelled);
@@ -676,27 +737,27 @@ mod tests {
     fn label_rules() {
         let mut q = DownloadQueue::default();
         assert_eq!(q.label(), None);
-        q.push(req("a"));
+        q.push(req("a"), T);
         assert_eq!(q.label().as_deref(), Some("DL 1"));
         q.pop_next();
         assert_eq!(q.label().as_deref(), Some("DL 1"));
         q.apply(1, &prog(42.4));
         assert_eq!(q.label().as_deref(), Some("DL 42%"));
-        q.push(req("b"));
-        q.push(req("c"));
+        q.push(req("b"), T);
+        q.push(req("c"), T);
         assert_eq!(q.label().as_deref(), Some("DL 42% +2"));
         q.apply(1, &done());
         assert_eq!(q.label().as_deref(), Some("DL 2"));
         q.pop_next();
         assert_eq!(q.label().as_deref(), Some("DL 2"));
-        q.push(req("d"));
+        q.push(req("d"), T);
         assert_eq!(q.label().as_deref(), Some("DL 3"));
     }
 
     #[test]
     fn progress_fields_and_retry_text() {
         let mut q = DownloadQueue::default();
-        let id = q.push(req("a"));
+        let id = q.push(req("a"), T);
         q.pop_next();
         q.apply(id, &DownloadEvent::Retrying("r".into()));
         q.apply(id, &DownloadEvent::Stage("Merger".into()));
@@ -749,7 +810,7 @@ mod tests {
             playlist: true,
             max_height: 720,
         };
-        assert_eq!(q.push(req.clone()), 1);
+        assert_eq!(q.push(req.clone(), T), 1);
         let popped = q.pop_next().expect("starts");
         assert_eq!(popped.req, req);
         q.apply(1, &DownloadEvent::Failed("boom".into()));
@@ -768,7 +829,7 @@ mod tests {
     #[test]
     fn retry_requires_failed_or_cancelled() {
         let mut q = DownloadQueue::default();
-        let id = q.push(req("a"));
+        let id = q.push(req("a"), T);
         assert!(!q.retry(id), "queued");
         assert_eq!(q.rows()[0].state, DownloadState::Queued);
         q.pop_next();
@@ -785,8 +846,8 @@ mod tests {
     #[test]
     fn retry_cancelled_waiting_and_fifo() {
         let mut q = DownloadQueue::default();
-        q.push(req("a"));
-        q.push(req("b"));
+        q.push(req("a"), T);
+        q.push(req("b"), T);
         q.pop_next();
         assert!(q.cancel_waiting(2));
         assert!(q.retry(2));
@@ -795,11 +856,11 @@ mod tests {
         assert_eq!(q.pop_next().map(|x| x.id), Some(2));
 
         let mut q = DownloadQueue::default();
-        q.push(req("a"));
-        q.push(req("b"));
+        q.push(req("a"), T);
+        q.push(req("b"), T);
         q.pop_next();
         q.apply(1, &DownloadEvent::Failed("boom".into()));
-        q.push(req("c"));
+        q.push(req("c"), T);
         assert!(q.retry(1));
         assert_eq!(q.pop_next().map(|x| x.id), Some(2), "queues behind b");
         q.apply(2, &done());
@@ -812,9 +873,9 @@ mod tests {
     fn active_counts_queued_and_running() {
         let mut q = DownloadQueue::default();
         assert_eq!(q.active(), 0);
-        q.push(req("a"));
+        q.push(req("a"), T);
         assert_eq!(q.active(), 1);
-        q.push(req("b"));
+        q.push(req("b"), T);
         assert_eq!(q.active(), 2);
         q.pop_next();
         assert_eq!(q.active(), 2, "running plus queued");
@@ -878,7 +939,7 @@ mod tests {
             max_height: 720,
         };
         let mut q = DownloadQueue::default();
-        let id = q.push(original.clone());
+        let id = q.push(original.clone(), T);
         let first = q.pop_next().expect("starts");
         let mut job = download::start(
             first.req,
@@ -930,5 +991,122 @@ mod tests {
         let again = q.pop_next().expect("requeued request runs");
         assert_eq!(again.id, id);
         assert_eq!(again.req, original);
+    }
+
+    #[test]
+    fn queue_retarget_shifts_and_drops() {
+        let mut q = DownloadQueue::default();
+        let ids = [0, 1, 2].map(|i| q.push(req("a"), AddTarget::List(i)));
+        q.retarget(1);
+        assert_eq!(
+            ids.map(|id| q.target(id)),
+            [
+                Some(AddTarget::List(0)),
+                Some(AddTarget::Dropped),
+                Some(AddTarget::List(1))
+            ]
+        );
+    }
+
+    /// An App with lists A, B, C and `active` one of them; the download folder is `dir`.
+    fn app_abc(dir: &Path, active: usize) -> App {
+        let mut cfg = Config::default();
+        cfg.download.folder = Some(dir.to_path_buf());
+        let (mut app, _ports) = App::for_test(cfg, None);
+        app.playlists = vec![Playlist::new("A"), Playlist::new("B"), Playlist::new("C")];
+        app.active = active;
+        app
+    }
+
+    /// Sends `ev` on the `k`-th started download and lets the App handle it.
+    fn send(app: &mut App, k: usize, ev: DownloadEvent) {
+        app.dl.started[k].tx.send(ev).unwrap();
+        app.handle_download_events();
+    }
+
+    fn paths_in(app: &App, name: &str) -> Vec<PathBuf> {
+        let list = app.playlists.iter().find(|p| p.name == name).unwrap();
+        list.tracks.iter().map(|t| t.path.clone()).collect()
+    }
+
+    fn gone_notices(app: &App) -> usize {
+        let toasts = app.ui.toasts.iter();
+        toasts.filter(|(m, _)| m == DOWNLOAD_LIST_GONE).count()
+    }
+
+    #[test]
+    fn delete_before_target_keeps_list() {
+        let dir = crate::config::test_dir("dl-delete-before");
+        let file = dir.join("x.opus");
+        let mut app = app_abc(&dir, 2);
+        app.start_download("https://e/x", false);
+        app.delete_playlist(0);
+        send(&mut app, 0, DownloadEvent::File(file.clone()));
+        assert_eq!(paths_in(&app, "C"), [file]);
+        assert!(paths_in(&app, "B").is_empty());
+        assert_eq!(gone_notices(&app), 0);
+    }
+
+    #[test]
+    fn deleted_target_falls_back_once() {
+        let dir = crate::config::test_dir("dl-deleted-target");
+        let files = [dir.join("x.opus"), dir.join("y.opus")];
+        let mut app = app_abc(&dir, 0);
+        app.start_download("https://e/x", false);
+        app.active = 2;
+        app.delete_playlist(0);
+        send(&mut app, 0, DownloadEvent::File(files[0].clone()));
+        // The row is now pinned to C: another tab switch does not move the next file.
+        app.active = 0;
+        send(&mut app, 0, DownloadEvent::File(files[1].clone()));
+        assert_eq!(paths_in(&app, "C"), files);
+        assert!(paths_in(&app, "B").is_empty());
+        assert_eq!(gone_notices(&app), 1);
+    }
+
+    #[test]
+    fn waiting_request_retargets() {
+        let dir = crate::config::test_dir("dl-waiting");
+        let file = dir.join("x.opus");
+        let mut app = app_abc(&dir, 0);
+        app.start_download("https://e/1", false);
+        app.active = 2;
+        app.start_download("https://e/2", false);
+        app.delete_playlist(1);
+        app.active = 0;
+        send(&mut app, 0, DownloadEvent::Done { files: vec![] });
+        assert_eq!(app.dl.started[1].req.url, "https://e/2");
+        send(&mut app, 1, DownloadEvent::File(file.clone()));
+        assert_eq!(paths_in(&app, "C"), [file]);
+        assert!(paths_in(&app, "A").is_empty());
+        assert_eq!(gone_notices(&app), 0);
+    }
+
+    #[test]
+    fn retry_keeps_target() {
+        let dir = crate::config::test_dir("dl-retry");
+        let file = dir.join("x.opus");
+        let mut app = app_abc(&dir, 0);
+        app.start_download("https://e/x", false);
+        send(&mut app, 0, DownloadEvent::Failed("x".into()));
+        app.active = 2;
+        app.retry_download(1);
+        assert_eq!(app.dl.started[1].id, 1);
+        send(&mut app, 1, DownloadEvent::File(file.clone()));
+        assert_eq!(paths_in(&app, "A"), std::slice::from_ref(&file));
+        assert!(paths_in(&app, "C").is_empty());
+        assert_eq!(gone_notices(&app), 0);
+
+        // Same, but the target is deleted before the retry.
+        let mut app = app_abc(&dir, 0);
+        app.start_download("https://e/x", false);
+        send(&mut app, 0, DownloadEvent::Failed("x".into()));
+        app.active = 2;
+        app.delete_playlist(0);
+        app.retry_download(1);
+        send(&mut app, 1, DownloadEvent::File(file.clone()));
+        assert_eq!(paths_in(&app, "C"), [file]);
+        assert!(paths_in(&app, "B").is_empty());
+        assert_eq!(gone_notices(&app), 1);
     }
 }

@@ -209,8 +209,9 @@ unchecked, only the audio is downloaded, in the site's own codec (no transcode).
   "Downloads…", for the list with Cancel and the yt-dlp and ffmpeg versions.
 - Destination: `[download] folder`, else `<first library folder>/Downloads`, else
   `~/Music/Downloads`. A file inside a library folder goes into the library; every file is
-  appended to the current playlist, never started. A file outside every library folder goes to
-  the playlist only. The file info dialog shows the "Source" URL.
+  appended to the playlist that was open when the download was requested, never started (to the
+  current playlist if that one was deleted meanwhile). A file outside every library folder goes
+  to the playlist only. The file info dialog shows the "Source" URL.
 - Your yt-dlp config (`/etc/yt-dlp.conf`, `~/.config/yt-dlp/config`) applies. khz-player always
   passes the options it reads progress from, so a config cannot break it, but options that
   write extra files (`-k`/`--keep-video`, `--write-info-json`, `--write-thumbnail`,
