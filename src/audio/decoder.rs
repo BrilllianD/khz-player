@@ -15,7 +15,7 @@ use symphonia::core::formats::probe::Hint;
 use symphonia::core::formats::{FormatOptions, FormatReader, SeekMode, SeekTo, TrackType};
 use symphonia::core::io::{MediaSource, MediaSourceStream};
 use symphonia::core::meta::MetadataOptions;
-use symphonia::core::units::{Time, TimeBase, Timestamp};
+use symphonia::core::units::{Duration as Ticks, Time, TimeBase, Timestamp};
 
 /// Enabled symphonia codecs plus libopus for Opus.
 fn codecs() -> &'static CodecRegistry {
@@ -220,6 +220,8 @@ pub struct Decoder {
     /// After an accurate seek, frames before this timestamp are dropped.
     skip_until: Option<Timestamp>,
     /// Links of a chained Ogg file; `None` for everything else.
+    /// Set for an mp4 track with an edit list; positions count from `edit.start`.
+    edit: Option<Window>,
     chain: Option<Vec<OggLink>>,
     /// Index into `chain` of the link the reader is in; 0 when not chained.
     link: usize,
@@ -297,31 +299,34 @@ impl Decoder {
         let mut file = File::open(path).with_context(|| format!("open {}", path.display()))?;
         let size = file.metadata().map(|m| m.len()).unwrap_or(0);
         // A named pipe cannot be scanned or rewound; Symphonia probes it as it is.
-        let (chain, hide) = if is_regular_file(&file) {
+        let (chain, hide, mp4) = if is_regular_file(&file) {
             let chain = scan_chain(&mut file);
-            let hide = if chain.is_none() {
-                super::mp4::traks_to_hide(&mut file, size)
+            let (hide, mp4) = if chain.is_none() {
+                (
+                    super::mp4::traks_to_hide(&mut file, size),
+                    super::mp4::audio_traks(&mut file, size),
+                )
             } else {
-                None
+                (None, Vec::new())
             };
             file.seek(SeekFrom::Start(0))
                 .with_context(|| format!("seek {}", path.display()))?;
-            (chain, hide)
+            (chain, hide, mp4)
         } else {
-            (None, None)
+            (None, None, Vec::new())
         };
         let source: Box<dyn MediaSource> = match hide {
             Some(offs) => Box::new(super::mp4::HideTraks::new(file, size, offs)),
             None => Box::new(file),
         };
-        Self::from_source(path, source, size, chain)
+        Self::from_source(path, source, size, chain, mp4)
     }
 
     /// Test seam: opens an in-memory or failing source as if it were `path`.
     #[cfg(test)]
     pub(crate) fn open_source(path: &Path, source: Box<dyn MediaSource>) -> anyhow::Result<Self> {
         let size = source.byte_len().unwrap_or(0);
-        Self::from_source(path, source, size, None)
+        Self::from_source(path, source, size, None, Vec::new())
     }
 
     fn from_source(
@@ -329,6 +334,7 @@ impl Decoder {
         source: Box<dyn MediaSource>,
         size: u64,
         chain: Option<Vec<OggLink>>,
+        mp4: Vec<super::mp4::AudioTrak>,
     ) -> anyhow::Result<Self> {
         let reader = probe(path, source)?;
         let track = reader
@@ -342,15 +348,35 @@ impl Decoder {
             .and_then(|p| p.audio())
             .ok_or_else(|| anyhow!("no audio codec parameters"))?
             .clone();
-        let duration = time_base
-            .zip(track.duration)
-            .and_then(|(tb, d)| tb.calc_duration(d))
-            .map(|t| t.as_secs_f64())
-            .or_else(|| {
-                let n = track.num_frames?;
-                let r = params.sample_rate?;
-                Some(n as f64 / r as f64)
-            })
+        // Without a time base the ticks of an edit cannot be placed.
+        let edit = time_base.and_then(|_| {
+            let edit = mp4.iter().find(|t| t.id == track_id)?.edit?;
+            Window::new(edit)
+        });
+        let secs = match edit {
+            Some(w) => {
+                let ticks = match w.end {
+                    Some(end) => Some((end - w.start) as u64),
+                    None => track
+                        .duration
+                        .map(|d| d.get().saturating_sub(w.start as u64)),
+                };
+                time_base
+                    .zip(ticks)
+                    .and_then(|(tb, t)| tb.calc_duration(Ticks::new(t)))
+                    .map(|t| t.as_secs_f64())
+            }
+            None => time_base
+                .zip(track.duration)
+                .and_then(|(tb, d)| tb.calc_duration(d))
+                .map(|t| t.as_secs_f64())
+                .or_else(|| {
+                    let n = track.num_frames?;
+                    let r = params.sample_rate?;
+                    Some(n as f64 / r as f64)
+                }),
+        };
+        let duration = secs
             .filter(|s| s.is_finite() && *s > 0.0)
             .map(Duration::from_secs_f64);
         let duration = chain.as_deref().map(chain_duration).or(duration);
@@ -382,6 +408,7 @@ impl Decoder {
             info,
             tmp: Vec::new(),
             skip_until: None,
+            edit,
             chain,
             link: 0,
         })
@@ -437,18 +464,34 @@ impl Decoder {
             }
             buf.copy_to_vec_interleaved(&mut self.tmp);
 
-            let mut skip = 0usize;
+            // Frames of this packet to keep: `lo..hi`.
+            let pts = packet.pts.get();
+            let frames_to =
+                |tick: i64| ticks_to_frames(tick.saturating_sub(pts), self.time_base, rate);
+            let mut lo = 0;
+            let mut hi = frames as i64;
+            if let Some(w) = self.edit {
+                lo = frames_to(w.start);
+                if let Some(end) = w.end {
+                    hi = hi.min(frames_to(end));
+                }
+            }
             if let Some(until) = self.skip_until {
-                let behind = ticks_to_frames(until.get() - packet.pts.get(), self.time_base, rate);
+                let behind = frames_to(until.get());
                 if behind >= frames as i64 {
                     continue;
                 }
-                skip = behind.max(0) as usize;
+                lo = lo.max(behind);
                 self.skip_until = None;
+            }
+            let lo = lo.clamp(0, frames as i64) as usize;
+            let hi = hi.clamp(0, frames as i64) as usize;
+            if lo >= hi {
+                continue;
             }
 
             let start = out.len();
-            mix_to_stereo(&self.tmp[skip * ch..frames * ch], ch, out);
+            mix_to_stereo(&self.tmp[lo * ch..hi * ch], ch, out);
             sanitize(&mut out[start..]);
             return Ok(true);
         }
@@ -469,6 +512,7 @@ impl Decoder {
         self.decoder = setup.decoder;
         self.track_id = setup.track_id;
         self.time_base = setup.time_base;
+        self.edit = None;
         if let Some(rate) = setup.rate {
             self.info.sample_rate = rate;
         }
@@ -525,6 +569,14 @@ impl Decoder {
                 target = Some((k, reader, setup, seeked));
             }
         }
+        // An edited track's content starts `lead` into its media.
+        let start = self.edit.map_or(0, |w| w.start);
+        let lead = self
+            .time_base
+            .and_then(|tb| tb.calc_time(Timestamp::new(start)))
+            .map_or(Duration::ZERO, |t| {
+                Duration::from_secs_f64(t.as_secs_f64().max(0.0))
+            });
         let seeked = match target {
             Some((k, reader, setup, seeked)) => {
                 self.reader = reader;
@@ -532,13 +584,20 @@ impl Decoder {
                 self.apply_setup(setup);
                 seeked
             }
-            None => seek_reader(self.reader.as_mut(), self.track_id, pos)?,
+            None => seek_reader(
+                self.reader.as_mut(),
+                self.track_id,
+                pos.saturating_add(lead),
+            )?,
         };
         self.decoder.reset();
         self.skip_until = Some(seeked.required_ts);
         let reached = self
             .time_base
-            .and_then(|tb| tb.calc_time(seeked.required_ts))
+            .and_then(|tb| {
+                let ticks = seeked.required_ts.get().saturating_sub(start);
+                tb.calc_time(Timestamp::new(ticks))
+            })
             .map(|t| Duration::from_secs_f64(t.as_secs_f64().max(0.0)))
             .unwrap_or(pos);
         Ok(base + reached)
@@ -591,6 +650,26 @@ impl TrackSetup {
             rate: params.sample_rate,
             channels: params.channels.as_ref().map(|c| c.count()),
         }))
+    }
+}
+
+/// The part of a track its mp4 edit list plays, in track ticks.
+#[derive(Debug, Clone, Copy)]
+struct Window {
+    start: i64,
+    /// `None`: to the end of the track.
+    end: Option<i64>,
+}
+
+impl Window {
+    /// `None` when the edit does not fit in the timestamp range.
+    fn new(edit: super::mp4::Edit) -> Option<Self> {
+        let start = i64::try_from(edit.start).ok()?;
+        let end = match edit.len {
+            Some(len) => Some(start.checked_add_unsigned(len)?),
+            None => None,
+        };
+        Some(Window { start, end })
     }
 }
 
@@ -1248,13 +1327,37 @@ mod tests {
         let (reached, skipped) = seek_skipped(&p, total, 1.5);
         let _ = std::fs::remove_file(&p);
         assert!(
-            (reached - 1.5).abs() <= 0.025,
+            (reached - 1.5).abs() <= 0.001,
             "target 1.5: reached {reached}"
         );
         assert!(
-            (skipped - 72000).abs() <= 2048,
+            (skipped - 72000).abs() <= 1,
             "target 1.5: skipped {skipped}"
         );
+    }
+
+    #[test]
+    fn aac_m4a_decodes_exactly_the_samples_ffmpeg_wrote() {
+        let Some(p) = sine_fixture("aac", "1", "trim-1s.m4a") else {
+            return;
+        };
+        let mut d = Decoder::open(&p).unwrap();
+        let frames = decode_all(&mut d);
+        let _ = std::fs::remove_file(&p);
+        assert_eq!(frames, 48000);
+        assert!(near(d.info.duration.unwrap(), 1.0), "{:?}", d.info.duration);
+    }
+
+    #[test]
+    fn mp4_with_video_trims_audio_by_its_edit() {
+        let Some(p) = fixtures::mp4_extra_tracks("trim-video.mp4") else {
+            return;
+        };
+        let mut d = Decoder::open(&p).unwrap();
+        let frames = decode_all(&mut d);
+        let _ = std::fs::remove_file(&p);
+        assert!(frames.abs_diff(192_000) <= 1, "{frames}");
+        assert!(near(d.info.duration.unwrap(), 4.0), "{:?}", d.info.duration);
     }
 
     fn wav_2s(name: &str) -> PathBuf {
@@ -1342,6 +1445,7 @@ mod tests {
             Box::new(fixtures::TestSource::new(bytes.clone(), None, true)),
             0,
             None,
+            Vec::new(),
         )
         .unwrap();
         assert_eq!(zero.info.kbps, None);
@@ -1351,6 +1455,7 @@ mod tests {
             Box::new(fixtures::TestSource::new(bytes, None, true)),
             size,
             None,
+            Vec::new(),
         )
         .unwrap();
         assert!(

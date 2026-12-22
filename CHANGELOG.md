@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- AAC in M4A and MP4 files no longer plays the encoder's priming silence and end padding, so
+  gapless AAC tracks join without a gap and the length and seek positions count from the first
+  real sample.
 - A downloaded file goes to the playlist that was open when the download was requested, not to
   the one open when the file arrives. If that playlist was deleted meanwhile, the file goes to the
   current one and a notice says so.

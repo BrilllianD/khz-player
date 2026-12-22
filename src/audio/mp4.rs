@@ -1,6 +1,7 @@
 //! Hides the non-audio tracks of an mp4 from Symphonia. Its mp4 reader seeks every track on
 //! each seek and fails the whole seek when a shorter track (chapters, video) has no sample at
 //! the target, so the `trak` boxes of such tracks are served as `free` boxes, which it skips.
+//! Also reads the audio traks' edit lists, which Symphonia parses but does not apply.
 
 use std::io::{Read, Seek, SeekFrom};
 
@@ -106,6 +107,151 @@ pub(crate) fn traks_to_hide<R: Read + Seek>(r: &mut R, len: u64) -> Option<Vec<u
     (audio && !hide.is_empty()).then_some(hide)
 }
 
+/// elst content window of a trak, in media (mdhd) timescale ticks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Edit {
+    pub start: u64,
+    /// `None`: to the end of the media.
+    pub len: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AudioTrak {
+    /// `tkhd` track_ID.
+    pub id: u32,
+    pub edit: Option<Edit>,
+}
+
+/// Every `soun` trak of a non-fragmented mp4, in file order. Empty when the file is not one or
+/// its box tree is invalid.
+pub(crate) fn audio_traks<R: Read + Seek>(r: &mut R, len: u64) -> Vec<AudioTrak> {
+    scan_audio_traks(r, len).unwrap_or_default()
+}
+
+fn scan_audio_traks<R: Read + Seek>(r: &mut R, len: u64) -> Option<Vec<AudioTrak>> {
+    if head(r, 0, len)?.kind != *b"ftyp" {
+        return None;
+    }
+    let moov = find(r, 0, len, b"moov").ok()??;
+    let (start, end) = (moov.start + moov.header, moov.end);
+    if find(r, start, end, b"mvex").ok()?.is_some() {
+        return None;
+    }
+    let movie_scale = descend(r, &moov, &[b"mvhd"]).and_then(|b| timescale(r, &b));
+    let mut traks = Vec::new();
+    let mut pos = start;
+    while end - pos >= 8 {
+        let b = head(r, pos, end)?;
+        pos = b.end;
+        if b.kind != *b"trak" || &handler(r, &b)? != b"soun" {
+            continue;
+        }
+        let Some(id) = track_id(r, &b) else {
+            continue;
+        };
+        let edit = movie_scale.and_then(|movie| edit(r, &b, movie));
+        traks.push(AudioTrak { id, edit });
+    }
+    Some(traks)
+}
+
+/// The box at `path` below `parent`.
+fn descend<R: Read + Seek>(r: &mut R, parent: &BoxHead, path: &[&[u8; 4]]) -> Option<BoxHead> {
+    let (first, rest) = path.split_first()?;
+    let mut b = find(r, parent.start + parent.header, parent.end, first).ok()??;
+    for kind in rest {
+        b = find(r, b.start + b.header, b.end, kind).ok()??;
+    }
+    Some(b)
+}
+
+/// `N` bytes at payload offset `at` of `b`; `None` when they do not fit in the box.
+fn field<const N: usize, R: Read + Seek>(r: &mut R, b: &BoxHead, at: u64) -> Option<[u8; N]> {
+    let pos = b.start + b.header;
+    if at.checked_add(N as u64)? > b.end - pos {
+        return None;
+    }
+    r.seek(SeekFrom::Start(pos + at)).ok()?;
+    let mut v = [0u8; N];
+    r.read_exact(&mut v).ok()?;
+    Some(v)
+}
+
+/// The u32 that follows the creation and modification times of `mvhd`, `mdhd` and `tkhd`.
+fn after_times<R: Read + Seek>(r: &mut R, b: &BoxHead) -> Option<u32> {
+    let at = match field::<1, _>(r, b, 0)? {
+        [0] => 12,
+        [1] => 20,
+        _ => return None,
+    };
+    field(r, b, at).map(u32::from_be_bytes)
+}
+
+/// Non-zero timescale of an `mvhd` or `mdhd`.
+fn timescale<R: Read + Seek>(r: &mut R, b: &BoxHead) -> Option<u32> {
+    after_times(r, b).filter(|&t| t != 0)
+}
+
+fn track_id<R: Read + Seek>(r: &mut R, trak: &BoxHead) -> Option<u32> {
+    let tkhd = descend(r, trak, &[b"tkhd"])?;
+    after_times(r, &tkhd)
+}
+
+/// The trak's edit list when it is one segment of the media at rate 1, after any empty edits.
+fn edit<R: Read + Seek>(r: &mut R, trak: &BoxHead, movie_scale: u32) -> Option<Edit> {
+    let mdhd = descend(r, trak, &[b"mdia", b"mdhd"])?;
+    let media_scale = timescale(r, &mdhd)?;
+    let elst = descend(r, trak, &[b"edts", b"elst"])?;
+    let v1 = match field::<1, _>(r, &elst, 0)? {
+        [0] => false,
+        [1] => true,
+        _ => return None,
+    };
+    let entry = if v1 { 20 } else { 12 };
+    let count = u64::from(u32::from_be_bytes(field(r, &elst, 4)?));
+    let table = count.checked_mul(entry)?;
+    if table > (elst.end - elst.start - elst.header).checked_sub(8)? {
+        return None;
+    }
+    let mut bytes = vec![0u8; usize::try_from(table).ok()?];
+    r.seek(SeekFrom::Start(elst.start + elst.header + 8)).ok()?;
+    r.read_exact(&mut bytes).ok()?;
+    let mut found = None;
+    for e in bytes.chunks_exact(entry as usize) {
+        let (duration, media_time, rate) = if v1 {
+            (
+                u64::from_be_bytes(e[0..8].try_into().ok()?),
+                i64::from_be_bytes(e[8..16].try_into().ok()?),
+                i16::from_be_bytes(e[16..18].try_into().ok()?),
+            )
+        } else {
+            (
+                u64::from(u32::from_be_bytes(e[0..4].try_into().ok()?)),
+                i64::from(i32::from_be_bytes(e[4..8].try_into().ok()?)),
+                i16::from_be_bytes(e[8..10].try_into().ok()?),
+            )
+        };
+        if media_time == -1 {
+            continue;
+        }
+        if found.replace((duration, media_time, rate)).is_some() {
+            return None;
+        }
+    }
+    let (duration, media_time, 1) = found? else {
+        return None;
+    };
+    let start = u64::try_from(media_time).ok()?;
+    let len = if duration == 0 {
+        None
+    } else {
+        let movie = u128::from(movie_scale);
+        let ticks = (u128::from(duration) * u128::from(media_scale) + movie / 2) / movie;
+        Some(u64::try_from(ticks).ok()?)
+    };
+    Some(Edit { start, len })
+}
+
 /// `inner` with the 4 bytes at each of `offsets` replaced by `free`.
 pub(crate) struct HideTraks<R> {
     inner: R,
@@ -190,6 +336,139 @@ mod tests {
 
     fn scan(f: &[u8]) -> Option<Vec<u64>> {
         traks_to_hide(&mut Cursor::new(f.to_vec()), f.len() as u64)
+    }
+
+    /// `mvhd`, `mdhd` or `tkhd` carrying `value` after the two times.
+    fn timed(kind: &[u8; 4], version: u8, value: u32) -> Vec<u8> {
+        let mut b = vec![version, 0, 0, 0];
+        b.resize(if version == 0 { 12 } else { 20 }, 0);
+        b.extend_from_slice(&value.to_be_bytes());
+        b.extend_from_slice(&[0u8; 8]);
+        bx(kind, &b)
+    }
+
+    /// `elst` of `(segment_duration, media_time, rate_integer)` entries.
+    fn elst(version: u8, entries: &[(u32, i32, i16)]) -> Vec<u8> {
+        let mut b = vec![version, 0, 0, 0];
+        b.extend_from_slice(&(entries.len() as u32).to_be_bytes());
+        for &(duration, media_time, rate) in entries {
+            if version == 0 {
+                b.extend_from_slice(&duration.to_be_bytes());
+                b.extend_from_slice(&media_time.to_be_bytes());
+            } else {
+                b.extend_from_slice(&u64::from(duration).to_be_bytes());
+                b.extend_from_slice(&i64::from(media_time).to_be_bytes());
+            }
+            b.extend_from_slice(&rate.to_be_bytes());
+            b.extend_from_slice(&[0, 0]);
+        }
+        bx(b"elst", &b)
+    }
+
+    /// Trak id 2 with media timescale 48000 and the given handler and `elst` box.
+    fn edited_trak(handler: &[u8; 4], version: u8, elst: &[u8]) -> Vec<u8> {
+        let mut h = vec![0u8; 8];
+        h.extend_from_slice(handler);
+        h.extend_from_slice(&[0u8; 12]);
+        let mut mdia = timed(b"mdhd", version, 48000);
+        mdia.extend(bx(b"hdlr", &h));
+        let mut body = timed(b"tkhd", version, 2);
+        body.extend(bx(b"edts", elst));
+        body.extend(bx(b"mdia", &mdia));
+        bx(b"trak", &body)
+    }
+
+    /// mp4 with movie timescale 1000.
+    fn movie(version: u8, rest: &[u8]) -> Vec<u8> {
+        let mut body = timed(b"mvhd", version, 1000);
+        body.extend_from_slice(rest);
+        let mut f = bx(b"ftyp", b"isom0000");
+        f.extend(bx(b"moov", &body));
+        f
+    }
+
+    fn audio(f: &[u8]) -> Vec<AudioTrak> {
+        audio_traks(&mut Cursor::new(f.to_vec()), f.len() as u64)
+    }
+
+    fn edit_of(version: u8, entries: &[(u32, i32, i16)]) -> Option<Edit> {
+        let f = movie(
+            version,
+            &edited_trak(b"soun", version, &elst(version, entries)),
+        );
+        let traks = audio(&f);
+        assert_eq!(traks.len(), 1);
+        assert_eq!(traks[0].id, 2);
+        traks[0].edit
+    }
+
+    const ONE_SECOND: Option<Edit> = Some(Edit {
+        start: 1024,
+        len: Some(48000),
+    });
+
+    #[test]
+    fn edit_is_scaled_to_media_ticks() {
+        for version in [0, 1] {
+            assert_eq!(edit_of(version, &[(1000, 1024, 1)]), ONE_SECOND);
+        }
+    }
+
+    #[test]
+    fn empty_edits_are_ignored() {
+        for version in [0, 1] {
+            assert_eq!(
+                edit_of(version, &[(500, -1, 1), (1000, 1024, 1)]),
+                ONE_SECOND
+            );
+        }
+    }
+
+    #[test]
+    fn zero_segment_duration_runs_to_the_end_of_the_media() {
+        let want = Some(Edit {
+            start: 1024,
+            len: None,
+        });
+        assert_eq!(edit_of(0, &[(0, 1024, 1)]), want);
+    }
+
+    #[test]
+    fn unsupported_edit_shapes_give_no_edit() {
+        assert_eq!(edit_of(0, &[(1000, 1024, 1), (1000, 0, 1)]), None);
+        assert_eq!(edit_of(0, &[(1000, 1024, 2)]), None);
+        assert_eq!(edit_of(0, &[(1000, -2, 1)]), None);
+        assert_eq!(edit_of(0, &[(500, -1, 1)]), None);
+        assert_eq!(edit_of(0, &[]), None);
+    }
+
+    #[test]
+    fn entry_count_past_the_box_gives_no_edit() {
+        let mut list = elst(0, &[(1000, 1024, 1)]);
+        list[12..16].copy_from_slice(&u32::MAX.to_be_bytes());
+        let traks = audio(&movie(0, &edited_trak(b"soun", 0, &list)));
+        assert_eq!(traks, [AudioTrak { id: 2, edit: None }]);
+    }
+
+    #[test]
+    fn missing_mvhd_gives_no_edit() {
+        let list = elst(0, &[(1000, 1024, 1)]);
+        let mut f = bx(b"ftyp", b"isom0000");
+        f.extend(bx(b"moov", &edited_trak(b"soun", 0, &list)));
+        assert_eq!(audio(&f), [AudioTrak { id: 2, edit: None }]);
+    }
+
+    #[test]
+    fn audio_traks_lists_only_sound_of_plain_mp4() {
+        let list = elst(0, &[(1000, 1024, 1)]);
+        assert_eq!(audio(&movie(0, &edited_trak(b"vide", 0, &list))), []);
+        let soun = edited_trak(b"soun", 0, &list);
+        let mut fragmented = soun.clone();
+        fragmented.extend(bx(b"mvex", &[]));
+        assert_eq!(audio(&movie(0, &fragmented)), []);
+        let mut f = movie(0, &soun);
+        f[4..8].copy_from_slice(b"free");
+        assert_eq!(audio(&f), []);
     }
 
     #[test]
