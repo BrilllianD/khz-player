@@ -99,16 +99,36 @@ pub fn user_presets_path() -> PathBuf {
     config_dir().join("eq_presets.toml")
 }
 
-pub fn parse_user(text: &str) -> anyhow::Result<Vec<Preset>> {
-    let f: PresetFile = toml::from_str(text)?;
-    Ok(f.preset
-        .into_iter()
-        .map(|mut p| {
-            p.preamp = in_range(p.preamp, -MAX_DB, MAX_DB, 0.0);
-            p.bands = p.bands.map(|b| in_range(b, -MAX_DB, MAX_DB, 0.0));
-            p
-        })
-        .collect())
+pub fn parse_user(text: &str) -> anyhow::Result<(Vec<Preset>, Vec<String>)> {
+    if text.trim().is_empty() {
+        anyhow::bail!("file is empty");
+    }
+    let table: toml::Table = toml::from_str(text)?;
+    let mut kept = Vec::new();
+    let mut bad = Vec::new();
+    let Some(value) = table.get("preset") else {
+        return Ok((kept, bad));
+    };
+    let toml::Value::Array(entries) = value else {
+        anyhow::bail!("preset is not an array");
+    };
+    for (i, entry) in entries.iter().enumerate() {
+        match entry.clone().try_into::<Preset>() {
+            Ok(mut p) => {
+                p.preamp = in_range(p.preamp, -MAX_DB, MAX_DB, 0.0);
+                p.bands = p.bands.map(|b| in_range(b, -MAX_DB, MAX_DB, 0.0));
+                kept.push(p);
+            }
+            Err(_) => {
+                let name = entry
+                    .get("name")
+                    .and_then(toml::Value::as_str)
+                    .map_or_else(|| format!("preset #{}", i + 1), str::to_string);
+                bad.push(name);
+            }
+        }
+    }
+    Ok((kept, bad))
 }
 
 pub fn render_user(presets: &[Preset]) -> anyhow::Result<String> {
@@ -125,7 +145,19 @@ pub fn load_user() -> (Vec<Preset>, Option<String>) {
 pub fn load_user_from(path: &Path) -> (Vec<Preset>, Option<String>) {
     match std::fs::read_to_string(path) {
         Ok(s) => match parse_user(&s) {
-            Ok(p) => (p, None),
+            Ok((p, bad)) if bad.is_empty() => (p, None),
+            Ok((p, bad)) => {
+                let mut msg = set_aside(
+                    path,
+                    &format!("invalid preset(s) {}, other presets kept", bad.join(", ")),
+                );
+                if std::fs::symlink_metadata(path).is_err()
+                    && let Err(e) = save_user_to(path, &p)
+                {
+                    msg = format!("{msg}; writing the kept presets failed: {e}");
+                }
+                (p, Some(msg))
+            }
             Err(e) => (Vec::new(), Some(set_aside(path, &e))),
         },
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => (Vec::new(), None),
@@ -171,7 +203,9 @@ mod tests {
     #[test]
     fn non_finite_preset_values_load_as_zero() {
         let t = "[[preset]]\nname = \"x\"\npreamp = nan\nbands = [inf,1,0,0,0,0,0,0,0,-inf]\n";
-        let p = &parse_user(t).unwrap()[0];
+        let (presets, bad) = parse_user(t).unwrap();
+        assert!(bad.is_empty());
+        let p = &presets[0];
         assert_eq!(p.preamp, 0.0);
         assert_eq!(p.bands[0], 0.0);
         assert_eq!(p.bands[1], 1.0);
@@ -187,11 +221,46 @@ mod tests {
             bands: [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0],
         };
         let text = render_user(std::slice::from_ref(&p)).unwrap();
-        assert_eq!(parse_user(&text).unwrap(), vec![p]);
-        let clamped =
+        let (kept, bad) = parse_user(&text).unwrap();
+        assert!(bad.is_empty());
+        assert_eq!(kept, vec![p]);
+        let (clamped, bad) =
             parse_user("[[preset]]\nname = \"x\"\nbands = [30,0,0,0,0,0,0,0,0,-30]\n").unwrap();
+        assert!(bad.is_empty());
         assert_eq!(clamped[0].bands[0], 12.0);
         assert_eq!(clamped[0].bands[9], -12.0);
+    }
+
+    #[test]
+    fn one_bad_preset_keeps_the_rest() {
+        let dir = crate::config::test_dir("presets-partial");
+        let path = dir.join("eq_presets.toml");
+        let text = "[[preset]]\nname = \"A\"\nbands = [0,0,0,0,0,0,0,0,0,0]\n\n\
+                    [[preset]]\nname = \"Bad\"\nbands = [0,0,0,0,0,0,0,0,0]\n\n\
+                    [[preset]]\nname = 1\nbands = [0,0,0,0,0,0,0,0,0,0]\n\n\
+                    [[preset]]\nname = \"C\"\nbands = [0,0,0,0,0,0,0,0,0,0]\n";
+        std::fs::write(&path, text).unwrap();
+        let (presets, err) = load_user_from(&path);
+        assert_eq!(
+            presets.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(),
+            ["A", "C"]
+        );
+        let err = err.expect("error");
+        assert!(err.contains("Bad"), "{err}");
+        assert!(err.contains("preset #3"), "{err}");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("eq_presets.toml.broken")).unwrap(),
+            text
+        );
+        let (reloaded, err) = load_user_from(&path);
+        assert_eq!(reloaded, presets);
+        assert_eq!(err, None);
+        let mut names = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect::<Vec<_>>();
+        names.sort();
+        assert_eq!(names, ["eq_presets.toml", "eq_presets.toml.broken"]);
     }
 
     #[test]
@@ -201,7 +270,8 @@ mod tests {
         std::fs::write(&path, "[[preset]]\nname = 1\n").unwrap();
         let (presets, err) = load_user_from(&path);
         assert!(presets.is_empty());
-        assert!(err.is_some());
+        let err = err.expect("error");
+        assert!(err.contains("preset #1"), "{err}");
         assert!(dir.join("eq_presets.toml.broken").exists());
 
         let p = Preset {
@@ -210,7 +280,29 @@ mod tests {
             bands: [1.0; BANDS],
         };
         save_user_to(&path, std::slice::from_ref(&p)).unwrap();
-        assert!(!dir.join("eq_presets.toml.tmp").exists());
+        let mut names = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect::<Vec<_>>();
+        names.sort();
+        assert_eq!(names, ["eq_presets.toml", "eq_presets.toml.broken"]);
         assert_eq!(load_user_from(&path), (vec![p], None));
+    }
+
+    #[test]
+    fn empty_presets_file_is_set_aside() {
+        let dir = crate::config::test_dir("presets-empty");
+        let path = dir.join("eq_presets.toml");
+        std::fs::write(&path, "").unwrap();
+        let (presets, err) = load_user_from(&path);
+        assert!(presets.is_empty());
+        assert!(err.is_some());
+        assert!(dir.join("eq_presets.toml.broken").exists());
+
+        std::fs::write(&path, "\n  \n").unwrap();
+        let (presets, err) = load_user_from(&path);
+        assert!(presets.is_empty());
+        assert!(err.is_some());
+        assert!(dir.join("eq_presets.toml.broken.1").exists());
     }
 }
