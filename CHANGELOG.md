@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+- Config, playlist export (M3U), cover cache and EQ presets are saved atomically: a crash or a
+  full disk mid-save leaves the old file intact. A replaced file keeps its permissions.
+- If the playlists could not be loaded from the database at start-up, the session is no longer
+  saved over them on exit.
+- One malformed EQ preset no longer discards the others: the good presets are kept, and the
+  original file is copied to `.broken` before it is rewritten.
+- Corrupt audio with non-finite or out-of-range samples no longer produces loud noise or a
+  stuck output; such samples are cleaned before they reach the speakers.
+- Gapless playback: a failed seek near the end of a track no longer drops the queued next
+  track, and playback stops exactly at the end when the queued next track is withdrawn.
+
 ## 0.6.0 — 2026-12-22
 
 Playback speed with a pitch-keeping tempo mode, an Omarchy shell plugin, wider font coverage,
