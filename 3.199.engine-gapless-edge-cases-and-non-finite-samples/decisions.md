@@ -22,3 +22,11 @@ why: a NaN entering EQ poisons filter state for the rest of the chunk
 evidence: inferred: recheck-g2 RY27, dsp.rs:96-102
 result: open
 
+## 2026-12-22T20:22:01Z — Bronnikov Aleksandr
+
+phase: -
+decision: Output callback test compares bad-input run with a zero-substituted control run, and the huge-sample engine test asserts samples lie in [-1,1]
+why: The plan's finite-only assertion for the output callback stayed green with the pass after EQ (dsp flush_tiny clears non-finite filter state per block and the pass zeroes the poisoned frames), and finite-only for 1e20 never goes red without sanitize; both are needed for the planted/revert checks to fail.
+evidence: measured: RED on post-EQ pass placement: assertion left == right failed: bad samples polluted the following output; huge test with sanitize disabled: out-of-range or non-finite sample in the ring
+result: open
+
