@@ -6,3 +6,11 @@ why: 198's key check needs the harness; 204 and RY11 share the atomic writer and
 evidence: inferred: recheck-g1..g4 dependencies and file overlap
 result: open
 
+## 2026-12-22T18:03:15Z — Bronnikov Aleksandr
+
+phase: -
+decision: Audit outline: 210 done minimal (ScrollMode to ui_state, no crate::ui paths in app), 198 and 212b stay two steps, 205 split into Player interface (S18) and private backends (S19), last among restructurings
+why: smallest change that meets the corrected Done-when; 205 depends on 201, 207b, 212a
+evidence: inferred: recheck-g4 W estimates and dependency notes
+result: open
+
