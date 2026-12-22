@@ -606,16 +606,16 @@ pub(crate) fn in_range(v: f32, lo: f32, hi: f32, fallback: f32) -> f32 {
     }
 }
 
-/// Renames a file that failed to parse to `<name>.broken` (or `<name>.broken.1`, `.2`, ... when
-/// that exists), so neither the next save nor an earlier broken copy is overwritten. Returns a
-/// message for the user.
-pub fn set_aside(path: &Path, err: &dyn std::fmt::Display) -> String {
+/// A free `<name>.broken` (or `<name>.broken.1`, `.2`, ... when that exists)
+/// sibling of `path`, so neither the next save nor an earlier broken copy is
+/// overwritten.
+fn free_broken_path(path: &Path) -> (String, String, PathBuf) {
     let name = path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
     let mut n = 0u32;
-    let (broken_name, broken) = loop {
+    loop {
         let broken_name = if n == 0 {
             format!("{name}.broken")
         } else {
@@ -623,13 +623,60 @@ pub fn set_aside(path: &Path, err: &dyn std::fmt::Display) -> String {
         };
         let broken = path.with_file_name(&broken_name);
         if std::fs::symlink_metadata(&broken).is_err() {
-            break (broken_name, broken);
+            return (name, broken_name, broken);
         }
         n += 1;
-    };
+    }
+}
+
+/// Renames a file that failed to parse to `<name>.broken` (or `<name>.broken.1`, `.2`, ... when
+/// that exists), so neither the next save nor an earlier broken copy is overwritten. Returns a
+/// message for the user.
+pub fn set_aside(path: &Path, err: &dyn std::fmt::Display) -> String {
+    let (name, broken_name, broken) = free_broken_path(path);
     match std::fs::rename(path, &broken) {
         Ok(()) => format!("{name} could not be read, moved to {broken_name}: {err}"),
         Err(e) => format!("{name} could not be read ({err}); moving it aside failed: {e}"),
+    }
+}
+
+/// Copies `bytes` to a free `<name>.broken` sibling and syncs the copy, leaving
+/// `path` in place. Returns the user message, or an error message when the
+/// copy failed.
+pub fn copy_aside(
+    path: &Path,
+    bytes: &[u8],
+    err: &dyn std::fmt::Display,
+) -> Result<String, String> {
+    use std::io::Write;
+    let (name, broken_name, broken) = free_broken_path(path);
+    let copy = || -> std::io::Result<()> {
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&broken)?;
+        let res = f
+            .write_all(bytes)
+            .and_then(|()| {
+                if let Ok(meta) = std::fs::metadata(path) {
+                    f.set_permissions(meta.permissions())?;
+                }
+                Ok(())
+            })
+            .and_then(|()| f.sync_all());
+        drop(f);
+        if res.is_err() {
+            let _ = std::fs::remove_file(&broken);
+        }
+        res
+    };
+    match copy() {
+        Ok(()) => Ok(format!(
+            "{name} could not be read, moved to {broken_name}: {err}"
+        )),
+        Err(e) => Err(format!(
+            "{name} could not be read ({err}); copying it aside failed: {e}"
+        )),
     }
 }
 

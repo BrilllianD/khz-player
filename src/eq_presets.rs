@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::config::{BANDS, config_dir, in_range, set_aside, write_atomic};
+use crate::config::{BANDS, config_dir, copy_aside, in_range, set_aside, write_atomic};
 
 pub const MAX_DB: f32 = 12.0;
 
@@ -147,15 +147,16 @@ pub fn load_user_from(path: &Path) -> (Vec<Preset>, Option<String>) {
         Ok(s) => match parse_user(&s) {
             Ok((p, bad)) if bad.is_empty() => (p, None),
             Ok((p, bad)) => {
-                let mut msg = set_aside(
-                    path,
-                    &format!("invalid preset(s) {}, other presets kept", bad.join(", ")),
-                );
-                if std::fs::symlink_metadata(path).is_err()
-                    && let Err(e) = save_user_to(path, &p)
-                {
-                    msg = format!("{msg}; writing the kept presets failed: {e}");
-                }
+                let desc = format!("invalid preset(s) {}, other presets kept", bad.join(", "));
+                let msg = match copy_aside(path, s.as_bytes(), &desc) {
+                    Ok(mut msg) => {
+                        if let Err(e) = save_user_to(path, &p) {
+                            msg = format!("{msg}; writing the kept presets failed: {e}");
+                        }
+                        msg
+                    }
+                    Err(msg) => msg,
+                };
                 (p, Some(msg))
             }
             Err(e) => (Vec::new(), Some(set_aside(path, &e))),
@@ -260,7 +261,61 @@ mod tests {
             .map(|e| e.unwrap().file_name().into_string().unwrap())
             .collect::<Vec<_>>();
         names.sort();
+        let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(names, ["eq_presets.toml", "eq_presets.toml.broken"]);
+    }
+
+    #[test]
+    fn all_bad_presets_reload_from_written_file() {
+        let dir = crate::config::test_dir("presets-all-bad");
+        let path = dir.join("eq_presets.toml");
+        let text = "[[preset]]\nname = 1\nbands = [0,0,0,0,0,0,0,0,0,0]\n";
+        std::fs::write(&path, text).unwrap();
+        let (presets, err) = load_user_from(&path);
+        assert!(presets.is_empty());
+        let err = err.expect("error");
+        assert!(err.contains("preset #1"), "{err}");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("eq_presets.toml.broken")).unwrap(),
+            text
+        );
+        let written = std::fs::read_to_string(&path).unwrap();
+        assert!(!written.trim().is_empty());
+        let (reloaded, err) = load_user_from(&path);
+        assert_eq!(reloaded, vec![]);
+        assert_eq!(err, None);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), written);
+        let mut names = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect::<Vec<_>>();
+        names.sort();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(names, ["eq_presets.toml", "eq_presets.toml.broken"]);
+    }
+
+    #[test]
+    fn failed_write_back_keeps_original_presets() {
+        let dir = crate::config::test_dir("presets-write-fails");
+        // The `.broken` name fits NAME_MAX, but write_atomic's temp name adds
+        // `.{pid}.{n}.tmp` and does not, so only the write-back fails.
+        let name = "p".repeat(249 - std::process::id().to_string().len());
+        let path = dir.join(&name);
+        let text = "[[preset]]\nname = \"A\"\nbands = [0,0,0,0,0,0,0,0,0,0]\n\n\
+                    [[preset]]\nname = \"Bad\"\nbands = [0,0,0,0,0,0,0,0,0]\n";
+        std::fs::write(&path, text).unwrap();
+        let (presets, err) = load_user_from(&path);
+        assert_eq!(
+            presets.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(),
+            ["A"]
+        );
+        let err = err.expect("error");
+        assert!(err.contains("writing the kept presets failed"), "{err}");
+        let active = std::fs::read_to_string(&path).unwrap();
+        let broken = std::fs::read_to_string(dir.join(format!("{name}.broken"))).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(active, text);
+        assert_eq!(broken, text);
     }
 
     #[test]
@@ -304,5 +359,6 @@ mod tests {
         assert!(presets.is_empty());
         assert!(err.is_some());
         assert!(dir.join("eq_presets.toml.broken.1").exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
