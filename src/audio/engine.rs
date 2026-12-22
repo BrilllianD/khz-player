@@ -1,7 +1,7 @@
 //! Decode thread: owns decoders, resamples to the output rate and feeds the ring.
 
 use std::collections::VecDeque;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
@@ -190,6 +190,8 @@ struct Engine {
     last_gain: ReplayGain,
     /// Token of the audible track.
     last_token: LoadToken,
+    /// Seam for reopening `last_path` in the gapless window.
+    reopen: fn(&Path) -> anyhow::Result<Decoder>,
     next: Option<(PathBuf, Decoder, ReplayGain, LoadToken)>,
     /// Background opens report here; results whose generation is not
     /// `prefetch_gen` were superseded and are dropped.
@@ -337,6 +339,7 @@ impl Engine {
             last_path: None,
             last_gain: ReplayGain::default(),
             last_token: 0,
+            reopen: Decoder::open,
             next: None,
             prefetch_tx,
             prefetch_rx,
@@ -478,8 +481,7 @@ impl Engine {
                 }
                 PlayerState::Playing => {
                     // Winamp restarts the track on Play while playing.
-                    self.restore_predecessor();
-                    self.seek(Duration::ZERO);
+                    self.seek_heard(Duration::ZERO);
                 }
             },
             Command::Pause => {
@@ -489,14 +491,12 @@ impl Engine {
             }
             Command::Stop => self.stop(),
             Command::Seek(pos) => {
-                self.restore_predecessor();
-                self.seek(pos);
+                self.seek_heard(pos);
             }
             Command::SeekRelMs(ms) => {
-                self.restore_predecessor();
                 if self.cur.is_some() {
                     let pos = self.heard_position().as_millis() as i64 + ms;
-                    self.seek(Duration::from_millis(pos.max(0) as u64));
+                    self.seek_heard(Duration::from_millis(pos.max(0) as u64));
                 }
             }
             Command::PrefetchNext(next) => self.prefetch(next),
@@ -601,32 +601,47 @@ impl Engine {
     }
 
     /// Inside the gapless window the decoder is already the successor while
-    /// the predecessor is still audible. Reopens the predecessor as current
-    /// and announces the first successor again, so a seek lands in the track
-    /// the user hears. Nothing changes when the reopen fails.
-    fn restore_predecessor(&mut self) {
+    /// the predecessor is still audible. Reopens and seeks the predecessor as
+    /// a candidate and makes it current only once the seek succeeded, so a
+    /// failed seek leaves the successor and its transition in place. A failed
+    /// reopen falls back to seeking the successor.
+    fn seek_heard(&mut self, pos: Duration) -> bool {
         let Some(path) = self
             .last_path
             .clone()
             .filter(|_| !self.transitions.is_empty())
         else {
-            return;
+            return self.seek(pos);
         };
-        let decoder = match guard(|| Decoder::open(&path)) {
+        let mut d = match guard(|| (self.reopen)(&path)) {
             Ok(d) => d,
             Err(e) => {
                 tracing::warn!("reopen {}: {e:#}", path.display());
-                return;
+                return self.seek(pos);
             }
         };
-        if let Err(e) = self.open_current(decoder, self.last_gain) {
+        let target = seek_target(pos, d.info.duration);
+        let reached = match guard(|| d.seek(target)) {
+            Ok(reached) => reached,
+            Err(e) => {
+                tracing::warn!("seek: {e:#}");
+                self.emit(Event::Error {
+                    path: None,
+                    msg: format!("{e:#}"),
+                });
+                return false;
+            }
+        };
+        if let Err(e) = self.open_current(d, self.last_gain) {
             tracing::warn!("reopen {}: {e:#}", path.display());
-            return;
+            return self.seek(pos);
         }
         let (_, info, gain, token) = self.transitions.pop_front().expect("front");
         self.transitions.clear();
         self.cancel_prefetch();
         self.prefetch(Some((info.path, gain, token)));
+        self.seeked(reached);
+        true
     }
 
     /// Seeks the current track; every target is clamped to 0.5 s before the
@@ -638,12 +653,9 @@ impl Engine {
         let Some(cur) = self.cur.as_mut() else {
             return false;
         };
-        let mut pos = pos;
-        if let Some(d) = cur.decoder.info.duration {
-            pos = pos.min(d.saturating_sub(Duration::from_millis(500)));
-        }
+        let target = seek_target(pos, cur.decoder.info.duration);
         // Before any flush: a failed seek must leave the ring playing.
-        let reached = match guard(|| cur.decoder.seek(pos)) {
+        let reached = match guard(|| cur.decoder.seek(target)) {
             Ok(reached) => reached,
             Err(e) => {
                 tracing::warn!("seek: {e:#}");
@@ -654,6 +666,13 @@ impl Engine {
                 return false;
             }
         };
+        self.seeked(reached);
+        true
+    }
+
+    /// Post-seek tail: announces whichever successor becomes current, flushes
+    /// the ring and rebases the clock at `reached`.
+    fn seeked(&mut self, reached: Duration) {
         // The current decoder may already be a gapless successor whose first
         // frames are about to be discarded: it becomes current right now.
         while let Some((_, info, gain, token)) = self.transitions.pop_front() {
@@ -670,7 +689,6 @@ impl Engine {
             pos: reached,
             token: self.last_token,
         });
-        true
     }
 
     /// Switches to a reopened output. Whatever sat in the old ring is gone, so
@@ -1176,10 +1194,19 @@ impl Engine {
     }
 }
 
+/// Clamps a seek target to 0.5 s before the known end.
+fn seek_target(pos: Duration, duration: Option<Duration>) -> Duration {
+    match duration {
+        Some(d) => pos.min(d.saturating_sub(Duration::from_millis(500))),
+        None => pos,
+    }
+}
+
 /// Runs a decoder call and turns a panic into an error, so one bad file cannot end the engine thread.
 fn guard<T>(f: impl FnOnce() -> anyhow::Result<T>) -> anyhow::Result<T> {
     // AssertUnwindSafe is sound: after a panic the caller's `Err` arm drops the decoder or ends the track.
     // `seek` is the exception: its `Err` arm keeps the possibly broken decoder current, and the next guarded `fill` ends the track.
+    // A candidate reopened in the gapless window is dropped on error instead.
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
         Ok(r) => r,
         Err(p) => {
@@ -3388,6 +3415,70 @@ mod tests {
         assert_eq!(e.last_path.as_ref(), Some(&a));
         assert_eq!(e.cur.as_ref().map(|c| &c.decoder.info.path), Some(&a));
         assert!(e.transitions.is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn failed_seek_in_gapless_window_advances_to_successor() {
+        use crate::audio::decoder::fixtures::TestSource;
+        let dir = crate::config::test_dir("engine-window-failed-seek");
+        let (mut e, events, mut ring) = test_engine();
+        let [_a, b] = into_gapless_window(&mut e, &events, &mut ring, &dir);
+        let mark = e.transitions.front().map(|&(m, ..)| m).expect("mark");
+        // The reopen reads its header from the first read-ahead block; the
+        // forward scan of the seek then hits the injected read error.
+        e.reopen = |p| {
+            Decoder::open_source(
+                p,
+                Box::new(TestSource::new(std::fs::read(p)?, Some(1024), false)),
+            )
+        };
+        e.handle(Command::Seek(Duration::from_millis(500)));
+        let evs: Vec<Event> = events.try_iter().collect();
+        assert_eq!(
+            evs.iter()
+                .filter(|ev| matches!(ev, Event::Error { path: None, .. }))
+                .count(),
+            1,
+            "{evs:?}"
+        );
+        assert!(
+            !evs.iter().any(|ev| matches!(ev, Event::Seeked { .. })),
+            "{evs:?}"
+        );
+        assert!(
+            !evs.iter().any(|ev| matches!(ev, Event::Advanced { .. })),
+            "{evs:?}"
+        );
+        assert_eq!(e.cur.as_ref().map(|c| &c.decoder.info.path), Some(&b));
+        assert!(!e.transitions.is_empty());
+
+        let mut advanced = None;
+        let mut at_mark_before = false;
+        for _ in 0..2000 {
+            e.fill();
+            let consumed = e.consumed();
+            let earlier = at_mark_before;
+            at_mark_before |= consumed >= mark;
+            e.check_progress();
+            for ev in events.try_iter() {
+                if let Event::Advanced { info, token } = ev {
+                    advanced = Some((info.path, token, consumed, earlier));
+                }
+            }
+            if advanced.is_some() {
+                break;
+            }
+            consume(&e, &mut ring, 777);
+        }
+        let (path, token, consumed, earlier) =
+            advanced.expect("Advance after a failed window seek");
+        assert_eq!((path, token), (b, 2));
+        assert!(consumed >= mark, "advanced at {consumed}, mark {mark}");
+        assert!(
+            !earlier,
+            "Advanced did not come at the first check_progress with consumed >= mark"
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 
