@@ -12,10 +12,11 @@ impl App {
     }
 
     pub(super) fn save_now(&mut self) {
-        let (saved, error) = match &mut self.db {
-            Some(db) => save_dirty(&mut self.playlists, |p, i| db::save_playlist(db, p, i)),
-            None => (false, None),
-        };
+        let (saved, error) = save_lists(
+            self.db.as_mut(),
+            self.playlists_writable,
+            &mut self.playlists,
+        );
         if let Some(m) = failure_toast(&mut self.save_failed, error, saved) {
             self.toast(m);
         }
@@ -27,7 +28,7 @@ impl App {
             self.active,
         );
         if let Some(s) = session_keys(
-            self.db.is_some(),
+            self.db.is_some() && self.playlists_writable,
             self.playlists.get(list),
             self.now.as_ref().map(|n| n.path.as_path()),
             playing.then(|| self.position().as_millis() as u64),
@@ -159,6 +160,19 @@ pub(super) fn restore_point(
     let found = name.and_then(|n| playlists.iter().position(|p| p.name == n));
     let current = found.and_then(|a| index.filter(|&i| i < playlists[a].len()));
     (found.unwrap_or(0), current)
+}
+
+/// Saves dirty lists when a database is open and playlists are writable.
+/// Returns (any saved, last error text); calls nothing otherwise.
+pub(super) fn save_lists(
+    db: Option<&mut Connection>,
+    writable: bool,
+    playlists: &mut [Playlist],
+) -> (bool, Option<String>) {
+    match db {
+        Some(db) if writable => save_dirty(playlists, |p, i| db::save_playlist(db, p, i)),
+        _ => (false, None),
+    }
 }
 
 /// Saves dirty lists; `dirty` is cleared only on Ok. Returns (any saved, last error text).
@@ -505,5 +519,68 @@ mod tests {
         assert_eq!(resume_source(true, PlayerState::Paused, 2, 0), (2, true));
         assert_eq!(resume_source(true, PlayerState::Stopped, 2, 0), (2, false));
         assert_eq!(resume_source(false, PlayerState::Playing, 2, 0), (0, false));
+    }
+
+    #[test]
+    fn failed_playlist_load_saves_nothing() {
+        let mut conn = db::open_memory().unwrap();
+        conn.execute(
+            "INSERT INTO playlists(name, position) VALUES (X'ff', 0)",
+            [],
+        )
+        .unwrap();
+        let mut s = load_session(Some(&conn));
+        assert!(!s.playlists_writable);
+        let errs = s.errors.join("\n");
+        assert!(errs.contains("Playlists could not be loaded"), "{errs}");
+        assert_eq!(s.playlists.len(), 1);
+        for p in &mut s.playlists {
+            p.dirty = true;
+        }
+        let saved = save_lists(Some(&mut conn), s.playlists_writable, &mut s.playlists);
+        assert_eq!(saved, (false, None));
+        let rows: i64 = conn
+            .query_row("SELECT COUNT(*) FROM playlists", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(rows, 1);
+        assert_eq!(session_keys(false, s.playlists.first(), None, None), None);
+    }
+
+    #[test]
+    fn failed_track_load_reports_and_rescans() {
+        let conn = db::open_memory().unwrap();
+        conn.execute(
+            "INSERT INTO tracks(path, mtime, size, duration_ms) VALUES ('/a.mp3', 0, 0, 'x')",
+            [],
+        )
+        .unwrap();
+        assert!(db::load_tracks(&conn).is_err());
+        let s = load_session(Some(&conn));
+        assert!(
+            s.errors
+                .iter()
+                .any(|e| e.contains("Library could not be loaded")),
+            "{:?}",
+            s.errors
+        );
+        assert!(s.library.is_empty());
+        assert!(s.playlists_writable);
+        assert!(needs_rescan(&s.library, Vec::new));
+    }
+
+    #[test]
+    fn writable_session_saves() {
+        let mut conn = db::open_memory().unwrap();
+        let mut s = load_session(Some(&conn));
+        assert!(s.playlists_writable);
+        assert_eq!(s.playlists.len(), 1);
+        assert!(s.errors.is_empty());
+        s.playlists[0].dirty = true;
+        let saved = save_lists(Some(&mut conn), s.playlists_writable, &mut s.playlists);
+        assert_eq!(saved, (true, None));
+        let rows: i64 = conn
+            .query_row("SELECT COUNT(*) FROM playlists", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(rows, 1);
     }
 }

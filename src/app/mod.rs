@@ -141,6 +141,9 @@ pub struct App {
     cover_gens: events::CoverGens,
 
     db: Option<Connection>,
+    /// False when the DB opened but the playlists failed to load: no playlist
+    /// or session-key saves for the whole session.
+    playlists_writable: bool,
     pub playlists: Vec<Playlist>,
     /// Playlist shown in the playlist panel.
     pub active: usize,
@@ -248,17 +251,12 @@ impl App {
                 None
             }
         };
-        let library = db
-            .as_ref()
-            .and_then(|c| db::load_tracks(c).ok())
-            .unwrap_or_default();
-        let mut playlists = db
-            .as_ref()
-            .and_then(|c| db::load_playlists(c).ok())
-            .unwrap_or_default();
-        if playlists.is_empty() {
-            playlists.push(playlists::default_playlist());
-        }
+        let Session {
+            library,
+            mut playlists,
+            errors,
+            playlists_writable,
+        } = load_session(db.as_ref());
         let (active, current) = persist::restore_point(
             &playlists,
             cfg.last_playlist.as_deref(),
@@ -308,6 +306,7 @@ impl App {
             cover_req,
             cover_gens: events::CoverGens::default(),
             db,
+            playlists_writable,
             playlists,
             active,
             playing_list: active,
@@ -348,6 +347,9 @@ impl App {
             app.toast(format!(
                 "Library database unavailable, playlists and session are not saved: {e}"
             ));
+        }
+        for e in errors {
+            app.toast(e);
         }
         for e in cfg_error.into_iter().chain(presets_error) {
             app.toast(e);
@@ -692,9 +694,11 @@ impl eframe::App for App {
             self.zoom_settle = Some(now + ZOOM_SETTLE);
         }
         self.remember_window(ctx);
-        // Without a database playlists are never saved, so ignore their flag.
+        // Without a database or after a failed playlist load, playlists are never
+        // saved, so ignore their flag.
         if self.cfg_changed.is_none()
             && self.db.is_some()
+            && self.playlists_writable
             // A failed save is retried by the next save of any kind and at exit,
             // not every second.
             && !self.save_failed
@@ -728,6 +732,58 @@ impl eframe::App for App {
 
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
         self.theme.bg.to_normalized_gamma_f32()
+    }
+}
+
+/// What a start-up load got from the database: the library and playlists to
+/// show, the errors to toast once, and whether playlists may be saved this session.
+pub(crate) struct Session {
+    pub(crate) library: Vec<Track>,
+    pub(crate) playlists: Vec<Playlist>,
+    pub(crate) errors: Vec<String>,
+    pub(crate) playlists_writable: bool,
+}
+
+/// Loads the library and playlists; a failed load becomes a toast message and
+/// keeps playlists writable only when `db` opened and the playlist load succeeded.
+pub(crate) fn load_session(db: Option<&Connection>) -> Session {
+    let Some(db) = db else {
+        return Session {
+            library: Vec::new(),
+            playlists: vec![playlists::default_playlist()],
+            errors: Vec::new(),
+            playlists_writable: false,
+        };
+    };
+    let mut errors = Vec::new();
+    let library = match db::load_tracks(db) {
+        Ok(l) => l,
+        Err(e) => {
+            let msg = format!("Library could not be loaded, a rescan starts: {e}");
+            tracing::error!("{msg}");
+            errors.push(msg);
+            Vec::new()
+        }
+    };
+    let (mut playlists, playlists_writable) = match db::load_playlists(db) {
+        Ok(p) => (p, true),
+        Err(e) => {
+            let msg = format!(
+                "Playlists could not be loaded, playlist changes are not saved this session: {e}"
+            );
+            tracing::error!("{msg}");
+            errors.push(msg);
+            (Vec::new(), false)
+        }
+    };
+    if playlists.is_empty() {
+        playlists.push(playlists::default_playlist());
+    }
+    Session {
+        library,
+        playlists,
+        errors,
+        playlists_writable,
     }
 }
 
