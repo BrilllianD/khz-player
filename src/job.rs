@@ -105,7 +105,11 @@ impl<E: Terminal> Job<E> {
         }
         let deadline = Instant::now() + timeout;
         loop {
-            let remaining = deadline.saturating_duration_since(Instant::now());
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let remaining = deadline.saturating_duration_since(now);
             match self.rx.recv_timeout(remaining) {
                 Ok(ev) => {
                     if ev.is_terminal() {
@@ -247,5 +251,19 @@ mod tests {
         let mut job: Job<Ev> = spawn("t", egui::Context::default(), |_, _| {});
         assert!(!job.wait_finished(Duration::from_secs(1)));
         assert!(job.is_finished());
+    }
+
+    #[test]
+    fn wait_finished_late_terminal_after_deadline_is_false() {
+        let mut job = spawn("t", egui::Context::default(), |sink, _| {
+            for i in 0..1_000_000u32 {
+                sink.send(Ev::Step(i));
+            }
+            sink.send(Ev::End);
+        });
+        let t0 = Instant::now();
+        assert!(!job.wait_finished(Duration::from_millis(1)));
+        assert!(t0.elapsed() < Duration::from_secs(1), "drained too long");
+        assert!(!job.is_finished());
     }
 }
