@@ -862,6 +862,72 @@ mod routing_tests {
         assert_eq!(toast, Some("v.mkv: bad"));
     }
 
+    /// Folds the App's queued MPRIS updates into `m` through the production rule and returns
+    /// the Position reset flag of every `Track` update.
+    fn fold(ports: &crate::app::TestPorts, m: &mut mpris_server::Metadata) -> Vec<bool> {
+        let mut resets = Vec::new();
+        for u in std::iter::from_fn(|| ports.mpris.try_recv().ok()) {
+            if let Some((next, reset)) = crate::mpris::apply_update(m, &u) {
+                *m = next;
+                if matches!(u, MprisUpdate::Track { .. }) {
+                    resets.push(reset);
+                }
+            }
+        }
+        resets
+    }
+
+    #[test]
+    fn refresh_failure_and_fade_never_leave_stale_state() {
+        let (mut app, ports) = App::for_test(Config::default(), None);
+        let mut a = Track::from_path(PathBuf::from("/m/a.opus"));
+        a.title = Some("old".into());
+        let mut list = Playlist::new("A");
+        list.add([a.clone(), Track::from_path(PathBuf::from("/m/b.opus"))]);
+        list.set_current(0);
+        app.playlists = vec![list];
+        app.playing_list = 0;
+        let mut m = mpris_server::Metadata::new();
+
+        // A tag refresh of the playing track keeps the cover and the position.
+        app.on_track_started(info("/m/a.opus"), false);
+        app.on_cover_ready(Path::new("/m/a.opus"), Some("/c/a.jpg".into()));
+        let mut fresh = a;
+        fresh.title = Some("new".into());
+        app.after_entries_refreshed(crate::app::playlists::Refreshed {
+            changed: false,
+            now: Some(fresh),
+        });
+        let resets = fold(&ports, &mut m);
+        assert_eq!(m.title(), Some("new"));
+        assert_eq!(m.art_url().as_deref(), Some("file:///c/a.jpg"));
+        assert_eq!(resets, [true, false]);
+        let title = app.now_track.as_ref().and_then(|t| t.title.as_deref());
+        assert_eq!(title, Some("new"));
+
+        // The next track drops the old cover and starts at zero.
+        app.on_track_started(info("/m/b.opus"), false);
+        let resets = fold(&ports, &mut m);
+        assert_eq!(m.art_url(), None);
+        assert_eq!(resets, [true]);
+
+        // A failed load stops showing the track; MPRIS gets no new metadata (D13).
+        app.on_load_failed(Path::new("/m/b.opus"), "x".into(), false);
+        assert!(app.now.is_none());
+        assert!(app.now_track.is_none());
+        assert!(fold(&ports, &mut m).is_empty());
+
+        // A volume change in the middle of the sleep fade keeps the fade gain.
+        app.set_state(PlayerState::Playing);
+        let t0 = Instant::now();
+        app.sleep = crate::app::playback::Sleep::Armed { deadline: t0 };
+        app.handle_sleep(t0);
+        app.handle_sleep(t0 + Duration::from_secs(5));
+        app.set_volume(0.6);
+        assert_eq!(app.sleep_gain, 0.25);
+        assert_eq!(ports.shared.sleep_gain.load(), 0.25);
+    }
+
     #[test]
     fn open_uri_play_rule() {
         assert!(open_uri_plays(PlayerState::Stopped, false));
