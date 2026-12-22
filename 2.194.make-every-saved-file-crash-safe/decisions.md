@@ -14,3 +14,11 @@ why: C1 keeps write_atomic as the only replace path while D1 forbids creating a 
 evidence: measured: src/config.rs:647-652 create_dir_all inside write_atomic
 result: open
 
+## 2026-12-22T19:32:23Z — Bronnikov Aleksandr
+
+phase: -
+decision: Art cache hit needs a non-empty file; a 0-byte cover is rewritten
+why: routing through the fsyncing writer does not repair covers already left at 0 bytes
+evidence: measured: src/library/art.rs:104 is_file() hit
+result: open
+
