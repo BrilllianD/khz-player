@@ -1109,4 +1109,76 @@ mod tests {
         assert!(paths_in(&app, "B").is_empty());
         assert_eq!(gone_notices(&app), 1);
     }
+
+    #[test]
+    fn download_target_survives_tab_switch() {
+        let dir = crate::config::test_dir("dl-tab-switch");
+        let file = dir.join("x.opus");
+        let mut app = app_abc(&dir, 0);
+        app.playlists = vec![Playlist::new("A"), Playlist::new("B")];
+        app.start_download("https://e/x", false);
+        app.active = 1;
+        send(&mut app, 0, DownloadEvent::File(file.clone()));
+        let files = vec![file.clone()];
+        send(&mut app, 0, DownloadEvent::Done { files });
+        assert_eq!(paths_in(&app, "A"), std::slice::from_ref(&file));
+        assert!(paths_in(&app, "B").is_empty());
+        assert_eq!(app.downloads()[0].files, [file]);
+    }
+
+    /// An App with the library root `root`, a database and downloads going to `dest`.
+    fn app_with_root(root: &Path, dest: &Path) -> App {
+        let mut cfg = Config {
+            library_roots: vec![root.to_path_buf()],
+            ..Config::default()
+        };
+        cfg.download.folder = Some(dest.to_path_buf());
+        App::for_test(cfg, Some(db::open_memory().unwrap())).0
+    }
+
+    #[test]
+    fn download_inside_root_waits_for_scan() {
+        let root = crate::config::test_dir("dl-scan-root");
+        let file = root.join("in.opus");
+        std::fs::write(&file, b"not audio").unwrap();
+        let mut app = app_with_root(&root, &root);
+        let (_scan_tx, scan) = job::fake::<crate::library::scanner::ScanEvent>();
+        app.scan = Some(scan);
+        let library_gen = app.library_gen;
+        let in_library = |app: &App| app.library.iter().any(|t| t.path == file);
+
+        app.start_download("https://e/x", false);
+        send(&mut app, 0, DownloadEvent::File(file.clone()));
+        assert!(!in_library(&app), "upserted while the scan runs");
+        assert_eq!(app.library_gen, library_gen);
+
+        app.scan = None;
+        app.handle_download_events();
+        assert!(in_library(&app));
+        assert_eq!(app.library_gen, library_gen + 1);
+    }
+
+    fn outside_notices(app: &App) -> usize {
+        let toasts = app.ui.toasts.iter();
+        toasts
+            .filter(|(m, _)| m.contains("outside the library folders"))
+            .count()
+    }
+
+    #[test]
+    fn outside_notice_once_per_job() {
+        let root = crate::config::test_dir("dl-outside-root");
+        let dest = crate::config::test_dir("dl-outside-dest");
+        let mut app = app_with_root(&root, &dest);
+
+        app.start_download("https://e/1", false);
+        send(&mut app, 0, DownloadEvent::File(dest.join("a.opus")));
+        send(&mut app, 0, DownloadEvent::File(dest.join("b.opus")));
+        assert_eq!(outside_notices(&app), 1);
+
+        send(&mut app, 0, DownloadEvent::Done { files: vec![] });
+        app.start_download("https://e/2", false);
+        send(&mut app, 1, DownloadEvent::File(dest.join("c.opus")));
+        assert_eq!(outside_notices(&app), 2);
+    }
 }
