@@ -447,7 +447,9 @@ impl Decoder {
                 self.skip_until = None;
             }
 
+            let start = out.len();
             mix_to_stereo(&self.tmp[skip * ch..frames * ch], ch, out);
+            sanitize(&mut out[start..]);
             return Ok(true);
         }
     }
@@ -615,6 +617,18 @@ fn mix_to_stereo(src: &[f32], ch: usize, out: &mut Vec<f32>) {
     }
 }
 
+/// Maps non-finite samples to silence and clamps finite ones to [-1.0, 1.0],
+/// so no DSP or output stage ever sees NaN, Inf or a huge float.
+fn sanitize(s: &mut [f32]) {
+    for x in s {
+        if x.is_finite() {
+            *x = x.clamp(-1.0, 1.0);
+        } else {
+            *x = 0.0;
+        }
+    }
+}
+
 /// Converts a span in time-base ticks to frames at `rate`, rounded to nearest.
 /// Without a time base, ticks are already frames.
 fn ticks_to_frames(ticks: i64, tb: Option<TimeBase>, rate: u32) -> i64 {
@@ -691,6 +705,29 @@ pub(crate) mod fixtures {
         b.extend_from_slice(b"data");
         b.extend_from_slice(&data_len.to_le_bytes());
         b.resize(b.len() + data_len as usize, 0);
+        std::fs::write(path, b).unwrap();
+    }
+
+    /// Mono 32-bit IEEE float WAV with the given samples at `rate` Hz.
+    pub(crate) fn write_float_wav(path: &Path, rate: u32, samples: &[f32]) {
+        let align = 4u16;
+        let data_len = samples.len() as u32 * align as u32;
+        let mut b = Vec::new();
+        b.extend_from_slice(b"RIFF");
+        b.extend_from_slice(&(36 + data_len).to_le_bytes());
+        b.extend_from_slice(b"WAVEfmt ");
+        b.extend_from_slice(&16u32.to_le_bytes());
+        b.extend_from_slice(&3u16.to_le_bytes()); // IEEE float
+        b.extend_from_slice(&1u16.to_le_bytes()); // mono
+        b.extend_from_slice(&rate.to_le_bytes());
+        b.extend_from_slice(&(rate * align as u32).to_le_bytes()); // byte rate
+        b.extend_from_slice(&align.to_le_bytes());
+        b.extend_from_slice(&32u16.to_le_bytes());
+        b.extend_from_slice(b"data");
+        b.extend_from_slice(&data_len.to_le_bytes());
+        for &s in samples {
+            b.extend_from_slice(&s.to_le_bytes());
+        }
         std::fs::write(path, b).unwrap();
     }
 
@@ -1259,6 +1296,40 @@ mod tests {
         assert_eq!(after, want, "failed seek moved the reader");
         let reached = ok.unwrap().as_secs_f64();
         assert!((reached - 1.0).abs() <= 0.05, "{reached}");
+    }
+
+    #[test]
+    fn next_frames_sanitizes_float_samples() {
+        let dir = std::env::temp_dir().join(format!("khz-ry27-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("float.wav");
+        let mut samples = vec![0.25f32; 4800];
+        samples[100] = f32::NAN;
+        samples[200] = f32::INFINITY;
+        samples[300] = f32::NEG_INFINITY;
+        samples[400] = 1e20;
+        samples[500] = -3.0;
+        fixtures::write_float_wav(&p, 48000, &samples);
+        let mut d = Decoder::open(&p).unwrap();
+        let mut out = Vec::new();
+        while d.next_frames(&mut out).unwrap() {}
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(out.len(), 4800 * 2);
+        assert!(
+            out.iter()
+                .all(|s| s.is_finite() && (-1.0..=1.0).contains(s)),
+            "out-of-range or non-finite sample"
+        );
+        for frame in [100, 200, 300] {
+            assert_eq!(out[frame * 2], 0.0, "frame {frame}");
+            assert_eq!(out[frame * 2 + 1], 0.0, "frame {frame}");
+        }
+        assert_eq!(out[400 * 2], 1.0);
+        assert_eq!(out[400 * 2 + 1], 1.0);
+        assert_eq!(out[500 * 2], -1.0);
+        assert_eq!(out[500 * 2 + 1], -1.0);
+        assert_eq!(out[0], 0.25);
+        assert_eq!(out[1], 0.25);
     }
 
     #[test]

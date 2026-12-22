@@ -4340,4 +4340,105 @@ mod tests {
         assert!((got - 1.5).abs() <= 0.005, "relative seek reached {got}");
         std::fs::remove_dir_all(dir).unwrap();
     }
+
+    /// Mono float WAV: a 0.5-amplitude sine at `freq`, with `bad` samples
+    /// overwriting the given frames.
+    fn write_float_tone_wav(
+        path: &std::path::Path,
+        rate: u32,
+        frames: usize,
+        freq: f32,
+        bad: &[(usize, f32)],
+    ) {
+        let mut samples: Vec<f32> = (0..frames)
+            .map(|n| 0.5 * (2.0 * std::f32::consts::PI * freq * n as f32 / rate as f32).sin())
+            .collect();
+        for &(i, v) in bad {
+            samples[i] = v;
+        }
+        crate::audio::decoder::fixtures::write_float_wav(path, rate, &samples);
+    }
+
+    /// Plays the loaded track to `TrackEnded`, collecting the left channel.
+    fn float_wav_to_end(
+        e: &mut Engine,
+        events: &Receiver<Event>,
+        ring: &mut rtrb::Consumer<f32>,
+    ) -> Vec<f32> {
+        let mut out = Vec::new();
+        let mut ended = false;
+        for _ in 0..5000 {
+            e.fill();
+            e.check_progress();
+            if events
+                .try_iter()
+                .any(|ev| matches!(ev, Event::TrackEnded { .. }))
+            {
+                ended = true;
+                break;
+            }
+            take_left(e, ring, 777, &mut out);
+        }
+        assert!(ended, "no TrackEnded");
+        assert!(!out.is_empty(), "no samples taken");
+        out
+    }
+
+    #[test]
+    fn nan_in_float_wav_keeps_the_engine_alive() {
+        let dir = crate::config::test_dir("engine-nan-float");
+        let p = dir.join("nan.wav");
+        write_float_tone_wav(
+            &p,
+            44100,
+            44100 * 2,
+            440.0,
+            &[(22050, f32::NAN), (22060, f32::INFINITY)],
+        );
+        let (mut e, events, mut ring) = test_engine();
+        e.load(p, true, ReplayGain::default(), 1);
+        let out = float_wav_to_end(&mut e, &events, &mut ring);
+        std::fs::remove_dir_all(dir).unwrap();
+        assert!(
+            out.iter().all(|s| s.is_finite()),
+            "non-finite sample in the ring"
+        );
+    }
+
+    #[test]
+    fn huge_sample_in_float_wav_stays_finite() {
+        let dir = crate::config::test_dir("engine-huge-float");
+        let p = dir.join("huge.wav");
+        write_float_tone_wav(&p, 44100, 44100 * 2, 440.0, &[(22050, 1e20)]);
+        let (mut e, events, mut ring) = test_engine();
+        e.load(p, true, ReplayGain::default(), 1);
+        let out = float_wav_to_end(&mut e, &events, &mut ring);
+        std::fs::remove_dir_all(dir).unwrap();
+        assert!(
+            out.iter()
+                .all(|s| s.is_finite() && (-1.0..=1.0).contains(s)),
+            "out-of-range or non-finite sample in the ring"
+        );
+    }
+
+    #[test]
+    fn nan_in_float_wav_stays_finite_in_tempo() {
+        let dir = crate::config::test_dir("engine-nan-tempo");
+        let p = dir.join("nan.wav");
+        write_float_tone_wav(
+            &p,
+            48000,
+            48000 * 2,
+            440.0,
+            &[(22050, f32::NAN), (22060, f32::INFINITY)],
+        );
+        let (mut e, events, mut ring) = tempo_engine(1.5);
+        e.load(p, true, ReplayGain::default(), 1);
+        let out = float_wav_to_end(&mut e, &events, &mut ring);
+        std::fs::remove_dir_all(dir).unwrap();
+        assert!(
+            out.iter().all(|s| s.is_finite()),
+            "non-finite sample in Tempo output"
+        );
+    }
 }

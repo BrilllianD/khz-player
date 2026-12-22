@@ -489,6 +489,11 @@ impl CallbackState {
         let (got, _) = self.ring.pop_partial_slice(&mut work[..avail * 2]);
         let got = got.len() / 2;
         work[got * 2..].fill(0.0);
+        for s in &mut work[..got * 2] {
+            if !s.is_finite() {
+                *s = 0.0;
+            }
+        }
         if got > 0 {
             shared.consumed.fetch_add(got as u64, Ordering::AcqRel);
         }
@@ -1098,6 +1103,46 @@ mod tests {
             (out[480 * 2] - want).abs() < 1e-4,
             "frame 480 {}",
             out[480 * 2]
+        );
+    }
+
+    #[test]
+    fn callback_outputs_finite_on_nan_input() {
+        let run = |input: &[(f32, f32)]| -> Vec<f32> {
+            let shared = Arc::new(Shared::new(1.0, 0.0));
+            let mut bands = [0.0f32; BANDS];
+            bands[0] = 6.0;
+            shared.set_eq(&EqParams {
+                enabled: true,
+                preamp_db: -3.0,
+                bands_db: bands,
+            });
+            let (mut ring, _tap, mut st) = callback(&shared, 2048, 64);
+            warm_up(&mut st);
+            push(&mut ring, input);
+            let mut out = vec![0.0f32; input.len() * 2];
+            st.fill(&mut out);
+            out
+        };
+        let mut frames = vec![(f32::NAN, f32::INFINITY), (f32::NEG_INFINITY, 0.5)];
+        frames.extend_from_slice(&[(0.5, 0.5); 400]);
+        let got = run(&frames);
+
+        assert!(
+            got.iter().all(|s| s.is_finite()),
+            "non-finite output: {:?}",
+            got.iter()
+                .enumerate()
+                .filter(|(_, s)| !s.is_finite())
+                .take(4)
+                .collect::<Vec<_>>()
+        );
+        let mut clean = vec![(0.0, 0.0), (0.0, 0.5)];
+        clean.extend_from_slice(&[(0.5, 0.5); 400]);
+        assert_eq!(
+            got,
+            run(&clean),
+            "bad samples polluted the following output"
         );
     }
 }
