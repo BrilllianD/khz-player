@@ -1,4 +1,4 @@
-status: doing
+status: done
 tags:
 - audit
 assignee: claude
@@ -9,3 +9,4 @@ links: []
 related:
 - '193'
 type: feature
+closed: 2026-12-22T20:22:01Z
