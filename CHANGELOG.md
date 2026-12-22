@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Adding a single file or an M3U entry that is neither audio nor video (for example `notes.txt`)
+  now reports a problem instead of adding an unplayable row; video files such as `.mkv` still add.
 - Sort and Randomize keep the playing row, the cursor and queued rows on the same entry when a
   track appears more than once; two queued copies stay queued.
 - The sleep timer now fades the volume of video playback too, and a video that fails to load no

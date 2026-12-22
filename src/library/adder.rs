@@ -25,6 +25,12 @@ pub fn is_playlist_file(p: &Path) -> bool {
         .is_some_and(|e| e.eq_ignore_ascii_case("m3u") || e.eq_ignore_ascii_case("m3u8"))
 }
 
+/// A file the player can open: an audio extension, else a probed video stream. The probe is
+/// blocking I/O and runs only for other extensions.
+fn is_media(p: &Path) -> bool {
+    tags::is_audio(p) || tags::has_video(p)
+}
+
 /// Track metadata from the library, else read from the file.
 pub fn track_for(conn: Option<&Connection>, path: &Path) -> Track {
     conn.and_then(|c| db::get_track(c, path).ok().flatten())
@@ -104,6 +110,7 @@ fn collect(
                 Ok(entries) => {
                     let mut tracks = Vec::new();
                     let mut skipped = 0usize;
+                    let mut not_media = 0usize;
                     for e in &entries {
                         if cancel() {
                             return;
@@ -111,6 +118,8 @@ fn collect(
                         if e.path.exists() {
                             if e.path.is_dir() || is_playlist_file(&e.path) {
                                 skipped += 1;
+                            } else if !is_media(&e.path) {
+                                not_media += 1;
                             } else {
                                 tracks.push(track_for(conn, &e.path));
                             }
@@ -129,6 +138,12 @@ fn collect(
                             p.display()
                         )));
                     }
+                    if not_media > 0 {
+                        send(AddEvent::Problem(format!(
+                            "{}: skipped {not_media} entries that are not audio or video",
+                            p.display()
+                        )));
+                    }
                     if cancel() {
                         return;
                     }
@@ -140,7 +155,14 @@ fn collect(
                 ))),
             }
         } else if p.is_file() {
-            send(AddEvent::Tracks(vec![track_for(conn, p)]));
+            if is_media(p) {
+                send(AddEvent::Tracks(vec![track_for(conn, p)]));
+            } else {
+                send(AddEvent::Problem(format!(
+                    "Not audio or video: {}",
+                    p.display()
+                )));
+            }
         } else {
             send(AddEvent::Problem(format!("Not found: {}", p.display())));
         }
@@ -425,6 +447,79 @@ mod tests {
         let p = problems(&ev);
         assert_eq!(p.len(), 1);
         assert!(p[0].contains("skipped 2"), "{}", p[0]);
+    }
+
+    #[test]
+    fn single_non_audio_file_is_a_problem() {
+        let d = test_dir("adder-single-txt");
+        let path = d.join("notes.txt");
+        std::fs::write(&path, "x").unwrap();
+        let ev = run(std::slice::from_ref(&path));
+        assert_eq!(track_paths(&ev), Vec::<PathBuf>::new());
+        assert_eq!(
+            problems(&ev),
+            vec![&format!("Not audio or video: {}", path.display())]
+        );
+    }
+
+    #[test]
+    fn m3u_skips_non_audio_entries() {
+        let d = test_dir("adder-m3u-media");
+        write_wav(&d.join("a.wav"), 800);
+        std::fs::write(d.join("notes.txt"), "x").unwrap();
+        let list = d.join("l.m3u");
+        std::fs::write(
+            &list,
+            format!(
+                "{}\n{}\n{}\n",
+                d.join("a.wav").display(),
+                d.join("notes.txt").display(),
+                d.join("gone.mp3").display()
+            ),
+        )
+        .unwrap();
+        let ev = run(&[list]);
+        assert_eq!(track_paths(&ev), vec![d.join("a.wav"), d.join("gone.mp3")]);
+        let p = problems(&ev);
+        assert_eq!(p.len(), 1);
+        assert!(
+            p[0].contains("skipped 1 entries that are not audio or video"),
+            "{}",
+            p[0]
+        );
+    }
+
+    #[test]
+    fn single_video_mkv_still_adds() {
+        use crate::audio::decoder::fixtures::ffmpeg_fixture;
+        let Some(path) = ffmpeg_fixture(
+            &[
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=size=160x120:rate=25:duration=1",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:sample_rate=48000:duration=1",
+                "-c:v",
+                "libvpx-vp9",
+                "-deadline",
+                "realtime",
+                "-cpu-used",
+                "8",
+                "-c:a",
+                "libopus",
+                "-shortest",
+            ],
+            "s7-video.mkv",
+        ) else {
+            return;
+        };
+        let ev = run(std::slice::from_ref(&path));
+        assert_eq!(track_paths(&ev), vec![path.clone()]);
+        assert!(problems(&ev).is_empty());
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
