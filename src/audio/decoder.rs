@@ -1359,4 +1359,48 @@ mod tests {
             full.info.kbps
         );
     }
+
+    fn sine_fixture(codec: &str, secs: &str, name: &str) -> Option<PathBuf> {
+        let src = format!("sine=frequency=440:sample_rate=48000:duration={secs}");
+        fixtures::ffmpeg_fixture(
+            &["-f", "lavfi", "-i", &src, "-ac", "2", "-c:a", codec],
+            name,
+        )
+    }
+
+    #[test]
+    fn lame_mp3_decodes_exactly_and_seeks_exactly() {
+        let Some(short) = sine_fixture("libmp3lame", "1", "pin-1s.mp3") else {
+            return;
+        };
+        let Some(long) = sine_fixture("libmp3lame", "3", "pin-3s.mp3") else {
+            return;
+        };
+        let frames = decode_all(&mut Decoder::open(&short).unwrap());
+        let total = decode_all(&mut Decoder::open(&long).unwrap());
+        let (reached, skipped) = seek_skipped(&long, total, 1.5);
+        let _ = std::fs::remove_file(&short);
+        let _ = std::fs::remove_file(&long);
+        assert_eq!(frames, 48000);
+        assert_eq!(skipped, 72000);
+        assert!((reached - 1.5).abs() <= 0.001, "reached {reached}");
+    }
+
+    #[test]
+    fn flac_decodes_exactly_and_seeks_exactly() {
+        let Some(short) = sine_fixture("flac", "1", "pin-1s.flac") else {
+            return;
+        };
+        let Some(long) = sine_fixture("flac", "3", "pin-3s.flac") else {
+            return;
+        };
+        let frames = decode_all(&mut Decoder::open(&short).unwrap());
+        let total = decode_all(&mut Decoder::open(&long).unwrap());
+        let (reached, skipped) = seek_skipped(&long, total, 1.5);
+        let _ = std::fs::remove_file(&short);
+        let _ = std::fs::remove_file(&long);
+        assert_eq!(frames, 48000);
+        assert_eq!(skipped, 72000);
+        assert!((reached - 1.5).abs() <= 0.001, "reached {reached}");
+    }
 }
