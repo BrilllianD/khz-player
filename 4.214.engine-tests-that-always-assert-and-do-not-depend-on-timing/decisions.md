@@ -6,3 +6,11 @@ why: The engine blocks in flush until the ack, so the sample is taken mid-switch
 evidence: inferred: Engine::flush waits on shared.flush up to FLUSH_TIMEOUT; set_output stores out_rate after switch_output
 result: open
 
+## 2026-12-22T23:57:02Z — Bronnikov Aleksandr
+
+phase: -
+decision: tempo_chained_in_place_changes_across_rates checks the tone onset within 300 output frames, not the planned 480
+why: With 480 the plan's first planted defect (dropping the out_rate/in_rate factor in respeed_in_place) stayed green: the clock assertions are self-consistent with any mark and the content moves only about 450 frames
+evidence: measured: at-want is -221 frames on correct code and -446/-443 with the factor dropped
+result: open
+
