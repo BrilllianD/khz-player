@@ -1602,14 +1602,26 @@ mod tests {
                 }
             }
 
-            assert_eq!((rows(&p), titles(&p)), before, "seed {seed}, {op}");
+            // `randomize` draws from its own RNG, so the seed alone cannot replay it.
+            let order: Vec<String> = (0..p.len()).map(|i| title(&p, i)).collect();
+            assert_eq!(
+                (rows(&p), titles(&p)),
+                before,
+                "seed {seed}, {op}, order {order:?}"
+            );
             if op.starts_with("sort") {
                 let index =
                     |t: &Track| -> usize { t.title.as_ref().unwrap()[1..].parse().unwrap() };
                 for w in p.tracks.windows(2) {
+                    let ordered = if op == "sort descending" {
+                        w[0].path >= w[1].path
+                    } else {
+                        w[0].path <= w[1].path
+                    };
+                    assert!(ordered, "unordered: seed {seed}, {op}, order {order:?}");
                     assert!(
                         w[0].path != w[1].path || index(&w[0]) < index(&w[1]),
-                        "unstable: seed {seed}, {op}"
+                        "unstable: seed {seed}, {op}, order {order:?}"
                     );
                 }
             }
