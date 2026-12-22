@@ -1546,4 +1546,73 @@ mod tests {
             assert_eq!(queued, ["t1", "t7"]);
         }
     }
+
+    #[test]
+    fn reorders_keep_rows_with_duplicates() {
+        use rand::{Rng, SeedableRng, rngs::StdRng};
+
+        const OPS: [&str; 5] = [
+            "sort ascending",
+            "sort descending",
+            "randomize",
+            "reverse",
+            "move_selected",
+        ];
+        let title = |p: &Playlist, i: usize| p.tracks[i].title.clone().unwrap();
+        let rows = |p: &Playlist| {
+            (
+                p.current.map(|i| title(p, i)),
+                p.cursor.map(|i| title(p, i)),
+                p.queue.iter().map(|&q| title(p, q)).collect::<Vec<_>>(),
+            )
+        };
+        let titles = |p: &Playlist| {
+            let mut all: Vec<String> = (0..p.len()).map(|i| title(p, i)).collect();
+            all.sort();
+            all
+        };
+        for seed in 0..300 {
+            let mut rng = StdRng::seed_from_u64(seed);
+            let n = rng.random_range(1..=12);
+            let mut p = Playlist::new("t");
+            p.add((0..n).map(|i| {
+                let k = rng.random_range(0..3);
+                let mut t = Track::from_path(PathBuf::from(format!("/d/{k}")));
+                t.title = Some(format!("r{i}"));
+                t
+            }));
+            p.set_current(rng.random_range(0..n));
+            p.cursor = rng.random_bool(0.8).then(|| rng.random_range(0..n));
+            let mut free: Vec<usize> = (0..n).collect();
+            for _ in 0..rng.random_range(0..=4.min(n)) {
+                p.enqueue(free.swap_remove(rng.random_range(0..free.len())));
+            }
+            let before = (rows(&p), titles(&p));
+
+            let op = OPS[rng.random_range(0..OPS.len())];
+            match op {
+                "sort ascending" => p.sort_by(|a, b| a.path.cmp(&b.path)),
+                "sort descending" => p.sort_by(|a, b| b.path.cmp(&a.path)),
+                "randomize" => p.randomize(),
+                "reverse" => p.reverse(),
+                _ => {
+                    p.selected = (0..n).filter(|_| rng.random_bool(0.4)).collect();
+                    p.selected.insert(rng.random_range(0..n));
+                    p.move_selected(rng.random_range(0..=n));
+                }
+            }
+
+            assert_eq!((rows(&p), titles(&p)), before, "seed {seed}, {op}");
+            if op.starts_with("sort") {
+                let index =
+                    |t: &Track| -> usize { t.title.as_ref().unwrap()[1..].parse().unwrap() };
+                for w in p.tracks.windows(2) {
+                    assert!(
+                        w[0].path != w[1].path || index(&w[0]) < index(&w[1]),
+                        "unstable: seed {seed}, {op}"
+                    );
+                }
+            }
+        }
+    }
 }
