@@ -363,10 +363,19 @@ impl App {
             || self.ui.jobs_open
     }
 
-    /// Best effort on exit: the job thread sends the SIGTERM.
+    /// Cancels the running download on exit; the job thread stops its process group.
     pub(super) fn cancel_running_download(&self) {
         if let Some(r) = &self.dl.running {
             r.job.cancel();
+        }
+    }
+
+    /// Waits up to `timeout` for the running download to finish; logs when it does not.
+    pub(super) fn wait_running_download(&mut self, timeout: Duration) {
+        if let Some(r) = &mut self.dl.running
+            && !r.job.wait_finished(timeout)
+        {
+            tracing::warn!("download did not stop within {timeout:?}");
         }
     }
 

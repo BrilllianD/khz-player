@@ -25,8 +25,11 @@ use crossbeam_channel::RecvTimeoutError;
 
 use crate::job::{self, Cancel, Job, Sink, Terminal};
 
-/// Grace between SIGTERM and SIGKILL on cancel.
-const KILL_AFTER: Duration = Duration::from_secs(3);
+/// Grace between SIGTERM and SIGKILL on cancel and on quit.
+const KILL_AFTER: Duration = Duration::from_secs(1);
+/// Longest quit waits for a cancelled download to stop (cancel poll `TICK` + `KILL_AFTER` +
+/// reap and cleanup).
+pub const QUIT_WAIT: Duration = Duration::from_millis(1500);
 /// No output from yt-dlp for this long fails the job.
 const STALL_LIMIT: Duration = Duration::from_secs(300);
 /// Grace after yt-dlp exits to read lines still in its pipes.
@@ -146,6 +149,34 @@ pub fn temp_root() -> PathBuf {
     crate::config::project_dirs()
         .map(|d| d.cache_dir().join("downloads"))
         .unwrap_or_else(|| std::env::temp_dir().join("khz-player-downloads"))
+}
+
+/// Removes `job-*` directories left under `root` by an earlier session; anything else is kept.
+pub fn sweep_stale_jobs(root: &Path) {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return;
+    };
+    let mut removed = 0usize;
+    for entry in entries.flatten() {
+        if !entry.file_name().to_string_lossy().starts_with("job-") {
+            continue;
+        }
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if !ft.is_dir() {
+            continue;
+        }
+        match std::fs::remove_dir_all(entry.path()) {
+            Ok(()) => removed += 1,
+            Err(e) => {
+                tracing::warn!("remove stale job dir {}: {e}", entry.path().display());
+            }
+        }
+    }
+    if removed > 0 {
+        tracing::info!("removed {removed} stale job dirs under {}", root.display());
+    }
 }
 
 fn na_none(s: &str) -> Option<f64> {
@@ -939,7 +970,10 @@ exit 0"#,
         }
     }
 
-    fn cancel_run(name: &str, prefix: &str) -> (Vec<DownloadEvent>, Duration, PathBuf, PathBuf) {
+    fn started_job(
+        name: &str,
+        prefix: &str,
+    ) -> (Job<DownloadEvent>, Vec<DownloadEvent>, PathBuf, PathBuf) {
         let base = tdir(name);
         let body = format!(
             "{prefix}\nsleep 60 &\necho $! > {b}/pid\necho 'KHZ|T|x'\nwait",
@@ -965,10 +999,61 @@ exit 0"#,
             std::thread::sleep(Duration::from_millis(5));
         }
         assert_eq!(evs[0], DownloadEvent::Title("x".into()));
+        (job, evs, base, root)
+    }
+
+    fn cancel_run(name: &str, prefix: &str) -> (Vec<DownloadEvent>, Duration, PathBuf, PathBuf) {
+        let (mut job, mut evs, base, root) = started_job(name, prefix);
         let t = Instant::now();
         job.cancel();
         evs.extend(drain(&mut job));
         (evs, t.elapsed(), base, root)
+    }
+
+    #[test]
+    fn cancel_then_wait_kills_group_within_bound() {
+        let (mut job, _evs, base, root) = started_job("quitwait", "trap '' TERM");
+        let t = Instant::now();
+        job.cancel();
+        assert!(
+            job.wait_finished(QUIT_WAIT),
+            "job did not stop within {QUIT_WAIT:?}"
+        );
+        let took = t.elapsed();
+        assert!(took >= KILL_AFTER, "{took:?}");
+        let pid: i32 = std::fs::read_to_string(base.join("pid"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert!(gone(pid), "sleep {pid} still alive");
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn sweep_removes_stale_job_dirs() {
+        let base = tdir("sweep");
+        let root = base.join("root");
+        std::fs::create_dir_all(root.join("job-1-0")).unwrap();
+        std::fs::write(root.join("job-1-0/x"), b"x").unwrap();
+        std::fs::create_dir_all(root.join("job-2-1")).unwrap();
+        std::fs::create_dir_all(root.join("other")).unwrap();
+        std::fs::write(root.join("job-file"), b"f").unwrap();
+        std::os::unix::fs::symlink(root.join("other"), root.join("job-link")).unwrap();
+        sweep_stale_jobs(&root);
+        assert!(!root.join("job-1-0").exists());
+        assert!(!root.join("job-2-1").exists());
+        assert!(root.join("other").is_dir());
+        assert!(root.join("job-file").is_file());
+        assert!(root
+            .join("job-link")
+            .symlink_metadata()
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        let absent = base.join("absent");
+        sweep_stale_jobs(&absent);
+        assert!(!absent.exists());
     }
 
     #[test]

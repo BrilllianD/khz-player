@@ -2,8 +2,9 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
-use crossbeam_channel::{Receiver, Sender, TryRecvError};
+use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TryRecvError};
 
 /// An event that ends its job; nothing after it is delivered.
 pub trait Terminal {
@@ -96,6 +97,31 @@ impl<E: Terminal> Job<E> {
         out
     }
 
+    /// Waits up to `timeout` for the terminal event. For shutdown only: events received
+    /// meanwhile are discarded. Returns true when the job sent its terminal event in time.
+    pub fn wait_finished(&mut self, timeout: Duration) -> bool {
+        if self.finished {
+            return true;
+        }
+        let deadline = Instant::now() + timeout;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            match self.rx.recv_timeout(remaining) {
+                Ok(ev) => {
+                    if ev.is_terminal() {
+                        self.finished = true;
+                        return true;
+                    }
+                }
+                Err(RecvTimeoutError::Timeout) => return false,
+                Err(RecvTimeoutError::Disconnected) => {
+                    self.finished = true;
+                    return false;
+                }
+            }
+        }
+    }
+
     pub fn cancel(&self) {
         self.cancel.0.store(true, Ordering::Relaxed);
     }
@@ -185,5 +211,41 @@ mod tests {
         let got = drain(&mut job);
         assert_eq!(got.len(), 1);
         assert!(matches!(got[0], Poll::Event(Ev::End)));
+    }
+
+    #[test]
+    fn wait_finished_sees_terminal() {
+        let mut job = spawn("t", egui::Context::default(), |sink, _| {
+            sink.send(Ev::Step(1));
+            std::thread::sleep(Duration::from_millis(50));
+            sink.send(Ev::End);
+        });
+        assert!(job.wait_finished(Duration::from_secs(1)));
+        assert!(job.is_finished());
+        assert!(job.poll().is_empty());
+    }
+
+    #[test]
+    fn wait_finished_times_out() {
+        let mut job = spawn("t", egui::Context::default(), |sink, cancel| {
+            while !cancel.is_set() {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            sink.send(Ev::End);
+        });
+        let t0 = Instant::now();
+        assert!(!job.wait_finished(Duration::from_millis(50)));
+        let took = t0.elapsed();
+        assert!(took >= Duration::from_millis(50), "{took:?}");
+        assert!(took < Duration::from_secs(1), "{took:?}");
+        job.cancel();
+        assert!(job.wait_finished(Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn wait_finished_lost_is_false() {
+        let mut job: Job<Ev> = spawn("t", egui::Context::default(), |_, _| {});
+        assert!(!job.wait_finished(Duration::from_secs(1)));
+        assert!(job.is_finished());
     }
 }

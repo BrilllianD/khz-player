@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Quitting during a download now stops the yt-dlp process group and removes its temporary
+  directory within 1.5 seconds; leftover `job-*` temporary directories from an earlier session
+  are removed at start-up.
 - A download no longer stays Running forever when yt-dlp exits while a child process still holds
   its output, or when yt-dlp prints nothing for 300 seconds: the job's process group is killed
   and its temporary directory is removed.

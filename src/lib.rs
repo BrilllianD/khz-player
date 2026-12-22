@@ -26,6 +26,7 @@ pub use audio::{
     spectrum::Spectrum,
 };
 pub use config::{Config, migrate_legacy_dirs, project_dirs};
+pub use download::{sweep_stale_jobs, temp_root};
 pub use library::Track;
 pub use mpris::{Forward, OWNER_WAIT, forward_to_running};
 pub use theme::Theme;

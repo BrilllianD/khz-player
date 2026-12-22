@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use khz_player::{
     App, Config, Forward, OWNER_WAIT, forward_to_running, initial_viewport, migrate_legacy_dirs,
-    project_dirs,
+    project_dirs, sweep_stale_jobs, temp_root,
 };
 use tracing_subscriber::EnvFilter;
 
@@ -105,7 +105,7 @@ fn main() -> eframe::Result {
         .init();
 
     // Taken before the config, the database and the window; held until `main` returns.
-    let (_lock, wait) = match lock_path().map(|p| try_instance_lock(&p).map_err(|e| (p, e))) {
+    let (lock, wait) = match lock_path().map(|p| try_instance_lock(&p).map_err(|e| (p, e))) {
         Some(Ok(Some(f))) => (Some(f), Duration::ZERO),
         Some(Ok(None)) => (None, OWNER_WAIT),
         Some(Err((p, e))) => {
@@ -125,6 +125,10 @@ fn main() -> eframe::Result {
             std::process::exit(1);
         }
         Forward::NotRunning => {}
+    }
+    if lock.is_some() {
+        // The instance lock proves no other instance owns these dirs.
+        sweep_stale_jobs(&temp_root());
     }
     migrate_legacy_dirs();
     let (cfg, cfg_error) = Config::load();
