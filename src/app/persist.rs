@@ -236,6 +236,9 @@ fn resume_source(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::{BANDS, Config, test_dir};
+    use crate::eq_presets::{Preset, load_user_from, save_user_to};
+    use crate::m3u;
 
     /// Direct writes to `app.cfg` in `src`, each as a short excerpt.
     fn cfg_writes(src: &str) -> Vec<String> {
@@ -582,5 +585,111 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM playlists", [], |r| r.get(0))
             .unwrap();
         assert_eq!(rows, 1);
+    }
+
+    #[test]
+    fn interrupted_save_loads_no_defaults() {
+        let dir = test_dir("persist-interrupted");
+        let cfg = dir.join("config.toml");
+        let tmp = dir.join(".config.toml.1.0.tmp");
+        let presets = dir.join("eq_presets.toml");
+        std::fs::write(&cfg, "").unwrap();
+        std::fs::write(&tmp, "library_roots = [").unwrap();
+        std::fs::write(&presets, "").unwrap();
+
+        let (loaded, cfg_err) = Config::load_from(&cfg);
+        assert!(loaded.library_roots.is_empty());
+        assert!(cfg_err.is_some());
+
+        let (loaded, preset_err) = load_user_from(&presets);
+        assert!(loaded.is_empty());
+        assert!(preset_err.is_some());
+
+        assert!(dir.join("config.toml.broken").exists());
+        assert!(dir.join("eq_presets.toml.broken").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_save_keeps_every_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = test_dir("persist-failed-save");
+        let cfg = dir.join("config.toml");
+        let presets = dir.join("eq_presets.toml");
+        let list = dir.join("list.m3u");
+        let old_cfg = "volume = 0.5\n";
+        let old_presets = "[[preset]]\nname = \"old\"\nbands = [0,0,0,0,0,0,0,0,0,0]\n";
+        let old_list = "#EXTM3U\nold.mp3\n";
+        std::fs::write(&cfg, old_cfg).unwrap();
+        std::fs::write(&presets, old_presets).unwrap();
+        std::fs::write(&list, old_list).unwrap();
+
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        if std::fs::File::create(dir.join("probe")).is_ok() {
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+            return;
+        }
+        let p = Preset {
+            name: "new".to_string(),
+            preamp: 0.0,
+            bands: [0.0; BANDS],
+        };
+        let cfg_res = Config::default().save_to(&cfg);
+        let preset_res = save_user_to(&presets, &[p]);
+        let list_res = m3u::write(&list, &[Track::from_path(PathBuf::from("/new.mp3"))]);
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut names: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        let cfg_now = std::fs::read_to_string(&cfg).unwrap();
+        let presets_now = std::fs::read_to_string(&presets).unwrap();
+        let list_now = std::fs::read_to_string(&list).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(cfg_res.is_err());
+        assert!(preset_res.is_err());
+        assert!(list_res.is_err());
+        assert_eq!(cfg_now, old_cfg);
+        assert_eq!(presets_now, old_presets);
+        assert_eq!(list_now, old_list);
+        assert_eq!(names, ["config.toml", "eq_presets.toml", "list.m3u"]);
+    }
+
+    #[test]
+    fn failed_db_load_never_saves_session() {
+        let mut conn = db::open_memory().unwrap();
+        conn.execute(
+            "INSERT INTO playlists(name, position) VALUES (X'ff', 0)",
+            [],
+        )
+        .unwrap();
+        let mut s = load_session(Some(&conn));
+        let mut new_list = Playlist::new("New");
+        new_list.dirty = true;
+        s.playlists.push(new_list);
+        for p in &mut s.playlists {
+            p.dirty = true;
+        }
+        let saved = save_lists(Some(&mut conn), s.playlists_writable, &mut s.playlists);
+        assert_eq!(saved, (false, None));
+        let rows: i64 = conn
+            .query_row("SELECT COUNT(*) FROM playlists", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(rows, 1);
+        assert!(s.playlists.iter().all(|p| p.dirty));
+        let db_open = true;
+        assert_eq!(
+            session_keys(
+                db_open && s.playlists_writable,
+                s.playlists.first(),
+                None,
+                None
+            ),
+            None
+        );
     }
 }
