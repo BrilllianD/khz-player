@@ -6,3 +6,11 @@ why: one struct literal keeps test and real App fields in step; start-up sends s
 evidence: measured: src/app/events.rs:1358-1363 greps the body of pub fn new for the Rate send
 result: open
 
+## 2026-12-22T20:13:55Z — Bronnikov Aleksandr
+
+phase: -
+decision: Under cfg(test) config::project_dirs returns None, so config, data, art cache and download temp paths fall back to the temp dir in every unit test
+why: an App test that reaches save_now or adder::start would otherwise write the user's real config.toml or library.db
+evidence: measured: src/app/persist.rs:39-43 Config::save, src/app/playlists.rs:83 db::default_path
+result: open
+
