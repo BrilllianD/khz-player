@@ -17,7 +17,7 @@ use std::ffi::OsString;
 use std::io::{BufRead, BufReader, Read};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -27,6 +27,12 @@ use crate::job::{self, Cancel, Job, Sink, Terminal};
 
 /// Grace between SIGTERM and SIGKILL on cancel.
 const KILL_AFTER: Duration = Duration::from_secs(3);
+/// No output from yt-dlp for this long fails the job.
+const STALL_LIMIT: Duration = Duration::from_secs(300);
+/// Grace after yt-dlp exits to read lines still in its pipes.
+const EXIT_DRAIN: Duration = Duration::from_millis(300);
+/// Poll interval for pipe reads and child status.
+const TICK: Duration = Duration::from_millis(100);
 
 static JOB_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -289,6 +295,20 @@ fn kill_group(pid: u32, sig: libc::c_int) {
     }
 }
 
+fn stop_group(child: &mut std::process::Child, pid: u32) {
+    kill_group(pid, libc::SIGTERM);
+    let deadline = Instant::now() + KILL_AFTER;
+    while Instant::now() < deadline {
+        if matches!(child.try_wait(), Ok(Some(_))) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    // Also sweeps stragglers (an ffmpeg child) once the leader is gone.
+    kill_group(pid, libc::SIGKILL);
+    let _ = child.wait();
+}
+
 /// Reads `r` line by line (lossy UTF-8) into `tx`, tagged with its stream, until EOF.
 fn pump<R: Read + Send + 'static>(
     r: R,
@@ -350,10 +370,20 @@ pub fn start(
     temp_root: PathBuf,
     repaint: egui::Context,
 ) -> Job<DownloadEvent> {
+    start_with(req, tools, temp_root, repaint, STALL_LIMIT)
+}
+
+fn start_with(
+    req: Request,
+    tools: Tools,
+    temp_root: PathBuf,
+    repaint: egui::Context,
+    stall: Duration,
+) -> Job<DownloadEvent> {
     job::spawn("download", repaint, move |sink, cancel| {
         let n = JOB_COUNTER.fetch_add(1, Ordering::Relaxed);
         let job_dir = temp_root.join(format!("job-{}-{}", std::process::id(), n));
-        let ev = run(&req, &tools, &job_dir, sink, cancel);
+        let ev = run(&req, &tools, &job_dir, sink, cancel, stall);
         let _ = std::fs::remove_dir_all(&job_dir);
         sink.send(ev);
     })
@@ -366,6 +396,7 @@ fn run(
     job_dir: &Path,
     sink: &Sink<DownloadEvent>,
     cancel: &Cancel,
+    stall: Duration,
 ) -> DownloadEvent {
     if let Err(e) = std::fs::create_dir_all(job_dir) {
         return DownloadEvent::Failed(format!("cannot create {}: {e}", job_dir.display()));
@@ -393,53 +424,71 @@ fn run(
     let mut files: Vec<PathBuf> = Vec::new();
     let mut last_error: Option<String> = None;
     let mut last_stderr: Option<String> = None;
+    let mut last_output = Instant::now();
+    let mut open = true;
+    let mut exited: Option<(ExitStatus, Instant)> = None;
     loop {
         if cancel.is_set() {
-            kill_group(pid, libc::SIGTERM);
-            let deadline = Instant::now() + KILL_AFTER;
-            while Instant::now() < deadline {
-                if matches!(child.try_wait(), Ok(Some(_))) {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(50));
-            }
-            // Also sweeps stragglers (an ffmpeg child) once the leader is gone.
-            kill_group(pid, libc::SIGKILL);
-            let _ = child.wait();
+            stop_group(&mut child, pid);
             return DownloadEvent::Cancelled;
         }
-        match rx.recv_timeout(Duration::from_millis(100)) {
-            Ok((from_stderr, raw)) => {
-                let line = raw.trim_end_matches(['\r', '\n']);
-                let trimmed = line.trim();
-                if from_stderr && !trimmed.is_empty() && !trimmed.starts_with("KHZ|") {
-                    last_stderr = Some(trimmed.to_string());
+        if exited.is_none() {
+            match child.try_wait() {
+                Ok(Some(st)) => exited = Some((st, Instant::now() + EXIT_DRAIN)),
+                Err(e) => {
+                    stop_group(&mut child, pid);
+                    return DownloadEvent::Failed(format!("cannot wait for yt-dlp: {e}"));
                 }
-                if let Some(ev) = parse_line(line) {
-                    if let DownloadEvent::File(p) = &ev {
-                        files.push(p.clone());
-                    }
-                    sink.send(ev);
-                } else if let Some(t) = retry_text(line) {
-                    sink.send(DownloadEvent::Retrying(t));
-                } else if let Some(msg) = trimmed.strip_prefix("ERROR:") {
-                    last_error = Some(msg.trim().to_string());
-                } else {
-                    tracing::debug!("yt-dlp: {line}");
-                }
+                Ok(None) => {}
             }
-            Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => break,
+        }
+        if let Some((_, deadline)) = exited {
+            if !open || Instant::now() >= deadline {
+                break;
+            }
+        } else if last_output.elapsed() >= stall {
+            stop_group(&mut child, pid);
+            return DownloadEvent::Failed(format!("no output from yt-dlp for {stall:?}"));
+        }
+        if open {
+            match rx.recv_timeout(TICK) {
+                Ok((from_stderr, raw)) => {
+                    last_output = Instant::now();
+                    let line = raw.trim_end_matches(['\r', '\n']);
+                    let trimmed = line.trim();
+                    if from_stderr && !trimmed.is_empty() && !trimmed.starts_with("KHZ|") {
+                        last_stderr = Some(trimmed.to_string());
+                    }
+                    if let Some(ev) = parse_line(line) {
+                        if let DownloadEvent::File(p) = &ev {
+                            files.push(p.clone());
+                        }
+                        sink.send(ev);
+                    } else if let Some(t) = retry_text(line) {
+                        sink.send(DownloadEvent::Retrying(t));
+                    } else if let Some(msg) = trimmed.strip_prefix("ERROR:") {
+                        last_error = Some(msg.trim().to_string());
+                    } else {
+                        tracing::debug!("yt-dlp: {line}");
+                    }
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => open = false,
+            }
+        } else {
+            std::thread::sleep(TICK);
         }
     }
-    match child.wait() {
-        Ok(st) if st.success() => DownloadEvent::Done { files },
-        Ok(st) => DownloadEvent::Failed(failure_cause(
+    kill_group(pid, libc::SIGKILL);
+    let st = exited.expect("loop breaks only after child exit").0;
+    if st.success() {
+        DownloadEvent::Done { files }
+    } else {
+        DownloadEvent::Failed(failure_cause(
             last_error.as_deref(),
             last_stderr.as_deref(),
             &format!("yt-dlp exited with {st}"),
-        )),
-        Err(e) => DownloadEvent::Failed(format!("cannot wait for yt-dlp: {e}")),
+        ))
     }
 }
 
@@ -920,6 +969,65 @@ exit 0"#,
         job.cancel();
         evs.extend(drain(&mut job));
         (evs, t.elapsed(), base, root)
+    }
+
+    #[test]
+    fn done_on_child_exit_with_descendant_holding_stderr() {
+        let base = tdir("descendant");
+        let body = format!(
+            "{FIND}\nsleep 30 >&2 &\necho $! > {b}/pid\necho \"KHZ|F|$H/a.opus\"\nexit 0",
+            b = base.display()
+        );
+        let t0 = Instant::now();
+        let (evs, base, root) = run_fake("descendant", &body);
+        let took = t0.elapsed();
+        assert_eq!(
+            evs.last(),
+            Some(&DownloadEvent::Done {
+                files: vec![base.join("dest").join("a.opus")]
+            })
+        );
+        assert!(took < Duration::from_secs(2), "{took:?}");
+        let pid: i32 = std::fs::read_to_string(base.join("pid"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert!(gone(pid), "sleep {pid} still alive");
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn stall_limit_fails_silent_child() {
+        let base = tdir("stall");
+        let body = format!("sleep 60 &\necho $! > {b}/pid\nwait", b = base.display());
+        let script = fake(&base, "yt-dlp", &body);
+        let root = base.join("root");
+        let mut job = start_with(
+            req(&base.join("dest")),
+            tools(script),
+            root.clone(),
+            egui::Context::default(),
+            Duration::from_millis(300),
+        );
+        let t0 = Instant::now();
+        let evs = drain(&mut job);
+        let took = t0.elapsed();
+        match evs.last() {
+            Some(DownloadEvent::Failed(m)) => assert!(m.contains("no output"), "{m}"),
+            other => panic!("{other:?}"),
+        }
+        assert!(
+            took < Duration::from_millis(300) + KILL_AFTER + Duration::from_secs(1),
+            "{took:?}"
+        );
+        let pid: i32 = std::fs::read_to_string(base.join("pid"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert!(gone(pid), "sleep {pid} still alive");
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
     }
 
     #[test]

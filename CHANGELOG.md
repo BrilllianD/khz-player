@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- A download no longer stays Running forever when yt-dlp exits while a child process still holds
+  its output, or when yt-dlp prints nothing for 300 seconds: the job's process group is killed
+  and its temporary directory is removed.
 - Config, playlist export (M3U), cover cache and EQ presets are saved atomically: a crash or a
   full disk mid-save leaves the old file intact. A replaced file keeps its permissions.
 - If the playlists could not be loaded from the database at start-up, the session is no longer
