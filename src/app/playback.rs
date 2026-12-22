@@ -441,7 +441,7 @@ fn balance_input(b: f32) -> Option<f32> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::audio::{SPEED_MAX, SPEED_MIN};
+    use crate::audio::{Command, SPEED_MAX, SPEED_MIN};
     use crate::library::Track;
 
     fn pl3(current: usize) -> Playlist {
@@ -469,6 +469,77 @@ mod tests {
         app.toggle_sleep();
         assert_eq!(app.sleep_gain, 1.0);
         assert_eq!(ports.shared.sleep_gain.load(), 1.0);
+    }
+
+    fn drain_mpris(ports: &crate::app::TestPorts) -> Vec<MprisUpdate> {
+        std::iter::from_fn(|| ports.mpris.try_recv().ok()).collect()
+    }
+
+    #[test]
+    fn speed_change_reaches_engine_then_mpris() {
+        let mut cfg = Config::default();
+        cfg.video.enabled = false;
+        let (mut app, ports) = App::for_test(cfg, None);
+        ports
+            .shared
+            .consumed
+            .store(3 * 48_000, std::sync::atomic::Ordering::Release);
+
+        app.speed_action(Action::SetSpeed(1.5));
+        let commands: Vec<Command> = ports.commands.try_iter().collect();
+        let speeds: Vec<f32> = commands
+            .iter()
+            .filter_map(|c| match c {
+                Command::SetSpeed(s) => Some(*s),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(speeds, [1.5], "{commands:?}");
+        let got = drain_mpris(&ports);
+        assert!(
+            matches!(
+                got[..],
+                [MprisUpdate::Position(p), MprisUpdate::Rate(r)]
+                    if p == Duration::from_secs(3) && r == 1.5
+            ),
+            "{got:?}"
+        );
+        assert_eq!(app.cfg.speed, 1.5);
+        assert!(app.ui.speed_wait_since.is_some());
+        assert!(app.cfg_changed.is_some());
+
+        app.speed_action(Action::SetSpeed(1.5));
+        assert!(ports.commands.try_recv().is_err());
+        assert!(drain_mpris(&ports).is_empty());
+    }
+
+    #[test]
+    fn speed_mode_reaches_engine_and_anchor() {
+        let mut cfg = Config::default();
+        cfg.video.enabled = false;
+        let (mut app, ports) = App::for_test(cfg, None);
+        assert_eq!(app.cfg.speed_mode, SpeedMode::Varispeed);
+
+        app.set_speed_mode(SpeedMode::Tempo);
+        let commands: Vec<Command> = ports.commands.try_iter().collect();
+        let modes = commands
+            .iter()
+            .filter(|c| matches!(c, Command::SetSpeedMode(_)))
+            .count();
+        assert_eq!(modes, 1, "{commands:?}");
+        assert!(
+            commands
+                .iter()
+                .any(|c| matches!(c, Command::SetSpeedMode(SpeedMode::Tempo))),
+            "{commands:?}"
+        );
+        let got = drain_mpris(&ports);
+        assert!(matches!(got[..], [MprisUpdate::Position(_)]), "{got:?}");
+        assert_eq!(app.cfg.speed_mode, SpeedMode::Tempo);
+
+        app.set_speed_mode(SpeedMode::Tempo);
+        assert!(ports.commands.try_recv().is_err());
+        assert!(drain_mpris(&ports).is_empty());
     }
 
     #[test]

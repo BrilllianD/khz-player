@@ -413,12 +413,15 @@ mod tests {
 
     #[test]
     fn update_cfg_marks_dirty() {
-        let src = include_str!("persist.rs");
-        let src = &src[..src.find("mod tests {").unwrap()];
-        let body = &src[src.find("pub fn update_cfg(").unwrap()..];
-        let body = &body[..body.find("\n    }\n").unwrap()];
-        assert!(body.contains("f(&mut self.cfg)"), "{body}");
-        assert!(body.contains("self.mark_cfg()"), "{body}");
+        let mut cfg = Config::default();
+        cfg.video.enabled = false;
+        let (mut app, _ports) = crate::app::App::for_test(cfg, None);
+        assert!(app.cfg_changed.is_none());
+        assert!(app.cfg_first_change.is_none());
+        app.update_cfg(|c| c.volume = 0.3);
+        assert_eq!(app.cfg.volume, 0.3);
+        assert!(app.cfg_changed.is_some());
+        assert!(app.cfg_first_change.is_some());
     }
 
     #[test]

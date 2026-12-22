@@ -436,11 +436,7 @@ impl App {
         });
         app.push_eq();
         app.publish_replay_gain();
-        app.mpris.send(MprisUpdate::Volume(app.cfg.volume as f64));
-        app.mpris
-            .send(MprisUpdate::Rate(mpris::rate_of(app.cfg.speed)));
-        app.mpris.send(MprisUpdate::Shuffle(app.cfg.shuffle));
-        app.mpris.send(MprisUpdate::Repeat(app.cfg.repeat));
+        app.publish_mpris_state();
         // The bad file was set aside; write the loaded values back soon so a
         // crash before exit does not leave only the `.broken` copy.
         if cfg_error.is_some() {
@@ -518,6 +514,15 @@ impl App {
         let msg = msg.into();
         tracing::info!("{msg}");
         self.ui.toasts.push((msg, Instant::now()));
+    }
+
+    /// The settings MPRIS clients read, published once at start-up.
+    fn publish_mpris_state(&self) {
+        self.mpris.send(MprisUpdate::Volume(self.cfg.volume as f64));
+        self.mpris
+            .send(MprisUpdate::Rate(mpris::rate_of(self.cfg.speed)));
+        self.mpris.send(MprisUpdate::Shuffle(self.cfg.shuffle));
+        self.mpris.send(MprisUpdate::Repeat(self.cfg.repeat));
     }
 
     pub fn mark_cfg(&mut self) {
@@ -1038,6 +1043,30 @@ mod tests {
             Ok(MprisUpdate::Volume(v)) => assert_eq!(v, 0.5),
             other => panic!("expected MprisUpdate::Volume(0.5), got {other:?}"),
         }
+    }
+
+    #[test]
+    fn startup_publishes_mpris_state() {
+        let mut cfg = Config::default();
+        cfg.video.enabled = false;
+        cfg.speed = 1.5;
+        cfg.volume = 0.25;
+        cfg.shuffle = true;
+        let (app, ports) = App::for_test(cfg, None);
+        app.publish_mpris_state();
+        let got: Vec<MprisUpdate> = std::iter::from_fn(|| ports.mpris.try_recv().ok()).collect();
+        assert!(
+            matches!(
+                got[..],
+                [
+                    MprisUpdate::Volume(v),
+                    MprisUpdate::Rate(r),
+                    MprisUpdate::Shuffle(true),
+                    MprisUpdate::Repeat(rep),
+                ] if v == 0.25 && r == 1.5 && rep == app.cfg.repeat
+            ),
+            "{got:?}"
+        );
     }
 
     #[test]

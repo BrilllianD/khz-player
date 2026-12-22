@@ -7,6 +7,7 @@ use std::pin::Pin;
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, Sender};
+use mpris_server::builder::PlayerBuilder;
 use mpris_server::{LoopStatus, Metadata, PlaybackStatus, Player, Time, TrackId};
 
 // The `interface` macro emits one unprefixed `zbus::message::Flags` path that ignores `crate`.
@@ -623,26 +624,80 @@ pub fn start(repaint: egui::Context) -> Mpris {
     }
 }
 
-async fn serve(
-    updates: async_channel::Receiver<MprisUpdate>,
-    actions: Sender<MprisAction>,
-    repaint: egui::Context,
-) -> mpris_server::zbus::Result<()> {
-    let send = move |a: MprisAction| {
-        let _ = actions.send(a);
-        repaint.request_repaint();
-    };
-    // Claim INSTANCE_NAME before BUS_NAME: a launch that sees BUS_NAME alone takes the legacy
-    // path, so the private name must never lag behind it.
-    let _instance = match instance_connection(send.clone()).await {
-        Ok(c) => Some(c),
-        Err(e) => {
-            tracing::warn!("second-launch forwarding unavailable: {e}");
-            None
-        }
-    };
-    let player = Player::builder("khz-player")
-        .identity("khz-player")
+/// The builder calls `serve` makes; `PlayerBuilder` has no getters, so tests record them.
+trait PlayerSetup: Sized {
+    fn identity(self, v: &str) -> Self;
+    fn desktop_entry(self, v: &str) -> Self;
+    fn can_play(self, v: bool) -> Self;
+    fn can_pause(self, v: bool) -> Self;
+    fn can_go_next(self, v: bool) -> Self;
+    fn can_go_previous(self, v: bool) -> Self;
+    fn can_seek(self, v: bool) -> Self;
+    fn can_raise(self, v: bool) -> Self;
+    fn can_quit(self, v: bool) -> Self;
+    fn minimum_rate(self, v: f64) -> Self;
+    fn maximum_rate(self, v: f64) -> Self;
+    fn supported_uri_schemes(self, v: &[&str]) -> Self;
+    fn supported_mime_types(self, v: &[&str]) -> Self;
+}
+
+impl PlayerSetup for PlayerBuilder {
+    fn identity(self, v: &str) -> Self {
+        PlayerBuilder::identity(self, v)
+    }
+
+    fn desktop_entry(self, v: &str) -> Self {
+        PlayerBuilder::desktop_entry(self, v)
+    }
+
+    fn can_play(self, v: bool) -> Self {
+        PlayerBuilder::can_play(self, v)
+    }
+
+    fn can_pause(self, v: bool) -> Self {
+        PlayerBuilder::can_pause(self, v)
+    }
+
+    fn can_go_next(self, v: bool) -> Self {
+        PlayerBuilder::can_go_next(self, v)
+    }
+
+    fn can_go_previous(self, v: bool) -> Self {
+        PlayerBuilder::can_go_previous(self, v)
+    }
+
+    fn can_seek(self, v: bool) -> Self {
+        PlayerBuilder::can_seek(self, v)
+    }
+
+    fn can_raise(self, v: bool) -> Self {
+        PlayerBuilder::can_raise(self, v)
+    }
+
+    fn can_quit(self, v: bool) -> Self {
+        PlayerBuilder::can_quit(self, v)
+    }
+
+    fn minimum_rate(self, v: f64) -> Self {
+        PlayerBuilder::minimum_rate(self, v)
+    }
+
+    fn maximum_rate(self, v: f64) -> Self {
+        PlayerBuilder::maximum_rate(self, v)
+    }
+
+    fn supported_uri_schemes(self, v: &[&str]) -> Self {
+        PlayerBuilder::supported_uri_schemes(self, v.iter().copied())
+    }
+
+    fn supported_mime_types(self, v: &[&str]) -> Self {
+        PlayerBuilder::supported_mime_types(self, v.iter().copied())
+    }
+}
+
+/// The identity and capabilities the player is published with.
+fn player_setup<B: PlayerSetup>(b: B) -> B {
+    b.identity("khz-player")
         .desktop_entry("khz-player")
         .can_play(false)
         .can_pause(false)
@@ -653,10 +708,44 @@ async fn serve(
         .maximum_rate(MAX_RATE)
         .can_raise(true)
         .can_quit(true)
-        .supported_uri_schemes(["file"])
-        .supported_mime_types(MIME_TYPES.iter().copied())
-        .build()
-        .await?;
+        .supported_uri_schemes(&["file"])
+        .supported_mime_types(MIME_TYPES)
+}
+
+/// Runs `claim` to completion before `build` is first polled: `INSTANCE_NAME` must be owned
+/// before `BUS_NAME` appears, because a launch that sees `BUS_NAME` alone takes the legacy
+/// path.
+async fn claim_then_build<A, B>(
+    claim: impl Future<Output = A>,
+    build: impl Future<Output = B>,
+) -> (A, B) {
+    let a = claim.await;
+    let b = build.await;
+    (a, b)
+}
+
+async fn serve(
+    updates: async_channel::Receiver<MprisUpdate>,
+    actions: Sender<MprisAction>,
+    repaint: egui::Context,
+) -> mpris_server::zbus::Result<()> {
+    let send = move |a: MprisAction| {
+        let _ = actions.send(a);
+        repaint.request_repaint();
+    };
+    let (instance, player) = claim_then_build(
+        instance_connection(send.clone()),
+        player_setup(Player::builder("khz-player")).build(),
+    )
+    .await;
+    let _instance = match instance {
+        Ok(c) => Some(c),
+        Err(e) => {
+            tracing::warn!("second-launch forwarding unavailable: {e}");
+            None
+        }
+    };
+    let player = player?;
 
     {
         let s = send.clone();
@@ -823,18 +912,114 @@ mod tests {
         assert!(matches!(got[1], MprisAction::Raise), "{got:?}");
     }
 
-    /// `serve` needs a bus, so its name-claim order is checked on its source text.
+    #[derive(Default)]
+    struct SetupLog(Vec<(&'static str, String)>);
+
+    impl SetupLog {
+        fn log(mut self, name: &'static str, v: impl std::fmt::Debug) -> Self {
+            self.0.push((name, format!("{v:?}")));
+            self
+        }
+    }
+
+    impl PlayerSetup for SetupLog {
+        fn identity(self, v: &str) -> Self {
+            self.log("identity", v)
+        }
+
+        fn desktop_entry(self, v: &str) -> Self {
+            self.log("desktop_entry", v)
+        }
+
+        fn can_play(self, v: bool) -> Self {
+            self.log("can_play", v)
+        }
+
+        fn can_pause(self, v: bool) -> Self {
+            self.log("can_pause", v)
+        }
+
+        fn can_go_next(self, v: bool) -> Self {
+            self.log("can_go_next", v)
+        }
+
+        fn can_go_previous(self, v: bool) -> Self {
+            self.log("can_go_previous", v)
+        }
+
+        fn can_seek(self, v: bool) -> Self {
+            self.log("can_seek", v)
+        }
+
+        fn can_raise(self, v: bool) -> Self {
+            self.log("can_raise", v)
+        }
+
+        fn can_quit(self, v: bool) -> Self {
+            self.log("can_quit", v)
+        }
+
+        fn minimum_rate(self, v: f64) -> Self {
+            self.log("minimum_rate", v)
+        }
+
+        fn maximum_rate(self, v: f64) -> Self {
+            self.log("maximum_rate", v)
+        }
+
+        fn supported_uri_schemes(self, v: &[&str]) -> Self {
+            self.log("supported_uri_schemes", v)
+        }
+
+        fn supported_mime_types(self, v: &[&str]) -> Self {
+            self.log("supported_mime_types", v)
+        }
+    }
+
     #[test]
-    fn serve_claims_instance_name_before_player() {
-        let src = include_str!("mpris.rs");
-        let src = &src[..src.find("mod tests {").unwrap()];
-        let serve = &src[src.find("async fn serve(").unwrap()..];
-        let instance = serve.find("instance_connection(send.clone())").unwrap();
-        let player = serve.find("Player::builder(").unwrap();
-        assert!(
-            instance < player,
-            "INSTANCE_NAME must be claimed before BUS_NAME"
-        );
+    fn player_setup_publishes_bounds_and_caps() {
+        assert_eq!(MIN_RATE, 0.5);
+        assert_eq!(MAX_RATE, 2.0);
+        let log = player_setup(SetupLog::default()).0;
+        let name = format!("{:?}", "khz-player");
+        let want = [
+            ("identity", name.clone()),
+            ("desktop_entry", name),
+            ("can_play", "false".into()),
+            ("can_pause", "false".into()),
+            ("can_go_next", "false".into()),
+            ("can_go_previous", "false".into()),
+            ("can_seek", "false".into()),
+            ("minimum_rate", "0.5".into()),
+            ("maximum_rate", "2.0".into()),
+            ("can_raise", "true".into()),
+            ("can_quit", "true".into()),
+            ("supported_uri_schemes", format!("{:?}", ["file"])),
+            ("supported_mime_types", format!("{MIME_TYPES:?}")),
+        ];
+        assert_eq!(log.len(), want.len(), "{log:?}");
+        for (method, value) in want {
+            let got: Vec<&str> = log
+                .iter()
+                .filter(|(m, _)| *m == method)
+                .map(|(_, v)| v.as_str())
+                .collect();
+            assert_eq!(got, [value.as_str()], "{method}");
+        }
+    }
+
+    #[test]
+    fn claim_finishes_before_build_starts() {
+        use futures_lite::future::{block_on, yield_now};
+        let log = std::cell::RefCell::new(Vec::new());
+        block_on(claim_then_build(
+            async {
+                yield_now().await;
+                log.borrow_mut().push("claim");
+            },
+            async { log.borrow_mut().push("build") },
+        ));
+        assert_eq!(*log.borrow(), ["claim", "build"]);
     }
 
     #[test]
@@ -1183,24 +1368,6 @@ mod tests {
     fn rate_of_is_on_the_grid() {
         for k in 10..=40 {
             assert_eq!(rate_of(k as f32 / 20.0), f64::from(k) / 20.0, "k = {k}");
-        }
-    }
-
-    /// The published speed bounds and both `Rate` directions are wired into `serve`.
-    #[test]
-    fn rate_bounds_and_wiring() {
-        assert_eq!(MIN_RATE, 0.5);
-        assert_eq!(MAX_RATE, 2.0);
-        let src = include_str!("mpris.rs");
-        let src = &src[..src.find("mod tests {").unwrap()];
-        let serve = &src[src.find("async fn serve(").unwrap()..];
-        for needle in [
-            ".minimum_rate(MIN_RATE)",
-            ".maximum_rate(MAX_RATE)",
-            "connect_set_rate(move |_, r| s(MprisAction::SetRate(r)))",
-            "MprisUpdate::Rate(r) => player.set_rate(r).await",
-        ] {
-            assert!(serve.contains(needle), "serve lacks {needle}");
         }
     }
 }
