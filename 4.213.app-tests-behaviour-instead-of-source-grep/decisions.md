@@ -14,3 +14,11 @@ why: an App test that reaches save_now or adder::start would otherwise write the
 evidence: measured: src/app/persist.rs:39-43 Config::save, src/app/playlists.rs:83 db::default_path
 result: open
 
+## 2026-12-22T20:13:55Z — Bronnikov Aleksandr
+
+phase: -
+decision: AudioHandle::engine_stopped treats a handle with no engine thread as running (is_some_and instead of is_none_or)
+why: for_test has no thread; production only has None during Drop
+evidence: measured: src/audio/mod.rs:250 and :404 (only take of thread)
+result: open
+
