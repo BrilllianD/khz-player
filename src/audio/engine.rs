@@ -4814,4 +4814,75 @@ mod tests {
             "non-finite sample in Tempo output"
         );
     }
+
+    #[test]
+    fn aac_gapless_pair_has_no_gap() {
+        use crate::audio::decoder::fixtures::ffmpeg_fixture;
+        let args = [
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=48000:duration=1",
+            "-c:a",
+            "aac",
+            "-ac",
+            "2",
+        ];
+        let Some(a) = ffmpeg_fixture(&args, "engine-gapless-a.m4a") else {
+            return;
+        };
+        let Some(b) = ffmpeg_fixture(&args, "engine-gapless-b.m4a") else {
+            return;
+        };
+        let (mut e, events, mut ring) = test_engine();
+        e.load(a.clone(), true, ReplayGain::default(), 1);
+        // No callback ran during the load: ack its flush now, on an empty ring.
+        consume(&e, &mut ring, 0);
+        prefetch_now(&mut e, b.clone());
+        events.try_iter().for_each(drop);
+
+        let mut out = Vec::new();
+        let mut mark = None;
+        let mut ended = false;
+        for _ in 0..2000 {
+            e.fill();
+            if mark.is_none() {
+                mark = e.transitions.front().map(|&(m, ..)| m);
+            }
+            e.check_progress();
+            ended |= events
+                .try_iter()
+                .any(|ev| matches!(ev, Event::TrackEnded { token: 2 }));
+            if ended {
+                break;
+            }
+            take_left(&e, &mut ring, 777, &mut out);
+        }
+        assert!(ended, "no TrackEnded");
+
+        // A pushes exactly its own samples before B's mark, then B all of its own.
+        let mark = mark.expect("no gapless transition");
+        assert!((mark - 48000).abs() <= 2, "A pushed {mark} frames");
+        assert!(
+            (e.pushed_total - 96000).abs() <= 2,
+            "pushed {}",
+            e.pushed_total
+        );
+        // No silence at the seam: the sine only crosses zero for a few frames.
+        let seam = mark as usize;
+        let mut run = 0;
+        let mut worst = 0;
+        for s in &out[seam - 4800..seam + 4800] {
+            if s.abs() < 0.01 {
+                run += 1;
+                worst = worst.max(run);
+            } else {
+                run = 0;
+            }
+        }
+        assert!(worst <= 48, "silent run of {worst} frames");
+        for p in [a, b] {
+            std::fs::remove_file(p).unwrap();
+        }
+    }
 }
