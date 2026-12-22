@@ -14,3 +14,11 @@ why: If the lock could not be taken (error path) another instance may own live j
 evidence: measured: src/main.rs:108-127 lock outcomes; src/lib.rs keeps download private
 result: open
 
+## 2026-12-22T20:05:14Z — Bronnikov Aleksandr
+
+phase: -
+decision: On child exit the loop keeps reading for EXIT_DRAIN 300 ms (or until both pipes close), then SIGKILLs the group; stall timer resets on every line from either pipe
+why: Breaking at try_wait loses a last KHZ|F line still in the pipe; a stall timer measured from start would kill long chatty downloads
+evidence: inferred: recheck-g3 RY9 planted defect
+result: open
+
