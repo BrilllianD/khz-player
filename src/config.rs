@@ -277,8 +277,16 @@ impl Default for Config {
     }
 }
 
+/// Project directories under the user's home; none under tests so no unit test can
+/// write the user's config, DB or caches (the temp fallback applies).
+#[cfg(not(test))]
 pub fn project_dirs() -> Option<directories::ProjectDirs> {
     directories::ProjectDirs::from("", "", "khz-player")
+}
+
+#[cfg(test)]
+pub fn project_dirs() -> Option<directories::ProjectDirs> {
+    None
 }
 
 /// Moves each `(from, to)` directory pair. A directory is only moved when
@@ -850,6 +858,12 @@ pub fn test_dir(name: &str) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tests_never_use_the_user_dirs() {
+        assert!(project_dirs().is_none());
+        assert!(Config::path().starts_with(std::env::temp_dir()));
+    }
 
     #[test]
     fn write_via_syncs_file_then_dir() {

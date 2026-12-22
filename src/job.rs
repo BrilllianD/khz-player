@@ -69,6 +69,20 @@ where
     }
 }
 
+/// A job with no thread: the test feeds events through the sender and owns its lifetime.
+#[cfg(test)]
+pub(crate) fn fake<E>() -> (Sender<E>, Job<E>) {
+    let (tx, rx) = crossbeam_channel::unbounded();
+    (
+        tx,
+        Job {
+            rx,
+            cancel: Cancel(Arc::new(AtomicBool::new(false))),
+            finished: false,
+        },
+    )
+}
+
 impl<E: Terminal> Job<E> {
     /// Drains pending events without blocking. Stops after a terminal event or `Lost`.
     pub fn poll(&mut self) -> Vec<Poll<E>> {
@@ -254,6 +268,24 @@ mod tests {
     fn wait_finished_lost_is_false() {
         let mut job: Job<Ev> = spawn("t", egui::Context::default(), |_, _| {});
         assert!(!job.wait_finished(Duration::from_secs(1)));
+        assert!(job.is_finished());
+    }
+
+    #[test]
+    fn fake_job_delivers_in_order_then_lost() {
+        let (tx, mut job) = fake::<Ev>();
+        tx.send(Ev::Step(1)).unwrap();
+        tx.send(Ev::Step(2)).unwrap();
+        let got = job.poll();
+        assert_eq!(got.len(), 2);
+        assert!(matches!(got[0], Poll::Event(Ev::Step(1))));
+        assert!(matches!(got[1], Poll::Event(Ev::Step(2))));
+        assert!(!job.is_finished());
+
+        drop(tx);
+        let got = job.poll();
+        assert_eq!(got.len(), 1);
+        assert!(matches!(got[0], Poll::Lost));
         assert!(job.is_finished());
     }
 

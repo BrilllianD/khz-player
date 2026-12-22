@@ -213,64 +213,65 @@ pub fn initial_viewport(cfg: &Config) -> (egui::Vec2, egui::Vec2) {
     (window_size(cfg) * z, egui::vec2(ui::MAIN_W, ui::MAIN_H) * z)
 }
 
+/// Everything `App::build` needs to assemble an `App`; `App::new` and `App::for_test`
+/// provide the parts, the latter inert.
+struct Parts {
+    ctx: egui::Context,
+    cfg: Config,
+    theme: Theme,
+    theme_watch: Option<ThemeWatcher>,
+    nerd_font: bool,
+    audio: AudioHandle,
+    db: Option<Connection>,
+    session: Session,
+    mpris: Mpris,
+    user_presets: Vec<Preset>,
+    cover_tx: crossbeam_channel::Sender<events::CoverAnswer>,
+    cover_rx: Receiver<events::CoverAnswer>,
+    cover_req: Option<crossbeam_channel::Sender<events::CoverRequest>>,
+    sink_watch: SinkWatch,
+}
+
+/// The ports a test owns instead of a device: sent commands, MPRIS updates, engine clock.
+#[cfg(test)]
+pub(crate) struct TestPorts {
+    pub commands: crossbeam_channel::Receiver<crate::audio::Command>,
+    pub mpris: async_channel::Receiver<MprisUpdate>,
+    pub shared: std::sync::Arc<crate::audio::Shared>,
+}
+
 impl App {
-    pub fn new(
-        cc: &eframe::CreationContext<'_>,
-        cfg: Config,
-        args: Vec<PathBuf>,
-        cfg_error: Option<String>,
-    ) -> Self {
-        let ctx = cc.egui_ctx.clone();
-        ctx.options_mut(|o| o.zoom_with_keyboard = false);
-        ctx.set_zoom_factor(zoom(&cfg));
-        let nerd_font = fonts::install(&ctx, cfg.font_path.as_deref());
-        let theme = if cfg.follow_omarchy_theme {
-            Theme::load()
-        } else {
-            Theme::winamp()
-        };
-        theme.apply(&ctx);
-        let theme_watch = theme_watch::start(ctx.clone());
-
-        let audio = AudioHandle::start(
-            cfg.volume,
-            cfg.balance,
-            cfg.output_device.as_deref(),
-            ctx.clone(),
-        );
-        audio.set_speed_mode(cfg.speed_mode);
-        audio.set_speed(cfg.speed);
-        let spectrum = Spectrum::new(audio.out_rate());
-
-        let mut db_error = None;
-        let db = match db::open(&db::default_path()) {
-            Ok(c) => Some(c),
-            Err(e) => {
-                tracing::error!("database: {e}");
-                db_error = Some(e.to_string());
-                None
-            }
-        };
+    fn build(p: Parts) -> Self {
+        let Parts {
+            ctx,
+            cfg,
+            theme,
+            theme_watch,
+            nerd_font,
+            audio,
+            db,
+            session,
+            mpris,
+            user_presets,
+            cover_tx,
+            cover_rx,
+            cover_req,
+            sink_watch,
+        } = p;
         let Session {
             library,
             mut playlists,
-            errors,
             playlists_writable,
-        } = load_session(db.as_ref());
+            ..
+        } = session;
         let (active, current) = persist::restore_point(
             &playlists,
             cfg.last_playlist.as_deref(),
             cfg.last_track_index,
         );
         playlists[active].current = current;
-
-        let mpris = mpris::start(ctx.clone());
-        let (user_presets, presets_error) = eq_presets::load_user();
-
-        let (cover_tx, cover_rx) = crossbeam_channel::unbounded();
-        let cover_req = events::start_cover_worker(cover_tx.clone(), ctx.clone());
-        let sink_watch = SinkWatch::spawn(ctx.clone());
-        let mut app = Self {
+        let spectrum = Spectrum::new(audio.out_rate());
+        Self {
             ctx,
             builtin_presets: eq_presets::builtin(),
             user_presets,
@@ -330,7 +331,106 @@ impl App {
             last_frame: Instant::now(),
             zoom_pending: false,
             zoom_settle: None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(cfg: Config, db: Option<Connection>) -> (App, TestPorts) {
+        let ctx = egui::Context::default();
+        let (audio, commands, shared) = AudioHandle::for_test(ctx.clone());
+        let session = load_session(db.as_ref());
+        let (up_tx, up_rx) = async_channel::unbounded();
+        let (act_tx, act_rx) = crossbeam_channel::unbounded();
+        drop(act_tx);
+        let (cover_tx, cover_rx) = crossbeam_channel::unbounded();
+        let app = Self::build(Parts {
+            ctx,
+            cfg,
+            theme: Theme::winamp(),
+            theme_watch: None,
+            nerd_font: false,
+            audio,
+            db,
+            session,
+            mpris: Mpris {
+                updates: up_tx,
+                actions: act_rx,
+            },
+            user_presets: Vec::new(),
+            cover_tx,
+            cover_rx,
+            cover_req: None,
+            sink_watch: SinkWatch::inert(),
+        });
+        let ports = TestPorts {
+            commands,
+            mpris: up_rx,
+            shared,
         };
+        (app, ports)
+    }
+
+    pub fn new(
+        cc: &eframe::CreationContext<'_>,
+        cfg: Config,
+        args: Vec<PathBuf>,
+        cfg_error: Option<String>,
+    ) -> Self {
+        let ctx = cc.egui_ctx.clone();
+        ctx.options_mut(|o| o.zoom_with_keyboard = false);
+        ctx.set_zoom_factor(zoom(&cfg));
+        let nerd_font = fonts::install(&ctx, cfg.font_path.as_deref());
+        let theme = if cfg.follow_omarchy_theme {
+            Theme::load()
+        } else {
+            Theme::winamp()
+        };
+        theme.apply(&ctx);
+        let theme_watch = theme_watch::start(ctx.clone());
+
+        let audio = AudioHandle::start(
+            cfg.volume,
+            cfg.balance,
+            cfg.output_device.as_deref(),
+            ctx.clone(),
+        );
+        audio.set_speed_mode(cfg.speed_mode);
+        audio.set_speed(cfg.speed);
+
+        let mut db_error = None;
+        let db = match db::open(&db::default_path()) {
+            Ok(c) => Some(c),
+            Err(e) => {
+                tracing::error!("database: {e}");
+                db_error = Some(e.to_string());
+                None
+            }
+        };
+        let mut session = load_session(db.as_ref());
+        let errors = std::mem::take(&mut session.errors);
+
+        let mpris = mpris::start(ctx.clone());
+        let (user_presets, presets_error) = eq_presets::load_user();
+
+        let (cover_tx, cover_rx) = crossbeam_channel::unbounded();
+        let cover_req = events::start_cover_worker(cover_tx.clone(), ctx.clone());
+        let sink_watch = SinkWatch::spawn(ctx.clone());
+        let mut app = Self::build(Parts {
+            ctx,
+            cfg,
+            theme,
+            theme_watch,
+            nerd_font,
+            audio,
+            db,
+            session,
+            mpris,
+            user_presets,
+            cover_tx,
+            cover_rx,
+            cover_req,
+            sink_watch,
+        });
         app.push_eq();
         app.publish_replay_gain();
         app.mpris.send(MprisUpdate::Volume(app.cfg.volume as f64));
@@ -364,7 +464,7 @@ impl App {
 
         if !args.is_empty() {
             app.add_paths(args, true);
-        } else if let Some(t) = app.playlists[active].current_track() {
+        } else if let Some(t) = app.playlists[app.active].current_track() {
             // Restore the last track without starting playback; paused at the
             // old position if khz-player quit mid-track.
             let path = t.path.clone();
@@ -908,6 +1008,33 @@ mod tests {
             )),
             "{key:?}: playlist edit or volume escaped to dispatch: {got_actions:?}"
         );
+    }
+
+    #[test]
+    fn for_test_starts_nothing_and_exposes_ports() {
+        let (mut app, ports) = App::for_test(Config::default(), Some(db::open_memory().unwrap()));
+        assert!(app.ui.toasts.is_empty());
+        assert!(app.video.is_none());
+        app.check_engine();
+        assert!(app.ui.toasts.is_empty());
+
+        app.t_stop();
+        assert!(matches!(
+            ports.commands.try_recv(),
+            Ok(crate::audio::Command::Stop)
+        ));
+
+        ports
+            .shared
+            .consumed
+            .store(6 * 48_000, std::sync::atomic::Ordering::Release);
+        assert_eq!(app.position(), Duration::from_secs(6));
+
+        app.set_volume(0.5);
+        match ports.mpris.try_recv() {
+            Ok(MprisUpdate::Volume(v)) => assert_eq!(v, 0.5),
+            other => panic!("expected MprisUpdate::Volume(0.5), got {other:?}"),
+        }
     }
 
     #[test]

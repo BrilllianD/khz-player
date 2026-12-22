@@ -80,6 +80,18 @@ impl SinkWatch {
         Self::spawn_with(repaint, POLL_INTERVAL, pulse_query())
     }
 
+    /// A watcher with no thread; `latest()` always answers None.
+    #[cfg(test)]
+    pub(crate) fn inert() -> SinkWatch {
+        let (tx, rx) = crossbeam_channel::unbounded();
+        drop(tx);
+        Self {
+            active: Arc::new(AtomicBool::new(false)),
+            rx,
+            latest: None,
+        }
+    }
+
     fn spawn_with<Q>(repaint: egui::Context, interval: Duration, mut query: Q) -> SinkWatch
     where
         Q: FnMut() -> Option<String> + Send + 'static,
