@@ -14,3 +14,11 @@ why: D4 default; pinning gives exactly one notice per row and keeps later files 
 evidence: inferred: D4 accepted 2026-12-22; retarget gives Dropped (src/app/playlists.rs:507-512)
 result: open
 
+## 2026-12-22T20:13:55Z — Bronnikov Aleksandr
+
+phase: -
+decision: Under cfg(test) start_next_download never spawns yt-dlp; it creates job::fake and records (id, req, sender) in Downloads.started
+why: App tests must be deterministic and must never run the network tool; production path unchanged
+evidence: inferred: src/app/downloads.rs:392-400 calls download::start directly
+result: open
+
