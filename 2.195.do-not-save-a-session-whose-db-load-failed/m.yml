@@ -1,11 +1,12 @@
-status: doing
+status: done
 tags:
 - audit
 assignee: claude
 created: 2026-12-22T17:10:05Z
-updated: 2026-12-22T19:41:52Z
+updated: 2026-12-22T19:46:07Z
 attachments: []
 links: []
 related:
 - '193'
 type: feature
+closed: 2026-12-22T19:46:07Z
