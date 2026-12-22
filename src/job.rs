@@ -104,17 +104,21 @@ impl<E: Terminal> Job<E> {
             return true;
         }
         let deadline = Instant::now() + timeout;
+        self.wait_until(deadline, Instant::now)
+    }
+
+    fn wait_until(&mut self, deadline: Instant, mut now: impl FnMut() -> Instant) -> bool {
         loop {
-            let now = Instant::now();
-            if now >= deadline {
+            let t = now();
+            if t >= deadline {
                 return false;
             }
-            let remaining = deadline.saturating_duration_since(now);
+            let remaining = deadline.saturating_duration_since(t);
             match self.rx.recv_timeout(remaining) {
                 Ok(ev) => {
                     if ev.is_terminal() {
                         self.finished = true;
-                        return true;
+                        return now() < deadline;
                     }
                 }
                 Err(RecvTimeoutError::Timeout) => return false,
@@ -256,14 +260,21 @@ mod tests {
     #[test]
     fn wait_finished_late_terminal_after_deadline_is_false() {
         let mut job = spawn("t", egui::Context::default(), |sink, _| {
-            for i in 0..1_000_000u32 {
-                sink.send(Ev::Step(i));
-            }
+            sink.send(Ev::Step(1));
             sink.send(Ev::End);
         });
-        let t0 = Instant::now();
-        assert!(!job.wait_finished(Duration::from_millis(1)));
-        assert!(t0.elapsed() < Duration::from_secs(1), "drained too long");
-        assert!(!job.is_finished());
+        let base = Instant::now();
+        let deadline = base + Duration::from_secs(10);
+        let mut ticks = 0u32;
+        let mut clock = || {
+            ticks += 1;
+            if ticks <= 2 {
+                base
+            } else {
+                deadline + Duration::from_secs(1)
+            }
+        };
+        assert!(!job.wait_until(deadline, &mut clock));
+        assert!(job.is_finished());
     }
 }

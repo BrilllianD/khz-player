@@ -438,7 +438,17 @@ fn start_with(
     repaint: egui::Context,
     stall: Duration,
 ) -> Job<DownloadEvent> {
-    start_with_timing(req, tools, temp_root, repaint, stall, EXIT_DRAIN)
+    start_with_timing(req, tools, temp_root, repaint, stall, EXIT_DRAIN, None)
+}
+
+/// Test hook run at the exit-drain cutoff, before draining: lets a test queue lines
+/// deterministically at the cutoff.
+type CutoffGate = Box<dyn FnOnce(&crossbeam_channel::Receiver<(bool, String)>) + Send>;
+
+struct RunOpts {
+    stall: Duration,
+    exit_drain: Duration,
+    cutoff_gate: Option<CutoffGate>,
 }
 
 fn start_with_timing(
@@ -448,11 +458,17 @@ fn start_with_timing(
     repaint: egui::Context,
     stall: Duration,
     exit_drain: Duration,
+    cutoff_gate: Option<CutoffGate>,
 ) -> Job<DownloadEvent> {
     job::spawn("download", repaint, move |sink, cancel| {
         let n = JOB_COUNTER.fetch_add(1, Ordering::Relaxed);
         let job_dir = temp_root.join(format!("job-{}-{}", std::process::id(), n));
-        let ev = run(&req, &tools, &job_dir, sink, cancel, stall, exit_drain);
+        let opts = RunOpts {
+            stall,
+            exit_drain,
+            cutoff_gate,
+        };
+        let ev = run(&req, &tools, &job_dir, sink, cancel, opts);
         if let Err(e) = std::fs::remove_dir_all(&job_dir)
             && e.kind() != std::io::ErrorKind::NotFound
         {
@@ -469,8 +485,7 @@ fn run(
     job_dir: &Path,
     sink: &Sink<DownloadEvent>,
     cancel: &Cancel,
-    stall: Duration,
-    exit_drain: Duration,
+    mut opts: RunOpts,
 ) -> DownloadEvent {
     if let Err(e) = std::fs::create_dir_all(job_dir) {
         return DownloadEvent::Failed(format!("cannot create {}: {e}", job_dir.display()));
@@ -527,7 +542,7 @@ fn run(
         }
         if exited.is_none() {
             match child_exited(pid) {
-                Ok(true) => exited = Some(Instant::now() + exit_drain),
+                Ok(true) => exited = Some(Instant::now() + opts.exit_drain),
                 Ok(false) => {}
                 Err(e) => {
                     stop_group(&mut child, pid);
@@ -537,11 +552,14 @@ fn run(
         }
         if let Some(deadline) = exited {
             if !open || Instant::now() >= deadline {
+                if let Some(gate) = opts.cutoff_gate.take() {
+                    gate(&rx);
+                }
                 break;
             }
-        } else if last_output.elapsed() >= stall {
+        } else if last_output.elapsed() >= opts.stall {
             stop_group(&mut child, pid);
-            return DownloadEvent::Failed(format!("no output from yt-dlp for {stall:?}"));
+            return DownloadEvent::Failed(format!("no output from yt-dlp for {:?}", opts.stall));
         }
         if open {
             match rx.recv_timeout(TICK) {
@@ -556,14 +574,19 @@ fn run(
             std::thread::sleep(TICK);
         }
     }
-    // The deadline limits only waiting for new output: process every line already queued so a
-    // `File` emitted just before the leader exited is not lost from `Done`.
-    while let Ok((from_stderr, raw)) = rx.try_recv() {
-        handle(from_stderr, raw);
-    }
     // The leader was never reaped (waitid with WNOWAIT), so it is still a zombie and its pgid is
     // reserved: SIGKILL sweeps the group safely, then reaping the leader yields the exit status.
+    // Kill before draining so no surviving descendant can keep writing and extend the drain;
+    // once every writer is dead the reader threads hit EOF. The drain is also bounded to the
+    // lines already queued at the cutoff, so even an escaped writer cannot extend it.
+    let pending = rx.len();
     kill_group(pid, libc::SIGKILL);
+    for _ in 0..pending {
+        match rx.try_recv() {
+            Ok((from_stderr, raw)) => handle(from_stderr, raw),
+            Err(_) => break,
+        }
+    }
     let st = match child.wait() {
         Ok(st) => st,
         Err(e) => return DownloadEvent::Failed(format!("cannot wait for yt-dlp: {e}")),
@@ -1285,15 +1308,36 @@ exit 7"#,
     #[test]
     fn drain_deadline_keeps_queued_files() {
         let base = tdir("queued");
-        let n = 200_000;
+        let n = 3;
+        let go = base.join("go");
         let body = format!(
             r#"{FIND}
-awk -v h="$H" 'BEGIN {{ for (i = 0; i < {n}; i++) printf "KHZ|F|%s/f%d\n", h, i }}'
-exit 0"#
+( while [ ! -e "{go}" ]; do sleep 0.01; done
+i=0
+while [ $i -lt {n} ]; do
+  echo "KHZ|F|$H/f$i.opus"
+  i=$((i+1))
+done ) &
+exit 0"#,
+            go = go.display()
         );
         let script = fake(&base, "yt-dlp", &body);
         let root = base.join("root");
         let dest = base.join("dest");
+        let gate: CutoffGate = {
+            let go = go.clone();
+            Box::new(move |rx: &crossbeam_channel::Receiver<(bool, String)>| {
+                std::fs::write(&go, b"go").unwrap();
+                let t0 = Instant::now();
+                while rx.len() < n {
+                    assert!(
+                        t0.elapsed() < Duration::from_secs(5),
+                        "descendant File lines were not queued"
+                    );
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            })
+        };
         let mut job = start_with_timing(
             req(&dest),
             tools(script),
@@ -1301,15 +1345,64 @@ exit 0"#
             egui::Context::default(),
             STALL_LIMIT,
             Duration::from_millis(20),
+            Some(gate),
         );
         let evs = drain(&mut job);
+        let files: Vec<PathBuf> = (0..n)
+            .map(|i| dest.join(format!("f{i}.opus")))
+            .collect();
         match evs.last() {
-            Some(DownloadEvent::Done { files }) => {
-                assert_eq!(files.len(), n, "queued File events were dropped");
-                assert_eq!(files.last(), Some(&dest.join(format!("f{}", n - 1))));
+            Some(DownloadEvent::Done { files: got }) => {
+                assert_eq!(got, &files, "queued File events were dropped");
             }
             other => panic!("{other:?}"),
         }
+        for p in &files {
+            assert!(
+                evs.contains(&DownloadEvent::File(p.clone())),
+                "{p:?} missing from {evs:?}"
+            );
+        }
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn endless_descendant_does_not_block_drain() {
+        let base = tdir("endless");
+        let body = format!(
+            r#"{FIND}
+( while :; do echo "noise"; done ) &
+echo $! > {b}/pid
+echo "KHZ|F|$H/a.opus"
+exit 0"#,
+            b = base.display()
+        );
+        let script = fake(&base, "yt-dlp", &body);
+        let root = base.join("root");
+        let dest = base.join("dest");
+        let mut job = start(
+            req(&dest),
+            tools(script),
+            root.clone(),
+            egui::Context::default(),
+        );
+        let t0 = Instant::now();
+        let evs = drain(&mut job);
+        let took = t0.elapsed();
+        assert_eq!(
+            evs.last(),
+            Some(&DownloadEvent::Done {
+                files: vec![dest.join("a.opus")]
+            }),
+            "{evs:?}"
+        );
+        assert!(took < Duration::from_secs(3), "{took:?}");
+        let pid: i32 = std::fs::read_to_string(base.join("pid"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert!(gone(pid), "writer {pid} still alive");
         assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
     }
 
