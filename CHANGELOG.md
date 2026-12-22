@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.6.0 — 2026-12-22
+
+Playback speed with a pitch-keeping tempo mode, an Omarchy shell plugin, wider font coverage,
+and System default output that follows the mixer.
+
+- Playback speed from 0.5x to 2x in steps of 0.05: `]` and `[` change it, `Backspace` resets
+  it, the speed mark under the time returns to 1x on click, and Settings > Playback has a speed
+  slider applied on release. The speed is kept across restarts.
+- Two speed modes: Varispeed (pitch follows the speed) and Tempo (time-stretch, pitch kept).
+  Tempo keeps position, gapless transitions and ReplayGain, and changes speed in place without
+  a gap.
+- MPRIS publishes the speed as `Rate` (0.5 to 2) and accepts writes to it; video in mpv plays
+  at the same speed.
+- An Omarchy shell plugin (`contrib/omarchy-plugin`) adds a bar widget and a hotkey popup that
+  control khz-player over MPRIS.
+- Fonts are found in the XDG font folders as well as the Arch paths, with Nerd Font families
+  preferred; titles in Japanese, Chinese, Korean, Thai or Arabic fall back to a matching system
+  font.
+- With System default output selected, playback follows a default-sink change made in the mixer.
+- Ctrl+V edge cases: V stays muted across rejected chords and suspended frames, and a queued
+  stop-after survives an unmatched release.
+- The release script checks that it packages the khz-player repository itself.
+
 ## 0.5.0 — 2026-12-21
 
 Library views and multi-select, keyboard reach across the window, a clearer downloads dialog,
