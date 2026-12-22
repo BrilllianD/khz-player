@@ -6,3 +6,11 @@ why: symphonia 0.6.1 keys tracks by tkhd id and ignores elst; multi-segment edit
 evidence: measured: symphonia-format-isomp4-0.6.1 demuxer.rs:53 Track::new(trak.tkhd.id); recheck-g2 RY19 elst one entry media_time 1024
 result: open
 
+## 2026-12-22T20:19:24Z — Bronnikov Aleksandr
+
+phase: -
+decision: Edit window applied in Decoder::next_frames in track ticks (start..start+len), seek target offset by start, reached and duration reported in content time; fragmented mp4 (mvex) gets no trim and file-size kbps
+why: one window reuses the skip_until tick arithmetic; fragmented files have no stsz and were out of the finding
+evidence: inferred: decoder.rs:440-450 skip_until path, mp4.rs:89 mvex early-out
+result: open
+
