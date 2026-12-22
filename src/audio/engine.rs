@@ -2533,6 +2533,146 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// A 44.1 kHz track on the 48 kHz engine, played to 0.6 s of track time at
+    /// 1.5x, then changed in place to 1.45x and 1.40x before the first mark
+    /// lands. Without a fill between the changes both marks are equal.
+    fn chained_in_place(path: &std::path::Path, fill_between: bool) -> Chained {
+        let (mut e, events, mut ring) = tempo_engine(1.5);
+        e.load(path.to_path_buf(), true, ReplayGain::default(), 1);
+        consume(&e, &mut ring, 0);
+        play_frames(&mut e, &mut ring, 19200);
+        e.fill();
+        events.try_iter().for_each(drop);
+        let t0 = e.position().as_secs_f64();
+        let c0 = e.consumed();
+        let ts_old = e.shared.track_start.load(Ordering::Acquire);
+
+        assert!(e.handle(Command::SetSpeed(1.45)));
+        let mark1 = e.speed_marks.back().expect("no first mark").mark;
+        if fill_between {
+            consume(&e, &mut ring, 480);
+            e.fill();
+            assert!(e.consumed() < mark1, "the first mark already landed");
+        }
+        assert!(e.handle(Command::SetSpeed(1.40)));
+        assert_eq!(e.speed_marks.len(), 2, "fill between: {fill_between}");
+        let mark2 = e.speed_marks.back().expect("no second mark").mark;
+        if fill_between {
+            assert!(mark2 > mark1, "marks {mark1}, {mark2}");
+        } else {
+            assert_eq!(mark2, mark1);
+        }
+        assert!(!e.shared.flush.load(Ordering::Acquire), "flush requested");
+        let evs: Vec<Event> = events.try_iter().collect();
+        assert!(
+            !evs.iter().any(|ev| matches!(ev, Event::Seeked { .. })),
+            "{evs:?}"
+        );
+        // Track time at each mark: 1.5x up to the first, 1.45x up to the second.
+        let t_m1 = (mark1 - ts_old) as f64 * 1.5 / 48000.0;
+        let t_m2 = t_m1 + (mark2 - mark1) as f64 * 1.45 / 48000.0;
+        Chained {
+            e,
+            ring,
+            t0,
+            c0,
+            mark1,
+            mark2,
+            t_m1,
+            t_m2,
+        }
+    }
+
+    struct Chained {
+        e: Engine,
+        ring: rtrb::Consumer<f32>,
+        t0: f64,
+        c0: i64,
+        mark1: i64,
+        mark2: i64,
+        t_m1: f64,
+        t_m2: f64,
+    }
+
+    #[test]
+    fn tempo_chained_in_place_changes_across_rates() {
+        let dir = crate::config::test_dir("engine-in-place-chained");
+        let path = dir.join("t.wav");
+        // 1.5 s of silence, then 2 s of tone.
+        write_tone_wav(&path, 44100, 66150, 88200, 1000.0);
+        for fill_between in [true, false] {
+            // The clock across both marks.
+            let Chained {
+                mut e,
+                mut ring,
+                t0,
+                c0,
+                mark1,
+                mark2,
+                t_m1,
+                t_m2,
+            } = chained_in_place(&path, fill_between);
+            let mut after = 0;
+            for _ in 0..2000 {
+                e.fill();
+                consume(&e, &mut ring, 480);
+                e.check_progress();
+                let c = e.consumed();
+                let pos = e.position().as_secs_f64();
+                let want = if c < mark1 {
+                    t0 + (c - c0) as f64 * 1.5 / 48000.0
+                } else if c < mark2 {
+                    t_m1 + (c - mark1) as f64 * 1.45 / 48000.0
+                } else {
+                    t_m2 + (c - mark2) as f64 * 1.40 / 48000.0
+                };
+                assert!(
+                    (pos - want).abs() <= 0.001,
+                    "fill between: {fill_between}, marks {mark1} {mark2}, consumed {c}, \
+                     position {pos}, want {want}"
+                );
+                if c >= mark2 {
+                    assert_eq!(e.shared.speed(), 1.40);
+                    after += 1;
+                    if after > 20 {
+                        break;
+                    }
+                }
+            }
+            assert!(after > 0, "the second mark was never applied");
+
+            // The content: the tone starts where the clock reads 1.5 s.
+            let Chained {
+                mut e,
+                mut ring,
+                mark2,
+                t_m2,
+                ..
+            } = chained_in_place(&path, fill_between);
+            let want = mark2 + time_to_frames(Duration::from_secs_f64(1.5 - t_m2), 48000, 1.40);
+            let base = e.consumed() as usize;
+            let mut out = Vec::new();
+            while (base + out.len()) as i64 <= want + 4800 {
+                e.fill();
+                e.check_progress();
+                take_left(&e, &mut ring, 777, &mut out);
+            }
+            let onset = out
+                .iter()
+                .position(|s| s.abs() > 0.1)
+                .expect("no tone after the changes");
+            let at = (base + onset) as i64;
+            // Tighter than the 10 ms of the 48 kHz test: a mark left in the
+            // file's rate moves the tone only about 450 frames early here.
+            assert!(
+                (at - want).abs() <= 300,
+                "fill between: {fill_between}, tone at {at}, the clock reads 1.5 s at {want} \
+                 (marks {mark1} {mark2})"
+            );
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn tempo_gapless_after_in_place_change() {
         let dir = crate::config::test_dir("engine-in-place-gapless");
