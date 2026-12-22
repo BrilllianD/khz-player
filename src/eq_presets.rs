@@ -297,13 +297,11 @@ mod tests {
     #[test]
     fn failed_write_back_keeps_original_presets() {
         let dir = crate::config::test_dir("presets-write-fails");
-        // The `.broken` name fits NAME_MAX, but write_atomic's temp name adds
-        // `.{pid}.{n}.tmp` and does not, so only the write-back fails.
-        let name = "p".repeat(249 - std::process::id().to_string().len());
-        let path = dir.join(&name);
+        let path = dir.join("eq_presets.toml");
         let text = "[[preset]]\nname = \"A\"\nbands = [0,0,0,0,0,0,0,0,0,0]\n\n\
                     [[preset]]\nname = \"Bad\"\nbands = [0,0,0,0,0,0,0,0,0]\n";
         std::fs::write(&path, text).unwrap();
+        crate::config::fail_next_write_atomic();
         let (presets, err) = load_user_from(&path);
         assert_eq!(
             presets.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(),
@@ -312,10 +310,16 @@ mod tests {
         let err = err.expect("error");
         assert!(err.contains("writing the kept presets failed"), "{err}");
         let active = std::fs::read_to_string(&path).unwrap();
-        let broken = std::fs::read_to_string(dir.join(format!("{name}.broken"))).unwrap();
+        let broken = std::fs::read_to_string(dir.join("eq_presets.toml.broken")).unwrap();
+        let mut names = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect::<Vec<_>>();
+        names.sort();
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(active, text);
         assert_eq!(broken, text);
+        assert_eq!(names, ["eq_presets.toml", "eq_presets.toml.broken"]);
     }
 
     #[test]

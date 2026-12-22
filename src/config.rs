@@ -640,9 +640,9 @@ pub fn set_aside(path: &Path, err: &dyn std::fmt::Display) -> String {
     }
 }
 
-/// Copies `bytes` to a free `<name>.broken` sibling and syncs the copy, leaving
-/// `path` in place. Returns the user message, or an error message when the
-/// copy failed.
+/// Copies `bytes` to a free `<name>.broken` sibling, syncs the copy and its
+/// directory, leaving `path` in place. Returns the user message, or an error
+/// message when the copy failed.
 pub fn copy_aside(
     path: &Path,
     bytes: &[u8],
@@ -651,17 +651,13 @@ pub fn copy_aside(
     use std::io::Write;
     let (name, broken_name, broken) = free_broken_path(path);
     let copy = || -> std::io::Result<()> {
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&broken)?;
+        let source = existing_regular_file(path);
+        let mut f = create_private_tmp(&broken, source.as_ref())?;
         let res = f
             .write_all(bytes)
-            .and_then(|()| {
-                if let Ok(meta) = std::fs::metadata(path) {
-                    f.set_permissions(meta.permissions())?;
-                }
-                Ok(())
+            .and_then(|()| match &source {
+                Some(meta) => f.set_permissions(meta.permissions()),
+                None => Ok(()),
             })
             .and_then(|()| f.sync_all());
         drop(f);
@@ -671,18 +667,62 @@ pub fn copy_aside(
         res
     };
     match copy() {
-        Ok(()) => Ok(format!(
-            "{name} could not be read, moved to {broken_name}: {err}"
-        )),
+        Ok(()) => {
+            let dir = broken.parent().unwrap_or(Path::new("."));
+            sync_dir(dir);
+            Ok(format!(
+                "{name} could not be read, copied to {broken_name}: {err}"
+            ))
+        }
         Err(e) => Err(format!(
             "{name} could not be read ({err}); copying it aside failed: {e}"
         )),
     }
 }
 
+/// Metadata of `path` when it is an existing regular file; symlinks are not
+/// followed.
+fn existing_regular_file(path: &Path) -> Option<std::fs::Metadata> {
+    std::fs::symlink_metadata(path)
+        .ok()
+        .filter(|meta| meta.file_type().is_file())
+}
+
+/// Creates `tmp` exclusively. When `source` is an existing regular file, the
+/// new file is created with mode 0600 so its bytes are never readable by
+/// others before the source's permission bits are applied.
+fn create_private_tmp(
+    tmp: &Path,
+    source: Option<&std::fs::Metadata>,
+) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    if source.is_some() {
+        opts.mode(0o600);
+    }
+    let f = opts.open(tmp)?;
+    #[cfg(test)]
+    CREATED_MODE.with(|slot| {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(meta) = f.metadata() {
+            slot.set(Some(meta.permissions().mode() & 0o777));
+        }
+    });
+    Ok(f)
+}
+
 #[cfg(test)]
 thread_local! {
     static SYNC_TRACE: std::cell::RefCell<Vec<&'static str>> = const { std::cell::RefCell::new(Vec::new()) };
+    static CREATED_MODE: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+    static FAIL_NEXT_WRITE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Makes the next `write_atomic` call fail; test builds only.
+#[cfg(test)]
+pub(crate) fn fail_next_write_atomic() {
+    FAIL_NEXT_WRITE.with(|f| f.set(true));
 }
 
 /// Records sync order in tests; a no-op otherwise.
@@ -726,11 +766,18 @@ pub fn write_atomic(path: &Path, bytes: impl AsRef<[u8]>) -> anyhow::Result<()> 
 
 /// Like `write_atomic`, but does not create a missing parent directory: the
 /// write fails with `NotFound` instead.
-pub fn write_atomic_in_existing_dir(path: &Path, bytes: impl AsRef<[u8]>) -> anyhow::Result<()> {
+pub(crate) fn write_atomic_in_existing_dir(
+    path: &Path,
+    bytes: impl AsRef<[u8]>,
+) -> anyhow::Result<()> {
     write_atomic_with(path, bytes.as_ref(), false)
 }
 
 fn write_atomic_with(path: &Path, bytes: &[u8], create_dirs: bool) -> anyhow::Result<()> {
+    #[cfg(test)]
+    if FAIL_NEXT_WRITE.with(|f| f.replace(false)) {
+        anyhow::bail!("injected write failure");
+    }
     let mut created = Vec::new();
     if create_dirs && let Some(dir) = path.parent() {
         created = missing_dirs(dir);
@@ -758,15 +805,13 @@ fn sync_dir(dir: &Path) {
 /// created it.
 fn write_via(tmp: &Path, path: &Path, bytes: &[u8], created_dirs: &[PathBuf]) -> anyhow::Result<()> {
     use std::io::Write;
-    let mut f = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(tmp)?;
+    let existing = existing_regular_file(path);
+    let mut f = create_private_tmp(tmp, existing.as_ref())?;
     let res = f
         .write_all(bytes)
-        .and_then(|()| match std::fs::symlink_metadata(path) {
-            Ok(meta) if meta.file_type().is_file() => f.set_permissions(meta.permissions()),
-            _ => Ok(()),
+        .and_then(|()| match &existing {
+            Some(meta) => f.set_permissions(meta.permissions()),
+            None => Ok(()),
         })
         .and_then(|()| f.sync_all());
     if let Err(e) = res {
@@ -815,6 +860,37 @@ mod tests {
         let steps = SYNC_TRACE.with(|t| t.borrow().clone());
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(steps, ["file_sync", "rename", "dir_sync"]);
+    }
+
+    #[test]
+    fn temp_is_created_private_when_target_is_regular() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = test_dir("atomic-private-tmp");
+        let p = dir.join("config.toml");
+        std::fs::write(&p, "old").unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        CREATED_MODE.with(|m| m.set(None));
+        write_atomic(&p, "new").unwrap();
+        let created = CREATED_MODE.with(std::cell::Cell::get);
+        assert_eq!(created, Some(0o600));
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "new");
+        assert_eq!(
+            std::fs::metadata(&p).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        let msg = copy_aside(&p, b"copy", &"bad").unwrap();
+        assert!(msg.contains("copied to"), "{msg}");
+        let created = CREATED_MODE.with(std::cell::Cell::get);
+        let broken = dir.join("config.toml.broken");
+        assert_eq!(created, Some(0o600));
+        assert_eq!(std::fs::read_to_string(&broken).unwrap(), "copy");
+        assert_eq!(
+            std::fs::metadata(&broken).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
