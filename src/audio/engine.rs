@@ -1924,8 +1924,10 @@ mod tests {
         // `restart_at`) and both happen before the publish. A thread that
         // misses the wait (not scheduled within FLUSH_TIMEOUT) acks late,
         // after the speed was published: the engine sets `flush_pending`, and
-        // that run proves nothing, so it is retried on a fresh engine.
+        // that run proves nothing, so it is retried on a fresh engine. A run
+        // where every attempt was late checks nothing: `checked` fails it.
         const ATTEMPTS: usize = 20;
+        let mut checked = 0;
         for _ in 0..ATTEMPTS {
             let (mut e, _events, mut ring) = test_engine();
             e.load(path.clone(), true, ReplayGain::default(), 1);
@@ -1957,6 +1959,7 @@ mod tests {
             if e.flush_pending {
                 continue;
             }
+            checked += 1;
             assert_eq!(
                 mid,
                 Some(1.0),
@@ -1965,6 +1968,10 @@ mod tests {
             assert_eq!(shared.speed(), 1.5);
             break;
         }
+        assert!(
+            checked > 0,
+            "every attempt acked after FLUSH_TIMEOUT: nothing was checked"
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 
