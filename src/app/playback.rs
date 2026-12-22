@@ -475,26 +475,27 @@ mod tests {
         std::iter::from_fn(|| ports.mpris.try_recv().ok()).collect()
     }
 
+    /// The engine commands sent so far, without the prefetch refresh.
+    fn sent_but_prefetch(ports: &crate::app::TestPorts) -> Vec<Command> {
+        let mut commands = sent(ports);
+        commands.retain(|c| !matches!(c, Command::PrefetchNext(_)));
+        commands
+    }
+
     #[test]
     fn speed_change_reaches_engine_then_mpris() {
-        let mut cfg = Config::default();
-        cfg.video.enabled = false;
-        let (mut app, ports) = App::for_test(cfg, None);
+        let (mut app, ports) = engine_app();
         ports
             .shared
             .consumed
             .store(3 * 48_000, std::sync::atomic::Ordering::Release);
 
         app.speed_action(Action::SetSpeed(1.5));
-        let commands: Vec<Command> = ports.commands.try_iter().collect();
-        let speeds: Vec<f32> = commands
-            .iter()
-            .filter_map(|c| match c {
-                Command::SetSpeed(s) => Some(*s),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(speeds, [1.5], "{commands:?}");
+        let commands = sent_but_prefetch(&ports);
+        assert!(
+            matches!(commands[..], [Command::SetSpeed(s)] if s == 1.5),
+            "{commands:?}"
+        );
         let got = drain_mpris(&ports);
         assert!(
             matches!(
@@ -515,22 +516,13 @@ mod tests {
 
     #[test]
     fn speed_mode_reaches_engine_and_anchor() {
-        let mut cfg = Config::default();
-        cfg.video.enabled = false;
-        let (mut app, ports) = App::for_test(cfg, None);
+        let (mut app, ports) = engine_app();
         assert_eq!(app.cfg.speed_mode, SpeedMode::Varispeed);
 
         app.set_speed_mode(SpeedMode::Tempo);
-        let commands: Vec<Command> = ports.commands.try_iter().collect();
-        let modes = commands
-            .iter()
-            .filter(|c| matches!(c, Command::SetSpeedMode(_)))
-            .count();
-        assert_eq!(modes, 1, "{commands:?}");
+        let commands = sent_but_prefetch(&ports);
         assert!(
-            commands
-                .iter()
-                .any(|c| matches!(c, Command::SetSpeedMode(SpeedMode::Tempo))),
+            matches!(commands[..], [Command::SetSpeedMode(SpeedMode::Tempo)]),
             "{commands:?}"
         );
         let got = drain_mpris(&ports);

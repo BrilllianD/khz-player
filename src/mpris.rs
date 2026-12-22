@@ -714,14 +714,17 @@ fn player_setup<B: PlayerSetup>(b: B) -> B {
 
 /// Runs `claim` to completion before `build` is first polled: `INSTANCE_NAME` must be owned
 /// before `BUS_NAME` appears, because a launch that sees `BUS_NAME` alone takes the legacy
-/// path.
-async fn claim_then_build<A, B>(
-    claim: impl Future<Output = A>,
+/// path. A failed claim is logged at once, so that a stalled build cannot hide it.
+async fn claim_then_build<C, E: std::fmt::Display, B>(
+    claim: impl Future<Output = Result<C, E>>,
     build: impl Future<Output = B>,
-) -> (A, B) {
-    let a = claim.await;
+) -> (Option<C>, B) {
+    let claimed = claim
+        .await
+        .map_err(|e| tracing::warn!("second-launch forwarding unavailable: {e}"))
+        .ok();
     let b = build.await;
-    (a, b)
+    (claimed, b)
 }
 
 async fn serve(
@@ -733,18 +736,11 @@ async fn serve(
         let _ = actions.send(a);
         repaint.request_repaint();
     };
-    let (instance, player) = claim_then_build(
+    let (_instance, player) = claim_then_build(
         instance_connection(send.clone()),
         player_setup(Player::builder("khz-player")).build(),
     )
     .await;
-    let _instance = match instance {
-        Ok(c) => Some(c),
-        Err(e) => {
-            tracing::warn!("second-launch forwarding unavailable: {e}");
-            None
-        }
-    };
     let player = player?;
 
     {
@@ -1016,10 +1012,45 @@ mod tests {
             async {
                 yield_now().await;
                 log.borrow_mut().push("claim");
+                Ok::<(), &str>(())
             },
             async { log.borrow_mut().push("build") },
         ));
         assert_eq!(*log.borrow(), ["claim", "build"]);
+    }
+
+    #[test]
+    fn claim_failure_is_warned_while_build_is_pending() {
+        use futures_lite::future::{block_on, pending, poll_once};
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Clone, Default)]
+        struct Buf(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Buf {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(b);
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let buf = Buf::default();
+        let writer = buf.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            let both = claim_then_build(async { Err::<(), _>("name taken") }, pending::<()>());
+            assert!(block_on(poll_once(both)).is_none());
+        });
+        let log = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+        assert!(
+            log.contains("second-launch forwarding unavailable: name taken"),
+            "{log:?}"
+        );
     }
 
     #[test]

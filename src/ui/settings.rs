@@ -737,6 +737,9 @@ mod tests {
             ((false, true, false, None, 1.1), (None, Some(1.1))),
             ((false, false, true, None, 0.95), (None, Some(0.95))),
             ((false, false, false, Some(1.2), 1.0), (Some(1.2), None)),
+            // `changed` comes with a drag or its release: the drag branches win.
+            ((true, false, true, None, 1.3), (Some(1.3), None)),
+            ((false, true, true, Some(1.5), 1.0), (None, Some(1.5))),
         ];
         for (input, want) in cases {
             let (dragged, stopped, changed, held, s) = input;
