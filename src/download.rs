@@ -1116,6 +1116,76 @@ exit 0"#,
     }
 
     #[test]
+    fn key_check_done_keeps_every_file() {
+        let body = format!(
+            r#"{FIND}
+: > "$H/a.opus"
+echo "KHZ|F|$H/a.opus"
+: > "$H/b.opus"
+echo "KHZ|F|$H/b.opus"
+(sleep 0.1; echo "KHZ|F|$H/c.opus") &
+exit 0"#
+        );
+        let (evs, base, root) = run_fake("keycheck-files", &body);
+        let dest = base.join("dest");
+        let a = dest.join("a.opus");
+        let b = dest.join("b.opus");
+        let c = dest.join("c.opus");
+        assert_eq!(
+            evs.last(),
+            Some(&DownloadEvent::Done {
+                files: vec![a.clone(), b.clone(), c.clone()]
+            }),
+            "{evs:?}"
+        );
+        for p in [&a, &b, &c] {
+            assert!(
+                evs.contains(&DownloadEvent::File(p.clone())),
+                "{p:?} missing from {evs:?}"
+            );
+        }
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn key_check_chatty_download_outlives_stall_limit() {
+        let base = tdir("keycheck-chatty");
+        let body = format!(
+            r#"{FIND}
+i=0
+while [ $i -lt 8 ]; do
+echo 'KHZ|P|50|100|NA|3|1000' >&2
+sleep 0.1
+i=$((i+1))
+done
+echo "KHZ|F|$H/a.opus"
+exit 0"#
+        );
+        let script = fake(&base, "yt-dlp", &body);
+        let root = base.join("root");
+        let mut job = start_with(
+            req(&base.join("dest")),
+            tools(script),
+            root,
+            egui::Context::default(),
+            Duration::from_millis(300),
+        );
+        let evs = drain(&mut job);
+        assert_eq!(
+            evs.last(),
+            Some(&DownloadEvent::Done {
+                files: vec![base.join("dest").join("a.opus")]
+            }),
+            "{evs:?}"
+        );
+        assert!(
+            !evs.iter()
+                .any(|e| matches!(e, DownloadEvent::Failed(_))),
+            "{evs:?}"
+        );
+    }
+
+    #[test]
     fn cancel_kills_group() {
         let (evs, took, base, root) = cancel_run("cancel", "");
         assert_eq!(evs.last(), Some(&DownloadEvent::Cancelled));
