@@ -6,3 +6,11 @@ why: the new content is already in place under its name; an Err would toast a fa
 evidence: inferred: rename at src/config.rs:661 precedes the dir sync; callers toast on Err (src/app/persist.rs:40-47)
 result: open
 
+## 2026-12-22T19:32:23Z — Bronnikov Aleksandr
+
+phase: -
+decision: m3u::write refuses a missing parent dir itself (NotFound) before calling write_atomic; no second pub writer
+why: C1 keeps write_atomic as the only replace path while D1 forbids creating a missing export dir; write_atomic does create_dir_all
+evidence: measured: src/config.rs:647-652 create_dir_all inside write_atomic
+result: open
+
