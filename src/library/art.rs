@@ -3,7 +3,6 @@
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use lofty::config::{ParseOptions, ParsingMode};
 use lofty::picture::{Picture, PictureType};
@@ -11,7 +10,6 @@ use lofty::prelude::*;
 use lofty::probe::Probe;
 use lofty::tag::Tag;
 
-static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 static SWEPT: std::sync::Once = std::sync::Once::new();
 
 /// Cover of `track`: embedded front cover, else the first embedded JPEG/PNG (written once to
@@ -101,19 +99,13 @@ fn cache_picture(data: &[u8], cache: &Path) -> Option<PathBuf> {
     let ext = image_ext(data)?;
     let hash = fnv1a64(data);
     let path = cache.join(format!("{hash:016x}.{ext}"));
-    if path.is_file() {
+    if fs::metadata(&path).is_ok_and(|m| m.is_file() && m.len() > 0) {
         return Some(path);
     }
-    let n = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = cache.join(format!(".{hash:016x}.{}.{n}.tmp", std::process::id()));
-    let res = fs::create_dir_all(cache)
-        .and_then(|_| fs::write(&tmp, data))
-        .and_then(|_| fs::rename(&tmp, &path));
-    match res {
+    match crate::config::write_atomic(&path, data) {
         Ok(()) => Some(path),
         Err(e) => {
             tracing::debug!("cover cache {}: {e}", path.display());
-            let _ = fs::remove_file(&tmp);
             None
         }
     }
@@ -187,7 +179,7 @@ fn sweep_leftovers(cache: &Path, own_pid: u32) {
         };
         let parts: Vec<&str> = name.split('.').collect();
         let foreign = matches!(parts.as_slice(),
-            ["", _, pid, _, "tmp"] if pid.parse::<u32>().is_ok_and(|p| p != own_pid));
+            ["", .., pid, _, "tmp"] if pid.parse::<u32>().is_ok_and(|p| p != own_pid));
         if foreign
             && path.is_file()
             && let Err(e) = fs::remove_file(&path)
@@ -250,6 +242,16 @@ mod tests {
         assert_eq!(names.len(), 1);
         assert!(cache_picture(b"not an image", &dir).is_none());
         fs::remove_dir_all(dir.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn cache_picture_ignores_empty_file() {
+        let dir = crate::config::test_dir("art-empty-hit");
+        let p = dir.join(format!("{:016x}.jpg", fnv1a64(JPG)));
+        fs::write(&p, b"").unwrap();
+        assert_eq!(cache_picture(JPG, &dir), Some(p.clone()));
+        assert_eq!(fs::read(&p).unwrap(), JPG);
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -316,7 +318,15 @@ mod tests {
         let dir = crate::config::test_dir("art-sweep");
         let own = std::process::id();
         let mine = format!(".abc.{own}.0.tmp");
-        for n in [".abc.1.0.tmp", mine.as_str(), "abc.jpg", "notes.tmp"] {
+        let mine_cover = format!(".abc.jpg.{own}.0.tmp");
+        for n in [
+            ".abc.1.0.tmp",
+            mine.as_str(),
+            ".abc.jpg.1.0.tmp",
+            mine_cover.as_str(),
+            "abc.jpg",
+            "notes.tmp",
+        ] {
             fs::write(dir.join(n), b"x").unwrap();
         }
         sweep_leftovers(&dir, own);
@@ -326,8 +336,14 @@ mod tests {
             .map(|e| e.file_name().into_string().unwrap())
             .collect();
         names.sort();
-        let mut want = vec![mine, "abc.jpg".to_string(), "notes.tmp".to_string()];
+        let mut want = vec![
+            mine,
+            mine_cover,
+            "abc.jpg".to_string(),
+            "notes.tmp".to_string(),
+        ];
         want.sort();
         assert_eq!(names, want);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

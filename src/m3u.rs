@@ -137,8 +137,18 @@ pub fn render(tracks: &[Track], base_dir: Option<&Path>) -> Vec<u8> {
 }
 
 pub fn write(path: &Path, tracks: &[Track]) -> anyhow::Result<()> {
-    std::fs::write(path, render(tracks, path.parent()))?;
-    Ok(())
+    let dir = path
+        .parent()
+        .filter(|d| !d.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    if !dir.is_dir() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("{} does not exist", dir.display()),
+        )
+        .into());
+    }
+    crate::config::write_atomic(path, render(tracks, path.parent()))
 }
 
 fn has_drive(b: &[u8]) -> bool {
@@ -307,6 +317,53 @@ mod tests {
         let f = dir.join("l.m3u");
         write(&f, &[Track::from_path(raw_path())]).unwrap();
         assert_eq!(read(&f).unwrap()[0].path, raw_path());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn export_over_existing_keeps_old_on_failure() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = crate::config::test_dir("m3u-ro");
+        let f = dir.join("a.m3u");
+        std::fs::write(&f, "#EXTM3U\nold.mp3\n").unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        if std::fs::File::create(dir.join("probe")).is_ok() {
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        let res = write(&f, &[Track::from_path("/new.mp3".into())]);
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let content = std::fs::read_to_string(&f).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(res.is_err());
+        assert_eq!(content, "#EXTM3U\nold.mp3\n");
+    }
+
+    #[test]
+    fn export_to_missing_dir_fails() {
+        let dir = crate::config::test_dir("m3u-missing");
+        let missing = dir.join("missing");
+        let res = write(&missing.join("l.m3u"), &[Track::from_path("/a.mp3".into())]);
+        assert!(res.is_err());
+        assert!(!missing.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn export_replaces_symlink() {
+        let dir = crate::config::test_dir("m3u-symlink");
+        let real = dir.join("real.m3u");
+        let link = dir.join("link.m3u");
+        std::fs::write(&real, "#EXTM3U\nreal.mp3\n").unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        write(&link, &[Track::from_path("/new.mp3".into())]).unwrap();
+        assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_file());
+        assert_eq!(
+            std::fs::read_to_string(&real).unwrap(),
+            "#EXTM3U\nreal.mp3\n"
+        );
+        assert_eq!(read(&link).unwrap()[0].path, PathBuf::from("/new.mp3"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

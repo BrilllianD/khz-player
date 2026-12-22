@@ -365,6 +365,9 @@ impl Config {
     pub fn load_from(path: &Path) -> (Self, Option<String>) {
         let mut unknown = Vec::new();
         let (mut cfg, mut err) = match std::fs::read_to_string(path) {
+            Ok(s) if s.trim().is_empty() => {
+                (Self::no_roots(), Some(set_aside(path, &"file is empty")))
+            }
             Ok(s) => {
                 if let Ok(t) = s.parse::<toml::Table>() {
                     unknown_keys(&t, &schema(), "", &mut unknown);
@@ -630,6 +633,18 @@ pub fn set_aside(path: &Path, err: &dyn std::fmt::Display) -> String {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static SYNC_TRACE: std::cell::RefCell<Vec<&'static str>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Records sync order in tests; a no-op otherwise.
+fn trace(step: &'static str) {
+    #[cfg(test)]
+    SYNC_TRACE.with(|t| t.borrow_mut().push(step));
+    let _ = step;
+}
+
 static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Unique hidden sibling of `path` for `write_atomic`.
@@ -644,28 +659,41 @@ fn tmp_path(path: &Path) -> PathBuf {
 
 /// Writes through a temporary file and a rename, so a crash never leaves a
 /// half-written file behind.
-pub fn write_atomic(path: &Path, text: &str) -> anyhow::Result<()> {
+pub fn write_atomic(path: &Path, bytes: impl AsRef<[u8]>) -> anyhow::Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    write_via(&tmp_path(path), path, text)
+    write_via(&tmp_path(path), path, bytes.as_ref())
 }
 
-/// Writes `text` to `tmp` (which must not exist) and renames it onto `path`.
-/// Removes `tmp` on failure only when this call created it.
-fn write_via(tmp: &Path, path: &Path, text: &str) -> anyhow::Result<()> {
+/// Writes `bytes` to `tmp` (which must not exist), syncs it, renames it onto
+/// `path` and syncs the parent directory. Removes `tmp` on failure only when
+/// this call created it.
+fn write_via(tmp: &Path, path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
     use std::io::Write;
     let mut f = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(tmp)?;
-    let res = f.write_all(text.as_bytes()).and_then(|()| {
-        drop(f);
-        std::fs::rename(tmp, path)
-    });
+    let res = f.write_all(bytes).and_then(|()| f.sync_all());
     if let Err(e) = res {
         let _ = std::fs::remove_file(tmp);
         return Err(e.into());
+    }
+    trace("file_sync");
+    drop(f);
+    if let Err(e) = std::fs::rename(tmp, path) {
+        let _ = std::fs::remove_file(tmp);
+        return Err(e.into());
+    }
+    trace("rename");
+    let dir = path
+        .parent()
+        .filter(|d| !d.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    match std::fs::File::open(dir).and_then(|d| d.sync_all()) {
+        Ok(()) => trace("dir_sync"),
+        Err(e) => tracing::warn!("could not sync directory {}: {e}", dir.display()),
     }
     Ok(())
 }
@@ -684,11 +712,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn write_via_syncs_file_then_dir() {
+        let dir = test_dir("atomic-sync-order");
+        let p = dir.join("config.toml");
+        SYNC_TRACE.with(|t| t.borrow_mut().clear());
+        write_atomic(&p, "x").unwrap();
+        let steps = SYNC_TRACE.with(|t| t.borrow().clone());
+        assert_eq!(steps, ["file_sync", "rename", "dir_sync"]);
+    }
+
+    #[test]
     fn write_via_keeps_a_preexisting_tmp() {
         let d = test_dir("atomic-tmp-exists");
         let tmp = d.join(".x.tmp");
         std::fs::write(&tmp, "other").unwrap();
-        assert!(write_via(&tmp, &d.join("x"), "new").is_err());
+        assert!(write_via(&tmp, &d.join("x"), b"new").is_err());
         assert_eq!(std::fs::read_to_string(&tmp).unwrap(), "other");
     }
 
@@ -1147,6 +1185,24 @@ mod tests {
                     .starts_with(".config.toml.")
             );
         }
+    }
+
+    #[test]
+    fn empty_config_is_not_defaults() {
+        let dir = test_dir("config-empty");
+        let path = dir.join("config.toml");
+        std::fs::write(&path, "").unwrap();
+        let (cfg, err) = Config::load_from(&path);
+        assert!(cfg.library_roots.is_empty());
+        assert!(err.is_some_and(|e| e.contains("config.toml")));
+        assert!(dir.join("config.toml.broken").exists());
+
+        std::fs::write(&path, "\n  \n").unwrap();
+        let (cfg, err) = Config::load_from(&path);
+        assert!(cfg.library_roots.is_empty());
+        assert!(err.is_some_and(|e| e.contains("config.toml")));
+        assert!(dir.join("config.toml.broken.1").exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
