@@ -1489,15 +1489,45 @@ mod tests {
         let dir = crate::config::test_dir("prompt-routes");
         let path = |name: &str| dir.join(name).display().to_string();
         std::fs::write(dir.join("mix.m3u"), "#EXTM3U\n").unwrap();
-        // One fresh App per case, with the playlist count before the submit.
+        // One fresh App per case, with the playlist count before the submit. Every case
+        // also checks that only a rename changes an existing playlist name and only an
+        // export writes a file.
         let run = |kind: PromptKind, text: &str, keep_video: bool| {
             let mut cfg = Config::default();
             cfg.download.folder = Some(dir.clone());
             let (mut app, ports) = App::for_test(cfg, None);
-            let n0 = app.playlists.len();
+            let names = |app: &App| -> Vec<String> {
+                app.playlists.iter().map(|p| p.name.clone()).collect()
+            };
+            let mut expected = names(&app);
+            let n0 = expected.len();
             let download = kind == PromptKind::Download;
             let preset = kind == PromptKind::SavePreset;
+            let export = kind == PromptKind::ExportM3u;
+            if let PromptKind::RenamePlaylist(i) = kind {
+                expected[i] = text.trim().to_string();
+            }
+            if kind == PromptKind::AddPath {
+                // Keeps the add worker busy, so the submitted request stays queued.
+                app.add_paths(Vec::new(), false);
+            }
             assert!(app.submit_prompt(kind, text, keep_video));
+            assert_eq!(names(&app)[..n0], expected[..]);
+            assert_eq!(std::fs::read(dir.join("mix.m3u")).unwrap(), b"#EXTM3U\n");
+            let mut files: Vec<_> = std::fs::read_dir(&dir)
+                .unwrap()
+                .map(|e| e.unwrap().file_name())
+                .collect();
+            files.sort();
+            if export {
+                assert_eq!(files, ["mix.m3u", "out.m3u"]);
+                std::fs::remove_file(dir.join("out.m3u")).unwrap();
+            } else {
+                assert_eq!(files, ["mix.m3u"]);
+                // A wrong export of a bare name would land in the working directory.
+                let bare = Path::new(text.trim());
+                assert!(bare.is_absolute() || !bare.exists(), "{bare:?} was written");
+            }
             assert_eq!(app.dl.started.len(), usize::from(download));
             assert_eq!(app.user_presets.len(), usize::from(preset));
             (app, ports, n0)
@@ -1505,7 +1535,8 @@ mod tests {
 
         let padded = format!("  {}  ", path("a.mp3"));
         let (app, _ports, n0) = run(PromptKind::AddPath, &padded, false);
-        assert!(app.adding());
+        let queued = app.add_queue.back().map(|r| r.paths.clone());
+        assert_eq!(queued, Some(vec![dir.join("a.mp3")]));
         assert_eq!(app.playlists.len(), n0);
 
         let (app, _ports, n0) = run(PromptKind::ImportM3u, &path("mix.m3u"), false);
@@ -1513,8 +1544,9 @@ mod tests {
         assert_eq!(app.playlists[app.active].name, "mix");
         assert!(app.adding());
 
-        let (app, _ports, n0) = run(PromptKind::ExportM3u, &path("out.m3u"), false);
-        assert!(dir.join("out.m3u").exists());
+        let padded = format!("  {}  ", path("out.m3u"));
+        // `run` asserts that `out.m3u` was written.
+        let (app, _ports, n0) = run(PromptKind::ExportM3u, &padded, false);
         assert_eq!(app.playlists.len(), n0);
         assert!(!app.adding());
 
@@ -1535,7 +1567,8 @@ mod tests {
         assert!(!app.adding());
 
         for keep_video in [true, false] {
-            let (app, _ports, n0) = run(PromptKind::Download, "https://e/x", keep_video);
+            let (app, _ports, n0) = run(PromptKind::Download, "  https://e/x  ", keep_video);
+            assert_eq!(app.dl.started[0].req.url, "https://e/x");
             assert_eq!(app.dl.started[0].req.keep_video, keep_video);
             assert_eq!(app.playlists.len(), n0);
             assert!(!app.adding());
