@@ -38,7 +38,7 @@ pub use downloads::{DownloadRow, DownloadState};
 use persist::should_save;
 use playlists::{AddJob, AddRequest, AddTarget, DeadCheck};
 // Nothing names `Modals` through `app` yet; yman 208 puts it next to `UiState` for the UI.
-#[allow(unused_imports)]
+#[expect(unused_imports)]
 pub use ui_state::Modals;
 pub use ui_state::UiState;
 

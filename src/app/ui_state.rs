@@ -25,12 +25,21 @@ pub struct Modals {
 impl Modals {
     /// True while any modal is open: global shortcuts are suspended.
     pub fn any_open(&self) -> bool {
-        self.prompt.is_some()
-            || self.confirm.is_some()
-            || self.jump.is_some()
-            || self.info.is_some()
-            || self.settings_open
-            || self.jobs_open
+        // Exhaustive, so a new modal field fails to compile until it is gated.
+        let Modals {
+            prompt,
+            confirm,
+            jump,
+            info,
+            settings_open,
+            jobs_open,
+        } = self;
+        prompt.is_some()
+            || confirm.is_some()
+            || jump.is_some()
+            || info.is_some()
+            || *settings_open
+            || *jobs_open
     }
 }
 
@@ -131,23 +140,38 @@ mod tests {
 
     #[test]
     fn any_open_sees_each_modal() {
-        let opens: [fn(&mut Modals); 6] = [
-            |m| {
-                m.prompt = Some(Prompt {
+        let d = Modals::default;
+        let opens = [
+            Modals {
+                prompt: Some(Prompt {
                     kind: PromptKind::AddPath,
                     text: String::new(),
                     focus: false,
-                })
+                }),
+                ..d()
             },
-            |m| m.confirm = Some(Confirm::ClearPlaylist(0)),
-            |m| m.jump = Some(JumpState::default()),
-            |m| m.info = Some(Track::default()),
-            |m| m.settings_open = true,
-            |m| m.jobs_open = true,
+            Modals {
+                confirm: Some(Confirm::ClearPlaylist(0)),
+                ..d()
+            },
+            Modals {
+                jump: Some(JumpState::default()),
+                ..d()
+            },
+            Modals {
+                info: Some(Track::default()),
+                ..d()
+            },
+            Modals {
+                settings_open: true,
+                ..d()
+            },
+            Modals {
+                jobs_open: true,
+                ..d()
+            },
         ];
-        for (i, open) in opens.iter().enumerate() {
-            let mut m = Modals::default();
-            open(&mut m);
+        for (i, m) in opens.iter().enumerate() {
             assert!(m.any_open(), "modal {i}");
         }
     }
