@@ -614,7 +614,7 @@ impl Decoder {
             })
             .and_then(|t| Duration::try_from_secs_f64(t.as_secs_f64().max(0.0)).ok())
             .unwrap_or(pos);
-        Ok(base + reached)
+        Ok(base.saturating_add(reached))
     }
 }
 

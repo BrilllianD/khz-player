@@ -230,7 +230,7 @@ done
 # `declare -f` prints package() without comments, so a commented-out install does not count.
 installs_license() {
     ( source "$1" && declare -f package ) |
-        grep -E '^[[:space:]]*install .*LICENSE"? "\$pkgdir/usr/share/licenses/\$pkgname/LICENSE";?$' >/dev/null
+        grep -E '^[[:space:]]*install .*[ /]LICENSE"? "\$pkgdir/usr/share/licenses/\$pkgname/LICENSE";?$' >/dev/null
 }
 for pkgbuild in "$repo/packaging/arch/PKGBUILD" "$repo/packaging/arch/khz-player/PKGBUILD"; do
     installs_license "$pkgbuild" || {
@@ -238,6 +238,20 @@ for pkgbuild in "$repo/packaging/arch/PKGBUILD" "$repo/packaging/arch/khz-player
         exit 1
     }
     sed '/^[[:space:]]*install .*LICENSE/s/^/# /' "$pkgbuild" >"$root/PKGBUILD.commented"
+    # The mutant must still parse and define package(), or the check below proves nothing.
+    ( source "$root/PKGBUILD.commented" && declare -f package >/dev/null ) || {
+        echo "FAIL: commented-out mutant of $pkgbuild does not define package()" >&2
+        exit 1
+    }
+    sed '/^[[:space:]]*install .*LICENSE/s/LICENSE\("\? "\$pkgdir\)/NOTLICENSE\1/' "$pkgbuild" >"$root/PKGBUILD.wrong"
+    ( source "$root/PKGBUILD.wrong" && declare -f package | grep -q NOTLICENSE ) || {
+        echo "FAIL: wrong-source mutant of $pkgbuild is not valid" >&2
+        exit 1
+    }
+    if installs_license "$root/PKGBUILD.wrong"; then
+        echo "FAIL: LICENSE check accepts a wrong source file in $pkgbuild" >&2
+        exit 1
+    fi
     if installs_license "$root/PKGBUILD.commented"; then
         echo "FAIL: LICENSE check accepts a commented-out install in $pkgbuild" >&2
         exit 1
