@@ -5,12 +5,11 @@ use std::path::PathBuf;
 
 use egui::{Align2, FontId, Rect, RichText, Sense, Ui, pos2, vec2};
 
-use crate::app::App;
+use crate::app::{Act, App, TreeKey};
 use crate::config::{Config, LibraryView, TrackSort};
 use crate::library::views::{self, Node};
 use crate::library::{Track, format_duration};
-use crate::playlist::{ClickMods, Move};
-use crate::shortcuts::Action;
+use crate::playlist::ClickMods;
 use crate::theme::Theme;
 use crate::ui::library_select::{Key, Selection};
 use crate::ui::search;
@@ -162,6 +161,25 @@ pub fn refresh(cache: &mut Cache, library: &[Track], generation: u64, query: &st
     cache.lines_for = None;
 }
 
+impl Cache {
+    /// Applies one tree key to the panel cache after bringing the cache up to date with the
+    /// current library: a rescan or a finished download replaces `library` earlier in the same
+    /// frame, and until `show` refreshes it the cache still holds the previous generation's
+    /// tree and indices. `refresh` is a no-op while the cache is current.
+    pub fn key_fresh(
+        &mut self,
+        library: &[Track],
+        generation: u64,
+        query: &str,
+        cfg: &Config,
+        k: TreeKey,
+    ) -> Option<Act> {
+        let spec = Spec::from_cfg(cfg);
+        refresh(self, library, generation, query, &spec);
+        key(self, !query.trim().is_empty(), k)
+    }
+}
+
 /// Pushes `nodes` into the arena in pre-order, filling `out` with their indices.
 fn flatten(nodes: &[Node], depth: usize, groups: &mut Vec<Group>, out: &mut Vec<usize>) {
     for node in nodes {
@@ -178,41 +196,6 @@ fn flatten(nodes: &[Node], depth: usize, groups: &mut Vec<Group>, out: &mut Vec<
         flatten(&node.children, depth + 1, groups, &mut children);
         groups[i].children = children;
     }
-}
-
-#[derive(Debug, PartialEq)]
-pub enum Act {
-    Add(Vec<usize>),
-    Replace(Vec<usize>),
-    /// Queue library tracks in the active playlist.
-    Enqueue(Vec<usize>),
-    /// Open the file info dialog for one track (library index).
-    Info(usize),
-}
-
-/// What a row key means in the library tree.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TreeKey {
-    Cursor(Move, bool),
-    SelectAll,
-    Add,
-    Enqueue,
-    Ignore,
-}
-
-/// None: not a tree key (or no tree focus); dispatch the action as usual.
-pub fn tree_key(a: Action, library_focus: bool) -> Option<TreeKey> {
-    if !library_focus {
-        return None;
-    }
-    Some(match a {
-        Action::Cursor(mv, extend) => TreeKey::Cursor(mv, extend),
-        Action::SelectAll => TreeKey::SelectAll,
-        Action::PlaySelected => TreeKey::Add,
-        Action::EnqueueSelected => TreeKey::Enqueue,
-        Action::RemoveSelected | Action::MoveSelected(_) => TreeKey::Ignore,
-        _ => return None,
-    })
 }
 
 /// Applies one tree key to the cache; Add/Enqueue return the selection's tracks (C8 order).
@@ -383,21 +366,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
     });
 
     if let Some(a) = act {
-        apply(app, a);
-    }
-}
-
-/// Executes a requested library action; the `show` match, shared with `App::logic`.
-pub fn apply(app: &mut App, act: Act) {
-    match act {
-        Act::Add(v) => app.add_library_tracks(&v, false),
-        Act::Replace(v) => app.add_library_tracks(&v, true),
-        Act::Enqueue(v) => app.enqueue_library_tracks(&v),
-        Act::Info(i) => {
-            if let Some(t) = app.library.get(i).cloned() {
-                app.open_info(t)
-            }
-        }
+        app.apply_library_act(a);
     }
 }
 
@@ -861,6 +830,7 @@ fn selection_menu(ui: &mut Ui, cache: &Cache, row: Row, multi: bool, act: &mut O
 mod tests {
     use super::*;
     use crate::config::test_dir;
+    use crate::playlist::Move;
     use crate::playlist::cursor_cases::D21_CASES;
 
     fn track(artist: &str, album: &str, no: u32, title: &str) -> Track {
@@ -1817,38 +1787,6 @@ mod tests {
             panic!("a double click on the only visible selected track must play it");
         };
         assert_eq!(v, [1]);
-    }
-
-    #[test]
-    fn tree_key_maps_row_keys() {
-        let cases = [
-            (
-                Action::Cursor(Move::By(1), false),
-                TreeKey::Cursor(Move::By(1), false),
-            ),
-            (
-                Action::Cursor(Move::Last, true),
-                TreeKey::Cursor(Move::Last, true),
-            ),
-            (Action::SelectAll, TreeKey::SelectAll),
-            (Action::PlaySelected, TreeKey::Add),
-            (Action::EnqueueSelected, TreeKey::Enqueue),
-            (Action::RemoveSelected, TreeKey::Ignore),
-            (Action::MoveSelected(-1), TreeKey::Ignore),
-            (Action::MoveSelected(1), TreeKey::Ignore),
-        ];
-        for (a, k) in cases {
-            assert_eq!(tree_key(a, true), Some(k), "{a:?}");
-        }
-        for a in [
-            Action::TogglePlay,
-            Action::SeekRel(5000),
-            Action::VolumeDelta(0.02),
-            Action::FocusLibrarySearch,
-        ] {
-            assert_eq!(tree_key(a, true), None, "{a:?}");
-        }
-        assert_eq!(tree_key(Action::RemoveSelected, false), None);
     }
 
     #[test]

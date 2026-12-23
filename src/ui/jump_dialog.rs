@@ -2,10 +2,9 @@
 
 use egui::{Id, Key, Modal, RichText};
 
-use crate::app::{App, JumpState};
+use crate::app::{App, JumpState, ScrollMode};
 use crate::library::Track;
 use crate::playlist::Move;
-use crate::ui::playlist_panel::ScrollMode;
 use crate::ui::search;
 
 const MAX_SHOWN: usize = 200;

@@ -3,6 +3,8 @@ use std::time::Instant;
 
 use super::{Confirm, JumpState, Prompt};
 use crate::library::Track;
+use crate::playlist::Move;
+use crate::shortcuts::Action;
 
 /// The open state of every modal. Opened only by the `App` openers; the UI closes one by
 /// writing `None` or `false`.
@@ -64,7 +66,7 @@ pub struct UiState {
     pub info_art: Option<PathBuf>,
     pub toasts: Vec<(String, Instant)>,
     /// Scroll the playlist to this row on the next frame.
-    pub scroll_to: Option<(usize, crate::ui::playlist_panel::ScrollMode)>,
+    pub scroll_to: Option<(usize, ScrollMode)>,
     /// The playlist has keyboard focus (set by clicks in its panel).
     pub playlist_focus: bool,
     /// The library tree has keyboard focus (set by clicks in its panel).
@@ -107,6 +109,50 @@ impl UiState {
     pub fn rows_focus(&self) -> bool {
         self.playlist_focus || self.library_focus
     }
+}
+
+/// Where a scrolled-to row lands in the view.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScrollMode {
+    /// A third of the way down.
+    Third,
+    /// The nearest edge, so stepping row by row does not jump.
+    Nearest,
+}
+
+#[derive(Debug, PartialEq)]
+pub enum Act {
+    Add(Vec<usize>),
+    Replace(Vec<usize>),
+    /// Queue library tracks in the active playlist.
+    Enqueue(Vec<usize>),
+    /// Open the file info dialog for one track (library index).
+    Info(usize),
+}
+
+/// What a row key means in the library tree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TreeKey {
+    Cursor(Move, bool),
+    SelectAll,
+    Add,
+    Enqueue,
+    Ignore,
+}
+
+/// None: not a tree key (or no tree focus); dispatch the action as usual.
+pub fn tree_key(a: Action, library_focus: bool) -> Option<TreeKey> {
+    if !library_focus {
+        return None;
+    }
+    Some(match a {
+        Action::Cursor(mv, extend) => TreeKey::Cursor(mv, extend),
+        Action::SelectAll => TreeKey::SelectAll,
+        Action::PlaySelected => TreeKey::Add,
+        Action::EnqueueSelected => TreeKey::Enqueue,
+        Action::RemoveSelected | Action::MoveSelected(_) => TreeKey::Ignore,
+        _ => return None,
+    })
 }
 
 #[cfg(test)]
@@ -174,5 +220,37 @@ mod tests {
         for (i, m) in opens.iter().enumerate() {
             assert!(m.any_open(), "modal {i}");
         }
+    }
+
+    #[test]
+    fn tree_key_maps_row_keys() {
+        let cases = [
+            (
+                Action::Cursor(Move::By(1), false),
+                TreeKey::Cursor(Move::By(1), false),
+            ),
+            (
+                Action::Cursor(Move::Last, true),
+                TreeKey::Cursor(Move::Last, true),
+            ),
+            (Action::SelectAll, TreeKey::SelectAll),
+            (Action::PlaySelected, TreeKey::Add),
+            (Action::EnqueueSelected, TreeKey::Enqueue),
+            (Action::RemoveSelected, TreeKey::Ignore),
+            (Action::MoveSelected(-1), TreeKey::Ignore),
+            (Action::MoveSelected(1), TreeKey::Ignore),
+        ];
+        for (a, k) in cases {
+            assert_eq!(tree_key(a, true), Some(k), "{a:?}");
+        }
+        for a in [
+            Action::TogglePlay,
+            Action::SeekRel(5000),
+            Action::VolumeDelta(0.02),
+            Action::FocusLibrarySearch,
+        ] {
+            assert_eq!(tree_key(a, true), None, "{a:?}");
+        }
+        assert_eq!(tree_key(Action::RemoveSelected, false), None);
     }
 }

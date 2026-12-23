@@ -3,7 +3,6 @@ use super::*;
 use crate::audio::OutputNotice;
 use crate::library::art;
 use crate::playlist::Repeat;
-use crate::ui::playlist_panel::ScrollMode;
 use transport::Backend;
 
 pub(super) const DEVICE_FALLBACK_MSG: &str = "Output device not found, using the system default";

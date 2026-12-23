@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 use egui::{Align2, FontId, Rect, RichText, Sense, Ui, pos2, vec2};
 
-use crate::app::{App, Confirm, PromptKind};
+use crate::app::{App, Confirm, PromptKind, ScrollMode};
 use crate::audio::PlayerState;
 use crate::dialog::Purpose;
 use crate::library::{Meta, Track, format_duration};
@@ -17,15 +17,6 @@ const ROW_H: f32 = 17.0;
 /// No file system access: this runs for every visible row each frame.
 fn row_muted(t: &Track, failed: &HashSet<PathBuf>) -> bool {
     failed.contains(&t.path) || t.meta == Meta::Missing
-}
-
-/// Where a scrolled-to row lands in the view.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ScrollMode {
-    /// A third of the way down.
-    Third,
-    /// The nearest edge, so stepping row by row does not jump.
-    Nearest,
 }
 
 pub fn show(app: &mut App, ui: &mut Ui) {

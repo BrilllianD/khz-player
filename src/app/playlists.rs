@@ -505,6 +505,20 @@ impl App {
         }
     }
 
+    /// Executes a requested library action; shared by the library panel and `App::route_key`.
+    pub fn apply_library_act(&mut self, act: Act) {
+        match act {
+            Act::Add(v) => self.add_library_tracks(&v, false),
+            Act::Replace(v) => self.add_library_tracks(&v, true),
+            Act::Enqueue(v) => self.enqueue_library_tracks(&v),
+            Act::Info(i) => {
+                if let Some(t) = self.library.get(i).cloned() {
+                    self.open_info(t)
+                }
+            }
+        }
+    }
+
     pub fn rescan(&mut self) {
         self.start_scan(false);
     }
