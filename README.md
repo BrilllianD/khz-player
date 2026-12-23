@@ -136,7 +136,7 @@ only the Arch package, with no Docker, from a dirty or untagged tree.
 | `Z` `X` `C` `V` `B` | Previous, play (restarts when playing), pause / resume, stop, next |
 | `Space` | Play / pause |
 | `←` `→` | Seek 5 s back / forward |
-| `↑` `↓`, `+` `-` | Volume up / down (`↑` `↓` move the cursor instead while the playlist has focus) |
+| `↑` `↓`, `+` `=` `-` | Volume up / down (`↑` `↓` move the cursor instead while the playlist has focus) |
 | `R` | Cycle repeat (off, all, one) |
 | `S` | Toggle shuffle |
 | `L` | Add files (opens the file dialog) |
@@ -144,7 +144,7 @@ only the Arch package, with no Docker, from a dirty or untagged tree.
 | `Ctrl+P` | Open the settings |
 | `Ctrl+F` | Focus the library search (shows the library when hidden) |
 | `Ctrl+PgDn` `Ctrl+PgUp` | Next / previous playlist (wraps around) |
-| `]` `[` | Speed up / down by 0.05 (0.5x to 2x; pitch follows) |
+| `]` `[` | Speed up / down by 0.05 (0.5x to 2x); the pitch follows with `speed_mode` `varispeed` (default) and stays with `tempo` |
 | `Backspace` | Normal speed (1x) |
 | `Tab` `Shift+Tab` | Move keyboard focus through the buttons, EQ sliders and presets; `↑` `↓` move a focused slider, `Space` `Enter` press a focused button; `Esc` or a click returns the keys to the player |
 | `J` | Jump to a track by name |
@@ -152,7 +152,8 @@ only the Arch package, with no Docker, from a dirty or untagged tree.
 | `Q` (playlist or library focused) | Queue / unqueue the selected tracks, or the cursor track when none is selected (played next, in order; Ctrl+Enter in the jump dialog); in the library tree, enqueue the selection |
 | `↑` `↓` (playlist or library focused) | Move the cursor (in the library tree, through the visible lines) |
 | `Shift+↑` `Shift+↓` | Extend the selection (in the library tree, from the cursor's anchor) |
-| `PgUp` `PgDn` `Home` `End` (playlist or library focused) | Move the cursor by a page / to the ends; with `Shift`, extend the selection |
+| `PgUp` `PgDn` `Home` `End` (playlist or library focused) | Move the cursor by a page / to the ends |
+| `Shift+PgUp` `Shift+PgDn` `Shift+Home` `Shift+End` (playlist or library focused) | Extend the selection by a page / to the ends |
 | `Ctrl+↑` `Ctrl+↓` (playlist focused) | Move the selected tracks up / down (nothing in the library tree) |
 | `Enter` (playlist or library focused) | Playlist: play the track under the cursor (or the first selected); library tree: append the selection to the playlist (does not play) |
 | `Del` (playlist focused) | Remove selected tracks (nothing in the library tree) |
@@ -253,6 +254,9 @@ Useful keys in `config.toml`:
   uses the Winamp colours.
 - `speed`: playback speed, `0.5` to `2.0` in steps of `0.05` (default `1.0`); kept
   across tracks and restarts.
+- `speed_mode`: `"varispeed"` (default) resamples, so the pitch follows the speed;
+  `"tempo"` time-stretches and keeps the pitch. Also in Settings > Playback > Speed mode;
+  applies to video played through mpv as well.
 - `[download]`: `folder` (default: `<first library folder>/Downloads`), `keep_video` (default
   `false`, the prompt checkbox default), `max_height` (default `1080`, 144 to 4320) and
   `playlist` (default `false`: a playlist URL downloads only the linked item).
@@ -260,7 +264,7 @@ Useful keys in `config.toml`:
   player's own engine).
 
 `Ctrl+P` (or the gear in the title bar) opens the settings window. It has five
-sections: Library (library folders, rescan, re-read all tags, clear cover cache), Playback (speed, gapless, sleep timer, "Play video in a separate window", "Notify on track change"), Audio (ReplayGain, output device), Appearance (theme,
+sections: Library (library folders, rescan, re-read all tags, clear cover cache), Playback (speed, speed mode, gapless, sleep timer, "Play video in a separate window", "Notify on track change"), Audio (ReplayGain, output device), Appearance (theme,
 animation frame rate, remaining-time display, show cover, visualization, double size, font file)
 and Downloads (folder, keep video default, highest video height, whole playlists, tool versions).
 

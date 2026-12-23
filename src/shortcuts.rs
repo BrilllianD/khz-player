@@ -459,6 +459,7 @@ pub fn frame_actions(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashSet;
 
     fn press(focus: bool, modifiers: Modifiers, key: Key) -> Vec<Action> {
         frames(
@@ -971,6 +972,126 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The spelling of a binding in the docs: README uses arrow glyphs, the man page words.
+    fn doc_key(m: Modifiers, k: Key, arrows: bool) -> String {
+        let pick = |glyph, word| if arrows { glyph } else { word };
+        let word = match k {
+            Key::A => "A",
+            Key::B => "B",
+            Key::C => "C",
+            Key::D => "D",
+            Key::E => "E",
+            Key::F => "F",
+            Key::G => "G",
+            Key::J => "J",
+            Key::L => "L",
+            Key::P => "P",
+            Key::Q => "Q",
+            Key::R => "R",
+            Key::S => "S",
+            Key::T => "T",
+            Key::V => "V",
+            Key::X => "X",
+            Key::Z => "Z",
+            Key::Num3 => "3",
+            Key::Space => "Space",
+            Key::Plus => "+",
+            Key::Equals => "=",
+            Key::Minus => "-",
+            Key::OpenBracket => "[",
+            Key::CloseBracket => "]",
+            Key::Backspace => "Backspace",
+            Key::Delete => "Del",
+            Key::Enter => "Enter",
+            Key::Home => "Home",
+            Key::End => "End",
+            Key::PageUp => "PgUp",
+            Key::PageDown => "PgDn",
+            Key::ArrowLeft => pick("←", "Left"),
+            Key::ArrowRight => pick("→", "Right"),
+            Key::ArrowUp => pick("↑", "Up"),
+            Key::ArrowDown => pick("↓", "Down"),
+            other => panic!("no doc spelling for {other:?}; add one to doc_key"),
+        };
+        let mut s = String::new();
+        if m.ctrl || m.command {
+            s.push_str("Ctrl+");
+        }
+        if m.alt {
+            s.push_str("Alt+");
+        }
+        if m.shift {
+            s.push_str("Shift+");
+        }
+        s + word
+    }
+
+    /// The backtick spans of README's `## Keyboard` section.
+    fn readme_keys(text: &str) -> HashSet<String> {
+        text.lines()
+            .skip_while(|l| *l != "## Keyboard")
+            .skip(1)
+            .take_while(|l| !l.starts_with("## "))
+            .flat_map(|l| l.split('`').skip(1).step_by(2))
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// The bold words of the man page's KEYS section: the arguments of `.B`, and every other
+    /// argument of `.BR`.
+    fn man_keys(text: &str) -> HashSet<String> {
+        let mut keys = HashSet::new();
+        let section = text
+            .lines()
+            .skip_while(|l| *l != ".SH KEYS")
+            .skip(1)
+            .take_while(|l| !l.starts_with(".SH "));
+        for line in section {
+            let (rest, step) = if let Some(rest) = line.strip_prefix(".B ") {
+                (rest, 1)
+            } else if let Some(rest) = line.strip_prefix(".BR ") {
+                (rest, 2)
+            } else {
+                continue;
+            };
+            let mut args = Vec::new();
+            let mut rest = rest.trim_start();
+            while !rest.is_empty() {
+                let (arg, tail) = match rest.strip_prefix('"') {
+                    Some(quoted) => quoted.split_once('"').unwrap_or((quoted, "")),
+                    None => rest.split_once(char::is_whitespace).unwrap_or((rest, "")),
+                };
+                args.push(arg.replace("\\-", "-"));
+                rest = tail.trim_start();
+            }
+            keys.extend(args.into_iter().step_by(step));
+        }
+        keys
+    }
+
+    #[test]
+    fn every_binding_is_in_man_and_readme() {
+        let readme = readme_keys(include_str!("../README.md"));
+        let man = man_keys(include_str!("../khz-player.1"));
+        assert!(!readme.is_empty(), "no keys found in README.md Keyboard");
+        assert!(!man.is_empty(), "no keys found in khz-player.1 KEYS");
+        let (mut no_readme, mut no_man) = (Vec::new(), Vec::new());
+        for (m, k, _) in BINDINGS.iter().chain(PLAYLIST_BINDINGS) {
+            let key = doc_key(*m, *k, true);
+            if !readme.contains(&key) {
+                no_readme.push(key);
+            }
+            let key = doc_key(*m, *k, false);
+            if !man.contains(&key) {
+                no_man.push(key);
+            }
+        }
+        assert!(
+            no_readme.is_empty() && no_man.is_empty(),
+            "missing from README.md Keyboard: {no_readme:?}; missing from khz-player.1 KEYS: {no_man:?}"
+        );
     }
 
     #[test]

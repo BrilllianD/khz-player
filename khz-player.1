@@ -1,4 +1,4 @@
-.TH KHZ-PLAYER 1 2026-12-02 khz-player "User Commands"
+.TH KHZ-PLAYER 1 2026-12-23 khz-player "User Commands"
 .SH NAME
 khz\-player \- Winamp-classic style music player
 .SH SYNOPSIS
@@ -69,6 +69,23 @@ Download a URL with yt\-dlp.
 .B Ctrl+P
 Open the settings.
 .TP
+.B Ctrl+F
+Focus the library search (shows the library when hidden).
+.TP
+.BR Ctrl+PgDn ", " Ctrl+PgUp
+Next or previous playlist (wraps around).
+.TP
+.BR ] ", " [
+Speed up or down by 0.05, from 0.5x to 2x.
+The pitch follows with
+.B speed_mode
+.B varispeed
+(the default) and stays with
+.BR tempo .
+.TP
+.B Backspace
+Normal speed (1x).
+.TP
 .B Ctrl+T
 Switch elapsed and remaining time.
 .TP
@@ -106,9 +123,9 @@ Extend the selection.
 .TP
 .BR PgUp ", " PgDn ", " Home ", " End
 Move the cursor by a page, or to the ends.
-With
-.BR Shift ,
-extend the selection.
+.TP
+.BR Shift+PgUp ", " Shift+PgDn ", " Shift+Home ", " Shift+End
+Extend the selection by a page, or to the ends.
 .TP
 .BR Ctrl+Up ", " Ctrl+Down
 Move the selected tracks up or down.

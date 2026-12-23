@@ -57,6 +57,9 @@
   stuck output; such samples are cleaned before they reach the speakers.
 - Gapless playback: a failed seek near the end of a track no longer drops the queued next
   track, and playback stops exactly at the end when the queued next track is withdrawn.
+- The README now describes the `speed_mode` setting (whether the pitch follows the speed or stays)
+  instead of saying the pitch always follows, and the man page lists every key, including Ctrl+F,
+  Ctrl+PgDn / Ctrl+PgUp, `]` / `[` and Backspace.
 
 ## 0.6.0 — 2026-12-22
 
