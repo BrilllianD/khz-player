@@ -24,6 +24,7 @@ use std::time::{Duration, Instant};
 use crossbeam_channel::RecvTimeoutError;
 
 use crate::job::{self, Cancel, Job, Sink, Terminal};
+use crate::library::{Track, tags};
 
 /// Grace between SIGTERM and SIGKILL on cancel and on quit.
 const KILL_AFTER: Duration = Duration::from_secs(1);
@@ -72,6 +73,8 @@ pub struct Request {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+// `File` carries a whole `Track`; events are few, so it is not boxed.
+#[allow(clippy::large_enum_variant)]
 pub enum DownloadEvent {
     Title(String),
     /// `speed` is bytes/s; `total` is `total_bytes`, else `total_bytes_estimate`.
@@ -84,8 +87,11 @@ pub enum DownloadEvent {
     },
     /// Postprocessor name.
     Stage(String),
-    /// Final path in `dest`, once per finished item.
-    File(PathBuf),
+    /// Final path in `dest`, once per finished item; `track` is its tags, read in the job thread.
+    File {
+        path: PathBuf,
+        track: Option<Track>,
+    },
     /// Text of a yt-dlp line that reports a retry (`Retrying (n/m)`).
     Retrying(String),
     Done {
@@ -193,7 +199,10 @@ pub fn parse_line(line: &str) -> Option<DownloadEvent> {
     let (tag, body) = rest.split_once('|')?;
     match tag {
         "T" => Some(DownloadEvent::Title(body.to_string())),
-        "F" => Some(DownloadEvent::File(PathBuf::from(body))),
+        "F" => Some(DownloadEvent::File {
+            path: PathBuf::from(body),
+            track: None,
+        }),
         "S" => {
             let (name, status) = body.split_once('|')?;
             (status == "started").then(|| DownloadEvent::Stage(name.to_string()))
@@ -522,9 +531,10 @@ fn run(
         if from_stderr && !trimmed.is_empty() && !trimmed.starts_with("KHZ|") {
             last_stderr = Some(trimmed.to_string());
         }
-        if let Some(ev) = parse_line(line) {
-            if let DownloadEvent::File(p) = &ev {
-                files.push(p.clone());
+        if let Some(mut ev) = parse_line(line) {
+            if let DownloadEvent::File { path, track } = &mut ev {
+                files.push(path.clone());
+                *track = Some(tags::read(path));
             }
             sink.send(ev);
         } else if let Some(t) = retry_text(line) {
@@ -713,6 +723,13 @@ mod tests {
         assert_eq!(validate_url("https://").unwrap_err(), scheme);
     }
 
+    /// True when `evs` holds the `File` event of `p` with its tags read.
+    fn has_file(evs: &[DownloadEvent], p: &Path) -> bool {
+        evs.iter().any(|e| {
+            matches!(e, DownloadEvent::File { path, track: Some(t) } if path == p && t.path == p)
+        })
+    }
+
     #[test]
     fn parse_line_title_and_file() {
         assert_eq!(
@@ -725,9 +742,10 @@ mod tests {
         );
         assert_eq!(
             parse_line("KHZ|F|/tmp/khz-dl-run/a/home/Me at the zoo [jNQXAC9IVRw].opus"),
-            Some(DownloadEvent::File(PathBuf::from(
-                "/tmp/khz-dl-run/a/home/Me at the zoo [jNQXAC9IVRw].opus"
-            )))
+            Some(DownloadEvent::File {
+                path: PathBuf::from("/tmp/khz-dl-run/a/home/Me at the zoo [jNQXAC9IVRw].opus"),
+                track: None,
+            })
         );
     }
 
@@ -951,7 +969,7 @@ exit 0"#,
             eta_secs: Some(3)
         }));
         assert!(evs.contains(&DownloadEvent::Stage("ExtractAudio".into())));
-        assert!(evs.contains(&DownloadEvent::File(file.clone())));
+        assert!(has_file(&evs, &file), "{evs:?}");
         assert_eq!(evs.last(), Some(&DownloadEvent::Done { files: vec![file] }));
         let argv: Vec<String> = std::fs::read_to_string(base.join("argv"))
             .unwrap()
@@ -1218,10 +1236,7 @@ exit 0"#
             "{evs:?}"
         );
         for p in [&a, &b, &c] {
-            assert!(
-                evs.contains(&DownloadEvent::File(p.clone())),
-                "{p:?} missing from {evs:?}"
-            );
+            assert!(has_file(&evs, p), "{p:?} missing from {evs:?}");
         }
         assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
     }
@@ -1358,10 +1373,7 @@ exit 0"#,
             other => panic!("{other:?}"),
         }
         for p in &files {
-            assert!(
-                evs.contains(&DownloadEvent::File(p.clone())),
-                "{p:?} missing from {evs:?}"
-            );
+            assert!(has_file(&evs, p), "{p:?} missing from {evs:?}");
         }
         assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
     }

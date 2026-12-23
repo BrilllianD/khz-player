@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- A finished download no longer stalls the window while its tags are read and the library is
+  updated.
 - Tempo mode no longer repeats the last fraction of a second of a track when the next track (or a
   mid-track stream change) has a different sample rate, or when the next track is started after the
   previous one ended.

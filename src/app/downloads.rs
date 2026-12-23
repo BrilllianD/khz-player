@@ -157,7 +157,7 @@ impl DownloadQueue {
                 retry = None;
             }
             DownloadEvent::Stage(s) => stage = Some(s.clone()),
-            DownloadEvent::File(p) => {
+            DownloadEvent::File { path: p, .. } => {
                 if !row.files.contains(p) {
                     row.files.push(p.clone());
                 }
@@ -294,6 +294,32 @@ impl Terminal for Probed {
     }
 }
 
+/// What a `library-upsert` job did: the failed rows and, if it reloaded, the library.
+pub(super) struct Upserted {
+    failed: Vec<(PathBuf, String)>,
+    reload: Option<Result<Vec<Track>, String>>,
+}
+
+impl Terminal for Upserted {
+    fn is_terminal(&self) -> bool {
+        true
+    }
+}
+
+/// The one `library-upsert` job in flight.
+struct Upserting {
+    job: Job<Upserted>,
+    /// `App::library_gen` at the spawn; a later value makes the reload stale.
+    library_gen: u64,
+}
+
+/// An upsert "started" in a test: the test sends the result on `tx`.
+#[cfg(test)]
+pub(super) struct FakeUpsert {
+    pub(super) tracks: Vec<Track>,
+    pub(super) tx: crossbeam_channel::Sender<Upserted>,
+}
+
 pub(super) struct Running {
     id: u64,
     job: Job<DownloadEvent>,
@@ -314,6 +340,9 @@ pub(super) struct Downloads {
     running: Option<Running>,
     /// Library-root files waiting for the scan to end before they are upserted.
     pending: Vec<Track>,
+    upsert: Option<Upserting>,
+    #[cfg(test)]
+    pub(super) upserts_started: Vec<FakeUpsert>,
     probe: Option<Job<Probed>>,
     tools: Option<ToolStatus>,
     #[cfg(test)]
@@ -458,15 +487,14 @@ impl App {
             let id = run.id;
             for item in polled {
                 match item {
-                    Poll::Event(DownloadEvent::File(p)) => {
-                        self.dl.queue.apply(id, &DownloadEvent::File(p.clone()));
-                        self.download_file(id, p);
-                    }
                     Poll::Event(ev) => {
                         if let DownloadEvent::Failed(m) = &ev {
                             self.toast(format!("Download failed: {m}"));
                         }
                         self.dl.queue.apply(id, &ev);
+                        if let DownloadEvent::File { path, track } = ev {
+                            self.download_file(id, path, track);
+                        }
                     }
                     Poll::Lost => {
                         self.dl.queue.lost(id);
@@ -495,6 +523,7 @@ impl App {
                 self.dl.probe = None;
             }
         }
+        self.handle_upsert_events();
         self.flush_download_pending();
     }
 
@@ -511,8 +540,8 @@ impl App {
         self.active
     }
 
-    fn download_file(&mut self, id: u64, path: PathBuf) {
-        let t = tags::read(&path);
+    fn download_file(&mut self, id: u64, path: PathBuf, track: Option<Track>) {
+        let t = track.unwrap_or_else(|| Track::from_path(path.clone()));
         let list = self.download_list(id);
         self.playlists[list].add([t.clone()]);
         self.after_playlist_edit();
@@ -535,23 +564,83 @@ impl App {
     }
 
     fn flush_download_pending(&mut self) {
-        if self.scan.is_some() || self.dl.pending.is_empty() {
+        if self.scan.is_some()
+            || self.dl.upsert.is_some()
+            || self.dl.pending.is_empty()
+            || self.db.is_none()
+        {
             return;
         }
         let pending = std::mem::take(&mut self.dl.pending);
-        let Some(db) = &self.db else { return };
-        let (ok, failed) = upsert_each(db, &pending);
-        let reload = (ok > 0).then(|| db::load_tracks(db));
-        for (path, e) in failed {
-            self.toast(format!("Library update failed for {}: {e}", path.display()));
-        }
-        match reload {
-            Some(Ok(tracks)) => {
-                self.library = tracks;
-                self.library_gen += 1;
+        self.start_upsert(pending);
+    }
+
+    /// Upserts `tracks` and reloads the library on a job; no tracks means reload only.
+    fn start_upsert(&mut self, tracks: Vec<Track>) {
+        let job = self.spawn_upsert(tracks);
+        self.dl.upsert = Some(Upserting {
+            job,
+            library_gen: self.library_gen,
+        });
+    }
+
+    #[cfg(not(test))]
+    fn spawn_upsert(&mut self, tracks: Vec<Track>) -> Job<Upserted> {
+        job::spawn("library-upsert", self.ctx.clone(), move |sink, _| {
+            sink.send(match db::open(&db::default_path()) {
+                Ok(conn) => upsert_and_reload(&conn, &tracks),
+                Err(e) => Upserted {
+                    failed: vec![],
+                    reload: Some(Err(e.to_string())),
+                },
+            });
+        })
+    }
+
+    /// Tests run no thread: the start is recorded for the test to drive.
+    #[cfg(test)]
+    fn spawn_upsert(&mut self, tracks: Vec<Track>) -> Job<Upserted> {
+        let (tx, job) = job::fake();
+        self.dl.upserts_started.push(FakeUpsert { tracks, tx });
+        job
+    }
+
+    fn handle_upsert_events(&mut self) {
+        let Some(run) = &mut self.dl.upsert else {
+            return;
+        };
+        let polled = run.job.poll();
+        let finished = run.job.is_finished();
+        let spawned_at = run.library_gen;
+        let mut stale = false;
+        for item in polled {
+            match item {
+                Poll::Event(Upserted { failed, reload }) => {
+                    for (path, e) in failed {
+                        self.toast(format!("Library update failed for {}: {e}", path.display()));
+                    }
+                    match reload {
+                        Some(Ok(tracks)) => {
+                            if self.scan.is_none() && self.library_gen == spawned_at {
+                                self.library = tracks;
+                                self.library_gen += 1;
+                            } else {
+                                stale = true;
+                            }
+                        }
+                        Some(Err(e)) => self.toast(format!("Library update failed: {e}")),
+                        None => {}
+                    }
+                }
+                Poll::Lost => self.toast("Library update stopped unexpectedly"),
             }
-            Some(Err(e)) => self.toast(format!("Library update failed: {e}")),
-            None => {}
+        }
+        if finished {
+            self.dl.upsert = None;
+            // A running scan reloads the library itself when it ends.
+            if stale && self.scan.is_none() {
+                self.start_upsert(Vec::new());
+            }
         }
     }
 }
@@ -570,12 +659,34 @@ fn upsert_each(db: &Connection, tracks: &[Track]) -> (usize, Vec<(PathBuf, rusql
     (ok, failed)
 }
 
+/// The body of a `library-upsert` job. An empty batch is a reload only.
+fn upsert_and_reload(conn: &Connection, tracks: &[Track]) -> Upserted {
+    let (ok, failed) = upsert_each(conn, tracks);
+    let reload =
+        (ok > 0 || tracks.is_empty()).then(|| db::load_tracks(conn).map_err(|e| e.to_string()));
+    Upserted {
+        failed: failed
+            .into_iter()
+            .map(|(path, e)| (path, e.to_string()))
+            .collect(),
+        reload,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::library::Meta;
 
     const T: AddTarget = AddTarget::List(0);
+
+    /// A `File` event without tags.
+    fn file_event(p: &Path) -> DownloadEvent {
+        DownloadEvent::File {
+            path: p.to_path_buf(),
+            track: None,
+        }
+    }
 
     fn track(p: &str, title: &str) -> Track {
         Track {
@@ -672,7 +783,7 @@ mod tests {
         let id = q.push(req("a"), T);
         q.pop_next();
         q.apply(id, &prog(10.0));
-        q.apply(id, &DownloadEvent::File(PathBuf::from("/d/x.opus")));
+        q.apply(id, &file_event(Path::new("/d/x.opus")));
         q.apply(id, &DownloadEvent::Stage("ExtractAudio".into()));
         q.apply(id, &DownloadEvent::Title("T".into()));
         q.apply(id, &prog(55.0));
@@ -795,8 +906,8 @@ mod tests {
         assert_eq!(*eta_secs, Some(5));
         assert_eq!(*retry, None, "a Progress clears the retry text");
         let p = PathBuf::from("/d/x.opus");
-        q.apply(id, &DownloadEvent::File(p.clone()));
-        q.apply(id, &DownloadEvent::File(p.clone()));
+        q.apply(id, &file_event(&p));
+        q.apply(id, &file_event(&p));
         assert_eq!(q.rows()[0].files, vec![p]);
     }
 
@@ -1041,7 +1152,7 @@ mod tests {
         let mut app = app_abc(&dir, 2);
         app.start_download("https://e/x", false);
         app.delete_playlist(0);
-        send(&mut app, 0, DownloadEvent::File(file.clone()));
+        send(&mut app, 0, file_event(&file));
         assert_eq!(paths_in(&app, "C"), [file]);
         assert!(paths_in(&app, "B").is_empty());
         assert_eq!(gone_notices(&app), 0);
@@ -1055,10 +1166,10 @@ mod tests {
         app.start_download("https://e/x", false);
         app.active = 2;
         app.delete_playlist(0);
-        send(&mut app, 0, DownloadEvent::File(files[0].clone()));
+        send(&mut app, 0, file_event(&files[0]));
         // The row is now pinned to C: another tab switch does not move the next file.
         app.active = 0;
-        send(&mut app, 0, DownloadEvent::File(files[1].clone()));
+        send(&mut app, 0, file_event(&files[1]));
         assert_eq!(paths_in(&app, "C"), files);
         assert!(paths_in(&app, "B").is_empty());
         assert_eq!(gone_notices(&app), 1);
@@ -1076,7 +1187,7 @@ mod tests {
         app.active = 0;
         send(&mut app, 0, DownloadEvent::Done { files: vec![] });
         assert_eq!(app.dl.started[1].req.url, "https://e/2");
-        send(&mut app, 1, DownloadEvent::File(file.clone()));
+        send(&mut app, 1, file_event(&file));
         assert_eq!(paths_in(&app, "C"), [file]);
         assert!(paths_in(&app, "A").is_empty());
         assert_eq!(gone_notices(&app), 0);
@@ -1092,7 +1203,7 @@ mod tests {
         app.active = 2;
         app.retry_download(1);
         assert_eq!(app.dl.started[1].id, 1);
-        send(&mut app, 1, DownloadEvent::File(file.clone()));
+        send(&mut app, 1, file_event(&file));
         assert_eq!(paths_in(&app, "A"), std::slice::from_ref(&file));
         assert!(paths_in(&app, "C").is_empty());
         assert_eq!(gone_notices(&app), 0);
@@ -1104,7 +1215,7 @@ mod tests {
         app.active = 2;
         app.delete_playlist(0);
         app.retry_download(1);
-        send(&mut app, 1, DownloadEvent::File(file.clone()));
+        send(&mut app, 1, file_event(&file));
         assert_eq!(paths_in(&app, "C"), [file]);
         assert!(paths_in(&app, "B").is_empty());
         assert_eq!(gone_notices(&app), 1);
@@ -1118,7 +1229,7 @@ mod tests {
         app.playlists = vec![Playlist::new("A"), Playlist::new("B")];
         app.start_download("https://e/x", false);
         app.active = 1;
-        send(&mut app, 0, DownloadEvent::File(file.clone()));
+        send(&mut app, 0, file_event(&file));
         let files = vec![file.clone()];
         send(&mut app, 0, DownloadEvent::Done { files });
         assert_eq!(paths_in(&app, "A"), std::slice::from_ref(&file));
@@ -1140,7 +1251,6 @@ mod tests {
     fn download_inside_root_waits_for_scan() {
         let root = crate::config::test_dir("dl-scan-root");
         let file = root.join("in.opus");
-        std::fs::write(&file, b"not audio").unwrap();
         let mut app = app_with_root(&root, &root);
         let (_scan_tx, scan) = job::fake::<crate::library::scanner::ScanEvent>();
         app.scan = Some(scan);
@@ -1148,14 +1258,77 @@ mod tests {
         let in_library = |app: &App| app.library.iter().any(|t| t.path == file);
 
         app.start_download("https://e/x", false);
-        send(&mut app, 0, DownloadEvent::File(file.clone()));
+        send(&mut app, 0, read_event(&file));
         assert!(!in_library(&app), "upserted while the scan runs");
         assert_eq!(app.library_gen, library_gen);
 
         app.scan = None;
         app.handle_download_events();
+        assert!(!in_library(&app), "upserted on the UI thread");
+        assert_eq!(app.dl.upserts_started.len(), 1);
+
+        finish_upserts(&mut app);
         assert!(in_library(&app));
         assert_eq!(app.library_gen, library_gen + 1);
+    }
+
+    /// A `File` event as the job sends it: an existing file with its tags read.
+    fn read_event(p: &Path) -> DownloadEvent {
+        std::fs::write(p, b"not audio").unwrap();
+        DownloadEvent::File {
+            path: p.to_path_buf(),
+            track: Some(tags::read(p)),
+        }
+    }
+
+    /// Runs every started upsert against the App's database and lets the App handle it.
+    fn finish_upserts(app: &mut App) {
+        for f in std::mem::take(&mut app.dl.upserts_started) {
+            let done = upsert_and_reload(app.db.as_ref().unwrap(), &f.tracks);
+            f.tx.send(done).unwrap();
+        }
+        app.handle_download_events();
+    }
+
+    #[test]
+    fn second_flush_waits_for_running_upsert() {
+        let root = crate::config::test_dir("dl-second-flush");
+        let files = [root.join("a.opus"), root.join("b.opus")];
+        let mut app = app_with_root(&root, &root);
+        app.start_download("https://e/x", false);
+        let in_library = |app: &App, p: &Path| app.library.iter().any(|t| t.path == p);
+        let started = |app: &App| -> Vec<Vec<PathBuf>> {
+            let jobs = app.dl.upserts_started.iter();
+            jobs.map(|f| f.tracks.iter().map(|t| t.path.clone()).collect())
+                .collect()
+        };
+
+        send(&mut app, 0, read_event(&files[0]));
+        send(&mut app, 0, read_event(&files[1]));
+        assert_eq!(started(&app), [[files[0].clone()]]);
+
+        finish_upserts(&mut app);
+        assert!(in_library(&app, &files[0]));
+        assert!(!in_library(&app, &files[1]));
+        assert_eq!(started(&app), [[files[1].clone()]]);
+
+        finish_upserts(&mut app);
+        assert!(in_library(&app, &files[1]));
+        assert!(app.dl.upserts_started.is_empty());
+    }
+
+    #[test]
+    fn file_event_track_is_used() {
+        let dir = crate::config::test_dir("dl-event-track");
+        let path = dir.join("x.opus");
+        let mut app = app_abc(&dir, 0);
+        app.start_download("https://e/x", false);
+        let event = DownloadEvent::File {
+            path: path.clone(),
+            track: Some(track(path.to_str().unwrap(), "T")),
+        };
+        send(&mut app, 0, event);
+        assert_eq!(app.playlists[0].tracks[0].title.as_deref(), Some("T"));
     }
 
     fn outside_notices(app: &App) -> usize {
@@ -1172,13 +1345,13 @@ mod tests {
         let mut app = app_with_root(&root, &dest);
 
         app.start_download("https://e/1", false);
-        send(&mut app, 0, DownloadEvent::File(dest.join("a.opus")));
-        send(&mut app, 0, DownloadEvent::File(dest.join("b.opus")));
+        send(&mut app, 0, file_event(&dest.join("a.opus")));
+        send(&mut app, 0, file_event(&dest.join("b.opus")));
         assert_eq!(outside_notices(&app), 1);
 
         send(&mut app, 0, DownloadEvent::Done { files: vec![] });
         app.start_download("https://e/2", false);
-        send(&mut app, 1, DownloadEvent::File(dest.join("c.opus")));
+        send(&mut app, 1, file_event(&dest.join("c.opus")));
         assert_eq!(outside_notices(&app), 2);
     }
 }
