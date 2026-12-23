@@ -2,8 +2,9 @@
 
 ## Unreleased
 
-- Tempo mode no longer repeats the last fraction of a second of a track at the start of the next
-  one when that track has another sample rate or is started after the previous one ended.
+- Tempo mode no longer repeats the last fraction of a second of a track when the next track (or a
+  mid-track stream change) has a different sample rate, or when the next track is started after the
+  previous one ended.
 - Starting a track, editing a playlist or changing settings no longer stalls the window while
   khz-player checks whether a file has video; the check runs in the background and its
   answer is kept for the session. A check that does not answer within 5 seconds (a hung network mount) no longer
