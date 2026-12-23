@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- The khz-player-git Arch package now depends on fontconfig and installs the license file, like
+  the khz-player package.
 - End in the playlist with no row focused now goes to the last row, as in the library, instead of
   the first.
 - Following the system default output no longer stops for good when the sound server stalls, and

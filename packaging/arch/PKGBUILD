@@ -1,12 +1,12 @@
 # Maintainer: khz-player contributors
 pkgname=khz-player-git
-pkgver=0.3.1
+pkgver=0.6.0
 pkgrel=1
 pkgdesc='Winamp-classic style music player'
 arch=('x86_64')
 url='https://github.com/BrilllianD/khz-player'
 license=('GPL-3.0-or-later')
-depends=('alsa-lib' 'gcc-libs' 'glibc' 'hicolor-icon-theme' 'libglvnd' 'libxkbcommon' 'mpv')
+depends=('alsa-lib' 'fontconfig' 'gcc-libs' 'glibc' 'hicolor-icon-theme' 'libglvnd' 'libxkbcommon' 'mpv')
 makedepends=('cargo' 'cmake' 'git' 'clang')
 optdepends=('pipewire-pulse: named output devices (PulseAudio protocol)'
             'pulseaudio: named output devices without PipeWire'
@@ -54,4 +54,5 @@ package() {
     bash scripts/install-icons.sh "$pkgdir/usr/share/icons/hicolor"
     install -Dm644 khz-player.1 "$pkgdir/usr/share/man/man1/khz-player.1"
     install -Dm644 README.md CHANGELOG.md -t "$pkgdir/usr/share/doc/khz-player"
+    install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
 }

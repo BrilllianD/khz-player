@@ -216,6 +216,23 @@ for pkgbuild in "$repo/packaging/arch/PKGBUILD" "$repo/packaging/arch/khz-player
         exit 1
     }
 done
+# Both PKGBUILDs carry the same runtime dependencies and install the license.
+pkg_array() { ( source "$1" && name="$2[@]" && printf '%s\n' "${!name}" ); }
+for arr in depends optdepends; do
+    git_arr=$(pkg_array "$repo/packaging/arch/PKGBUILD" "$arr")
+    local_arr=$(pkg_array "$repo/packaging/arch/khz-player/PKGBUILD" "$arr")
+    [ "$git_arr" = "$local_arr" ] || {
+        echo "FAIL: PKGBUILD $arr differ" >&2
+        diff <(printf '%s\n' "$git_arr") <(printf '%s\n' "$local_arr") >&2 || true
+        exit 1
+    }
+done
+for pkgbuild in "$repo/packaging/arch/PKGBUILD" "$repo/packaging/arch/khz-player/PKGBUILD"; do
+    grep -qF 'usr/share/licenses/$pkgname/LICENSE' "$pkgbuild" || {
+        echo "FAIL: $pkgbuild does not install LICENSE" >&2
+        exit 1
+    }
+done
 top=$(sed -n 's/^## \([0-9][0-9.]*\) — \([0-9-]*\)$/\1 \2/p' "$repo/CHANGELOG.md" | head -1)
 [ -n "$top" ] || {
     echo "FAIL: no release heading in CHANGELOG.md" >&2
