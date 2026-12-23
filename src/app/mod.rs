@@ -1483,4 +1483,62 @@ mod tests {
         assert!(!app.submit_prompt(PromptKind::NewPlaylist, "   ", false));
         assert_eq!(app.playlists.len(), n);
     }
+
+    #[test]
+    fn prompt_submit_routes_each_kind() {
+        let dir = crate::config::test_dir("prompt-routes");
+        let path = |name: &str| dir.join(name).display().to_string();
+        std::fs::write(dir.join("mix.m3u"), "#EXTM3U\n").unwrap();
+        // One fresh App per case, with the playlist count before the submit.
+        let run = |kind: PromptKind, text: &str, keep_video: bool| {
+            let mut cfg = Config::default();
+            cfg.download.folder = Some(dir.clone());
+            let (mut app, ports) = App::for_test(cfg, None);
+            let n0 = app.playlists.len();
+            let download = kind == PromptKind::Download;
+            let preset = kind == PromptKind::SavePreset;
+            assert!(app.submit_prompt(kind, text, keep_video));
+            assert_eq!(app.dl.started.len(), usize::from(download));
+            assert_eq!(app.user_presets.len(), usize::from(preset));
+            (app, ports, n0)
+        };
+
+        let padded = format!("  {}  ", path("a.mp3"));
+        let (app, _ports, n0) = run(PromptKind::AddPath, &padded, false);
+        assert!(app.adding());
+        assert_eq!(app.playlists.len(), n0);
+
+        let (app, _ports, n0) = run(PromptKind::ImportM3u, &path("mix.m3u"), false);
+        assert_eq!(app.playlists.len(), n0 + 1);
+        assert_eq!(app.playlists[app.active].name, "mix");
+        assert!(app.adding());
+
+        let (app, _ports, n0) = run(PromptKind::ExportM3u, &path("out.m3u"), false);
+        assert!(dir.join("out.m3u").exists());
+        assert_eq!(app.playlists.len(), n0);
+        assert!(!app.adding());
+
+        let (app, _ports, n0) = run(PromptKind::NewPlaylist, "  Rock  ", false);
+        assert_eq!(app.playlists.len(), n0 + 1);
+        assert_eq!(app.playlists[app.active].name, "Rock");
+        assert!(!app.adding());
+
+        let (app, _ports, n0) = run(PromptKind::RenamePlaylist(0), "Jazz", false);
+        assert_eq!(app.playlists[0].name, "Jazz");
+        assert_eq!(app.playlists.len(), n0);
+        assert!(!app.adding());
+
+        let (app, _ports, n0) = run(PromptKind::SavePreset, "Mine", false);
+        assert!(app.user_presets.iter().any(|p| p.name == "Mine"));
+        assert_eq!(app.cfg.eq.preset, "Mine");
+        assert_eq!(app.playlists.len(), n0);
+        assert!(!app.adding());
+
+        for keep_video in [true, false] {
+            let (app, _ports, n0) = run(PromptKind::Download, "https://e/x", keep_video);
+            assert_eq!(app.dl.started[0].req.keep_video, keep_video);
+            assert_eq!(app.playlists.len(), n0);
+            assert!(!app.adding());
+        }
+    }
 }
