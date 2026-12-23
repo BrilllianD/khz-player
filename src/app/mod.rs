@@ -190,6 +190,9 @@ pub struct App {
     last_frame: Instant,
     zoom_pending: bool,
     zoom_settle: Option<Instant>,
+    /// Calls of `after_playlist_edit`.
+    #[cfg(test)]
+    pub(crate) playlist_edits: usize,
 }
 
 pub fn window_size(cfg: &Config) -> egui::Vec2 {
@@ -345,6 +348,8 @@ impl App {
             last_frame: Instant::now(),
             zoom_pending: false,
             zoom_settle: None,
+            #[cfg(test)]
+            playlist_edits: 0,
         }
     }
 

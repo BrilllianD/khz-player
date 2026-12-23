@@ -366,6 +366,10 @@ impl App {
 
     /// Call after any change to playlist contents.
     pub fn after_playlist_edit(&mut self) {
+        #[cfg(test)]
+        {
+            self.playlist_edits += 1;
+        }
         if let Some(j) = &mut self.ui.jump {
             j.invalidate();
         }
@@ -1042,5 +1046,112 @@ mod tests {
         app.clear_playlist(0);
         assert!(app.playlists[0].is_empty());
         assert!(app.cfg_changed.is_some());
+    }
+
+    #[test]
+    fn playlist_edits_keep_rows_and_run_after_edit_once() {
+        use crate::playlist::SortKey;
+
+        // Rows as (path, title, artist, album); every `SortKey` orders them differently.
+        const ROWS: [(u32, &str, &str, &str); 6] = [
+            (3, "d", "e", "c"),
+            (0, "f", "c", "a"),
+            (5, "b", "a", "e"),
+            (1, "e", "f", "b"),
+            (4, "a", "d", "f"),
+            (2, "c", "b", "d"),
+        ];
+        fn list() -> Playlist {
+            let mut pl = Playlist::new("A");
+            pl.add((0u32..).zip(ROWS).map(|(row, (n, title, artist, album))| {
+                let mut t = Track::from_path(PathBuf::from(format!("/m/{n}")));
+                t.title = Some(title.into());
+                t.artist = Some(artist.into());
+                t.album = Some(album.into());
+                t.disc_no = Some(1 + row % 2);
+                t.track_no = Some(6 - row);
+                t
+            }));
+            pl.set_current(2);
+            pl.cursor = Some(4);
+            pl.enqueue(5);
+            pl.enqueue(1);
+            pl
+        }
+        let paths =
+            |p: &Playlist| -> Vec<PathBuf> { p.tracks.iter().map(|t| t.path.clone()).collect() };
+        let sorted_paths = |p: &Playlist| {
+            let mut v = paths(p);
+            v.sort();
+            v
+        };
+        // Current path, cursor path, queued paths in queue order.
+        let snapshot = |p: &Playlist| {
+            let path = |i: usize| p.tracks[i].path.clone();
+            let mut queued: Vec<usize> =
+                (0..p.len()).filter(|&i| p.queue_pos(i).is_some()).collect();
+            queued.sort_by_key(|&i| p.queue_pos(i));
+            (
+                p.current.map(path),
+                p.cursor.map(path),
+                queued.into_iter().map(path).collect::<Vec<_>>(),
+            )
+        };
+
+        let mut cfg = crate::config::Config::default();
+        cfg.video.enabled = false;
+        let (mut app, _ports) = App::for_test(cfg, None);
+
+        type Op = fn(&mut Playlist);
+        let permutations: [(&str, Op); 6] = [
+            ("title", |p| p.sort(SortKey::Title)),
+            ("artist", |p| p.sort(SortKey::Artist)),
+            ("album", |p| p.sort(SortKey::Album)),
+            ("path", |p| p.sort(SortKey::Path)),
+            ("reverse", Playlist::reverse),
+            ("randomize", Playlist::randomize),
+        ];
+        for (name, op) in permutations {
+            app.playlists = vec![list()];
+            let p = &app.playlists[0];
+            let (kept, all, input) = (snapshot(p), sorted_paths(p), paths(p));
+            let before = app.playlist_edits;
+            app.edit_playlist(0, op);
+            let p = &app.playlists[0];
+            assert_eq!(app.playlist_edits, before + 1, "{name}");
+            assert_eq!(snapshot(p), kept, "{name}");
+            assert_eq!(sorted_paths(p), all, "{name}");
+            // A shuffle may return the input order.
+            if name != "randomize" {
+                assert_ne!(paths(p), input, "{name}");
+            }
+        }
+
+        app.playlists = vec![list()];
+        app.playlists[0].selected = [1, 2, 5].into();
+        let (current, _, queued) = snapshot(&app.playlists[0]);
+        let before = app.playlist_edits;
+        app.edit_playlist(0, Playlist::crop_selected);
+        assert_eq!(app.playlist_edits, before + 1, "crop");
+        assert_eq!(app.playlists[0].len(), 3);
+        let (now_current, _, now_queued) = snapshot(&app.playlists[0]);
+        assert_eq!((now_current, now_queued), (current, queued), "crop");
+
+        let kept = snapshot(&app.playlists[0]);
+        let before = app.playlist_edits;
+        app.edit_playlist(0, Playlist::remove_duplicates);
+        assert_eq!(app.playlist_edits, before + 1, "no-op remove duplicates");
+        assert_eq!(app.playlists[0].len(), 3);
+        assert_eq!(snapshot(&app.playlists[0]), kept);
+
+        let before = app.playlist_edits;
+        app.clear_playlist(0);
+        assert_eq!(app.playlist_edits, before + 1, "clear");
+        assert!(app.playlists[0].is_empty());
+        assert_eq!(snapshot(&app.playlists[0]), (None, None, Vec::new()));
+
+        let before = app.playlist_edits;
+        app.edit_playlist(9, Playlist::reverse);
+        assert_eq!(app.playlist_edits, before, "no list 9");
     }
 }
