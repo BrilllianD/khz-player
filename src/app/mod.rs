@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -112,6 +112,14 @@ pub struct App {
     tokens: transport::LoadTokens,
     /// Why video playback is unavailable; set once per session.
     video_error: Option<String>,
+    /// Whether a file has video, probed once per session.
+    video_probe: HashMap<PathBuf, bool>,
+    /// Running video probes, one per path.
+    probes: Vec<(PathBuf, Job<transport::Probed>)>,
+    /// The load, resume or reenable waiting for its probe; a newer load or a stop replaces it.
+    deferred: Option<transport::Deferred>,
+    /// The gapless successor waiting for its probe.
+    prefetch_wait: Option<PathBuf>,
     /// Last attempt to reopen the audio output.
     last_reopen: Option<Instant>,
     /// The user was told the output is gone; cleared when it is back.
@@ -291,6 +299,10 @@ impl App {
             video_cur: None,
             tokens: transport::LoadTokens::new(),
             video_error: None,
+            video_probe: HashMap::new(),
+            probes: Vec::new(),
+            deferred: None,
+            prefetch_wait: None,
             last_reopen: None,
             reopen_failing: false,
             sink_watch,
@@ -742,6 +754,7 @@ impl eframe::App for App {
         self.release_eq_hold(ctx.input(|i| i.pointer.any_down()));
         self.check_engine();
         self.handle_video_events();
+        self.handle_probe_events();
         self.handle_cover_events();
         let want = self.cover.as_deref().filter(|_| self.cfg.show_cover);
         self.ui.cover_tex.sync(ctx, want);

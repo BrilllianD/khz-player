@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Starting a track, editing a playlist or changing settings no longer stalls the window while
+  khz-player checks whether a file has video; each file is checked once per session in the
+  background.
 - Adding a single file or an M3U entry that is neither audio nor video (for example `notes.txt`)
   now reports a problem instead of adding an unplayable row; video files such as `.mkv` still add.
 - Sort and Randomize keep the playing row, the cursor and queued rows on the same entry when a

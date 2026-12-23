@@ -231,8 +231,19 @@ impl App {
             .peek_next(repeat, shuffle, true)
             .and_then(|i| pl.tracks.get(i))
             .map(|t| (t.path.clone(), t.replay_gain));
-        let next = next.filter(|(p, _)| !self.plays_as_video(p));
-        self.t_prefetch(next);
+        self.prefetch_wait = None;
+        let Some((path, gain)) = next else {
+            self.t_prefetch(None);
+            return;
+        };
+        match self.plays_as_video(&path) {
+            Some(false) => self.t_prefetch(Some((path, gain))),
+            Some(true) => self.t_prefetch(None),
+            None => {
+                self.prefetch_wait = Some(path);
+                self.t_prefetch(None);
+            }
+        }
     }
 
     pub fn toggle_stop_after(&mut self) {
