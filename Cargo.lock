@@ -1874,6 +1874,7 @@ version = "0.6.0"
 dependencies = [
  "anyhow",
  "async-channel",
+ "async-io",
  "cpal",
  "criterion",
  "crossbeam-channel",

@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Following the system default output no longer stops for good when the sound server stalls, and
+  no longer leaves a background thread and socket behind each time the server connection is
+  retried.
 - "Remove missing files" no longer freezes the window on a large or slow list, and edits made while
   it checks are kept.
 - A finished download no longer stalls the window while its tags are read and the library is

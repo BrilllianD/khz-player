@@ -4,15 +4,19 @@
 //! follows: a named device, video playback and an in-flight reopen never do,
 //! and the first observation is only recorded, so startup never reopens.
 
+use std::ffi::CStr;
+use std::future::Future;
+use std::io;
+use std::net::Shutdown;
+use std::os::unix::net::UnixStream;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::Receiver;
-use futures_lite::future::block_on;
 use pulseaudio::protocol::ServerInfo;
-use pulseaudio::{Client, ClientError, socket_path_from_env};
+use pulseaudio::{Client, ClientError, cookie_path_from_env, socket_path_from_env};
 
 /// How often the watcher asks the server for the default sink.
 pub const POLL_INTERVAL: Duration = Duration::from_secs(1);
@@ -20,6 +24,12 @@ pub const POLL_INTERVAL: Duration = Duration::from_secs(1);
 /// How long a failed connect or `server_info` call stops the watcher from
 /// trying again.
 const RETRY_DELAY: Duration = Duration::from_secs(30);
+
+/// How long one read or write of the connect handshake may block.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// How long a `server_info` call may take.
+const INFO_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// Why following is off this frame; every field except `system_default` names
 /// something that owns the output.
@@ -107,7 +117,7 @@ impl SinkWatch {
         let turns = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         #[cfg(test)]
         let thread_turns = Arc::clone(&turns);
-        thread::Builder::new()
+        let spawned = thread::Builder::new()
             .name("sink-watch".into())
             .spawn(move || {
                 let mut last: Option<String> = None;
@@ -130,8 +140,10 @@ impl SinkWatch {
                     }
                     thread::sleep(interval);
                 }
-            })
-            .expect("spawn sink-watch");
+            });
+        if let Err(e) = spawned {
+            tracing::warn!("sink-watch thread did not start, default sink is not followed: {e}");
+        }
         Self {
             active,
             rx,
@@ -154,14 +166,58 @@ impl SinkWatch {
     }
 }
 
+/// Shuts its socket when dropped. The pulseaudio crate's reactor thread exits
+/// only on socket EOF, not when its `Client` is dropped.
+struct Closer(UnixStream);
+
+impl Drop for Closer {
+    fn drop(&mut self) {
+        let _ = self.0.shutdown(Shutdown::Both);
+    }
+}
+
+/// A pulse client that ends its reactor thread when dropped: `_closer` shuts
+/// the socket, the reactor reads EOF and exits.
+struct PulseConn {
+    client: Client,
+    _closer: Closer,
+}
+
+/// `Client::from_env` with a time limit on the handshake.
+fn connect_bounded(name: &CStr) -> Result<PulseConn, ClientError> {
+    let path = socket_path_from_env().ok_or(ClientError::ServerUnavailable)?;
+    let cookie = cookie_path_from_env().and_then(|p| std::fs::read(p).ok());
+    let socket = UnixStream::connect(path)?;
+    socket.set_read_timeout(Some(CONNECT_TIMEOUT))?;
+    socket.set_write_timeout(Some(CONNECT_TIMEOUT))?;
+    let closer = Closer(socket.try_clone()?);
+    let client = Client::new_unix(name, socket, cookie)?;
+    Ok(PulseConn {
+        client,
+        _closer: closer,
+    })
+}
+
+/// Runs `fut` to completion, giving up with `TimedOut` after `limit`.
+fn bounded<T>(
+    fut: impl Future<Output = Result<T, ClientError>>,
+    limit: Duration,
+) -> Result<T, ClientError> {
+    async_io::block_on(futures_lite::future::or(fut, async move {
+        async_io::Timer::after(limit).await;
+        Err(ClientError::Io(io::ErrorKind::TimedOut.into()))
+    }))
+}
+
 /// Asks one owned pulse client for the server's default sink name. Without a
 /// pulse socket, or for 30 s after a failed connect or `server_info` call, it
 /// answers None.
 fn pulse_query() -> impl FnMut() -> Option<String> + Send {
     pulse_query_with(
         || socket_path_from_env().is_some(),
-        || Client::from_env(c"khz-player-sink-watch"),
-        |client| block_on(client.server_info()),
+        || connect_bounded(c"khz-player-sink-watch"),
+        |conn: &PulseConn| bounded(conn.client.server_info(), INFO_TIMEOUT),
+        RETRY_DELAY,
     )
 }
 
@@ -171,6 +227,7 @@ fn pulse_query_with<C, Socket, Connect, Info>(
     mut socket: Socket,
     mut connect: Connect,
     mut server_info: Info,
+    retry: Duration,
 ) -> impl FnMut() -> Option<String> + Send
 where
     C: Send,
@@ -192,7 +249,7 @@ where
             match connect() {
                 Ok(c) => client = Some(c),
                 Err(e) => {
-                    retry_at = Some(now + RETRY_DELAY);
+                    retry_at = Some(now + retry);
                     tracing::debug!("pulse client: {e}");
                     return None;
                 }
@@ -206,7 +263,7 @@ where
             Err(e) => {
                 // The connection is gone: reconnect after the backoff.
                 client = None;
-                retry_at = Some(now + RETRY_DELAY);
+                retry_at = Some(now + retry);
                 tracing::debug!("pulse server info: {e}");
                 None
             }
@@ -217,6 +274,8 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::future;
+    use std::io::Read;
     use std::sync::atomic::AtomicUsize;
 
     #[test]
@@ -304,6 +363,7 @@ mod tests {
                 info_count.fetch_add(1, Ordering::Relaxed);
                 Err(ClientError::Disconnected)
             },
+            RETRY_DELAY,
         );
 
         assert_eq!(query(), None);
@@ -313,6 +373,90 @@ mod tests {
         assert_eq!(query(), None);
         assert_eq!(query(), None);
         assert_eq!(infos.load(Ordering::Relaxed), 1);
+        assert_eq!(connects.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn closer_shutdown_ends_the_peer_read() {
+        let (a, mut b) = UnixStream::pair().expect("socket pair");
+        // A second handle keeps the socket open, as the client's own does.
+        let _keep = a.try_clone().expect("clone");
+        drop(Closer(a));
+        b.set_read_timeout(Some(Duration::from_secs(1)))
+            .expect("read timeout");
+        assert_eq!(b.read(&mut [0u8; 8]).expect("no EOF within 1 s"), 0);
+    }
+
+    #[test]
+    fn bounded_returns_the_answer() {
+        let got = bounded(future::ready(Ok(7)), Duration::from_secs(1));
+        assert!(matches!(got, Ok(7)), "{got:?}");
+    }
+
+    #[test]
+    fn info_that_never_answers_returns_within_bound() {
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        thread::spawn(move || {
+            let never = future::pending::<Result<(), ClientError>>();
+            let _ = tx.send(bounded(never, Duration::from_millis(200)));
+        });
+        let got = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("still waiting after 2 s");
+        assert!(
+            matches!(&got, Err(ClientError::Io(e)) if e.kind() == io::ErrorKind::TimedOut),
+            "{got:?}"
+        );
+    }
+
+    /// A connection that counts its drops.
+    struct Counted(Arc<AtomicUsize>);
+
+    impl Drop for Counted {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    #[test]
+    fn each_failed_cycle_drops_its_connection() {
+        let connects = Arc::new(AtomicUsize::new(0));
+        let drops = Arc::new(AtomicUsize::new(0));
+        let connect_count = Arc::clone(&connects);
+        let drop_count = Arc::clone(&drops);
+        let mut query = pulse_query_with(
+            || true,
+            move || {
+                connect_count.fetch_add(1, Ordering::Relaxed);
+                Ok(Counted(Arc::clone(&drop_count)))
+            },
+            |_client: &Counted| Err(ClientError::Disconnected),
+            Duration::ZERO,
+        );
+
+        for _ in 0..5 {
+            assert_eq!(query(), None);
+        }
+        assert_eq!(connects.load(Ordering::Relaxed), 5);
+        assert_eq!(drops.load(Ordering::Relaxed), 5);
+    }
+
+    #[test]
+    fn info_timeout_backs_off() {
+        let connects = Arc::new(AtomicUsize::new(0));
+        let connect_count = Arc::clone(&connects);
+        let mut query = pulse_query_with(
+            || true,
+            move || {
+                connect_count.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            },
+            |_client: &()| bounded(future::pending(), Duration::from_millis(50)),
+            RETRY_DELAY,
+        );
+
+        assert_eq!(query(), None);
+        assert_eq!(query(), None);
         assert_eq!(connects.load(Ordering::Relaxed), 1);
     }
 
