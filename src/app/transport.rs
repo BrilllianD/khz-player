@@ -856,4 +856,104 @@ mod tests {
         assert!(app.probes.is_empty());
         assert_one_load(&sent(&ports), "real.mkv");
     }
+
+    /// Video on, gapless, the engine on `cur.flac` with `next` the following row.
+    fn prefetch_app(next: &str) -> (App, crate::app::TestPorts) {
+        let (mut app, ports) = video_app();
+        let cur = probe_path("cur.flac");
+        let mut pl = crate::playlist::Playlist::new("t");
+        pl.tracks.extend(
+            [cur.clone(), probe_path(next)]
+                .into_iter()
+                .map(crate::library::Track::from_path),
+        );
+        pl.set_current(0);
+        app.playlists = vec![pl];
+        app.active = 0;
+        app.playing_list = 0;
+        app.now = Some(crate::audio::decoder::TrackInfo {
+            path: cur,
+            sample_rate: 48_000,
+            channels: 2,
+            duration: None,
+            kbps: None,
+            codec: String::new(),
+        });
+        assert_eq!(app.backend, Backend::Engine);
+        assert!(app.cfg.video.enabled && app.cfg.gapless);
+        (app, ports)
+    }
+
+    fn assert_no_successor(got: &[Command]) {
+        assert!(matches!(got, [Command::PrefetchNext(None)]), "{got:?}");
+    }
+
+    fn assert_successor(got: &[Command], name: &str) {
+        let want = probe_path(name);
+        assert!(
+            matches!(got, [Command::PrefetchNext(Some((p, _, _)))] if *p == want),
+            "{got:?}"
+        );
+    }
+
+    /// A known video never reaches the engine, known audio does, and an unprobed file
+    /// reaches nothing until its answer.
+    #[test]
+    fn routing_on_probe_hit_and_miss() {
+        for (next, cached) in [
+            ("v.mkv", Some(true)),
+            ("a.flac", Some(false)),
+            ("u.mkv", None),
+        ] {
+            let (mut app, ports) = prefetch_app(next);
+            let path = probe_path(next);
+            if let Some(has_video) = cached {
+                app.video_probe.insert(path.clone(), has_video);
+            }
+            app.refresh_prefetch();
+            let got = sent(&ports);
+            match cached {
+                Some(true) => {
+                    assert_no_successor(&got);
+                    assert_eq!(app.plays_as_video(&path), Some(true));
+                }
+                Some(false) => assert_successor(&got, next),
+                None => {
+                    assert_no_successor(&got);
+                    assert_eq!(app.prefetch_wait.as_ref(), Some(&path));
+
+                    app.on_probed(path.clone(), true);
+                    let got = sent(&ports);
+                    assert!(
+                        !got.iter()
+                            .any(|c| matches!(c, Command::PrefetchNext(Some(_)))),
+                        "{got:?}"
+                    );
+
+                    let (mut app, ports) = prefetch_app(next);
+                    app.refresh_prefetch();
+                    assert_no_successor(&sent(&ports));
+                    app.on_probed(path, false);
+                    assert_successor(&sent(&ports), next);
+                }
+            }
+        }
+
+        // A known video with mpv unavailable falls back to audio in the engine. With mpv
+        // available only the answer is checked: `t_load` would open its window.
+        let (mut app, ports) = video_app();
+        let v = probe_path("v.mkv");
+        app.video_probe.insert(v.clone(), true);
+        assert_eq!(app.plays_as_video(&v), Some(true));
+        app.video_error = Some("test".into());
+        load(&mut app, "v.mkv");
+        assert_one_load(&sent(&ports), "v.mkv");
+
+        let (mut app, ports) = video_app();
+        load(&mut app, "u.mkv");
+        let got = sent(&ports);
+        assert!(got.is_empty(), "{got:?}");
+        app.on_probed(probe_path("u.mkv"), false);
+        assert_one_load(&sent(&ports), "u.mkv");
+    }
 }
