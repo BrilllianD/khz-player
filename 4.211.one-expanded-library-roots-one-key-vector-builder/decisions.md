@@ -6,3 +6,11 @@ why: ui::library_panel::refresh has no App, only raw Spec.roots (kept raw in the
 evidence: measured: grep at HEAD 5a69131 shows 5 inline root expansions incl. src/ui/library_panel.rs:143-146 working on spec.roots
 result: open
 
+## 2026-12-23T02:43:28Z — Bronnikov Aleksandr
+
+phase: -
+decision: Added a second Album Artist track (different track artist) to album_artist_preferred_and_untagged_go_to_unknown
+why: The planned planted defect (group_keys keyed on the track artist) left the existing fixture green, because every track artist and group artist there split the runs the same way
+evidence: measured: cargo test views stayed 11/11 on the defect before the added track, 10/11 after
+result: open
+
