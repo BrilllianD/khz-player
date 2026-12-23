@@ -393,11 +393,24 @@ impl App {
         self.after_playlist_edit();
     }
 
+    /// Whether the active list's queue may change. Queueing is refused with a
+    /// toast when another list is playing, since only the playing list's queue
+    /// is ever popped; queueing with nothing loaded makes the active list the
+    /// playing one.
+    fn queue_gate(&mut self, unqueue: bool) -> bool {
+        if queue_refused(self.active, self.playing_list, self.now.is_some(), unqueue) {
+            self.toast(QUEUE_REFUSED);
+            return false;
+        }
+        if !unqueue && self.now.is_none() {
+            self.playing_list = self.active;
+        }
+        true
+    }
+
     /// Queues or unqueues the selected rows of the active list (the cursor row
-    /// when nothing is selected). Queueing is refused with a toast when another
-    /// list is playing, since only the playing list's queue is ever popped;
-    /// with nothing loaded the active list becomes the playing one. The queue
-    /// is session only: no config write.
+    /// when nothing is selected), subject to `queue_gate`. The queue is session
+    /// only: no config write.
     pub fn enqueue_selected(&mut self) {
         let pl = &self.playlists[self.active];
         let targets = if pl.selected.is_empty() {
@@ -413,36 +426,28 @@ impl App {
             return;
         }
         let unqueue = valid.all(|&i| pl.queue_pos(i).is_some());
-        if queue_refused(self.active, self.playing_list, self.now.is_some(), unqueue) {
-            self.toast(QUEUE_REFUSED);
+        if !self.queue_gate(unqueue) {
             return;
-        }
-        if !unqueue && self.now.is_none() {
-            self.playing_list = self.active;
         }
         self.playlists[self.active].toggle_queued(&targets);
         self.refresh_prefetch();
     }
 
-    /// Appends row `index` of the active list to its queue; refused with a
-    /// toast when another list is playing, as in `enqueue_selected`.
+    /// Appends row `index` of the active list to its queue, subject to
+    /// `queue_gate`.
     pub fn enqueue_row(&mut self, index: usize) {
         if index >= self.playlists[self.active].len() {
             return;
         }
-        if queue_refused(self.active, self.playing_list, self.now.is_some(), false) {
-            self.toast(QUEUE_REFUSED);
+        if !self.queue_gate(false) {
             return;
-        }
-        if self.now.is_none() {
-            self.playing_list = self.active;
         }
         self.playlists[self.active].enqueue(index);
         self.refresh_prefetch();
     }
 
-    /// Adds library tracks to the active playlist and queues every added row;
-    /// refused with a toast when another list is playing, as in `enqueue_row`.
+    /// Adds library tracks to the active playlist and queues every added row,
+    /// subject to `queue_gate`.
     pub fn enqueue_library_tracks(&mut self, idx: &[usize]) {
         let tracks: Vec<Track> = idx
             .iter()
@@ -451,12 +456,8 @@ impl App {
         if tracks.is_empty() {
             return;
         }
-        if queue_refused(self.active, self.playing_list, self.now.is_some(), false) {
-            self.toast(QUEUE_REFUSED);
+        if !self.queue_gate(false) {
             return;
-        }
-        if self.now.is_none() {
-            self.playing_list = self.active;
         }
         append_queued(&mut self.playlists[self.active], tracks);
         self.after_playlist_edit();
@@ -677,6 +678,71 @@ mod tests {
         assert!(!queue_refused(0, 0, true, false));
         assert!(!queue_refused(1, 0, true, true));
         assert!(!queue_refused(1, 0, false, false));
+    }
+
+    #[test]
+    fn queue_gate_refuses_toasts_and_adopts() {
+        // List 1 is visible, list 0 is the playing one.
+        let setup = |loaded: bool| {
+            let mut cfg = crate::config::Config::default();
+            cfg.video.enabled = false;
+            let (mut app, ports) = App::for_test(cfg, None);
+            app.playlists = ["A", "B"]
+                .iter()
+                .map(|name| {
+                    let mut pl = Playlist::new(*name);
+                    pl.add([Track::from_path(PathBuf::from("/m/0.mp3"))]);
+                    pl
+                })
+                .collect();
+            app.active = 1;
+            app.playing_list = 0;
+            app.now = loaded.then(|| crate::audio::decoder::TrackInfo {
+                path: "/m/0.mp3".into(),
+                sample_rate: 48_000,
+                channels: 2,
+                duration: None,
+                kbps: None,
+                codec: String::new(),
+            });
+            (app, ports)
+        };
+        let refusals =
+            |app: &App| -> Vec<String> { app.ui.toasts.iter().map(|t| t.0.clone()).collect() };
+
+        let (mut app, _ports) = setup(true);
+        let before = refusals(&app).len();
+        assert!(!app.queue_gate(false));
+        assert_eq!(refusals(&app).len(), before + 1);
+        assert_eq!(app.ui.toasts.last().unwrap().0, QUEUE_REFUSED);
+        assert_eq!(app.playing_list, 0);
+        assert!(app.queue_gate(true));
+        assert_eq!(refusals(&app).len(), before + 1);
+        assert_eq!(app.playing_list, 0);
+
+        let (mut app, _ports) = setup(false);
+        assert!(app.queue_gate(true));
+        assert_eq!(app.playing_list, 0);
+        assert!(app.queue_gate(false));
+        assert_eq!(app.playing_list, 1);
+
+        let (mut app, _ports) = setup(true);
+        app.library = vec![Track::from_path(PathBuf::from("/m/lib.mp3"))];
+        app.playlists[1].cursor = Some(0);
+        let entry_points: [fn(&mut App); 3] = [
+            |app| app.enqueue_selected(),
+            |app| app.enqueue_row(0),
+            |app| app.enqueue_library_tracks(&[0]),
+        ];
+        for enqueue in entry_points {
+            let before = refusals(&app).len();
+            enqueue(&mut app);
+            assert_eq!(refusals(&app).len(), before + 1);
+            assert_eq!(app.ui.toasts.last().unwrap().0, QUEUE_REFUSED);
+            assert_eq!(app.playlists[1].queue_pos(0), None);
+            assert_eq!(app.playlists[1].len(), 1);
+            assert_eq!(app.playing_list, 0);
+        }
     }
 
     #[test]
