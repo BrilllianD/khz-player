@@ -217,6 +217,15 @@ impl App {
         if self.now.is_none() {
             return;
         }
+        // The engine still plays the old track: a successor of the parked pick would let it
+        // advance past that pick. Its `Loaded` event refreshes again.
+        if matches!(
+            self.deferred,
+            Some(transport::Deferred::Load { .. } | transport::Deferred::Resume { .. })
+        ) {
+            self.t_prefetch(None);
+            return;
+        }
         if !self.cfg.gapless || self.stop_after {
             self.t_prefetch(None);
             return;
@@ -241,6 +250,7 @@ impl App {
             Some(true) => self.t_prefetch(None),
             None => {
                 self.prefetch_wait = Some(path);
+                self.start_probes();
                 self.t_prefetch(None);
             }
         }

@@ -29,6 +29,15 @@ impl crate::job::Terminal for Probed {
     }
 }
 
+/// What a running probe was started for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Purpose {
+    /// The parked load, resume or reenable.
+    Current,
+    /// The gapless successor.
+    Prefetch,
+}
+
 /// A request parked until the probe of its path answers.
 #[derive(Debug)]
 pub(super) enum Deferred {
@@ -192,8 +201,12 @@ impl App {
             self.reenable_video();
             return;
         }
-        if matches!(self.deferred, Some(Deferred::Reenable { .. })) {
-            self.deferred = None;
+        // The answer of a parked request's probe no longer matters: dispatch it now. It is
+        // newer than any track mpv holds, so there is nothing to hand over.
+        match self.deferred.take() {
+            Some(Deferred::Load { path, play, gain }) => return self.t_load(path, play, gain),
+            Some(Deferred::Resume { path, at, gain }) => return self.t_resume(path, at, gain),
+            Some(Deferred::Reenable { .. }) | None => {}
         }
         if self.backend != Backend::Video {
             return;
@@ -232,6 +245,7 @@ impl App {
             // A parked load already routes with the new setting.
             if self.deferred.is_none() {
                 self.deferred = Some(Deferred::Reenable { path });
+                self.start_probes();
             }
             return;
         };
@@ -259,16 +273,13 @@ impl App {
         }
     }
 
-    /// Whether `path` plays in the mpv window; `None` while its probe runs. Never creates the
-    /// player.
+    /// Whether `path` plays in the mpv window; `None` while it is not probed yet. The caller
+    /// parks its request and calls `start_probes`. Never creates the player.
     pub(super) fn plays_as_video(&mut self, path: &Path) -> Option<bool> {
         if !self.cfg.video.enabled || self.video_error.is_some() {
             return Some(false);
         }
-        let Some(&has_video) = self.video_probe.get(path) else {
-            self.start_probe(path);
-            return None;
-        };
+        let &has_video = self.video_probe.get(path)?;
         let backend = backend_for(
             has_video,
             self.cfg.video.enabled,
@@ -277,21 +288,38 @@ impl App {
         Some(backend == Backend::Video)
     }
 
-    fn start_probe(&mut self, path: &Path) {
-        if self.probes.iter().any(|(p, _)| p == path) {
-            return;
+    /// Starts the probes that the parked request and the gapless successor wait for, at most
+    /// one in flight per purpose. A blocking probe cannot be cancelled, so a newer path waits
+    /// until the running one returns; the superseded answer still fills the cache.
+    pub(super) fn start_probes(&mut self) {
+        let wanted = [
+            (
+                Purpose::Current,
+                self.deferred.as_ref().map(|d| d.path().to_path_buf()),
+            ),
+            (Purpose::Prefetch, self.prefetch_wait.clone()),
+        ];
+        for (purpose, path) in wanted {
+            let Some(path) = path else { continue };
+            if self
+                .probes
+                .iter()
+                .any(|(q, p, _)| *q == purpose || *p == path)
+            {
+                continue;
+            }
+            let p = path.clone();
+            let job = crate::job::spawn("khz-probe", self.ctx.clone(), move |sink, _| {
+                sink.send(Probed(tags::has_video(&p)));
+            });
+            self.probes.push((purpose, path, job));
         }
-        let p = path.to_path_buf();
-        let job = crate::job::spawn("khz-probe", self.ctx.clone(), move |sink, _| {
-            sink.send(Probed(tags::has_video(&p)));
-        });
-        self.probes.push((path.to_path_buf(), job));
     }
 
     /// Collects the finished probes. A lost one answers "no video", as a probe error does.
     pub(super) fn handle_probe_events(&mut self) {
         let mut answers = Vec::new();
-        self.probes.retain_mut(|(path, job)| {
+        self.probes.retain_mut(|(_, path, job)| {
             for ev in job.poll() {
                 let has_video = match ev {
                     Poll::Event(Probed(v)) => v,
@@ -301,9 +329,13 @@ impl App {
             }
             !job.is_finished()
         });
+        if answers.is_empty() {
+            return;
+        }
         for (path, has_video) in answers {
             self.on_probed(path, has_video);
         }
+        self.start_probes();
     }
 
     /// Caches the answer and replays whatever waited for it.
@@ -413,6 +445,9 @@ impl App {
 
     /// Resume playback of the loaded track.
     pub fn t_play(&mut self) {
+        if let Some(Deferred::Load { play, .. }) = &mut self.deferred {
+            *play = true;
+        }
         if self.backend != Backend::Video {
             self.audio.send(Command::Play);
             return;
@@ -434,7 +469,8 @@ impl App {
                     if let Some(v) = &self.video {
                         v.play();
                     }
-                } else {
+                } else if !matches!(self.deferred, Some(Deferred::Load { .. })) {
+                    // A reload here would replace the newer track that waits for its probe.
                     let (path, gain) = (cur.path.clone(), cur.gain);
                     self.t_load(path, true, gain);
                 }
@@ -444,6 +480,9 @@ impl App {
 
     /// Pause playback.
     pub fn t_pause(&mut self) {
+        if let Some(Deferred::Load { play, .. }) = &mut self.deferred {
+            *play = false;
+        }
         if self.backend != Backend::Video {
             self.audio.send(Command::Pause);
         } else if self.state == PlayerState::Playing
@@ -498,6 +537,7 @@ impl App {
         let token = self.tokens.begin();
         let Some(backend) = self.route(&path) else {
             self.deferred = Some(Deferred::Load { path, play, gain });
+            self.start_probes();
             return;
         };
         self.deferred = None;
@@ -529,6 +569,7 @@ impl App {
         let token = self.tokens.begin();
         let Some(backend) = self.route(&path) else {
             self.deferred = Some(Deferred::Resume { path, at, gain });
+            self.start_probes();
             return;
         };
         self.deferred = None;
@@ -771,7 +812,7 @@ mod tests {
         let got = sent(&ports);
         assert!(got.is_empty(), "{got:?}");
         assert!(matches!(&app.deferred, Some(Deferred::Load { path, .. }) if *path == a));
-        assert!(app.probes.iter().any(|(p, _)| *p == a));
+        assert!(app.probes.iter().any(|(_, p, _)| *p == a));
 
         app.on_probed(a.clone(), false);
         assert_one_load(&sent(&ports), "a.mkv");
@@ -955,5 +996,155 @@ mod tests {
         assert!(got.is_empty(), "{got:?}");
         app.on_probed(probe_path("u.mkv"), false);
         assert_one_load(&sent(&ports), "u.mkv");
+    }
+
+    fn probed_paths(app: &App) -> Vec<PathBuf> {
+        app.probes.iter().map(|(_, p, _)| p.clone()).collect()
+    }
+
+    fn poll_probes_until_cached(app: &mut App, path: &Path) {
+        for _ in 0..400 {
+            app.handle_probe_events();
+            if app.video_probe.contains_key(path) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("no answer for {path:?}");
+    }
+
+    #[test]
+    fn parked_request_announces_no_successor() {
+        for resume in [false, true] {
+            let (mut app, ports) = prefetch_app("a.flac");
+            app.video_probe.insert(probe_path("a.flac"), false);
+            if resume {
+                app.t_resume(probe_path("z.mkv"), Duration::ZERO, ReplayGain::default());
+            } else {
+                load(&mut app, "z.mkv");
+            }
+            sent(&ports);
+            app.refresh_prefetch();
+            assert_no_successor(&sent(&ports));
+        }
+    }
+
+    #[test]
+    fn pause_and_play_reach_the_parked_load() {
+        for (presses, want) in [("pause", false), ("pause play", true)] {
+            let (mut app, ports) = video_app();
+            load(&mut app, "a.mkv");
+            for press in presses.split(' ') {
+                match press {
+                    "pause" => app.t_pause(),
+                    _ => app.t_play(),
+                }
+            }
+            sent(&ports);
+            app.on_probed(probe_path("a.mkv"), false);
+            let got = sent(&ports);
+            assert!(
+                matches!(&got[..], [Command::Load { play, .. }] if *play == want),
+                "{presses}: {got:?}"
+            );
+        }
+    }
+
+    /// mpv's finished track stays current while the next pick is probed: Play must not
+    /// reload it over that pick.
+    #[test]
+    fn play_keeps_the_parked_load_over_a_finished_video() {
+        let (mut app, _ports) = video_app();
+        load(&mut app, "new.mkv");
+        app.backend = Backend::Video;
+        app.state = PlayerState::Stopped;
+        app.video_cur = Some(VideoCur {
+            path: probe_path("old.mkv"),
+            gain: ReplayGain::default(),
+            loaded: false,
+            play: true,
+            initial: PlayerState::Playing,
+        });
+        app.t_play();
+        let new = probe_path("new.mkv");
+        assert!(matches!(&app.deferred, Some(Deferred::Load { path, .. }) if *path == new));
+    }
+
+    #[test]
+    fn disabling_video_dispatches_the_parked_request() {
+        let z = probe_path("z.mkv");
+        // The last row has mpv holding an older track: no handover of it may follow.
+        for (resume, on_video) in [(false, false), (true, false), (false, true)] {
+            let (mut app, ports) = video_app();
+            if resume {
+                app.t_resume(z.clone(), Duration::from_secs(7), ReplayGain::default());
+            } else {
+                load(&mut app, "z.mkv");
+            }
+            if on_video {
+                app.backend = Backend::Video;
+                app.video_cur = Some(VideoCur {
+                    path: probe_path("old.mkv"),
+                    gain: ReplayGain::default(),
+                    loaded: true,
+                    play: true,
+                    initial: PlayerState::Playing,
+                });
+            }
+            sent(&ports);
+            app.set_video_enabled(false);
+            let got: Vec<Command> = sent(&ports)
+                .into_iter()
+                .filter(|c| matches!(c, Command::Load { .. } | Command::Resume { .. }))
+                .collect();
+            match &got[..] {
+                [Command::Load { path, .. }] if !resume => assert_eq!(*path, z),
+                [Command::Resume { path, .. }] if resume => assert_eq!(*path, z),
+                _ => panic!("{resume} {on_video}: {got:?}"),
+            }
+            assert!(app.deferred.is_none());
+            assert_eq!(app.backend, Backend::Engine);
+
+            app.on_probed(z.clone(), false);
+            let got = sent(&ports);
+            assert!(got.is_empty(), "{got:?}");
+        }
+    }
+
+    #[test]
+    fn rapid_misses_probe_one_at_a_time() {
+        let (mut app, ports) = video_app();
+        let (a, b, c) = (
+            probe_path("a.mkv"),
+            probe_path("b.mkv"),
+            probe_path("c.mkv"),
+        );
+        load(&mut app, "a.mkv");
+        load(&mut app, "b.mkv");
+        load(&mut app, "c.mkv");
+        assert_eq!(probed_paths(&app), std::slice::from_ref(&a));
+
+        poll_probes_until_cached(&mut app, &a);
+        assert_eq!(probed_paths(&app), std::slice::from_ref(&c));
+        let got = sent(&ports);
+        assert!(got.is_empty(), "{got:?}");
+
+        poll_probes_until_cached(&mut app, &c);
+        assert_one_load(&sent(&ports), "c.mkv");
+        assert!(app.probes.is_empty());
+        assert!(!app.video_probe.contains_key(&b));
+    }
+
+    /// The gapless successor has its own slot: a running probe for it does not hold back
+    /// the current request.
+    #[test]
+    fn prefetch_and_current_probe_side_by_side() {
+        let (mut app, _ports) = prefetch_app("next.mkv");
+        app.refresh_prefetch();
+        load(&mut app, "pick.mkv");
+        assert_eq!(
+            probed_paths(&app),
+            [probe_path("next.mkv"), probe_path("pick.mkv")]
+        );
     }
 }

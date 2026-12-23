@@ -114,8 +114,8 @@ pub struct App {
     video_error: Option<String>,
     /// Whether a file has video, probed once per session.
     video_probe: HashMap<PathBuf, bool>,
-    /// Running video probes, one per path.
-    probes: Vec<(PathBuf, Job<transport::Probed>)>,
+    /// Running video probes, at most one per purpose and one per path.
+    probes: Vec<(transport::Purpose, PathBuf, Job<transport::Probed>)>,
     /// The load, resume or reenable waiting for its probe; a newer load or a stop replaces it.
     deferred: Option<transport::Deferred>,
     /// The gapless successor waiting for its probe.
