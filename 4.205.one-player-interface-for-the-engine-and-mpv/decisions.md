@@ -22,3 +22,11 @@ why: Reload needs routing, probes and the deferred request, which are app concer
 evidence: measured: transport.rs t_play Stopped arm calls t_load guarded by self.deferred; engine.rs Command::Play arm
 result: open
 
+## 2026-12-23T03:05:36Z — Bronnikov Aleksandr
+
+phase: -
+decision: Slice 18 sized as one adapter task W 5 plus key check W 1 (ΣW 6), no 18a/18b split
+why: Rubric: 7-8 files base 2, +2 new interface, +1 fake test infrastructure; outline estimate 7 over-counted
+evidence: inferred: file list in slice-18.md Task 1
+result: open
+
