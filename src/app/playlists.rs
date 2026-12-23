@@ -118,8 +118,13 @@ impl App {
     }
 
     /// Removes the rows of `list` whose files are gone. The files are checked on a job;
-    /// the rows are removed by path when it reports.
+    /// the rows are removed by path when it reports. A request for a list that is being
+    /// checked is ignored.
     pub fn remove_missing_files(&mut self, list: usize) {
+        let target = AddTarget::List(list);
+        if self.dead_checks.iter().any(|c| c.target == target) {
+            return;
+        }
         let Some(pl) = self.playlists.get(list) else {
             return;
         };
@@ -137,10 +142,7 @@ impl App {
             }
             sink.send(DeadPaths(dead));
         });
-        self.dead_checks.push(DeadCheck {
-            job,
-            target: AddTarget::List(list),
-        });
+        self.dead_checks.push(DeadCheck { job, target });
     }
 
     pub(super) fn handle_dead_events(&mut self) {
@@ -887,6 +889,22 @@ mod tests {
 
         wait_dead(&mut app);
         assert_eq!(names(&app, 0), ["live1.mp3", "live3.mp3"]);
+    }
+
+    #[test]
+    fn remove_missing_coalesces_per_list() {
+        let (mut app, _ports) = App::for_test(Config::default(), None);
+        app.playlists = ["A", "B"].map(Playlist::new).into();
+
+        app.remove_missing_files(0);
+        app.remove_missing_files(0);
+        assert_eq!(app.dead_checks.len(), 1);
+        app.remove_missing_files(1);
+        assert_eq!(app.dead_checks.len(), 2);
+
+        wait_dead(&mut app);
+        app.remove_missing_files(0);
+        assert_eq!(app.dead_checks.len(), 1);
     }
 
     #[test]

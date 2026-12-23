@@ -311,6 +311,8 @@ struct Upserting {
     job: Job<Upserted>,
     /// `App::library_gen` at the spawn; a later value makes the reload stale.
     library_gen: u64,
+    /// No tracks to write: a lost job of this kind is not retried.
+    reload_only: bool,
 }
 
 /// An upsert "started" in a test: the test sends the result on `tx`.
@@ -341,6 +343,8 @@ pub(super) struct Downloads {
     /// Library-root files waiting for the scan to end before they are upserted.
     pending: Vec<Track>,
     upsert: Option<Upserting>,
+    /// A reload was dropped as stale or lost; it runs once no scan and no upsert do.
+    reload_owed: bool,
     #[cfg(test)]
     pub(super) upserts_started: Vec<FakeUpsert>,
     probe: Option<Job<Probed>>,
@@ -564,23 +568,25 @@ impl App {
     }
 
     fn flush_download_pending(&mut self) {
-        if self.scan.is_some()
-            || self.dl.upsert.is_some()
-            || self.dl.pending.is_empty()
-            || self.db.is_none()
-        {
+        if self.scan.is_some() || self.dl.upsert.is_some() || self.db.is_none() {
             return;
         }
-        let pending = std::mem::take(&mut self.dl.pending);
-        self.start_upsert(pending);
+        if !self.dl.pending.is_empty() {
+            let pending = std::mem::take(&mut self.dl.pending);
+            self.start_upsert(pending);
+        } else if std::mem::take(&mut self.dl.reload_owed) {
+            self.start_upsert(Vec::new());
+        }
     }
 
     /// Upserts `tracks` and reloads the library on a job; no tracks means reload only.
     fn start_upsert(&mut self, tracks: Vec<Track>) {
+        let reload_only = tracks.is_empty();
         let job = self.spawn_upsert(tracks);
         self.dl.upsert = Some(Upserting {
             job,
             library_gen: self.library_gen,
+            reload_only,
         });
     }
 
@@ -612,7 +618,7 @@ impl App {
         let polled = run.job.poll();
         let finished = run.job.is_finished();
         let spawned_at = run.library_gen;
-        let mut stale = false;
+        let reload_only = run.reload_only;
         for item in polled {
             match item {
                 Poll::Event(Upserted { failed, reload }) => {
@@ -625,22 +631,22 @@ impl App {
                                 self.library = tracks;
                                 self.library_gen += 1;
                             } else {
-                                stale = true;
+                                self.dl.reload_owed = true;
                             }
                         }
                         Some(Err(e)) => self.toast(format!("Library update failed: {e}")),
                         None => {}
                     }
                 }
-                Poll::Lost => self.toast("Library update stopped unexpectedly"),
+                Poll::Lost => {
+                    self.toast("Library update stopped unexpectedly");
+                    // The write may have committed. A lost reload is not retried: no loop.
+                    self.dl.reload_owed |= !reload_only;
+                }
             }
         }
         if finished {
             self.dl.upsert = None;
-            // A running scan reloads the library itself when it ends.
-            if stale && self.scan.is_none() {
-                self.start_upsert(Vec::new());
-            }
         }
     }
 }
@@ -1357,11 +1363,43 @@ mod tests {
         let library_gen = app.library_gen;
         let (_scan_tx, scan) = job::fake::<crate::library::scanner::ScanEvent>();
         app.scan = Some(scan);
+        let library = app.library.clone();
 
         finish_upserts(&mut app);
-        assert!(app.library.is_empty(), "applied while the scan runs");
+        assert_eq!(app.library, library, "applied while the scan runs");
         assert_eq!(app.library_gen, library_gen);
         assert!(app.dl.upserts_started.is_empty());
+
+        // The scan fails or is lost: it reloads nothing, so the owed reload runs.
+        app.scan = None;
+        app.handle_download_events();
+        assert_eq!(app.dl.upserts_started.len(), 1);
+        assert!(app.dl.upserts_started[0].tracks.is_empty());
+        finish_upserts(&mut app);
+        assert!(app.library.iter().any(|t| t.path == file));
+        assert!(app.dl.upserts_started.is_empty());
+    }
+
+    #[test]
+    fn lost_upsert_toasts_and_reloads_once() {
+        let root = crate::config::test_dir("dl-lost-upsert");
+        let mut app = app_with_upsert(&root, &root.join("in.opus"));
+        let lost_toasts = |app: &App| {
+            let toasts = app.ui.toasts.iter();
+            toasts
+                .filter(|(m, _)| m == "Library update stopped unexpectedly")
+                .count()
+        };
+
+        app.dl.upserts_started.clear();
+        app.handle_download_events();
+        assert_eq!(lost_toasts(&app), 1);
+        assert_eq!(app.dl.upserts_started.len(), 1);
+        assert!(app.dl.upserts_started[0].tracks.is_empty());
+
+        app.dl.upserts_started.clear();
+        app.handle_download_events();
+        assert!(app.dl.upserts_started.is_empty(), "a lost reload looped");
     }
 
     #[test]
