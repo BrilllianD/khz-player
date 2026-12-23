@@ -272,6 +272,7 @@ mod tests {
     use super::transport::Backend;
     use super::*;
     use crate::video::MpvCall;
+    use std::sync::{Arc, Mutex};
 
     fn sent(ports: &crate::app::TestPorts) -> Vec<Command> {
         ports.commands.try_iter().collect()
@@ -290,13 +291,23 @@ mod tests {
     fn engine_adapter_commands() {
         let (app, ports) = App::for_test(Config::default(), None);
         let mut p = EnginePlayer(&app.audio);
-        let (a, gain) = (PathBuf::from("/m/a.mp3"), ReplayGain::default());
+        let a = PathBuf::from("/m/a.mp3");
+        let gain = ReplayGain {
+            track_gain_db: Some(-6.5),
+            track_peak: Some(0.9),
+            album_gain_db: Some(-4.0),
+            album_peak: Some(0.8),
+        };
         let at = Duration::from_secs(7);
 
         p.load(a.clone(), true, gain, 3);
         let got = sent(&ports);
         assert!(
-            matches!(&got[..], [Command::Load { path, play: true, token: 3, .. }] if *path == a),
+            matches!(
+                &got[..],
+                [Command::Load { path, play: true, gain: g, token: 3 }]
+                    if *path == a && *g == gain
+            ),
             "{got:?}"
         );
         p.resume(a.clone(), at, gain, true, 4);
@@ -304,14 +315,21 @@ mod tests {
         assert!(
             matches!(
                 &got[..],
-                [Command::Resume { path, at: t, token: 4, .. }, Command::Play]
-                    if *path == a && *t == at
+                [Command::Resume { path, at: t, gain: g, token: 4 }, Command::Play]
+                    if *path == a && *t == at && *g == gain
             ),
             "{got:?}"
         );
         p.resume(a.clone(), at, gain, false, 5);
         let got = sent(&ports);
-        assert!(matches!(got[..], [Command::Resume { .. }]), "{got:?}");
+        assert!(
+            matches!(
+                &got[..],
+                [Command::Resume { path, at: t, gain: g, token: 5 }]
+                    if *path == a && *t == at && *g == gain
+            ),
+            "{got:?}"
+        );
 
         assert!(matches!(p.play(PlayerState::Stopped), Play::Done));
         let got = sent(&ports);
@@ -433,6 +451,74 @@ mod tests {
             }]
         );
         assert_eq!(ports.shared.volume.load(), 0.5);
+    }
+
+    /// What either backend is told, in the order it happens.
+    #[derive(Debug)]
+    enum Step {
+        Engine(Command),
+        Mpv(MpvCall),
+        MpvClosed,
+    }
+
+    #[test]
+    fn handover_order() {
+        let (mut app, ports) = App::for_test(Config::default(), None);
+        let (video, audio) = (PathBuf::from("/m/v.mkv"), PathBuf::from("/m/a.mp3"));
+        app.video_probe.insert(video.clone(), true);
+        app.video_probe.insert(audio.clone(), false);
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let (steps, commands) = (log.clone(), ports.commands.clone());
+        // Commands queued before an mpv call were sent before it.
+        ports.video.observe(move |call| {
+            let mut steps = steps.lock().unwrap();
+            steps.extend(commands.try_iter().map(Step::Engine));
+            steps.push(call.map_or(Step::MpvClosed, |c| Step::Mpv(c.clone())));
+        });
+        let take = || {
+            let mut steps = std::mem::take(&mut *log.lock().unwrap());
+            steps.extend(ports.commands.try_iter().map(Step::Engine));
+            steps
+        };
+        take();
+
+        for resume in [false, true] {
+            let (gain, at) = (ReplayGain::default(), Duration::from_secs(7));
+            if resume {
+                app.t_resume(video.clone(), at, gain);
+            } else {
+                app.t_load(video.clone(), true, gain);
+            }
+            let got = take();
+            // Opening the player configures it before the hand-over.
+            assert!(
+                matches!(
+                    got[..],
+                    [
+                        Step::Mpv(MpvCall::SetVolume { .. }),
+                        Step::Mpv(MpvCall::SetDevice(_)),
+                        Step::Engine(Command::Stop),
+                        Step::Engine(Command::PrefetchNext(None)),
+                        Step::Mpv(MpvCall::SetSpeed { .. }),
+                        Step::Mpv(MpvCall::Load { .. }),
+                    ]
+                ),
+                "to mpv, resume {resume}: {got:?}"
+            );
+
+            if resume {
+                app.t_resume(audio.clone(), at, gain);
+            } else {
+                app.t_load(audio.clone(), true, gain);
+            }
+            let got = take();
+            let ok = match got[..] {
+                [Step::MpvClosed, Step::Engine(Command::Load { .. })] => !resume,
+                [Step::MpvClosed, Step::Engine(Command::Resume { .. })] => resume,
+                _ => false,
+            };
+            assert!(ok, "to the engine, resume {resume}: {got:?}");
+        }
     }
 
     const KEY_PATH: &str = "/nonexistent/khz-key/a.mkv";
@@ -627,6 +713,8 @@ mod tests {
                     if let Some(state) = row.engine_reply {
                         tx.send(Event::StateChanged(state)).unwrap();
                         app.handle_audio_events();
+                        let got = sent(&ports);
+                        assert!(got.is_empty(), "{at}: engine commands on the reply {got:?}");
                     }
                 }
                 assert_eq!(app.state, row.state, "{at}: state");

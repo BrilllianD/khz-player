@@ -30,8 +30,12 @@ pub(crate) enum MpvCall {
     Raise,
 }
 
+/// Told of each call as it happens, and `None` when a clone (the app's port) is dropped.
+type Observer = Box<dyn FnMut(Option<&MpvCall>) + Send>;
+
 #[derive(Default)]
 struct Inner {
+    observer: Option<Observer>,
     calls: Vec<MpvCall>,
     events: Vec<VideoEvent>,
     position: Duration,
@@ -47,7 +51,16 @@ impl FakeMpv {
     }
 
     fn call(&self, c: MpvCall) {
-        self.inner().calls.push(c);
+        let mut inner = self.inner();
+        if let Some(f) = &mut inner.observer {
+            f(Some(&c));
+        }
+        inner.calls.push(c);
+    }
+
+    /// Lets a test put the calls in one log with what else the app does.
+    pub(crate) fn observe(&self, f: impl FnMut(Option<&MpvCall>) + Send + 'static) {
+        self.inner().observer = Some(Box::new(f));
     }
 
     /// The calls since the last take.
@@ -62,6 +75,17 @@ impl FakeMpv {
 
     pub(crate) fn set_position(&self, d: Duration) {
         self.inner().position = d;
+    }
+}
+
+impl Drop for FakeMpv {
+    fn drop(&mut self) {
+        // Not `inner()`: a panic here while a test unwinds would abort.
+        if let Ok(mut inner) = self.0.lock()
+            && let Some(f) = &mut inner.observer
+        {
+            f(None);
+        }
     }
 }
 
