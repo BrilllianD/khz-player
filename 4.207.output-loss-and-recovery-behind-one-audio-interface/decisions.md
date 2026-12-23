@@ -6,3 +6,11 @@ why: futures-lite has no timer; a per-query helper thread costs one thread per s
 evidence: measured: cargo tree -i async-io shows v2.6.0 via zbus; pulseaudio-0.3.2 reactor.rs:346 returns Disconnected on Ok(0)
 result: open
 
+## 2026-12-23T01:01:49Z — Bronnikov Aleksandr
+
+phase: -
+decision: AudioHandle stores the wanted device and owns retry interval, failing streak and the sink-follow gate; tick() returns one queued OutputNotice {Unavailable, Fallback, Lost, Opened{rate,fallback,restored}} per call; manual switch and sink follow reopen synchronously and queue their notice
+why: C5 fixes tick(&mut self) with no arguments and the grep forbids opened_sink/device_lost in src/app, so the handle must hold the device and build the Follow gate itself
+evidence: inferred: outline-constraints C5 and src/app/events.rs:246-262
+result: open
+
