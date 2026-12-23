@@ -1199,6 +1199,41 @@ mod tests {
     }
 
     #[test]
+    fn library_focus_routes_keys_to_the_tree_and_back() {
+        use crate::config::LibraryView;
+
+        let cfg = Config {
+            library_view: LibraryView::TrackList,
+            library_roots: Vec::new(),
+            ..Config::default()
+        };
+        let (mut app, ports) = App::for_test(cfg, None);
+        app.library = vec![lib_track("A"), lib_track("B"), lib_track("C")];
+        app.library_gen += 1;
+        app.playlists[app.active].add(vec![lib_track("P")]);
+        app.ui.library_focus = true;
+        let ctx = app.ctx.clone();
+
+        // The tree cache starts empty, as after a rescan: routing has to refresh it.
+        app.route_key(&ctx, Action::Cursor(Move::Last, false));
+        app.route_key(&ctx, Action::PlaySelected);
+        let pl = &app.playlists[app.active];
+        assert_eq!(
+            pl.tracks.iter().map(|t| t.path.clone()).collect::<Vec<_>>(),
+            [PathBuf::from("/m/P.mp3"), PathBuf::from("/m/C.mp3")]
+        );
+        assert_eq!(pl.cursor, None);
+        assert!(ports.commands.try_recv().is_err(), "nothing starts playing");
+
+        app.ui.library_focus = false;
+        app.ui.scroll_to = None;
+        app.route_key(&ctx, Action::Cursor(Move::First, false));
+        assert_eq!(app.playlists[app.active].cursor, Some(0));
+        assert_eq!(app.ui.scroll_to, Some((0, ScrollMode::Nearest)));
+        assert_eq!(app.ui.library_cache.sel.tracks(&app.ui.library_cache), [2]);
+    }
+
+    #[test]
     fn stale_tree_cache_does_not_add_a_wrong_track_after_rescan() {
         use crate::config::LibraryView;
         use crate::ui::library_panel::{Cache, Spec, key, refresh};
