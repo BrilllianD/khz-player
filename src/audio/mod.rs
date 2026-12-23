@@ -203,8 +203,19 @@ pub struct AudioHandle {
 
 impl AudioHandle {
     pub fn start(volume: f32, balance: f32, device: Option<&str>, repaint: egui::Context) -> Self {
+        Self::start_with(Box::new(output::open), volume, balance, device, repaint)
+    }
+
+    /// `start` with the opener of the first and every later output.
+    fn start_with(
+        mut open: Opener,
+        volume: f32,
+        balance: f32,
+        device: Option<&str>,
+        repaint: egui::Context,
+    ) -> Self {
         let shared = Arc::new(Shared::new(volume, balance));
-        let opened = output::open(shared.clone(), repaint.clone(), device);
+        let opened = open(shared.clone(), repaint.clone(), device);
         let (ring, tap, out, first, sink) = match opened {
             Ok(p) => {
                 shared.out_rate.store(p.rate, Ordering::Relaxed);
@@ -222,6 +233,7 @@ impl AudioHandle {
             }
         };
         let mut handle = Self::assemble(shared, ring, tap, out, repaint);
+        handle.open = open;
         handle.device = device.map(str::to_owned);
         handle.opened_sink = sink;
         handle.failing = matches!(first, Some(OutputNotice::Unavailable(_)));
@@ -331,15 +343,16 @@ impl AudioHandle {
             // Nothing else may repaint while paused or stopped.
             self.repaint.request_repaint_after(self.retry);
         }
+        let recent = self
+            .last_reopen
+            .is_some_and(|t| now.duration_since(t) < self.retry);
         if let Some(n) = self.notices.pop_front() {
-            if !self.notices.is_empty() {
+            // This frame's work waits: the next notice, or a reopen that is due.
+            if !self.notices.is_empty() || (lost && !recent) {
                 self.repaint.request_repaint();
             }
             return Some(n);
         }
-        let recent = self
-            .last_reopen
-            .is_some_and(|t| now.duration_since(t) < self.retry);
         if !lost || recent {
             return None;
         }
@@ -635,6 +648,49 @@ mod tests {
         assert!(commands.try_recv().is_err());
         assert_eq!(h.tick_at(at(10)), None);
         assert_eq!(n(), 3);
+    }
+
+    #[test]
+    fn start_without_output_reports_unavailable_once_and_retries() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = calls.clone();
+        let open: Opener = Box::new(move |_, _, _| {
+            seen.fetch_add(1, Ordering::Relaxed);
+            anyhow::bail!("gone")
+        });
+        let mut h = AudioHandle::start_with(open, 1.0, 0.0, None, egui::Context::default());
+        let t0 = Instant::now();
+
+        assert_eq!(
+            h.tick_at(t0),
+            Some(OutputNotice::Unavailable("gone".into()))
+        );
+        // The retry goes through the same opener, and the loss is already reported.
+        assert_eq!(h.tick_at(t0), None);
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn start_on_the_default_device_reports_the_fallback() {
+        let open: Opener = Box::new(|_, _, _| Ok(output::test_parts(44100, None, true)));
+        let mut h =
+            AudioHandle::start_with(open, 1.0, 0.0, Some("gone"), egui::Context::default());
+        assert_eq!(h.tick(), Some(OutputNotice::Fallback));
+        assert_eq!(h.tick(), None);
+    }
+
+    #[test]
+    fn notice_that_delays_a_due_retry_repaints_at_once() {
+        let ctx = egui::Context::default();
+        let delays = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = delays.clone();
+        ctx.set_request_repaint_callback(move |info| seen.lock().unwrap().push(info.delay));
+        let (mut h, _commands, _shared) = AudioHandle::for_test(ctx);
+        h.simulate_loss();
+        h.notices.push_back(OutputNotice::Fallback);
+
+        assert_eq!(h.tick(), Some(OutputNotice::Fallback));
+        assert!(delays.lock().unwrap().contains(&Duration::ZERO));
     }
 
     #[test]

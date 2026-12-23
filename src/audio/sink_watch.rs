@@ -8,7 +8,10 @@ use std::ffi::CStr;
 use std::future::Future;
 use std::io;
 use std::net::Shutdown;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::net::UnixStream;
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
@@ -25,7 +28,7 @@ pub const POLL_INTERVAL: Duration = Duration::from_secs(1);
 /// trying again.
 const RETRY_DELAY: Duration = Duration::from_secs(30);
 
-/// How long one read or write of the connect handshake may block.
+/// How long the whole connect handshake may take.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// How long a `server_info` call may take.
@@ -183,19 +186,96 @@ struct PulseConn {
     _closer: Closer,
 }
 
-/// `Client::from_env` with a time limit on the handshake.
-fn connect_bounded(name: &CStr) -> Result<PulseConn, ClientError> {
-    let path = socket_path_from_env().ok_or(ClientError::ServerUnavailable)?;
-    let cookie = cookie_path_from_env().and_then(|p| std::fs::read(p).ok());
-    let socket = UnixStream::connect(path)?;
-    socket.set_read_timeout(Some(CONNECT_TIMEOUT))?;
-    socket.set_write_timeout(Some(CONNECT_TIMEOUT))?;
+/// `UnixStream::connect` that never waits: a server whose accept queue is full
+/// fails it at once (EAGAIN), where the blocking call would wait for room.
+fn connect_nonblocking(path: &Path) -> io::Result<UnixStream> {
+    // SAFETY: all zeroes is a valid `sockaddr_un`.
+    let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+    let bytes = path.as_os_str().as_bytes();
+    // The last byte of `sun_path` stays zero and ends the path.
+    if bytes.len() >= addr.sun_path.len() {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    for (to, &from) in addr.sun_path.iter_mut().zip(bytes) {
+        *to = from as libc::c_char;
+    }
+    let kind = libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC;
+    // SAFETY: `socket` takes no pointers.
+    let fd = unsafe { libc::socket(libc::AF_UNIX, kind, 0) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `fd` is a new descriptor that nothing else owns.
+    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+    // SAFETY: `addr` is initialised and the length passed is its own size.
+    let connected = unsafe {
+        libc::connect(
+            fd.as_raw_fd(),
+            (&raw const addr).cast(),
+            size_of::<libc::sockaddr_un>() as libc::socklen_t,
+        )
+    };
+    if connected < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let socket = UnixStream::from(fd);
+    socket.set_nonblocking(false)?;
+    Ok(socket)
+}
+
+/// Runs the blocking `handshake` on `socket`, shutting the socket down if it is
+/// still running after `limit`; the result is then `TimedOut`. A per-read
+/// timeout would not do: a server that trickles its reply restarts it each time.
+fn with_deadline<T>(
+    socket: &UnixStream,
+    limit: Duration,
+    handshake: impl FnOnce() -> Result<T, ClientError>,
+) -> Result<T, ClientError> {
+    let watched = socket.try_clone()?;
+    let (done, wait) = crossbeam_channel::bounded::<()>(0);
+    let watchdog = thread::Builder::new()
+        .name("sink-watch-deadline".into())
+        .spawn(move || {
+            let expired = matches!(
+                wait.recv_timeout(limit),
+                Err(crossbeam_channel::RecvTimeoutError::Timeout)
+            );
+            if expired {
+                let _ = watched.shutdown(Shutdown::Both);
+            }
+            expired
+        })?;
+    let result = handshake();
+    drop(done);
+    if watchdog.join().unwrap_or(true) {
+        return Err(ClientError::Io(io::ErrorKind::TimedOut.into()));
+    }
+    result
+}
+
+/// `Client::from_env` on the socket at `path`, without waiting for a place in
+/// the accept queue and with `limit` for the whole handshake.
+fn connect_bounded(
+    name: &CStr,
+    path: &Path,
+    cookie: Option<Vec<u8>>,
+    limit: Duration,
+) -> Result<PulseConn, ClientError> {
+    let socket = connect_nonblocking(path)?;
     let closer = Closer(socket.try_clone()?);
-    let client = Client::new_unix(name, socket, cookie)?;
+    let client = with_deadline(&closer.0, limit, || Client::new_unix(name, socket, cookie))?;
     Ok(PulseConn {
         client,
         _closer: closer,
     })
+}
+
+/// `connect_bounded` to the server the environment names.
+fn connect_from_env(name: &CStr) -> Result<PulseConn, ClientError> {
+    let path = socket_path_from_env().ok_or(ClientError::ServerUnavailable)?;
+    let cookie = cookie_path_from_env().and_then(|p| std::fs::read(p).ok());
+    connect_bounded(name, &path, cookie, CONNECT_TIMEOUT)
 }
 
 /// Runs `fut` to completion, giving up with `TimedOut` after `limit`.
@@ -215,7 +295,7 @@ fn bounded<T>(
 fn pulse_query() -> impl FnMut() -> Option<String> + Send {
     pulse_query_with(
         || socket_path_from_env().is_some(),
-        || connect_bounded(c"khz-player-sink-watch"),
+        || connect_from_env(c"khz-player-sink-watch"),
         |conn: &PulseConn| bounded(conn.client.server_info(), INFO_TIMEOUT),
         RETRY_DELAY,
     )
@@ -275,7 +355,8 @@ where
 mod tests {
     use super::*;
     use std::future;
-    use std::io::Read;
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixListener;
     use std::sync::atomic::AtomicUsize;
 
     #[test]
@@ -385,6 +466,57 @@ mod tests {
         b.set_read_timeout(Some(Duration::from_secs(1)))
             .expect("read timeout");
         assert_eq!(b.read(&mut [0u8; 8]).expect("no EOF within 1 s"), 0);
+    }
+
+    /// A listening socket in its own temporary directory.
+    fn listener(name: &str) -> (std::path::PathBuf, UnixListener) {
+        let path = crate::config::test_dir(name).join("native");
+        let listener = UnixListener::bind(&path).expect("bind");
+        (path, listener)
+    }
+
+    /// Connects on another thread; fails the test if that takes over `within`.
+    fn connect_within(path: &Path, within: Duration) -> Result<PulseConn, ClientError> {
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        let path = path.to_owned();
+        thread::spawn(move || {
+            let limit = Duration::from_millis(500);
+            let _ = tx.send(connect_bounded(c"test", &path, None, limit));
+        });
+        rx.recv_timeout(within).expect("still connecting")
+    }
+
+    #[test]
+    fn full_accept_queue_fails_the_connect_at_once() {
+        let (path, listener) = listener("sink-full-queue");
+        // A backlog of zero holds one connection that nobody accepts.
+        // SAFETY: `listen` takes no pointers and the descriptor is open.
+        assert_eq!(unsafe { libc::listen(listener.as_raw_fd(), 0) }, 0);
+        let _queued = UnixStream::connect(&path).expect("first connect");
+
+        let got = connect_within(&path, Duration::from_secs(2)).map(drop);
+        assert!(
+            matches!(&got, Err(ClientError::Io(e)) if e.kind() == io::ErrorKind::WouldBlock),
+            "{got:?}"
+        );
+    }
+
+    #[test]
+    fn trickled_reply_ends_the_handshake_at_the_deadline() {
+        let (path, listener) = listener("sink-trickle");
+        thread::spawn(move || {
+            let (mut peer, _) = listener.accept().expect("accept");
+            // Each byte arrives well within the limit; the reply never does.
+            while peer.write_all(&[0]).is_ok() {
+                thread::sleep(Duration::from_millis(200));
+            }
+        });
+
+        let got = connect_within(&path, Duration::from_secs(2)).map(drop);
+        assert!(
+            matches!(&got, Err(ClientError::Io(e)) if e.kind() == io::ErrorKind::TimedOut),
+            "{got:?}"
+        );
     }
 
     #[test]
