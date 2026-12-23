@@ -674,6 +674,29 @@ impl Playlist {
     }
 }
 
+/// Cursor steps shared by the playlist, library and jump tests (D21).
+#[cfg(test)]
+pub(crate) mod cursor_cases {
+    use super::Move;
+
+    /// (from, rows, move, page, expected row)
+    pub(crate) type Case = (Option<usize>, usize, Move, usize, Option<usize>);
+
+    pub(crate) const D21_CASES: &[Case] = &[
+        (None, 5, Move::Last, 3, Some(4)),
+        (None, 5, Move::First, 3, Some(0)),
+        (None, 5, Move::By(1), 3, Some(0)),
+        (None, 5, Move::Page(1), 3, Some(0)),
+        (Some(0), 5, Move::Page(1), 3, Some(2)),
+        (Some(4), 5, Move::Page(-1), 3, Some(2)),
+        (Some(2), 5, Move::First, 3, Some(0)),
+        (Some(2), 5, Move::Last, 3, Some(4)),
+        (Some(9), 5, Move::By(-1), 3, Some(3)),
+        (None, 0, Move::Last, 3, None),
+        (Some(2), 0, Move::First, 3, None),
+    ];
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1078,6 +1101,19 @@ mod tests {
         assert_eq!(Move::By(-1).target(Some(9), 5, 3), Some(3));
         assert_eq!(Move::First.target(Some(2), 0, 3), None);
         assert_eq!(Move::Page(1).target(Some(2), 20, 0), Some(3));
+    }
+
+    #[test]
+    fn d21_cursor_table_playlist() {
+        for &(from, n, mv, page, expected) in cursor_cases::D21_CASES {
+            let case = (from, n, mv, page);
+            let mut p = pl(n);
+            p.cursor = from;
+            assert_eq!(p.move_cursor(mv, page, false), expected, "{case:?}");
+            // An empty list is left alone.
+            let cursor = if n == 0 { from } else { expected };
+            assert_eq!(p.cursor, cursor, "{case:?}");
+        }
     }
 
     #[test]

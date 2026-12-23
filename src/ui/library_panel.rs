@@ -865,6 +865,7 @@ fn selection_menu(ui: &mut Ui, cache: &Cache, row: Row, multi: bool, act: &mut O
 mod tests {
     use super::*;
     use crate::config::test_dir;
+    use crate::playlist::cursor_cases::D21_CASES;
 
     fn track(artist: &str, album: &str, no: u32, title: &str) -> Track {
         Track {
@@ -1923,6 +1924,37 @@ mod tests {
         assert_eq!(key(&mut c, false, TreeKey::SelectAll), None);
         let keys = c.line_keys(false);
         assert_eq!(c.sel.len(), keys.len(), "Ctrl+A selects every visible line");
+    }
+
+    #[test]
+    fn d21_cursor_table_library() {
+        // One artist, one album, three tracks: five visible lines.
+        let lib: Vec<Track> = (1..=3).map(|n| track("a", "b", n, "t")).collect();
+        for &(from, n, mv, page, expected) in D21_CASES {
+            if n == 0 {
+                continue;
+            }
+            let case = (from, n, mv, page);
+            let mut c = Cache::default();
+            refresh(&mut c, &lib, 1, "", &aa());
+            for i in 0..c.groups.len() {
+                c.toggle(Row::Group(i), false);
+            }
+            c.page_rows = page;
+            assert_eq!(c.lines(false).len(), n, "{case:?}");
+            let keys = c.line_keys(false);
+            if let Some(f) = from {
+                c.sel.set_cursor(&keys, f.min(n - 1), false);
+            }
+            key(&mut c, false, TreeKey::Cursor(mv, false));
+            assert_eq!(c.sel.cursor_pos(&keys), expected, "{case:?}");
+        }
+
+        let mut c = Cache::default();
+        key(&mut c, false, TreeKey::Cursor(Move::Last, false));
+        let keys = c.line_keys(false);
+        assert_eq!(c.sel.cursor_pos(&keys), None);
+        assert_eq!(c.scroll_to, None);
     }
 
     #[test]

@@ -161,6 +161,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::playlist::cursor_cases::D21_CASES;
 
     fn track(n: usize, artist: &str, title: &str) -> Track {
         Track {
@@ -202,6 +203,20 @@ mod tests {
         assert_eq!(step_cursor(0, 50, Move::By(-1), 10), 0);
         assert_eq!(step_cursor(3, 0, Move::Last, 10), 0);
         assert_eq!(step_cursor(0, 50, Move::Page(1), 1), 1);
+    }
+
+    #[test]
+    fn d21_cursor_table_jump() {
+        // The jump cursor always exists, so rows without one do not apply.
+        for &(from, n, mv, page, expected) in D21_CASES {
+            let Some(f) = from else { continue };
+            assert_eq!(
+                step_cursor(f, n, mv, page),
+                expected.unwrap_or(0),
+                "{:?}",
+                (from, n, mv, page)
+            );
+        }
     }
 
     #[test]
