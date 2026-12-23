@@ -1,3 +1,4 @@
+mod chain;
 pub mod decoder;
 pub mod dsp;
 pub mod engine;

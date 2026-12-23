@@ -8,10 +8,9 @@ use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, Sender, select};
 
+use crate::audio::chain::Chain;
 use crate::audio::decoder::{Decoder, TrackInfo};
-use crate::audio::resample::Resampler;
 use crate::audio::shared::Shared;
-use crate::audio::stretch::Stretcher;
 use crate::audio::{
     Command, Event, LoadToken, PlayerState, SpeedMode, frames_to_time, snap_speed, time_to_frames,
 };
@@ -67,21 +66,9 @@ type Prefetched = (u64, PathBuf, anyhow::Result<Decoder>);
 
 struct Current {
     decoder: Decoder,
-    resampler: Resampler,
     /// Tags of this track; `Shared` turns them into a factor on every `fill`.
     gain: ReplayGain,
-    /// Set while a Tempo chain plays this track; `None` is the varispeed path.
-    tempo: Option<TempoChain>,
-}
-
-/// State of the stretcher shared by the current track and a same-rate gapless
-/// successor: the successor keeps feeding it, so the boundary is continuous.
-struct TempoChain {
-    stretch: Stretcher,
-    /// Frames the resampler appended to the buffer since its last reset.
-    emitted: u64,
-    /// End of stream reached and the tail not yet drained.
-    held: bool,
+    chain: Chain,
 }
 
 /// A tempo change made in place: from output frame `mark` on, track time
@@ -91,83 +78,6 @@ struct SpeedMark {
     mark: i64,
     track_start: i64,
     speed: f32,
-}
-
-/// Multiplies every sample by `g`.
-fn scale(buf: &mut [f32], g: f32) {
-    for s in buf {
-        *s *= g;
-    }
-}
-
-/// Builds the per-track chain for `in_rate` and `out_rate`. Tempo at a speed
-/// other than 1.0 stretches at the decoder rate and resamples at speed 1.0;
-/// every other case is the varispeed path.
-fn build_chain(
-    in_rate: u32,
-    out_rate: u32,
-    speed: f32,
-    mode: SpeedMode,
-) -> anyhow::Result<(Resampler, Option<TempoChain>)> {
-    if mode == SpeedMode::Tempo && speed != 1.0 {
-        let mut stretch = Stretcher::new(2, in_rate);
-        stretch.set_tempo(speed);
-        let tempo = TempoChain {
-            stretch,
-            emitted: 0,
-            held: false,
-        };
-        Ok((Resampler::new(in_rate, out_rate, 1.0)?, Some(tempo)))
-    } else {
-        Ok((Resampler::new(in_rate, out_rate, speed)?, None))
-    }
-}
-
-/// Replaces the chain with one for the decoder's current rate, `out_rate`,
-/// `speed` and `mode`. Buffered input of the old one is dropped; call
-/// `drain_chain` first to keep it.
-fn rebuild_chain(
-    cur: &mut Current,
-    out_rate: u32,
-    speed: f32,
-    mode: SpeedMode,
-) -> anyhow::Result<()> {
-    let (resampler, tempo) = build_chain(cur.decoder.info.sample_rate, out_rate, speed, mode)?;
-    cur.resampler = resampler;
-    cur.tempo = tempo;
-    Ok(())
-}
-
-/// Clears the stretcher state: the next input behaves like a new chain.
-fn reset_chain(cur: &mut Current) {
-    if let Some(t) = cur.tempo.as_mut() {
-        t.stretch.reset();
-        t.emitted = 0;
-        t.held = false;
-    }
-}
-
-/// Pushes the end-of-stream tail of `cur`'s chain into `buf`: the stretcher's
-/// tail and the resampler's buffered input, then resets the chain. Varispeed
-/// drains only the resampler.
-fn drain_chain(
-    cur: &mut Current,
-    buf: &mut Vec<f32>,
-    stretched: &mut Vec<f32>,
-) -> anyhow::Result<()> {
-    match cur.tempo.as_mut() {
-        Some(t) => {
-            stretched.clear();
-            t.stretch.finish(stretched);
-            cur.resampler.process(stretched, buf)?;
-            cur.resampler.finish(buf)?;
-            t.stretch.reset();
-            t.emitted = 0;
-            t.held = false;
-            Ok(())
-        }
-        None => cur.resampler.finish(buf),
-    }
 }
 
 struct Engine {
@@ -208,8 +118,6 @@ struct Engine {
     buf: Vec<f32>,
     buf_pos: usize,
     scratch: Vec<f32>,
-    /// Output of the stretcher, before the resampler.
-    stretched: Vec<f32>,
     /// Frames pushed to the ring, in the callback's `consumed` domain.
     pushed_total: i64,
     /// A flush was sent and the callback has not acked it yet: nothing may be
@@ -350,7 +258,6 @@ impl Engine {
             buf: Vec::with_capacity(16384),
             buf_pos: 0,
             scratch: Vec::with_capacity(16384),
-            stretched: Vec::with_capacity(16384),
             pushed_total: 0,
             flush_pending: false,
             transitions: VecDeque::new(),
@@ -532,7 +439,7 @@ impl Engine {
     }
 
     fn open_current(&mut self, decoder: Decoder, gain: ReplayGain) -> anyhow::Result<()> {
-        let (resampler, tempo) = build_chain(
+        let chain = Chain::new(
             decoder.info.sample_rate,
             self.out_rate,
             self.speed,
@@ -540,9 +447,8 @@ impl Engine {
         )?;
         self.cur = Some(Current {
             decoder,
-            resampler,
             gain,
-            tempo,
+            chain,
         });
         self.eof = false;
         Ok(())
@@ -682,8 +588,7 @@ impl Engine {
         }
         self.flush();
         let cur = self.cur.as_mut().expect("current");
-        cur.resampler.reset();
-        reset_chain(cur);
+        cur.chain.reset();
         self.eof = false;
         let frames = time_to_frames(reached, self.out_rate, self.speed);
         self.rebase(self.pushed_total - frames);
@@ -720,7 +625,7 @@ impl Engine {
         self.shared.speed.store(speed);
     }
 
-    /// Changes the stretcher tempo in place when a Tempo chain is playing and
+    /// Changes the chain tempo in place when a Tempo chain is playing and
     /// producing output (C2 amendment, yman 184): no flush, no seek, no
     /// `Seeked`; the ring, `buf` and the prefetched decoder are kept. The clock
     /// is rebased and the speed published when `consumed` reaches the mark.
@@ -736,27 +641,13 @@ impl Engine {
         {
             return false;
         }
-        if !self
-            .cur
-            .as_ref()
-            .and_then(|c| c.tempo.as_ref())
-            .is_some_and(|t| !t.held && t.emitted > 0)
-        {
+        let Some(offset) = self.cur.as_mut().and_then(|c| c.chain.change_speed(speed)) else {
             return false;
-        }
-        self.apply_speed_marks();
-        let (in_rate, o_break, emitted) = {
-            let cur = self.cur.as_mut().expect("eligible chain");
-            let t = cur.tempo.as_mut().expect("eligible chain");
-            let in_rate = cur.decoder.info.sample_rate;
-            (in_rate, t.stretch.change_tempo(speed), t.emitted)
         };
-        // Output frame of the change: the chain's start plus the stretcher's
-        // output position there (resampled to the output rate), minus what the
-        // resampler already appended past it.
+        self.apply_speed_marks();
+        // Output frame of the change.
         let out_end = self.pushed_total + ((self.buf.len() - self.buf_pos) / 2) as i64;
-        let mark = out_end - emitted as i64
-            + (o_break as f64 * self.out_rate as f64 / in_rate as f64).round() as i64;
+        let mark = out_end + offset;
         // The track time at the mark follows the last anchor: a pending mark's
         // or the published one's; the chain speed is the newest (C3).
         let (ts_a, s_a) = self
@@ -853,7 +744,14 @@ impl Engine {
             self.transitions.clear();
             return;
         };
-        if let Err(e) = rebuild_chain(cur, self.out_rate, self.speed, self.mode) {
+        let rebuilt = Chain::new(
+            cur.decoder.info.sample_rate,
+            self.out_rate,
+            self.speed,
+            self.mode,
+        )
+        .map(|chain| cur.chain = chain);
+        if let Err(e) = rebuilt {
             let rate = self.out_rate;
             tracing::warn!("resampler for {rate} Hz: {e:#}");
             self.stop();
@@ -980,25 +878,16 @@ impl Engine {
             }
             if self.eof {
                 // A Tempo chain still holds the tail unless the prefetched
-                // successor has the same rate and can carry the chain on.
-                let carry = self.cur.as_ref().is_some_and(|c| {
-                    c.tempo.as_ref().is_some_and(|t| t.held)
-                        && self.next.as_ref().is_some_and(|(_, d, ..)| {
-                            d.info.sample_rate == c.decoder.info.sample_rate
-                        })
-                });
-                if !carry {
-                    let held = self
-                        .cur
+                // successor can carry the chain on.
+                if let Some(cur) = self.cur.as_mut() {
+                    let carry = self
+                        .next
                         .as_ref()
-                        .is_some_and(|c| c.tempo.as_ref().is_some_and(|t| t.held));
-                    if held {
-                        let cur = self.cur.as_mut().expect("held chain");
-                        if let Err(e) = drain_chain(cur, &mut self.buf, &mut self.stretched) {
+                        .is_some_and(|(_, d, ..)| cur.chain.can_carry(d.info.sample_rate));
+                    if !carry && cur.chain.held() {
+                        let g = self.shared.rg_factor(&cur.gain);
+                        if let Err(e) = cur.chain.drain(g, &mut self.buf) {
                             tracing::warn!("chain drain: {e:#}");
-                            if let Some(t) = cur.tempo.as_mut() {
-                                t.held = false;
-                            }
                         }
                         continue;
                     }
@@ -1013,61 +902,37 @@ impl Engine {
                 return;
             };
             let g = self.shared.rg_factor(&cur.gain);
-            let tempo_mode = cur.tempo.is_some();
-            let start = self.buf.len();
             self.scratch.clear();
             match guard(|| cur.decoder.next_frames(&mut self.scratch)) {
                 Ok(true) => {
                     // Chained streams may change rate mid-track: flush the
                     // old rate's tail, then rebuild the chain at the new rate.
-                    if cur.decoder.info.sample_rate != cur.resampler.in_rate() {
-                        let rebuilt = drain_chain(cur, &mut self.buf, &mut self.stretched)
-                            .and_then(|()| {
-                                rebuild_chain(cur, self.out_rate, self.speed, self.mode)
-                            });
+                    if cur.decoder.info.sample_rate != cur.chain.in_rate() {
+                        let rebuilt = cur.chain.drain(g, &mut self.buf).and_then(|()| {
+                            cur.chain = Chain::new(
+                                cur.decoder.info.sample_rate,
+                                self.out_rate,
+                                self.speed,
+                                self.mode,
+                            )?;
+                            Ok(())
+                        });
                         if let Err(e) = rebuilt {
                             tracing::warn!("resampler rebuild: {e:#}");
                             self.eof = true;
-                            if g != 1.0 && !tempo_mode {
-                                scale(&mut self.buf[start..], g);
-                            }
                             continue;
                         }
                     }
-                    match cur.tempo.as_mut() {
-                        Some(t) => {
-                            // ReplayGain goes on the decoded frames, before the
-                            // stretcher: it must not scale the same audio twice.
-                            if g != 1.0 {
-                                scale(&mut self.scratch, g);
-                            }
-                            t.stretch.process(&self.scratch, &mut self.stretched);
-                            let before = self.buf.len();
-                            if let Err(e) = cur.resampler.process(&self.stretched, &mut self.buf) {
-                                tracing::warn!("resampler: {e:#}");
-                                self.eof = true;
-                            }
-                            t.emitted += ((self.buf.len() - before) / 2) as u64;
-                            self.stretched.clear();
-                        }
-                        None => {
-                            if let Err(e) = cur.resampler.process(&self.scratch, &mut self.buf) {
-                                tracing::warn!("resampler: {e:#}");
-                                self.eof = true;
-                            }
-                        }
+                    if let Err(e) = cur.chain.process(&mut self.scratch, g, &mut self.buf) {
+                        tracing::warn!("resampler: {e:#}");
+                        self.eof = true;
                     }
                 }
                 Ok(false) => {
-                    match cur.tempo.as_mut() {
-                        // The stretcher's tail is drained once the successor
-                        // question is settled, in the `eof` branch above.
-                        Some(t) => t.held = true,
-                        None => {
-                            if let Err(e) = cur.resampler.finish(&mut self.buf) {
-                                tracing::warn!("resampler finish: {e:#}");
-                            }
-                        }
+                    // A held tail is drained once the successor question is
+                    // settled, in the `eof` branch above.
+                    if let Err(e) = cur.chain.finish(g, &mut self.buf) {
+                        tracing::warn!("resampler finish: {e:#}");
                     }
                     self.eof = true;
                 }
@@ -1081,9 +946,6 @@ impl Engine {
                     self.eof = true;
                 }
             }
-            if g != 1.0 && !tempo_mode {
-                scale(&mut self.buf[start..], g);
-            }
         }
     }
 
@@ -1094,33 +956,18 @@ impl Engine {
         let info = decoder.info.clone();
         // All frames of the previous track (pushed or still buffered) precede this mark.
         let out_end = self.pushed_total + ((self.buf.len() - self.buf_pos) / 2) as i64;
-        // A held Tempo chain at the same rate is carried over. The stretcher
-        // still holds the predecessor's last input frames, so the successor
-        // starts at the output frame of the predecessor's last input frame,
-        // not at everything emitted so far.
-        let carried = self.cur.as_ref().and_then(|c| {
-            let t = c.tempo.as_ref().filter(|t| t.held)?;
-            if c.decoder.info.sample_rate != decoder.info.sample_rate {
-                return None;
-            }
-            let in_rate = c.decoder.info.sample_rate as f64;
-            Some(
-                out_end
-                    + (t.stretch.expected_out() * self.out_rate as f64 / in_rate).round() as i64
-                    - t.emitted as i64,
-            )
-        });
-        if let Some(mark) = carried {
+        if self
+            .cur
+            .as_ref()
+            .is_some_and(|c| c.chain.can_carry(decoder.info.sample_rate))
+        {
             let old = self.cur.take().expect("carried chain needs a current");
-            let mut tempo = old.tempo;
-            if let Some(t) = tempo.as_mut() {
-                t.held = false;
-            }
+            let mut chain = old.chain;
+            let mark = out_end + chain.carry();
             self.cur = Some(Current {
                 decoder,
-                resampler: old.resampler,
                 gain,
-                tempo,
+                chain,
             });
             self.eof = false;
             self.transitions.push_back((mark, info, gain, token));
@@ -1183,10 +1030,7 @@ impl Engine {
             && self.next.is_none()
             && self.buf_pos >= self.buf.len()
             && consumed >= self.pushed_total
-            && !self
-                .cur
-                .as_ref()
-                .is_some_and(|c| c.tempo.as_ref().is_some_and(|t| t.held))
+            && !self.cur.as_ref().is_some_and(|c| c.chain.held())
         {
             if self.shared.play_until.load(Ordering::Acquire) != u64::MAX {
                 self.flush();
@@ -2022,21 +1866,20 @@ mod tests {
         consume(&e, &mut ring, 0);
 
         e.handle(Command::SetSpeed(1.5));
-        assert!(e.cur.as_ref().unwrap().tempo.is_none());
+        assert!(e.cur.as_ref().unwrap().chain.tempo().is_none());
         e.handle(Command::SetSpeed(1.0));
         e.handle(Command::SetSpeedMode(SpeedMode::Tempo));
         assert_eq!(e.mode, SpeedMode::Tempo);
         assert!(
-            e.cur.as_ref().unwrap().tempo.is_none(),
+            e.cur.as_ref().unwrap().chain.tempo().is_none(),
             "Tempo at 1.0 has no stretcher"
         );
 
         e.handle(Command::SetSpeed(1.5));
-        let tempo = e.cur.as_ref().unwrap().tempo.as_ref().expect("tempo chain");
-        assert_eq!(tempo.stretch.tempo(), 1.5);
+        assert_eq!(e.cur.as_ref().unwrap().chain.tempo(), Some(1.5));
 
         e.handle(Command::SetSpeedMode(SpeedMode::Varispeed));
-        assert!(e.cur.as_ref().unwrap().tempo.is_none());
+        assert!(e.cur.as_ref().unwrap().chain.tempo().is_none());
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -3037,8 +2880,8 @@ mod tests {
         consume(&e, &mut ring, 0);
         assert_eq!(e.out_rate, 48000);
         let cur = e.cur.as_ref().expect("current");
-        assert_eq!(cur.resampler.in_rate(), 44100, "resampler bypassed");
-        assert!(cur.tempo.is_some(), "not in the Tempo chain");
+        assert_eq!(cur.chain.in_rate(), 44100, "resampler bypassed");
+        assert!(cur.chain.tempo().is_some(), "not in the Tempo chain");
         let first_pushed = e.shared.track_start.load(Ordering::Acquire);
         prefetch_now(&mut e, b.clone());
         events.try_iter().for_each(drop);
@@ -3428,13 +3271,6 @@ mod tests {
             track_gain_db: Some(db),
             ..Default::default()
         }
-    }
-
-    #[test]
-    fn scale_multiplies_every_sample() {
-        let mut v = [1.0, -2.0, 0.5, 0.0];
-        scale(&mut v, 0.5);
-        assert_eq!(v, [0.5, -1.0, 0.25, 0.0]);
     }
 
     #[test]
@@ -4679,20 +4515,20 @@ mod tests {
         // Mid-track rate change: the next packet is at 8000 Hz, the resampler still at 16000.
         let out_rate = e.out_rate;
         let cur = e.cur.as_mut().unwrap();
-        cur.resampler.finish(&mut e.buf).unwrap();
-        cur.resampler = Resampler::new(16000, out_rate, 1.0).unwrap();
-        assert_eq!(cur.resampler.in_rate(), 16000);
+        cur.chain.drain(1.0, &mut e.buf).unwrap();
+        cur.chain = Chain::new(16000, out_rate, 1.0, SpeedMode::Varispeed).unwrap();
+        assert_eq!(cur.chain.in_rate(), 16000);
         prefetch_now(&mut e, b.clone());
         events.try_iter().for_each(drop);
         // A full ring stops `fill` before it decodes: drain until the next packet is read.
         for _ in 0..1000 {
             e.fill();
-            if e.cur.as_ref().unwrap().resampler.in_rate() == 8000 {
+            if e.cur.as_ref().unwrap().chain.in_rate() == 8000 {
                 break;
             }
             consume(&e, &mut ring, 777);
         }
-        assert_eq!(e.cur.as_ref().unwrap().resampler.in_rate(), 8000);
+        assert_eq!(e.cur.as_ref().unwrap().chain.in_rate(), 8000);
         assert_eq!(
             e.cur
                 .as_ref()
