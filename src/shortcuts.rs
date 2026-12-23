@@ -1028,13 +1028,15 @@ mod tests {
         s + word
     }
 
-    /// The backtick spans of README's `## Keyboard` section.
+    /// The backtick spans in the key column (first cell) of the table rows in README's
+    /// `## Keyboard` section.
     fn readme_keys(text: &str) -> HashSet<String> {
         text.lines()
             .skip_while(|l| *l != "## Keyboard")
             .skip(1)
             .take_while(|l| !l.starts_with("## "))
-            .flat_map(|l| l.split('`').skip(1).step_by(2))
+            .filter_map(|l| l.strip_prefix('|')?.split('|').next())
+            .flat_map(|cell| cell.split('`').skip(1).step_by(2))
             .map(str::to_owned)
             .collect()
     }
