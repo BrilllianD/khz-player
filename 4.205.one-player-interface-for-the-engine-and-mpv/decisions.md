@@ -30,3 +30,11 @@ why: Rubric: 7-8 files base 2, +2 new interface, +1 fake test infrastructure; ou
 evidence: inferred: file list in slice-18.md Task 1
 result: open
 
+## 2026-12-23T03:29:53Z — Bronnikov Aleksandr
+
+phase: -
+decision: The key test allows one engine command on the mpv run after a Started reply: PrefetchNext(None), asserted exactly; the plan said the engine hears nothing from row 2 on
+why: A started track calls refresh_prefetch, which drops the engine successor on the video backend; this is unchanged behaviour since e390e7c, so the test pins it and still allows nothing else
+evidence: measured: without it the row 't_play while Playing' on mpv failed with [PrefetchNext(None)]
+result: open
+
