@@ -356,34 +356,45 @@ where
         config,
         move |data: &mut [T], _: &cpal::OutputCallbackInfo| st.fill(data),
         move |e| {
-            // A leaked stream changes no shared state.
-            if retired.load(Ordering::Acquire) {
-                return;
-            }
-            match e.kind() {
-                // Xruns can come in bursts; count them and let the engine log the total.
-                cpal::ErrorKind::Xrun => {
-                    shared.xruns.fetch_add(1, Ordering::Relaxed);
-                }
-                // The stream keeps running: no realtime priority, or rerouted
-                // to a new default device.
-                cpal::ErrorKind::RealtimeDenied | cpal::ErrorKind::DeviceChanged => {
-                    tracing::info!("audio stream: {e}");
-                }
-                // Anything else may have stopped the stream (device unplugged,
-                // sound server restarted); the UI reopens the output.
-                _ => {
-                    if shared.device_lost.swap(true, Ordering::AcqRel) {
-                        tracing::debug!("audio stream error: {e}");
-                    } else {
-                        tracing::warn!("audio stream error: {e}");
-                        repaint.request_repaint();
-                    }
-                }
+            if on_stream_error(&shared, &retired, &e) {
+                repaint.request_repaint();
             }
         },
         None,
     )
+}
+
+/// Applies a cpal stream error to `shared`. Returns true when the UI must
+/// repaint: the error is the first to report the device lost.
+fn on_stream_error(shared: &Shared, retired: &AtomicBool, e: &cpal::Error) -> bool {
+    // A leaked stream changes no shared state.
+    if retired.load(Ordering::Acquire) {
+        return false;
+    }
+    match e.kind() {
+        // Xruns can come in bursts; count them and let the engine log the total.
+        cpal::ErrorKind::Xrun => {
+            shared.xruns.fetch_add(1, Ordering::Relaxed);
+            false
+        }
+        // The stream keeps running: no realtime priority, or rerouted
+        // to a new default device.
+        cpal::ErrorKind::RealtimeDenied | cpal::ErrorKind::DeviceChanged => {
+            tracing::info!("audio stream: {e}");
+            false
+        }
+        // Anything else may have stopped the stream (device unplugged,
+        // sound server restarted); the UI reopens the output.
+        _ => {
+            if shared.device_lost.swap(true, Ordering::AcqRel) {
+                tracing::debug!("audio stream error: {e}");
+                false
+            } else {
+                tracing::warn!("audio stream error: {e}");
+                true
+            }
+        }
+    }
 }
 
 /// A callback closure for tests: it fills `data` from `ring` through the real
@@ -945,6 +956,35 @@ mod tests {
         assert!(!shared.flush.load(Ordering::Acquire));
         assert_eq!(ring.slots(), 1024);
         assert!(out.iter().all(|&s| s == 0.0));
+    }
+
+    #[test]
+    fn stream_error_mapping() {
+        use cpal::ErrorKind::{BackendError, DeviceChanged, RealtimeDenied, Xrun};
+        let live = AtomicBool::new(false);
+        let shared = Shared::new(1.0, 0.0);
+        let report = |shared: &Shared, retired: &AtomicBool, kind| {
+            on_stream_error(shared, retired, &cpal::Error::new(kind))
+        };
+        let lost = |shared: &Shared| shared.device_lost.load(Ordering::Acquire);
+        let xruns = |shared: &Shared| shared.xruns.load(Ordering::Relaxed);
+
+        assert!(!report(&shared, &live, Xrun));
+        assert_eq!(xruns(&shared), 1);
+        assert!(!lost(&shared));
+
+        assert!(!report(&shared, &live, DeviceChanged));
+        assert!(!report(&shared, &live, RealtimeDenied));
+        assert_eq!(xruns(&shared), 1);
+        assert!(!lost(&shared));
+
+        assert!(report(&shared, &live, BackendError));
+        assert!(!report(&shared, &live, BackendError));
+        assert!(lost(&shared));
+
+        let fresh = Shared::new(1.0, 0.0);
+        assert!(!report(&fresh, &AtomicBool::new(true), BackendError));
+        assert!(!lost(&fresh));
     }
 
     #[test]
