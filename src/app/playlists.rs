@@ -516,11 +516,7 @@ impl App {
 
     /// The configured library roots, `~` expanded.
     pub(super) fn library_roots(&self) -> Vec<PathBuf> {
-        self.cfg
-            .library_roots
-            .iter()
-            .map(|r| expand_tilde(r))
-            .collect()
+        expand_roots(&self.cfg.library_roots)
     }
 
     pub(super) fn start_scan(&mut self, force: bool) {

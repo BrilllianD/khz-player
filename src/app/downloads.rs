@@ -363,7 +363,7 @@ impl App {
             }
         };
         let folder = self.cfg.download.folder.as_deref().map(expand_tilde);
-        let roots = self.expanded_roots();
+        let roots = self.library_roots();
         let audio = directories::UserDirs::new().and_then(|u| u.audio_dir().map(Path::to_path_buf));
         let Some(dest) = destination(folder.as_deref(), &roots, audio) else {
             self.toast("Download: no destination folder (set download.folder in config.toml)");
@@ -433,14 +433,6 @@ impl App {
         {
             tracing::warn!("download did not stop within {timeout:?}");
         }
-    }
-
-    fn expanded_roots(&self) -> Vec<PathBuf> {
-        self.cfg
-            .library_roots
-            .iter()
-            .map(|r| expand_tilde(r))
-            .collect()
     }
 
     fn start_next_download(&mut self) {
@@ -540,7 +532,7 @@ impl App {
         let list = self.download_list(id);
         self.playlists[list].add([t.clone()]);
         self.after_playlist_edit();
-        let roots = self.expanded_roots();
+        let roots = self.library_roots();
         if inside_root(&path, &roots) {
             if self.db.is_some() {
                 self.dl.pending.push(t);

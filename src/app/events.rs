@@ -505,10 +505,9 @@ impl App {
             return;
         }
         let start_dir = self
-            .cfg
-            .library_roots
-            .first()
-            .map(|r| expand_tilde(r))
+            .library_roots()
+            .into_iter()
+            .next()
             .filter(|d| d.is_dir());
         self.dialog = Some(dialog::spawn(purpose, start_dir, self.ctx.clone()));
     }

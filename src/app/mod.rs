@@ -501,12 +501,7 @@ impl App {
             });
             app.start_next_add();
         }
-        let roots: Vec<PathBuf> = app
-            .cfg
-            .library_roots
-            .iter()
-            .map(|r| expand_tilde(r))
-            .collect();
+        let roots = app.library_roots();
         if needs_rescan(&app.library, || live_roots(&roots)) {
             app.rescan();
         }
@@ -1007,12 +1002,26 @@ pub(crate) fn expand_tilde(p: &Path) -> PathBuf {
     p.to_path_buf()
 }
 
+/// Every root through `expand_tilde`, order kept.
+pub(crate) fn expand_roots(roots: &[PathBuf]) -> Vec<PathBuf> {
+    roots.iter().map(|r| expand_tilde(r)).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::playlist::Move;
     use crate::ui::library_panel::{TreeKey, tree_key};
     use egui::{Key, Modifiers};
+
+    #[test]
+    fn expand_roots_expands_each_root_in_order() {
+        let roots = expand_roots(&[PathBuf::from("~/m"), PathBuf::from("/abs")]);
+        assert_eq!(
+            roots,
+            vec![expand_tilde(Path::new("~/m")), PathBuf::from("/abs")]
+        );
+    }
 
     /// One key press through the chain `App::logic` uses: `frame_actions`' focus flag,
     /// `shortcuts::collect`, then `library_panel::tree_key` splitting tree keys from actions

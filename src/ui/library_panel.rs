@@ -139,11 +139,7 @@ pub fn refresh(cache: &mut Cache, library: &[Track], generation: u64, query: &st
             .collect()
     };
     cache.matches = keep.len();
-    let roots: Vec<PathBuf> = spec
-        .roots
-        .iter()
-        .map(|p| crate::app::expand_tilde(p))
-        .collect();
+    let roots = crate::app::expand_roots(spec.roots);
     let mut tree = views::build(spec.view, library, &keep, &roots);
     if spec.view == LibraryView::TrackList {
         tree.loose = views::sort_tracks(library, &keep, spec.sort, spec.desc);

@@ -100,10 +100,9 @@ fn tree_order(lib: &[Track], keep: &[usize]) -> Vec<usize> {
     order.into_iter().map(|n| keep[n]).collect()
 }
 
-/// Artist > Album nodes for a tree-ordered index list; port of the grouping
-/// loop in `ui::library_panel::refresh`.
-fn artist_nodes(lib: &[Track], order: &[usize], parent: &str) -> Vec<Node> {
-    let keys: Vec<(String, String)> = order
+/// The (artist, album) grouping key of each track in `order`.
+fn group_keys(lib: &[Track], order: &[usize]) -> Vec<(String, String)> {
+    order
         .iter()
         .map(|&i| {
             (
@@ -111,7 +110,12 @@ fn artist_nodes(lib: &[Track], order: &[usize], parent: &str) -> Vec<Node> {
                 group_key(lib[i].group_album()),
             )
         })
-        .collect();
+        .collect()
+}
+
+/// Artist > Album nodes for a tree-ordered index list.
+fn artist_nodes(lib: &[Track], order: &[usize], parent: &str) -> Vec<Node> {
+    let keys = group_keys(lib, order);
     let mut artists: Vec<Node> = Vec::new();
     let mut names: Vec<String> = Vec::new();
     let mut counts: Vec<usize> = Vec::new();
@@ -158,15 +162,7 @@ fn artist_nodes(lib: &[Track], order: &[usize], parent: &str) -> Vec<Node> {
 /// Flat album list: one node per (artist, album) run in tree order.
 fn album_list(lib: &[Track], keep: &[usize]) -> ViewTree {
     let order = tree_order(lib, keep);
-    let keys: Vec<(String, String)> = order
-        .iter()
-        .map(|&i| {
-            (
-                group_key(lib[i].group_artist()),
-                group_key(lib[i].group_album()),
-            )
-        })
-        .collect();
+    let keys = group_keys(lib, &order);
     let mut nodes: Vec<Node> = Vec::new();
     let mut prev: Option<usize> = None;
     for (n, &i) in order.iter().enumerate() {
@@ -631,17 +627,28 @@ mod tests {
                 Some(1),
             ),
             t("/m/z/3.mp3", None, None, None, None, None, None),
+            t(
+                "/m/x/4.mp3",
+                Some("Guest"),
+                Some("Album Artist"),
+                Some("Alb"),
+                None,
+                Some(2000),
+                Some(2),
+            ),
         ];
         let view = build(LibraryView::ArtistAlbum, &lib, &all(&lib), &[]);
         let labels: Vec<&str> = view.nodes.iter().map(|n| n.label.as_str()).collect();
         assert_eq!(
             labels,
             [
-                "Album Artist  (1)",
+                "Album Artist  (2)",
                 "Track Artist  (1)",
                 "Unknown Artist  (1)"
             ]
         );
+        assert_eq!(view.nodes[0].children.len(), 1);
+        assert_eq!(view.nodes[0].children[0].tracks, [0, 3]);
         let unknown = &view.nodes[2];
         assert_eq!(unknown.children.len(), 1);
         assert_eq!(unknown.children[0].label, "Unknown Album");
