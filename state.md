@@ -1,1 +1,1 @@
-Audit epic 193. Slices 1-7, 9-14, 15a, 15b done (follow-up 221). Next: Slice 16a (slice-16a.md, yman 208), then 16b, then 21 (yman 216/217). Next design: 17 (after 16a/16b), 18-20 after deps; Slice 8 waits on yman 190.
+Audit epic 193. Slices 1-7, 9-17, 21 done (follow-ups 220, 221). Next: Slice 18 (yman 205a, scout map slice-18-map.md, then design slice-18.md), then 19 (205b), then 20 (215). Slice 8 waits on yman 190. Owed hand checks: REM/MISC/SORT menus, PipeWire thread count (D15), device unplug/replug.
