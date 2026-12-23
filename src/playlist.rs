@@ -54,12 +54,13 @@ impl Move {
             return Some(if self == Move::Last { n - 1 } else { 0 });
         };
         let f = f.min(n - 1);
-        let clamp = |v: isize| v.clamp(0, n as isize - 1) as usize;
+        // Saturating, so a huge step lands on the first or last row.
+        let clamp = |d: isize| f.saturating_add_signed(d).min(n - 1);
         Some(match self {
-            Move::By(d) => clamp(f as isize + d),
+            Move::By(d) => clamp(d),
             Move::Page(d) => {
-                let step = page.saturating_sub(1).max(1) as isize;
-                clamp(f as isize + d * step)
+                let step = page.saturating_sub(1).max(1);
+                clamp(d.saturating_mul(isize::try_from(step).unwrap_or(isize::MAX)))
             }
             Move::First => 0,
             Move::Last => n - 1,
@@ -1086,6 +1087,14 @@ mod tests {
 
     fn names(p: &Playlist) -> Vec<String> {
         p.tracks.iter().map(|t| t.display_title()).collect()
+    }
+
+    #[test]
+    fn move_target_saturates_huge_steps() {
+        assert_eq!(Move::By(isize::MAX).target(Some(1), 5, 3), Some(4));
+        assert_eq!(Move::By(isize::MIN).target(Some(3), 5, 3), Some(0));
+        assert_eq!(Move::Page(isize::MAX).target(Some(1), 5, 3), Some(4));
+        assert_eq!(Move::Page(isize::MIN).target(Some(3), 5, 3), Some(0));
     }
 
     #[test]
