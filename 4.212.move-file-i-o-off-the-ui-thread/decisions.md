@@ -38,3 +38,11 @@ why: indices go stale when the list is edited while the job runs; AddTarget plus
 evidence: measured: src/app/playlists.rs:265-274 retargets add_job, add_queue and dl.queue
 result: open
 
+## 2026-12-23T01:20:20Z — Bronnikov Aleksandr
+
+phase: -
+decision: A lost reload-only upsert is not retried; only a lost upsert that carried tracks sets reload_owed (168e023)
+why: a job that panics on load would otherwise respawn and toast without end
+evidence: inferred: flush_download_pending starts a new job each frame while reload_owed is set
+result: open
+
