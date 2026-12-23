@@ -21,7 +21,7 @@ use crate::shortcuts::{self, Action};
 use crate::theme::Theme;
 use crate::theme_watch::{self, ThemeWatcher};
 use crate::ui;
-use crate::video::{VideoEvent, VideoPlayer};
+use crate::video::{MpvPort, VideoEvent, VideoPlayer};
 use crate::{fonts, m3u};
 
 mod downloads;
@@ -29,6 +29,7 @@ mod eq;
 mod events;
 mod persist;
 mod playback;
+mod player;
 mod playlists;
 mod transport;
 mod ui_state;
@@ -107,7 +108,9 @@ pub struct App {
 
     pub audio: AudioHandle,
     /// mpv window player, created on the first video track.
-    pub video: Option<VideoPlayer>,
+    pub video: Option<Box<dyn MpvPort>>,
+    /// Creates `video`; tests give a fake.
+    open_video: OpenVideo,
     /// Which backend owns the current track.
     backend: transport::Backend,
     video_cur: Option<transport::VideoCur>,
@@ -228,6 +231,8 @@ pub fn initial_viewport(cfg: &Config) -> (egui::Vec2, egui::Vec2) {
     (window_size(cfg) * z, egui::vec2(ui::MAIN_W, ui::MAIN_H) * z)
 }
 
+type OpenVideo = Box<dyn Fn(egui::Context) -> anyhow::Result<Box<dyn MpvPort>>>;
+
 /// Everything `App::build` needs to assemble an `App`; `App::new` and `App::for_test`
 /// provide the parts, the latter inert.
 struct Parts {
@@ -245,6 +250,7 @@ struct Parts {
     cover_rx: Receiver<events::CoverAnswer>,
     cover_req: Option<crossbeam_channel::Sender<events::CoverRequest>>,
     sink_watch: SinkWatch,
+    open_video: OpenVideo,
 }
 
 /// The ports a test owns instead of a device: sent commands, MPRIS updates, engine clock.
@@ -253,6 +259,7 @@ pub(crate) struct TestPorts {
     pub commands: crossbeam_channel::Receiver<crate::audio::Command>,
     pub mpris: async_channel::Receiver<MprisUpdate>,
     pub shared: std::sync::Arc<crate::audio::Shared>,
+    pub video: crate::video::FakeMpv,
 }
 
 impl App {
@@ -272,6 +279,7 @@ impl App {
             cover_rx,
             cover_req,
             sink_watch,
+            open_video,
         } = p;
         let Session {
             library,
@@ -300,6 +308,7 @@ impl App {
             nerd_font,
             audio,
             video: None,
+            open_video,
             backend: transport::Backend::Engine,
             video_cur: None,
             tokens: transport::LoadTokens::new(),
@@ -365,6 +374,8 @@ impl App {
         let (act_tx, act_rx) = crossbeam_channel::unbounded();
         drop(act_tx);
         let (cover_tx, cover_rx) = crossbeam_channel::unbounded();
+        let video = crate::video::FakeMpv::default();
+        let fake = video.clone();
         let app = Self::build(Parts {
             ctx,
             cfg,
@@ -383,11 +394,13 @@ impl App {
             cover_rx,
             cover_req: None,
             sink_watch: SinkWatch::inert(),
+            open_video: Box::new(move |_| Ok(Box::new(fake.clone()) as Box<dyn MpvPort>)),
         });
         let ports = TestPorts {
             commands,
             mpris: up_rx,
             shared,
+            video,
         };
         (app, ports)
     }
@@ -452,6 +465,7 @@ impl App {
             cover_rx,
             cover_req,
             sink_watch,
+            open_video: Box::new(|ctx| Ok(Box::new(VideoPlayer::new(ctx)?) as Box<dyn MpvPort>)),
         });
         app.push_eq();
         app.publish_replay_gain();

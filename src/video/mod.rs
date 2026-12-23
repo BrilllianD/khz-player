@@ -1,11 +1,35 @@
 //! Video playback in a separate mpv window (libmpv, feature `video`). Without the feature
 //! `VideoPlayer` is a stub whose `new` fails, so callers fall back to audio only.
 
+use std::path::Path;
+use std::time::Duration;
+
 #[cfg_attr(not(feature = "video"), allow(dead_code))]
 mod events;
 #[cfg_attr(not(feature = "video"), allow(dead_code))]
 mod hypr;
 pub use events::VideoEvent;
+
+/// The mpv calls the app makes; `VideoPlayer` and the test fake implement it.
+pub trait MpvPort {
+    fn load(&self, path: &Path, play: bool, start: Duration);
+    fn play(&self);
+    fn pause(&self);
+    fn stop(&self);
+    fn seek(&self, to: Duration);
+    fn seek_rel(&self, ms: i64);
+    fn set_volume(&self, v: f32, sleep_gain: f32);
+    fn set_speed(&self, speed: f32, pitch_correction: bool);
+    fn set_device(&self, dev: Option<&str>);
+    fn raise(&self);
+    fn position(&self) -> Duration;
+    fn poll(&self) -> Vec<VideoEvent>;
+}
+
+#[cfg(test)]
+mod fake;
+#[cfg(test)]
+pub(crate) use fake::{FakeMpv, MpvCall};
 
 #[cfg(feature = "video")]
 mod player;
@@ -20,7 +44,7 @@ mod stub {
     use std::path::Path;
     use std::time::Duration;
 
-    use super::VideoEvent;
+    use super::{MpvPort, VideoEvent};
 
     /// Placeholder in builds without the `video` feature; it cannot be constructed.
     pub struct VideoPlayer {
@@ -31,40 +55,43 @@ mod stub {
         pub fn new(_repaint: egui::Context) -> anyhow::Result<Self> {
             Err(anyhow::anyhow!("built without the video feature"))
         }
-        pub fn load(&self, _path: &Path, _play: bool, _start: Duration) {
+    }
+
+    impl MpvPort for VideoPlayer {
+        fn load(&self, _path: &Path, _play: bool, _start: Duration) {
             match self.never {}
         }
-        pub fn play(&self) {
+        fn play(&self) {
             match self.never {}
         }
-        pub fn pause(&self) {
+        fn pause(&self) {
             match self.never {}
         }
-        pub fn stop(&self) {
+        fn stop(&self) {
             match self.never {}
         }
-        pub fn seek(&self, _to: Duration) {
+        fn seek(&self, _to: Duration) {
             match self.never {}
         }
-        pub fn seek_rel(&self, _ms: i64) {
+        fn seek_rel(&self, _ms: i64) {
             match self.never {}
         }
-        pub fn set_volume(&self, _v: f32, _sleep_gain: f32) {
+        fn set_volume(&self, _v: f32, _sleep_gain: f32) {
             match self.never {}
         }
-        pub fn set_speed(&self, _speed: f32, _pitch_correction: bool) {
+        fn set_speed(&self, _speed: f32, _pitch_correction: bool) {
             match self.never {}
         }
-        pub fn set_device(&self, _dev: Option<&str>) {
+        fn set_device(&self, _dev: Option<&str>) {
             match self.never {}
         }
-        pub fn raise(&self) {
+        fn raise(&self) {
             match self.never {}
         }
-        pub fn position(&self) -> Duration {
+        fn position(&self) -> Duration {
             match self.never {}
         }
-        pub fn poll(&self) -> Vec<VideoEvent> {
+        fn poll(&self) -> Vec<VideoEvent> {
             match self.never {}
         }
     }

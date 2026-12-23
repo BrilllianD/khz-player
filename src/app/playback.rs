@@ -287,10 +287,8 @@ impl App {
     /// The one path for the fade gain, so the engine and mpv cannot differ.
     fn set_sleep_gain(&mut self, g: f32) {
         self.sleep_gain = g;
-        self.audio.set_sleep_gain(g);
-        if let Some(video) = &self.video {
-            video.set_volume(self.cfg.volume, g);
-        }
+        let v = self.cfg.volume;
+        self.for_each_player(|p| p.set_sleep_gain(v, g));
     }
 
     pub(super) fn handle_sleep(&mut self, now: Instant) {
@@ -327,10 +325,8 @@ impl App {
     pub fn set_volume(&mut self, v: f32) {
         let Some(v) = volume_input(v) else { return };
         self.cfg.volume = v;
-        self.audio.set_volume(v);
-        if let Some(video) = &self.video {
-            video.set_volume(v, self.sleep_gain);
-        }
+        let sleep_gain = self.sleep_gain;
+        self.for_each_player(|p| p.set_volume(v, sleep_gain));
         self.mpris.send(MprisUpdate::Volume(v as f64));
         self.mark_cfg();
     }
@@ -350,17 +346,15 @@ impl App {
     }
 
     /// `v` is on the grid. Equal to `cfg.speed`: nothing. Otherwise
-    /// `update_cfg(|c| c.speed = v)`, `self.audio.set_speed(v)`, in that order, then mpv's
-    /// speed and the MPRIS anchor and rate. The engine keeps the prefetched successor.
+    /// `update_cfg(|c| c.speed = v)`, the players (engine, then mpv), then the MPRIS
+    /// anchor and rate. The engine keeps the prefetched successor.
     fn apply_speed(&mut self, v: f32) {
         if v == self.cfg.speed {
             return;
         }
         self.update_cfg(|c| c.speed = v);
-        self.audio.set_speed(v);
-        if let Some(video) = &self.video {
-            video.set_speed(v, self.cfg.speed_mode == SpeedMode::Tempo);
-        }
+        let m = self.cfg.speed_mode;
+        self.for_each_player(|p| p.set_speed(v, m));
         // The engine re-anchor emits no Seeked, so clients get a fresh anchor with the
         // new rate. Send it before `Rate`: a client that reads Position in reaction
         // to the rate change must not see the old anchor.
@@ -371,17 +365,15 @@ impl App {
     }
 
     /// Stores the speed mode; equal to `cfg.speed_mode`: nothing. Otherwise
-    /// `update_cfg`, `self.audio.set_speed_mode(m)`, mpv's pitch flag and a fresh MPRIS
-    /// anchor, in that order.
+    /// `update_cfg`, the players (engine, then mpv) and a fresh MPRIS anchor, in that
+    /// order.
     pub fn set_speed_mode(&mut self, m: SpeedMode) {
         if m == self.cfg.speed_mode {
             return;
         }
         self.update_cfg(|c| c.speed_mode = m);
-        self.audio.set_speed_mode(m);
-        if let Some(video) = &self.video {
-            video.set_speed(self.cfg.speed, m == SpeedMode::Tempo);
-        }
+        let s = self.cfg.speed;
+        self.for_each_player(|p| p.set_speed_mode(s, m));
         // Like a speed change, the engine re-anchors without emitting Seeked.
         self.mpris.send(MprisUpdate::Position(self.position()));
     }

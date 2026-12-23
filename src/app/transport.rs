@@ -1,6 +1,9 @@
+use super::player::{EnginePlayer, MpvPlayer, Play, Player};
 use super::*;
 use crate::audio::{Command, LoadToken, SpeedMode};
 use crate::library::ReplayGain;
+
+pub(super) use super::player::VideoCur;
 
 /// Which backend plays the current track.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -66,19 +69,6 @@ impl Deferred {
             Self::Load { path, .. } | Self::Resume { path, .. } | Self::Reenable { path } => path,
         }
     }
-}
-
-/// What the engine keeps internally for a track, kept here for one played by mpv.
-pub(super) struct VideoCur {
-    pub(super) path: PathBuf,
-    /// For a reload after stop or end.
-    pub(super) gain: ReplayGain,
-    /// mpv holds the file (false after `t_stop`, `Ended`, `WindowClosed`).
-    pub(super) loaded: bool,
-    /// The last load asked to play (decides skip on a load error).
-    pub(super) play: bool,
-    /// State to enter on `Started`: Playing, Stopped (load paused) or Paused (resume).
-    pub(super) initial: PlayerState,
 }
 
 /// App side of the engine's load tokens (contract C1). A token is issued per
@@ -269,20 +259,15 @@ impl App {
                 if !self.ensure_video() {
                     return;
                 }
-                self.tokens.begin();
-                let initial = if play {
-                    PlayerState::Playing
-                } else {
-                    PlayerState::Paused
-                };
-                self.load_video(path, play, at, gain, initial);
+                let token = self.tokens.begin();
+                self.resume_on(Backend::Video, path, at, gain, play, token);
             }
             Reopen::Load => {
                 if !self.ensure_video() {
                     return;
                 }
-                self.tokens.begin();
-                self.load_video(path, false, Duration::ZERO, gain, PlayerState::Stopped);
+                let token = self.tokens.begin();
+                self.load_on(Backend::Video, path, false, gain, token);
             }
         }
     }
@@ -388,12 +373,7 @@ impl App {
             match self.deferred.take() {
                 Some(Deferred::Load { path, play, gain }) => {
                     let token = self.tokens.begin();
-                    self.send_to_engine(Command::Load {
-                        path,
-                        play,
-                        gain,
-                        token,
-                    });
+                    self.load_on(Backend::Engine, path, play, gain, token);
                 }
                 Some(Deferred::Resume {
                     path,
@@ -446,7 +426,7 @@ impl App {
         if self.video.is_some() {
             return true;
         }
-        match VideoPlayer::new(self.ctx.clone()) {
+        match (self.open_video)(self.ctx.clone()) {
             Ok(v) => {
                 v.set_volume(self.cfg.volume, self.sleep_gain);
                 v.set_device(self.cfg.output_device.as_deref());
@@ -468,36 +448,55 @@ impl App {
         self.video = None;
         self.video_cur = None;
         self.backend = Backend::Engine;
-        // The engine was stopped by load_video and may emit no StateChanged
+        // The engine was stopped by switch_to and may emit no StateChanged
         // (a failed load), so do not keep the video's state.
         self.set_state(PlayerState::Stopped);
     }
 
-    /// Switches to mpv for a new track and loads it.
-    fn load_video(
+    /// The player of `b`, borrowing what it drives.
+    fn player(&mut self, b: Backend) -> Box<dyn Player + '_> {
+        match b {
+            Backend::Engine => Box::new(EnginePlayer(&self.audio)),
+            Backend::Video => Box::new(MpvPlayer {
+                port: self.video.as_deref(),
+                cur: &mut self.video_cur,
+                speed: self.cfg.speed,
+                tempo: self.cfg.speed_mode == SpeedMode::Tempo,
+            }),
+        }
+    }
+
+    /// `f` on the engine, then on mpv while it is open.
+    pub(super) fn for_each_player(&mut self, mut f: impl FnMut(&mut dyn Player)) {
+        f(self.player(Backend::Engine).as_mut());
+        if self.video.is_some() {
+            f(self.player(Backend::Video).as_mut());
+        }
+    }
+
+    /// Hands the current track over to `b`, silencing the other backend.
+    fn switch_to(&mut self, b: Backend) {
+        match (self.backend, b) {
+            (Backend::Engine, Backend::Video) => {
+                self.audio.send(Command::Stop);
+                self.audio.send(Command::PrefetchNext(None));
+                self.backend = Backend::Video;
+            }
+            (Backend::Video, Backend::Engine) => self.leave_video(),
+            (Backend::Engine, Backend::Engine) | (Backend::Video, Backend::Video) => {}
+        }
+    }
+
+    fn load_on(
         &mut self,
+        b: Backend,
         path: PathBuf,
         play: bool,
-        at: Duration,
         gain: ReplayGain,
-        initial: PlayerState,
+        token: LoadToken,
     ) {
-        if self.backend == Backend::Engine {
-            self.audio.send(Command::Stop);
-            self.audio.send(Command::PrefetchNext(None));
-        }
-        self.backend = Backend::Video;
-        if let Some(v) = &self.video {
-            v.set_speed(self.cfg.speed, self.cfg.speed_mode == SpeedMode::Tempo);
-            v.load(&path, play, at);
-        }
-        self.video_cur = Some(VideoCur {
-            path,
-            gain,
-            loaded: true,
-            play,
-            initial,
-        });
+        self.switch_to(b);
+        self.player(b).load(path, play, gain, token);
     }
 
     pub fn backend(&self) -> Backend {
@@ -528,36 +527,16 @@ impl App {
         {
             *play = true;
         }
-        if self.backend != Backend::Video {
-            self.audio.send(Command::Play);
-            return;
-        }
-        let Some(cur) = &self.video_cur else { return };
-        match self.state {
-            PlayerState::Playing => {
-                if let Some(v) = &self.video {
-                    v.seek(Duration::ZERO);
-                }
-            }
-            PlayerState::Paused => {
-                if let Some(v) = &self.video {
-                    v.play();
-                }
-            }
-            PlayerState::Stopped => {
-                if cur.loaded {
-                    if let Some(v) = &self.video {
-                        v.play();
-                    }
-                } else if !matches!(
-                    self.deferred,
-                    Some(Deferred::Load { .. } | Deferred::Resume { .. })
-                ) {
-                    // A reload here would replace the newer track that waits for its probe.
-                    let (path, gain) = (cur.path.clone(), cur.gain);
-                    self.t_load(path, true, gain);
-                }
-            }
+        let (backend, state) = (self.backend, self.state);
+        let done = self.player(backend).play(state);
+        // A reload here would replace the newer track that waits for its probe.
+        if let Play::Reload { path, gain } = done
+            && !matches!(
+                self.deferred,
+                Some(Deferred::Load { .. } | Deferred::Resume { .. })
+            )
+        {
+            self.t_load(path, true, gain);
         }
     }
 
@@ -568,53 +547,30 @@ impl App {
         {
             *play = false;
         }
-        if self.backend != Backend::Video {
-            self.audio.send(Command::Pause);
-        } else if self.state == PlayerState::Playing
-            && let Some(v) = &self.video
-        {
-            v.pause();
-        }
+        let (backend, state) = (self.backend, self.state);
+        self.player(backend).pause(state);
     }
 
     /// Stop playback and unload the track.
     pub fn t_stop(&mut self) {
         self.deferred = None;
-        if self.backend != Backend::Video {
-            self.audio.send(Command::Stop);
-            return;
+        let backend = self.backend;
+        let entered = self.player(backend).stop();
+        if let Some(state) = entered {
+            self.set_state(state);
         }
-        let Some(cur) = &mut self.video_cur else {
-            return;
-        };
-        cur.loaded = false;
-        if let Some(v) = &self.video {
-            v.stop();
-        }
-        // mpv sends no event for a stop.
-        self.set_state(PlayerState::Stopped);
     }
 
     /// Seek to an absolute position.
     pub fn t_seek(&mut self, to: Duration) {
-        if self.backend != Backend::Video {
-            self.audio.send(Command::Seek(to));
-        } else if self.video_cur.as_ref().is_some_and(|c| c.loaded)
-            && let Some(v) = &self.video
-        {
-            v.seek(to);
-        }
+        let backend = self.backend;
+        self.player(backend).seek(to);
     }
 
     /// Seek relative to the current position, in milliseconds.
     pub fn t_seek_rel(&mut self, ms: i64) {
-        if self.backend != Backend::Video {
-            self.audio.send(Command::SeekRelMs(ms));
-        } else if self.video_cur.as_ref().is_some_and(|c| c.loaded)
-            && let Some(v) = &self.video
-        {
-            v.seek_rel(ms);
-        }
+        let backend = self.backend;
+        self.player(backend).seek_rel(ms);
     }
 
     /// Load a track, playing it at once when `play` is set.
@@ -626,22 +582,7 @@ impl App {
             return;
         };
         self.deferred = None;
-        match backend {
-            Backend::Engine => self.send_to_engine(Command::Load {
-                path,
-                play,
-                gain,
-                token,
-            }),
-            Backend::Video => {
-                let initial = if play {
-                    PlayerState::Playing
-                } else {
-                    PlayerState::Stopped
-                };
-                self.load_video(path, play, Duration::ZERO, gain, initial);
-            }
-        }
+        self.load_on(backend, path, play, gain, token);
     }
 
     /// Load a track paused at position `at`.
@@ -668,42 +609,15 @@ impl App {
 
     fn resume_on(
         &mut self,
-        backend: Backend,
+        b: Backend,
         path: PathBuf,
         at: Duration,
         gain: ReplayGain,
         play: bool,
         token: LoadToken,
     ) {
-        match backend {
-            Backend::Engine => {
-                self.send_to_engine(Command::Resume {
-                    path,
-                    at,
-                    gain,
-                    token,
-                });
-                if play {
-                    self.audio.send(Command::Play);
-                }
-            }
-            Backend::Video => {
-                let initial = if play {
-                    PlayerState::Playing
-                } else {
-                    PlayerState::Paused
-                };
-                self.load_video(path, play, at, gain, initial);
-            }
-        }
-    }
-
-    /// Sends a load or resume to the engine, taking over from mpv first.
-    fn send_to_engine(&mut self, cmd: Command) {
-        if self.backend == Backend::Video {
-            self.leave_video();
-        }
-        self.audio.send(cmd);
+        self.switch_to(b);
+        self.player(b).resume(path, at, gain, play, token);
     }
 
     /// Tell the engine which track to prefetch for gapless playback (engine only).

@@ -14,7 +14,7 @@ use libmpv2::{Format, Mpv, mpv_end_file_reason, mpv_error};
 use super::events::{
     EndReason, Mapper, Raw, VideoEvent, mpv_audio_device, mpv_secs, mpv_sleep_volume,
 };
-use super::hypr;
+use super::{MpvPort, hypr};
 
 const WAIT_SECS: f64 = 0.5;
 
@@ -117,10 +117,12 @@ impl VideoPlayer {
             tracing::debug!("mpv {what}: {}", error_text(&e));
         }
     }
+}
 
+impl MpvPort for VideoPlayer {
     /// Loads `path` replacing the current file; `start` and `pause` are set as properties
     /// because the argument position of `loadfile` per-file options differs between mpv versions.
-    pub fn load(&self, path: &Path, play: bool, start: Duration) {
+    fn load(&self, path: &Path, play: bool, start: Duration) {
         if !self.alive() {
             return;
         }
@@ -153,25 +155,25 @@ impl VideoPlayer {
         }
     }
 
-    pub fn play(&self) {
+    fn play(&self) {
         if self.alive() {
             Self::log("play", self.mpv.set_property("pause", false));
         }
     }
 
-    pub fn pause(&self) {
+    fn pause(&self) {
         if self.alive() {
             Self::log("pause", self.mpv.set_property("pause", true));
         }
     }
 
-    pub fn stop(&self) {
+    fn stop(&self) {
         if self.alive() {
             Self::log("stop", self.mpv.command("stop", &[]));
         }
     }
 
-    pub fn seek(&self, to: Duration) {
+    fn seek(&self, to: Duration) {
         if self.alive() {
             Self::log(
                 "seek",
@@ -180,21 +182,21 @@ impl VideoPlayer {
         }
     }
 
-    pub fn seek_rel(&self, ms: i64) {
+    fn seek_rel(&self, ms: i64) {
         if self.alive() {
             let s = format!("{:.3}", ms as f64 / 1000.0);
             Self::log("seek", self.mpv.command("seek", &[&s, "relative"]));
         }
     }
 
-    pub fn set_volume(&self, v: f32, sleep_gain: f32) {
+    fn set_volume(&self, v: f32, sleep_gain: f32) {
         if self.alive() {
             let volume = mpv_sleep_volume(v, sleep_gain);
             Self::log("volume", self.mpv.set_property("volume", volume));
         }
     }
 
-    pub fn set_speed(&self, speed: f32, pitch_correction: bool) {
+    fn set_speed(&self, speed: f32, pitch_correction: bool) {
         if self.alive() {
             Self::log("speed", self.mpv.set_property("speed", f64::from(speed)));
             Self::log(
@@ -205,7 +207,7 @@ impl VideoPlayer {
         }
     }
 
-    pub fn set_device(&self, dev: Option<&str>) {
+    fn set_device(&self, dev: Option<&str>) {
         if self.alive() {
             Self::log(
                 "audio-device",
@@ -217,7 +219,7 @@ impl VideoPlayer {
 
     /// On Hyprland focuses the window through its socket on a background thread; elsewhere
     /// toggling `ontop` raises on X11 and other Wayland compositors decide.
-    pub fn raise(&self) {
+    fn raise(&self) {
         if !self.alive() {
             return;
         }
@@ -233,11 +235,11 @@ impl VideoPlayer {
         Self::log("ontop", self.mpv.set_property("ontop", false));
     }
 
-    pub fn position(&self) -> Duration {
+    fn position(&self) -> Duration {
         Duration::from_millis(self.pos_ms.load(Ordering::Relaxed))
     }
 
-    pub fn poll(&self) -> Vec<VideoEvent> {
+    fn poll(&self) -> Vec<VideoEvent> {
         self.rx.try_iter().collect()
     }
 }
@@ -390,6 +392,7 @@ fn error_text(e: &libmpv2::Error) -> String {
 mod tests {
     use super::*;
     use crate::audio::decoder::fixtures::ffmpeg_fixture;
+    use crate::video::MpvPort;
     use std::time::Instant;
 
     const NULL_OUT: &[(&str, &str)] = &[("vo", "null"), ("ao", "null"), ("force-window", "no")];
