@@ -40,9 +40,8 @@ pub fn parse_bytes(bytes: &[u8], base_dir: &Path) -> Vec<Entry> {
                 .split_whitespace()
                 .next()
                 .and_then(|d| d.parse::<f64>().ok())
-                .filter(|d| d.is_finite())
-                .map(|d| d as i64)
-                .filter(|&d| d >= 0);
+                .filter(|d| d.is_finite() && *d >= 0.0)
+                .map(|d| d as i64);
             pending = Some((dur, title));
             continue;
         }
@@ -202,14 +201,15 @@ mod tests {
     #[test]
     fn extinf_nan_has_no_duration() {
         let e = parse(
-            "#EXTINF:nan,T\na.mp3\n#EXTINF:inf,U\nb.mp3\n",
+            "#EXTINF:nan,T\na.mp3\n#EXTINF:inf,U\nb.mp3\n#EXTINF:-0.5,V\nc.mp3\n",
             Path::new("/m"),
         );
-        assert_eq!(e.len(), 2);
+        assert_eq!(e.len(), 3);
         assert_eq!(e[0].duration_secs, None);
         assert_eq!(e[0].title.as_deref(), Some("T"));
         assert_eq!(e[1].duration_secs, None);
         assert_eq!(e[1].title.as_deref(), Some("U"));
+        assert_eq!(e[2].duration_secs, None);
     }
 
     #[test]

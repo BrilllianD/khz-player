@@ -589,9 +589,8 @@ impl Decoder {
         let lead = self
             .time_base
             .and_then(|tb| tb.calc_time(Timestamp::new(start)))
-            .map_or(Duration::ZERO, |t| {
-                Duration::from_secs_f64(t.as_secs_f64().max(0.0))
-            });
+            .and_then(|t| Duration::try_from_secs_f64(t.as_secs_f64().max(0.0)).ok())
+            .unwrap_or(Duration::ZERO);
         let seeked = match target {
             Some((k, reader, setup, seeked)) => {
                 self.reader = reader;
@@ -613,7 +612,7 @@ impl Decoder {
                 let ticks = seeked.required_ts.get().saturating_sub(start);
                 tb.calc_time(Timestamp::new(ticks))
             })
-            .map(|t| Duration::from_secs_f64(t.as_secs_f64().max(0.0)))
+            .and_then(|t| Duration::try_from_secs_f64(t.as_secs_f64().max(0.0)).ok())
             .unwrap_or(pos);
         Ok(base + reached)
     }

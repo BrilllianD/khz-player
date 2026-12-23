@@ -227,11 +227,21 @@ for arr in depends optdepends; do
         exit 1
     }
 done
+# `declare -f` prints package() without comments, so a commented-out install does not count.
+installs_license() {
+    ( source "$1" && declare -f package ) |
+        grep -E '^[[:space:]]*install .*LICENSE"? "\$pkgdir/usr/share/licenses/\$pkgname/LICENSE";?$' >/dev/null
+}
 for pkgbuild in "$repo/packaging/arch/PKGBUILD" "$repo/packaging/arch/khz-player/PKGBUILD"; do
-    grep -qF 'usr/share/licenses/$pkgname/LICENSE' "$pkgbuild" || {
+    installs_license "$pkgbuild" || {
         echo "FAIL: $pkgbuild does not install LICENSE" >&2
         exit 1
     }
+    sed '/^[[:space:]]*install .*LICENSE/s/^/# /' "$pkgbuild" >"$root/PKGBUILD.commented"
+    if installs_license "$root/PKGBUILD.commented"; then
+        echo "FAIL: LICENSE check accepts a commented-out install in $pkgbuild" >&2
+        exit 1
+    fi
 done
 top=$(sed -n 's/^## \([0-9][0-9.]*\) — \([0-9-]*\)$/\1 \2/p' "$repo/CHANGELOG.md" | head -1)
 [ -n "$top" ] || {
