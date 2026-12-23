@@ -42,6 +42,15 @@ pub enum Move {
     Last,
 }
 
+/// What `Playlist::sort` orders by; text keys ignore case.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SortKey {
+    Title,
+    Artist,
+    Album,
+    Path,
+}
+
 /// Modifier keys held during a row click.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ClickMods {
@@ -288,6 +297,30 @@ impl Playlist {
         let mut order: Vec<usize> = (0..self.len()).collect();
         order.sort_by(|&a, &b| cmp(&self.tracks[a], &self.tracks[b]));
         self.reorder(order);
+    }
+
+    /// Sorts by `key`; rows that compare equal keep their order.
+    pub fn sort(&mut self, key: SortKey) {
+        let lc = |s: &Option<String>| s.as_deref().unwrap_or("").to_lowercase();
+        match key {
+            SortKey::Title => self.sort_by(|a, b| {
+                a.display_title()
+                    .to_lowercase()
+                    .cmp(&b.display_title().to_lowercase())
+            }),
+            SortKey::Artist => self.sort_by(|a, b| {
+                (lc(&a.artist), lc(&a.album), a.disc_no, a.track_no).cmp(&(
+                    lc(&b.artist),
+                    lc(&b.album),
+                    b.disc_no,
+                    b.track_no,
+                ))
+            }),
+            SortKey::Album => self.sort_by(|a, b| {
+                (lc(&a.album), a.disc_no, a.track_no).cmp(&(lc(&b.album), b.disc_no, b.track_no))
+            }),
+            SortKey::Path => self.sort_by(|a, b| a.path.cmp(&b.path)),
+        }
     }
 
     /// Moves the tracks into `order` (`order[new] = old`) and takes current,
@@ -1631,5 +1664,60 @@ mod tests {
                 }
             }
         }
+    }
+
+    fn paths(p: &Playlist) -> Vec<&str> {
+        p.tracks.iter().map(|t| t.path.to_str().unwrap()).collect()
+    }
+
+    #[test]
+    fn sort_by_artist_orders_album_disc_track() {
+        let mut p = Playlist::new("t");
+        let rows = [
+            ("B", "x", 1, 1),
+            ("a", "y", 1, 1),
+            ("a", "x", 2, 1),
+            ("a", "x", 1, 2),
+            ("A", "x", 1, 1),
+        ];
+        p.add(
+            rows.iter()
+                .enumerate()
+                .map(|(i, &(artist, album, disc, track))| Track {
+                    artist: Some(artist.into()),
+                    album: Some(album.into()),
+                    disc_no: Some(disc),
+                    track_no: Some(track),
+                    ..Track::from_path(PathBuf::from(format!("/m/{i}")))
+                }),
+        );
+        p.sort(SortKey::Artist);
+        assert_eq!(paths(&p), ["/m/4", "/m/3", "/m/2", "/m/1", "/m/0"]);
+    }
+
+    #[test]
+    fn sort_by_title_album_and_path() {
+        let track = |path: &str, title: &str, album: Option<&str>| Track {
+            title: Some(title.into()),
+            album: album.map(Into::into),
+            ..Track::from_path(PathBuf::from(path))
+        };
+        let mut start = Playlist::new("t");
+        start.add([
+            track("/m/c", "beta", Some("Y")),
+            track("/m/a", "Gamma", None),
+            track("/m/d", "alpha", Some("x")),
+            track("/m/b", "Beta", Some("X")),
+        ]);
+        let sorted = |key| {
+            let mut p = start.clone();
+            p.sort(key);
+            paths(&p).join(" ")
+        };
+        // "beta" and "Beta" are equal keys and keep their input order.
+        assert_eq!(sorted(SortKey::Title), "/m/d /m/c /m/b /m/a");
+        // No album sorts first; "x" and "X" are equal keys.
+        assert_eq!(sorted(SortKey::Album), "/m/a /m/d /m/b /m/c");
+        assert_eq!(sorted(SortKey::Path), "/m/a /m/b /m/c /m/d");
     }
 }

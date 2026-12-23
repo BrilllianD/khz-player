@@ -17,17 +17,7 @@ pub fn request(app: &mut App, c: Confirm) {
 fn run(app: &mut App, c: Confirm) {
     match c {
         Confirm::DeletePlaylist(i) => app.delete_playlist(i),
-        Confirm::ClearPlaylist(i) => {
-            let cleared = if let Some(p) = app.playlists.get_mut(i) {
-                p.clear();
-                true
-            } else {
-                false
-            };
-            if cleared {
-                app.after_playlist_edit();
-            }
-        }
+        Confirm::ClearPlaylist(i) => app.clear_playlist(i),
     }
 }
 

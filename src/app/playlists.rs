@@ -373,6 +373,19 @@ impl App {
         self.refresh_prefetch();
     }
 
+    /// Runs `f` on list `i`, then `after_playlist_edit`; no list `i`, no-op.
+    pub fn edit_playlist(&mut self, i: usize, f: impl FnOnce(&mut Playlist)) {
+        let Some(p) = self.playlists.get_mut(i) else {
+            return;
+        };
+        f(p);
+        self.after_playlist_edit();
+    }
+
+    pub fn clear_playlist(&mut self, i: usize) {
+        self.edit_playlist(i, Playlist::clear);
+    }
+
     pub fn remove_selected(&mut self) {
         // Removing the playing row keeps it playing; the playlist then continues
         // from the row that followed it, which after_playlist_edit prefetches.
@@ -942,5 +955,26 @@ mod tests {
         assert_eq!(app.playlists[1].name, "C");
         assert_eq!(names(&app, 0), both);
         assert_eq!(names(&app, 1), both);
+    }
+
+    #[test]
+    fn clear_playlist_empties_and_marks_cfg() {
+        let mut cfg = crate::config::Config::default();
+        cfg.video.enabled = false;
+        let (mut app, _ports) = App::for_test(cfg, None);
+        let mut pl = Playlist::new("A");
+        pl.add(
+            (0..3).map(|i| crate::library::Track::from_path(PathBuf::from(format!("/m/{i}.mp3")))),
+        );
+        app.playlists = vec![pl];
+        app.cfg_changed = None;
+
+        app.clear_playlist(5);
+        assert!(app.cfg_changed.is_none());
+        assert_eq!(app.playlists[0].len(), 3);
+
+        app.clear_playlist(0);
+        assert!(app.playlists[0].is_empty());
+        assert!(app.cfg_changed.is_some());
     }
 }

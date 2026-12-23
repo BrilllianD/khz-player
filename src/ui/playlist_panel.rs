@@ -10,7 +10,7 @@ use crate::app::{App, Confirm, PromptKind};
 use crate::audio::PlayerState;
 use crate::dialog::Purpose;
 use crate::library::{Meta, Track, format_duration};
-use crate::playlist::ClickMods;
+use crate::playlist::{ClickMods, Playlist, SortKey};
 
 const ROW_H: f32 = 17.0;
 
@@ -433,7 +433,6 @@ fn footer(app: &mut App, ui: &mut Ui) {
     ui.add_space(3.0);
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 3.0;
-        let mut edited = false;
         ui.menu_button("ADD", |ui| {
             let idle = !app.dialog_open();
             if ui
@@ -476,14 +475,12 @@ fn footer(app: &mut App, ui: &mut Ui) {
         let mut remove_missing = false;
         let mut clear = false;
         ui.menu_button("REM", |ui| {
-            let pl = &mut app.playlists[app.active];
             if ui.button("Remove selected (Del)").clicked() {
                 remove_sel = true;
                 ui.close();
             }
             if ui.button("Crop (keep selected)").clicked() {
-                pl.crop_selected();
-                edited = true;
+                app.edit_playlist(app.active, Playlist::crop_selected);
                 ui.close();
             }
             if ui.button("Remove missing files").clicked() {
@@ -491,8 +488,7 @@ fn footer(app: &mut App, ui: &mut Ui) {
                 ui.close();
             }
             if ui.button("Remove duplicates").clicked() {
-                pl.remove_duplicates();
-                edited = true;
+                app.edit_playlist(app.active, Playlist::remove_duplicates);
                 ui.close();
             }
             if ui
@@ -500,8 +496,7 @@ fn footer(app: &mut App, ui: &mut Ui) {
                 .on_hover_text("Same artist and title, length within 2 s; keeps the first")
                 .clicked()
             {
-                pl.remove_duplicate_songs();
-                edited = true;
+                app.edit_playlist(app.active, Playlist::remove_duplicate_songs);
                 ui.close();
             }
             ui.separator();
@@ -526,54 +521,29 @@ fn footer(app: &mut App, ui: &mut Ui) {
             }
         });
         ui.menu_button("MISC", |ui| {
-            let pl = &mut app.playlists[app.active];
-            let lc = |s: &Option<String>| s.as_deref().unwrap_or("").to_lowercase();
             if ui.button("Sort by title").clicked() {
-                pl.sort_by(|a, b| {
-                    a.display_title()
-                        .to_lowercase()
-                        .cmp(&b.display_title().to_lowercase())
-                });
-                edited = true;
+                app.edit_playlist(app.active, |p| p.sort(SortKey::Title));
                 ui.close();
             }
             if ui.button("Sort by artist").clicked() {
-                pl.sort_by(|a, b| {
-                    (lc(&a.artist), lc(&a.album), a.disc_no, a.track_no).cmp(&(
-                        lc(&b.artist),
-                        lc(&b.album),
-                        b.disc_no,
-                        b.track_no,
-                    ))
-                });
-                edited = true;
+                app.edit_playlist(app.active, |p| p.sort(SortKey::Artist));
                 ui.close();
             }
             if ui.button("Sort by album").clicked() {
-                pl.sort_by(|a, b| {
-                    (lc(&a.album), a.disc_no, a.track_no).cmp(&(
-                        lc(&b.album),
-                        b.disc_no,
-                        b.track_no,
-                    ))
-                });
-                edited = true;
+                app.edit_playlist(app.active, |p| p.sort(SortKey::Album));
                 ui.close();
             }
             if ui.button("Sort by path").clicked() {
-                pl.sort_by(|a, b| a.path.cmp(&b.path));
-                edited = true;
+                app.edit_playlist(app.active, |p| p.sort(SortKey::Path));
                 ui.close();
             }
             ui.separator();
             if ui.button("Reverse").clicked() {
-                pl.reverse();
-                edited = true;
+                app.edit_playlist(app.active, Playlist::reverse);
                 ui.close();
             }
             if ui.button("Randomize").clicked() {
-                pl.randomize();
-                edited = true;
+                app.edit_playlist(app.active, Playlist::randomize);
                 ui.close();
             }
         });
@@ -623,9 +593,6 @@ fn footer(app: &mut App, ui: &mut Ui) {
         }
         if clear {
             confirm_dialog::request(app, Confirm::ClearPlaylist(app.active));
-        }
-        if edited {
-            app.after_playlist_edit();
         }
 
         let dl = app.download_label();
