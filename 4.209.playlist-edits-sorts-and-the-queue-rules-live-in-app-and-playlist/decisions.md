@@ -14,3 +14,11 @@ why: playlist and library already clamp first; one rule for all three; jump diff
 evidence: measured: src/playlist.rs:357-360, src/ui/library_panel.rs:618, src/ui/jump_dialog.rs:48-62
 result: open
 
+## 2026-12-23T02:02:08Z — Bronnikov Aleksandr
+
+phase: -
+decision: The playlist D21 table test expects an empty list to keep the cursor it was given, not the table's expected None
+why: move_cursor returns early on an empty list and leaves the cursor; the plan's 'cursor == expected' cannot hold for the (Some(2), 0, First) row, and dropping the preset cursor would make that row repeat (None, 0)
+evidence: inferred: src/playlist.rs move_cursor returns None before touching self.cursor when n == 0
+result: open
+
