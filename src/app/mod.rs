@@ -1009,7 +1009,7 @@ mod tests {
     }
 
     /// One key press through the chain `App::logic` uses: `frame_actions`' focus flag,
-    /// `shortcuts::collect`, then `library_panel::tree_key` splitting tree keys from actions
+    /// `shortcuts::collect`, then `tree_key` splitting tree keys from actions
     /// that would reach `App::dispatch`.
     fn route(ui_state: &UiState, mods: Modifiers, key: Key) -> (Vec<TreeKey>, Vec<Action>) {
         let ctx = egui::Context::default();
@@ -1204,6 +1204,9 @@ mod tests {
 
         let cfg = Config {
             library_view: LibraryView::TrackList,
+            // Artist ascending, set here so a new default cannot reorder A, B, C.
+            library_sort: crate::config::TrackSort::Artist,
+            library_sort_desc: false,
             library_roots: Vec::new(),
             ..Config::default()
         };
@@ -1240,6 +1243,9 @@ mod tests {
 
         let cfg = Config {
             library_view: LibraryView::TrackList,
+            // Artist ascending, set here so a new default cannot reorder A, B, C.
+            library_sort: crate::config::TrackSort::Artist,
+            library_sort_desc: false,
             library_roots: Vec::new(),
             ..Config::default()
         };
