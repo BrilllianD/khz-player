@@ -14,3 +14,11 @@ why: The mpv adapter's Winamp rules can only be tested below the adapter; mirror
 evidence: inferred: AudioHandle::for_test already gives the engine side a channel seam; no mpv fake exists
 result: open
 
+## 2026-12-23T03:05:36Z — Bronnikov Aleksandr
+
+phase: -
+decision: Slice 18: Player::play returns Play::Reload{path,gain} for mpv Stopped+unloaded; the reload routing and the parked-request guard stay in App::t_play. Engine Winamp rules stay inside the engine thread; the engine adapter is checked on its command channel only
+why: Reload needs routing, probes and the deferred request, which are app concerns; moving engine rules would change behaviour
+evidence: measured: transport.rs t_play Stopped arm calls t_load guarded by self.deferred; engine.rs Command::Play arm
+result: open
+
