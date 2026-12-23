@@ -22,3 +22,11 @@ why: Keeps the blank-text rule out of the UI module and testable; cfg(test) proj
 evidence: measured: src/config.rs:287-290 cfg(test) project_dirs returns None; src/ui/mod.rs:233-238 blank check
 result: open
 
+## 2026-12-23T02:09:32Z — Bronnikov Aleksandr
+
+phase: -
+decision: Re-export Modals from app under #[allow(unused_imports)]
+why: The slice 16a plan fixes the re-export next to UiState for later slices, but nothing names it through app yet and clippy runs with -D warnings; dropping the re-export was the rejected alternative
+evidence: measured: cargo build warns unused import Modals at src/app/mod.rs without the allow
+result: open
+
