@@ -1,1 +1,1 @@
-Audit epic 193. Slices 1-7, 9-21 done (follow-ups 220, 221). Left: Slice 8, waits on yman 190. Owed hand checks: REM/MISC/SORT menus, PipeWire thread count (D15), device unplug/replug, real libmpv video window after Slice 18.
+Audit epic 193. Slices 1-7, 9-21 done (follow-ups 220, 221). Left: Slice 8, waits on yman 190. Hand-check walkthrough with the user later: yman 222, checklist ~/mem/projects/khz-player/runs/khz-audit-193/hand-checks.md.
