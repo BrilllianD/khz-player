@@ -72,6 +72,9 @@ pub struct SinkWatch {
     active: Arc<AtomicBool>,
     rx: Receiver<Option<String>>,
     latest: Option<String>,
+    /// Watcher loop iterations started, so tests can wait them out.
+    #[cfg(test)]
+    turns: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl SinkWatch {
@@ -89,6 +92,7 @@ impl SinkWatch {
             active: Arc::new(AtomicBool::new(false)),
             rx,
             latest: None,
+            turns: Arc::default(),
         }
     }
 
@@ -99,11 +103,17 @@ impl SinkWatch {
         let active = Arc::new(AtomicBool::new(false));
         let (tx, rx) = crossbeam_channel::unbounded();
         let thread_active = Arc::clone(&active);
+        #[cfg(test)]
+        let turns = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        #[cfg(test)]
+        let thread_turns = Arc::clone(&turns);
         thread::Builder::new()
             .name("sink-watch".into())
             .spawn(move || {
                 let mut last: Option<String> = None;
                 while Arc::strong_count(&thread_active) > 1 {
+                    #[cfg(test)]
+                    thread_turns.fetch_add(1, Ordering::AcqRel);
                     if !thread_active.load(Ordering::Acquire) {
                         // Forget the last answer so reactivation reports it again.
                         last = None;
@@ -126,6 +136,8 @@ impl SinkWatch {
             active,
             rx,
             latest: None,
+            #[cfg(test)]
+            turns,
         }
     }
 
@@ -261,7 +273,13 @@ mod tests {
 
         watch.set_active(false);
         let off = calls.load(Ordering::Relaxed);
-        thread::sleep(Duration::from_millis(100));
+        // Once a third iteration starts, two have run entirely while inactive.
+        let turn = watch.turns.load(Ordering::Acquire);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while watch.turns.load(Ordering::Acquire) < turn + 3 {
+            assert!(Instant::now() < deadline, "the watcher stopped looping");
+            thread::sleep(Duration::from_millis(1));
+        }
         // At most the query already started when the watcher was switched off.
         let after = calls.load(Ordering::Relaxed);
         assert!(

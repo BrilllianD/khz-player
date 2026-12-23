@@ -1434,6 +1434,10 @@ mod tests {
 
             // Play at the new rate: 4410 frames are 0.1 s at 44.1 kHz.
             e.handle(Command::Play);
+            assert!(
+                e.needs_tick(Instant::now()),
+                "engine idle after Play across a reopen"
+            );
             e.fill();
             assert!(ring_b_rx.slots() > 0, "nothing reached the new ring");
             while ring_b_rx.pop().is_ok() {}
@@ -2684,11 +2688,20 @@ mod tests {
             let want = mark2 + time_to_frames(Duration::from_secs_f64(1.5 - t_m2), 48000, 1.40);
             let base = e.consumed() as usize;
             let mut out = Vec::new();
-            while (base + out.len()) as i64 <= want + 4800 {
+            for _ in 0..2000 {
+                if (base + out.len()) as i64 > want + 4800 {
+                    break;
+                }
                 e.fill();
                 e.check_progress();
                 take_left(&e, &mut ring, 777, &mut out);
             }
+            assert!(
+                (base + out.len()) as i64 > want + 4800,
+                "playback stalled at {}, short of {}",
+                base + out.len(),
+                want + 4800
+            );
             let onset = out
                 .iter()
                 .position(|s| s.abs() > 0.1)
