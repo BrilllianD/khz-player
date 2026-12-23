@@ -14,3 +14,11 @@ why: With 480 the plan's first planted defect (dropping the out_rate/in_rate fac
 evidence: measured: at-want is -221 frames on correct code and -446/-443 with the factor dropped
 result: open
 
+## 2026-12-23T00:05:28Z — Bronnikov Aleksandr
+
+phase: -
+decision: The rewritten reopen test drives Engine directly and no longer asserts that the run loop's tick alone refills a drained ring after Play
+why: Plan slice 10 Task 3 step 2 removes the engine thread; the old refill check needed it and a 50 ms stability window
+evidence: inferred: no other non-ignored engine test I looked at drains the ring and waits for a tick refill
+result: open
+
