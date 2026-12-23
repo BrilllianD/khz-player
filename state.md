@@ -1,1 +1,1 @@
-Audit epic 193. Slices 1-7, 9, 10, 13 done (212 open for 212b/c = Slice 14; follow-up 221). In progress: Slice 11 (yman 206 AY3, plan ~/.claude/plans/khz-audit-193/slice-11.md, Task 1 dispatched). Next: Slice 14 design, then 12, 15-17, 19-21; Slice 8 waits on yman 190.
+Audit epic 193. Slices 1-7, 9, 10, 11, 13 done (follow-up 221). In progress: Slice 14 (yman 212b/c, plan ~/.claude/plans/khz-audit-193/slice-14.md, Task 1 dispatched). Designed: Slice 12 (slice-12.md, yman 207) runs after 14. Next design: 15-17, 19-21; Slice 8 waits on yman 190.
