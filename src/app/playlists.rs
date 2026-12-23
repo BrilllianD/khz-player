@@ -246,7 +246,7 @@ impl App {
             self.sync_title();
         }
         if r.changed {
-            if let Some(j) = &mut self.ui.jump {
+            if let Some(j) = &mut self.ui.modals.jump {
                 j.invalidate();
             }
             self.refresh_prefetch();
@@ -370,7 +370,7 @@ impl App {
         {
             self.playlist_edits += 1;
         }
-        if let Some(j) = &mut self.ui.jump {
+        if let Some(j) = &mut self.ui.modals.jump {
             j.invalidate();
         }
         self.mark_cfg();
@@ -384,6 +384,24 @@ impl App {
         };
         f(p);
         self.after_playlist_edit();
+    }
+
+    /// Asks first when the playlist has tracks; an empty one is handled at once.
+    pub fn request_confirm(&mut self, c: Confirm) {
+        let (Confirm::DeletePlaylist(i) | Confirm::ClearPlaylist(i)) = c;
+        if self.playlists.get(i).is_some_and(|p| !p.is_empty()) {
+            self.ui.modals.confirm = Some(c);
+        } else {
+            self.run_confirm(c);
+        }
+    }
+
+    /// Does what a confirm question asked about.
+    pub fn run_confirm(&mut self, c: Confirm) {
+        match c {
+            Confirm::DeletePlaylist(i) => self.delete_playlist(i),
+            Confirm::ClearPlaylist(i) => self.clear_playlist(i),
+        }
     }
 
     pub fn clear_playlist(&mut self, i: usize) {
@@ -1194,5 +1212,34 @@ mod tests {
         let before = app.playlist_edits;
         app.edit_playlist(9, Playlist::reverse);
         assert_eq!(app.playlist_edits, before, "no list 9");
+    }
+
+    fn two_lists() -> App {
+        let (mut app, _ports) = App::for_test(Config::default(), None);
+        app.playlists = vec![Playlist::new("A"), Playlist::new("B")];
+        app
+    }
+
+    #[test]
+    fn request_confirm_asks_for_a_non_empty_list() {
+        let mut app = two_lists();
+        app.playlists[0].add([Track::from_path("/m/0.mp3".into())]);
+
+        app.request_confirm(Confirm::DeletePlaylist(0));
+
+        assert_eq!(app.playlists.len(), 2);
+        assert_eq!(app.ui.modals.confirm, Some(Confirm::DeletePlaylist(0)));
+        app.run_confirm(Confirm::DeletePlaylist(0));
+        assert_eq!(app.playlists.len(), 1);
+    }
+
+    #[test]
+    fn request_confirm_runs_at_once_for_an_empty_list() {
+        let mut app = two_lists();
+
+        app.request_confirm(Confirm::DeletePlaylist(1));
+
+        assert_eq!(app.playlists.len(), 1);
+        assert_eq!(app.ui.modals.confirm, None);
     }
 }

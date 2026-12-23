@@ -5,7 +5,6 @@ use std::path::PathBuf;
 
 use egui::{Align2, FontId, Rect, RichText, Sense, Ui, pos2, vec2};
 
-use super::confirm_dialog;
 use crate::app::{App, Confirm, PromptKind};
 use crate::audio::PlayerState;
 use crate::dialog::Purpose;
@@ -96,7 +95,7 @@ fn tabs(app: &mut App, ui: &mut Ui) {
         app.mark_cfg();
     }
     if let Some(i) = delete {
-        confirm_dialog::request(app, Confirm::DeletePlaylist(i));
+        app.request_confirm(Confirm::DeletePlaylist(i));
     }
     if let Some(kind) = action {
         let text = match &kind {
@@ -462,7 +461,7 @@ fn footer(app: &mut App, ui: &mut Ui) {
                 .add_enabled(has_rows, egui::Button::new("Downloads…"))
                 .clicked()
             {
-                app.ui.jobs_open = true;
+                app.open_jobs();
                 ui.close();
             }
             if ui.button("Whole library").clicked() {
@@ -563,7 +562,7 @@ fn footer(app: &mut App, ui: &mut Ui) {
             }
             ui.separator();
             if ui.button("Delete playlist").clicked() {
-                confirm_dialog::request(app, Confirm::DeletePlaylist(app.active));
+                app.request_confirm(Confirm::DeletePlaylist(app.active));
                 ui.close();
             }
             if let Some(kind) = kind {
@@ -592,7 +591,7 @@ fn footer(app: &mut App, ui: &mut Ui) {
             app.remove_missing_files(app.active);
         }
         if clear {
-            confirm_dialog::request(app, Confirm::ClearPlaylist(app.active));
+            app.request_confirm(Confirm::ClearPlaylist(app.active));
         }
 
         let dl = app.download_label();
@@ -630,7 +629,7 @@ fn footer(app: &mut App, ui: &mut Ui) {
             }
         });
         if open_jobs {
-            app.ui.jobs_open = true;
+            app.open_jobs();
         }
     });
 }

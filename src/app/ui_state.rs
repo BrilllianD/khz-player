@@ -4,6 +4,36 @@ use std::time::Instant;
 use super::{Confirm, JumpState, Prompt};
 use crate::library::Track;
 
+/// The open state of every modal. Opened only by the `App` openers; the UI closes one by
+/// writing `None` or `false`.
+#[derive(Default)]
+pub struct Modals {
+    /// The text prompt.
+    pub prompt: Option<Prompt>,
+    /// The yes/no question before a playlist is deleted or cleared.
+    pub confirm: Option<Confirm>,
+    /// The jump-to-track dialog.
+    pub jump: Option<JumpState>,
+    /// The track shown in the file info dialog.
+    pub info: Option<Track>,
+    /// The settings dialog.
+    pub settings_open: bool,
+    /// The downloads dialog.
+    pub jobs_open: bool,
+}
+
+impl Modals {
+    /// True while any modal is open: global shortcuts are suspended.
+    pub fn any_open(&self) -> bool {
+        self.prompt.is_some()
+            || self.confirm.is_some()
+            || self.jump.is_some()
+            || self.info.is_some()
+            || self.settings_open
+            || self.jobs_open
+    }
+}
+
 /// Per-frame UI state of [`App`](super::App): what the panels and modals show.
 pub struct UiState {
     pub cover_tex: crate::ui::cover::CoverTexture,
@@ -19,12 +49,8 @@ pub struct UiState {
     pub library_search: String,
     pub library_cache: crate::ui::library_panel::Cache,
     pub prompt_keep_video: bool,
-    pub jobs_open: bool,
-    pub prompt: Option<Prompt>,
-    pub confirm: Option<Confirm>,
-    pub settings_open: bool,
-    pub jump: Option<JumpState>,
-    pub info: Option<Track>,
+    /// Which modal dialogs are open.
+    pub modals: Modals,
     /// Cover image of the track in the info dialog; set by the cover thread.
     pub info_art: Option<PathBuf>,
     pub toasts: Vec<(String, Instant)>,
@@ -54,12 +80,7 @@ impl Default for UiState {
             library_search: String::new(),
             library_cache: Default::default(),
             prompt_keep_video: false,
-            jobs_open: false,
-            prompt: None,
-            confirm: None,
-            settings_open: false,
-            jump: None,
-            info: None,
+            modals: Modals::default(),
             info_art: None,
             toasts: Vec::new(),
             scroll_to: None,
@@ -82,27 +103,52 @@ impl UiState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app::PromptKind;
 
     #[test]
     fn default_matches_app_new() {
         let ui = UiState::default();
         assert_eq!(ui.playlist_page_rows, 1);
-        assert!(ui.prompt.is_none());
-        assert!(ui.confirm.is_none());
-        assert!(ui.jump.is_none());
-        assert!(ui.info.is_none());
+        assert!(ui.modals.prompt.is_none());
+        assert!(ui.modals.confirm.is_none());
+        assert!(ui.modals.jump.is_none());
+        assert!(ui.modals.info.is_none());
         assert!(ui.info_art.is_none());
         assert!(ui.scroll_to.is_none());
         assert!(ui.seek_drag.is_none());
         assert!(ui.toasts.is_empty());
         assert!(ui.library_search.is_empty());
-        assert!(!ui.settings_open);
-        assert!(!ui.jobs_open);
+        assert!(!ui.modals.settings_open);
+        assert!(!ui.modals.jobs_open);
         assert!(!ui.prompt_keep_video);
         assert!(!ui.playlist_focus);
         assert!(!ui.library_focus);
         assert!(!ui.rows_focus());
         assert!(!ui.library_search_focus);
         assert!(!ui.key_nav);
+        assert!(!ui.modals.any_open());
+    }
+
+    #[test]
+    fn any_open_sees_each_modal() {
+        let opens: [fn(&mut Modals); 6] = [
+            |m| {
+                m.prompt = Some(Prompt {
+                    kind: PromptKind::AddPath,
+                    text: String::new(),
+                    focus: false,
+                })
+            },
+            |m| m.confirm = Some(Confirm::ClearPlaylist(0)),
+            |m| m.jump = Some(JumpState::default()),
+            |m| m.info = Some(Track::default()),
+            |m| m.settings_open = true,
+            |m| m.jobs_open = true,
+        ];
+        for (i, open) in opens.iter().enumerate() {
+            let mut m = Modals::default();
+            open(&mut m);
+            assert!(m.any_open(), "modal {i}");
+        }
     }
 }

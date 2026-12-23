@@ -239,7 +239,7 @@ fn visualization_row(ui: &mut egui::Ui, v: &mut Visualization) -> Vec<egui::Resp
 }
 
 pub fn show(app: &mut App, ctx: &egui::Context) {
-    if !app.ui.settings_open {
+    if !app.ui.modals.settings_open {
         return;
     }
     let section_id = Id::new("settings-section");
@@ -269,7 +269,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
 
     ctx.data_mut(|d| d.insert_temp(section_id, section));
     if close || resp.should_close() {
-        app.ui.settings_open = false;
+        app.ui.modals.settings_open = false;
         ctx.data_mut(|d| {
             d.remove::<String>(font_id());
             d.remove::<String>(dl_folder_id());

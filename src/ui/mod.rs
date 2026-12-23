@@ -185,7 +185,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
 }
 
 fn prompt_modal(app: &mut App, ctx: &egui::Context) {
-    let Some(prompt) = &mut app.ui.prompt else {
+    let Some(prompt) = &mut app.ui.modals.prompt else {
         return;
     };
     let title = match prompt.kind {
@@ -231,12 +231,12 @@ fn prompt_modal(app: &mut App, ctx: &egui::Context) {
         cancel = true;
     }
     if submit {
-        let p = app.ui.prompt.as_mut().expect("prompt");
+        let p = app.ui.modals.prompt.as_mut().expect("prompt");
         if p.text.trim().is_empty() {
             p.focus = true;
             return;
         }
-        let p = app.ui.prompt.take().expect("prompt");
+        let p = app.ui.modals.prompt.take().expect("prompt");
         let text = p.text.trim().to_string();
         match p.kind {
             PromptKind::AddPath => app.add_paths(vec![std::path::PathBuf::from(&text)], false),
@@ -253,7 +253,7 @@ fn prompt_modal(app: &mut App, ctx: &egui::Context) {
             }
         }
     } else if cancel {
-        app.ui.prompt = None;
+        app.ui.modals.prompt = None;
     }
 }
 

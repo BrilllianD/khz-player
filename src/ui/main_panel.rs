@@ -66,7 +66,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
         ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
     }
     if open_jobs {
-        app.ui.jobs_open = true;
+        app.open_jobs();
     }
     if widgets::button_at(
         ui,
@@ -79,7 +79,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
     .on_hover_text("Settings (Ctrl+P)")
     .clicked()
     {
-        app.ui.settings_open = true;
+        app.open_settings();
     }
     if widgets::button_at(
         ui,

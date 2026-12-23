@@ -4,39 +4,22 @@ use egui::{Id, Modal, RichText};
 
 use crate::app::{App, Confirm};
 
-/// Asks first when the playlist has tracks; an empty one is handled at once.
-pub fn request(app: &mut App, c: Confirm) {
-    let (Confirm::DeletePlaylist(i) | Confirm::ClearPlaylist(i)) = c;
-    if app.playlists.get(i).is_some_and(|p| !p.is_empty()) {
-        app.ui.confirm = Some(c);
-    } else {
-        run(app, c);
-    }
-}
-
-fn run(app: &mut App, c: Confirm) {
-    match c {
-        Confirm::DeletePlaylist(i) => app.delete_playlist(i),
-        Confirm::ClearPlaylist(i) => app.clear_playlist(i),
-    }
-}
-
 pub fn show(app: &mut App, ctx: &egui::Context) {
-    let Some(c) = app.ui.confirm else {
+    let Some(c) = app.ui.modals.confirm else {
         return;
     };
     let (Confirm::DeletePlaylist(i) | Confirm::ClearPlaylist(i)) = c;
     let Some(p) = app.playlists.get(i) else {
-        app.ui.confirm = None;
+        app.ui.modals.confirm = None;
         return;
     };
     let (title, line, verb) = question(c, &p.name, p.len());
     match answer(ctx, title, &line, verb) {
         Some(true) => {
-            app.ui.confirm = None;
-            run(app, c);
+            app.ui.modals.confirm = None;
+            app.run_confirm(c);
         }
-        Some(false) => app.ui.confirm = None,
+        Some(false) => app.ui.modals.confirm = None,
         None => {}
     }
 }
@@ -121,7 +104,7 @@ mod tests {
         app.playlists = vec![pl];
         let before = app.playlist_edits;
 
-        run(&mut app, Confirm::ClearPlaylist(0));
+        app.run_confirm(Confirm::ClearPlaylist(0));
 
         assert!(app.playlists[0].is_empty());
         assert_eq!(app.playlist_edits, before + 1);

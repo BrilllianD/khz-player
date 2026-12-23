@@ -419,15 +419,6 @@ impl App {
         self.dl.tools.as_ref()
     }
 
-    pub fn modal_open(&self) -> bool {
-        self.ui.prompt.is_some()
-            || self.ui.confirm.is_some()
-            || self.ui.jump.is_some()
-            || self.ui.info.is_some()
-            || self.ui.settings_open
-            || self.ui.jobs_open
-    }
-
     /// Cancels the running download on exit; the job thread stops its process group.
     pub(super) fn cancel_running_download(&self) {
         if let Some(r) = &self.dl.running {

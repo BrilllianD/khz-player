@@ -37,6 +37,9 @@ mod ui_state;
 pub use downloads::{DownloadRow, DownloadState};
 use persist::should_save;
 use playlists::{AddJob, AddRequest, AddTarget, DeadCheck};
+// Nothing names `Modals` through `app` yet; yman 208 puts it next to `UiState` for the UI.
+#[allow(unused_imports)]
+pub use ui_state::Modals;
 pub use ui_state::UiState;
 
 pub const DOUBLE_ZOOM: f32 = 2.0;
@@ -555,10 +558,28 @@ impl App {
         if kind == PromptKind::Download {
             self.ui.prompt_keep_video = self.cfg.download.keep_video;
         }
-        self.ui.prompt = Some(Prompt {
+        self.ui.modals.prompt = Some(Prompt {
             kind,
             text: text.into(),
             focus: true,
+        });
+    }
+
+    /// Opens the settings dialog.
+    pub fn open_settings(&mut self) {
+        self.ui.modals.settings_open = true;
+    }
+
+    /// Opens the downloads dialog.
+    pub fn open_jobs(&mut self) {
+        self.ui.modals.jobs_open = true;
+    }
+
+    /// Opens the jump-to-track dialog with an empty query.
+    pub fn open_jump(&mut self) {
+        self.ui.modals.jump = Some(JumpState {
+            focus: true,
+            ..Default::default()
         });
     }
 
@@ -618,12 +639,7 @@ impl App {
                 }
             }
             Action::AddFiles => self.open_dialog(Purpose::AddFiles),
-            Action::Jump => {
-                self.ui.jump = Some(JumpState {
-                    focus: true,
-                    ..Default::default()
-                })
-            }
+            Action::Jump => self.open_jump(),
             Action::RemoveSelected => self.remove_selected(),
             Action::EnqueueSelected => self.enqueue_selected(),
             Action::StopAfterCurrent => self.toggle_stop_after(),
@@ -646,7 +662,7 @@ impl App {
                 }
             }
             Action::SelectAll => self.playlists[self.active].select_all(),
-            Action::Settings => self.ui.settings_open = true,
+            Action::Settings => self.open_settings(),
             Action::ToggleTimeDisplay => {
                 self.cfg.time_remaining = !self.cfg.time_remaining;
                 self.mark_cfg();
@@ -696,16 +712,23 @@ impl App {
         }
     }
 
+    /// One frame of global keys behind the modal gate.
+    pub(crate) fn frame_keys(&mut self, ctx: &egui::Context) -> Vec<Action> {
+        let modal = self.ui.modals.any_open();
+        let focus = self.ui.rows_focus();
+        shortcuts::frame_actions(ctx, modal, &mut self.ui.key_nav, focus)
+    }
+
     pub fn open_info(&mut self, t: Track) {
         self.ui.info_art = None;
         let p = t.path.clone();
-        self.ui.info = Some(t);
+        self.ui.modals.info = Some(t);
         self.request_cover(events::CoverSlot::Info, p);
     }
 
     /// Closes the info dialog; a pending cover answer for it is dropped.
     pub fn close_info(&mut self) {
-        self.ui.info = None;
+        self.ui.modals.info = None;
         self.ui.info_art = None;
         self.cover_gens.bump(events::CoverSlot::Info);
     }
@@ -766,9 +789,7 @@ impl eframe::App for App {
         self.handle_theme(ctx);
         self.handle_drops(ctx);
 
-        let modal = self.modal_open();
-        let focus = self.ui.rows_focus();
-        for a in shortcuts::frame_actions(ctx, modal, &mut self.ui.key_nav, focus) {
+        for a in self.frame_keys(ctx) {
             match ui::library_panel::tree_key(a, self.ui.library_focus) {
                 Some(k) => {
                     let spec = ui::library_panel::Spec::from_cfg(&self.cfg);

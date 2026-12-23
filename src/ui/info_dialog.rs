@@ -8,7 +8,7 @@ use crate::app::App;
 use crate::library::{Track, format_duration};
 
 pub fn show(app: &mut App, ctx: &egui::Context) {
-    let Some(t) = &app.ui.info else {
+    let Some(t) = &app.ui.modals.info else {
         return;
     };
     let path = t.path.clone();

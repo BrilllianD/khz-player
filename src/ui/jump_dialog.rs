@@ -50,7 +50,7 @@ fn step_cursor(cursor: usize, len: usize, mv: Move, page: usize) -> usize {
 }
 
 pub fn show(app: &mut App, ctx: &egui::Context) {
-    let Some(jump) = &mut app.ui.jump else {
+    let Some(jump) = &mut app.ui.modals.jump else {
         return;
     };
     let theme = app.theme.clone();
@@ -150,11 +150,11 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         app.enqueue_row(i);
     }
     if let Some(i) = chosen {
-        app.ui.jump = None;
+        app.ui.modals.jump = None;
         app.play_index(app.active, i);
         app.ui.scroll_to = Some((i, ScrollMode::Third));
     } else if close {
-        app.ui.jump = None;
+        app.ui.modals.jump = None;
     }
 }
 

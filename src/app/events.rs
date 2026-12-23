@@ -261,7 +261,7 @@ impl App {
             match slot {
                 CoverSlot::Now => self.on_cover_ready(&path, cover),
                 CoverSlot::Info => {
-                    if self.ui.info.as_ref().is_some_and(|t| t.path == path) {
+                    if self.ui.modals.info.as_ref().is_some_and(|t| t.path == path) {
                         self.ui.info_art = cover;
                     }
                 }
