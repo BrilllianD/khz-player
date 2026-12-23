@@ -486,10 +486,7 @@ mod tests {
 
     /// Like `connect_within`, plus the time `connect_bounded` took, measured
     /// on the worker so thread start-up and delivery do not count.
-    fn connect_timed(
-        path: &Path,
-        within: Duration,
-    ) -> (Result<PulseConn, ClientError>, Duration) {
+    fn connect_timed(path: &Path, within: Duration) -> (Result<PulseConn, ClientError>, Duration) {
         let (tx, rx) = crossbeam_channel::bounded(1);
         let path = path.to_owned();
         thread::spawn(move || {
@@ -544,7 +541,10 @@ mod tests {
         let mut malformed = path.into_os_string();
         malformed.push("\0other");
         // Short enough that only the NUL check can refuse it.
-        assert!(malformed.len() < 108, "fixture path too long: {malformed:?}");
+        assert!(
+            malformed.len() < 108,
+            "fixture path too long: {malformed:?}"
+        );
 
         let got = connect_nonblocking(Path::new(&malformed)).map(drop);
         assert!(
