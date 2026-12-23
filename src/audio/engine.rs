@@ -3914,6 +3914,112 @@ mod tests {
     }
 
     #[test]
+    fn successor_survives_speed_mode_and_output_changes_gaplessly() {
+        let dir = crate::config::test_dir("engine-survives-gapless");
+        let [a, b] = ["a.wav", "b.wav"].map(|n| dir.join(n));
+        // A is 1.5 s: with 1 s it is already in the gapless window at the third
+        // command (the ring alone holds 0.45 s of track at 1.5x).
+        write_tone_wav(&a, 48000, 0, 72000, 480.0);
+        write_tone_wav(&b, 48000, 0, 48000, 480.0);
+        let (mut e, events, ring) = test_engine();
+        let mut cb = crate::audio::output::test_callback(e.shared.clone(), ring, 48000);
+        let mut data = vec![0.0f32; 1024 * 2];
+        e.load(a, true, ReplayGain::default(), 1);
+        prefetch_now(&mut e, b.clone());
+
+        // Left channel of every consumed frame: `heard.len()` is `consumed`.
+        let mut heard: Vec<f32> = Vec::new();
+        let mut advanced = Vec::new();
+        let mut mark = None;
+        let mut sent = 0;
+        let mut switched_at = None;
+        let mut ended = false;
+        for _ in 0..2000 {
+            e.fill();
+            e.check_progress();
+            for ev in events.try_iter() {
+                match ev {
+                    Event::Advanced { info, token } => {
+                        assert_eq!(token, 2);
+                        assert_eq!(info.path, b, "advanced to the wrong track");
+                        advanced.push(e.consumed());
+                    }
+                    Event::TrackEnded { token } => {
+                        assert_eq!(token, 2, "the predecessor ended without its successor");
+                        ended = true;
+                    }
+                    Event::Error { path, msg } => panic!("error for {path:?}: {msg}"),
+                    _ => {}
+                }
+            }
+            if mark.is_none() {
+                mark = e.transitions.front().map(|&(m, ..)| m);
+            }
+            if ended {
+                break;
+            }
+            if sent < 3 && e.consumed() >= [9600, 14400, 19200][sent] {
+                assert!(
+                    e.transitions.is_empty(),
+                    "command {sent}: already in the gapless window"
+                );
+                match sent {
+                    0 => {
+                        e.handle(Command::SetSpeed(1.5));
+                    }
+                    1 => {
+                        e.handle(Command::SetSpeedMode(SpeedMode::Tempo));
+                    }
+                    _ => {
+                        let (new_ring, new_rx) = rtrb::RingBuffer::new(TEST_RING);
+                        cb = crate::audio::output::test_callback(e.shared.clone(), new_rx, 48000);
+                        switched_at = Some(heard.len());
+                        e.handle(Command::SetOutput {
+                            ring: new_ring,
+                            rate: 48000,
+                            generation: 0,
+                        });
+                    }
+                }
+                assert!(
+                    e.next.as_ref().is_some_and(|n| n.0 == b && n.3 == 2),
+                    "command {sent}: prefetched successor dropped"
+                );
+                sent += 1;
+            }
+            let before = e.consumed();
+            cb(&mut data);
+            let n = (e.consumed() - before) as usize;
+            heard.extend(data.iter().step_by(2).take(n).copied());
+        }
+        assert_eq!(sent, 3, "not every command was sent");
+        assert!(ended, "no TrackEnded");
+        let mark = mark.expect("no gapless transition");
+        assert_eq!(advanced.len(), 1, "Advanced seen at {advanced:?}");
+        assert!(advanced[0] >= mark, "Advanced at {advanced:?}, mark {mark}");
+        // All of B, one second at 1.5x, is heard from its mark.
+        let b_frames = heard.len() as i64 - mark;
+        assert!(
+            (b_frames - 32000).abs() <= 480,
+            "{b_frames} frames heard from the mark"
+        );
+        // No gap once the last change settled: no silent run over 5 ms.
+        let from = switched_at.expect("output switched") + 4800;
+        let mut run = 0;
+        let mut worst = 0;
+        for s in &heard[from..heard.len() - 4800] {
+            if s.abs() < 0.01 {
+                run += 1;
+                worst = worst.max(run);
+            } else {
+                run = 0;
+            }
+        }
+        assert!(worst <= 240, "silent run of {worst} frames");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn load_after_revoke_is_audible() {
         let dir = crate::config::test_dir("engine-load-after-revoke");
         let [a, b, c] = ["a.wav", "b.wav", "c.wav"].map(|n| dir.join(n));
