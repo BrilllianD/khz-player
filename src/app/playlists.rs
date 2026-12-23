@@ -1168,10 +1168,13 @@ mod tests {
             let (current, _, queued) = snapshot(p);
             let mut left = paths(p);
             left.remove(1);
+            let queue_len = p.queue_len();
             let before = app.playlist_edits;
             app.edit_playlist(0, op);
             let p = &app.playlists[0];
             assert_eq!(app.playlist_edits, before + 1, "{name}");
+            // No stale entry past the end: the queue keeps its exact length.
+            assert_eq!(p.queue_len(), queue_len, "{name}");
             assert_eq!(paths(p), left, "{name}");
             let (now_current, _, now_queued) = snapshot(p);
             assert_eq!((now_current, now_queued), (current, queued), "{name}");
