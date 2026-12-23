@@ -19,6 +19,9 @@ pub fn backend_for(has_video: bool, video_enabled: bool, video_available: bool) 
     }
 }
 
+/// How long a request waits for a probe before it plays as audio.
+pub(super) const PROBE_DEADLINE: Duration = Duration::from_secs(5);
+
 /// Answer of one video probe job.
 #[derive(Debug)]
 pub(super) struct Probed(pub(super) bool);
@@ -50,6 +53,7 @@ pub(super) enum Deferred {
         path: PathBuf,
         at: Duration,
         gain: ReplayGain,
+        play: bool,
     },
     Reenable {
         path: PathBuf,
@@ -203,10 +207,20 @@ impl App {
         }
         // The answer of a parked request's probe no longer matters: dispatch it now. It is
         // newer than any track mpv holds, so there is nothing to hand over.
+        let successor_waits = self.prefetch_wait.take().is_some();
         match self.deferred.take() {
             Some(Deferred::Load { path, play, gain }) => return self.t_load(path, play, gain),
-            Some(Deferred::Resume { path, at, gain }) => return self.t_resume(path, at, gain),
+            Some(Deferred::Resume {
+                path,
+                at,
+                gain,
+                play,
+            }) => return self.resume(path, at, gain, play),
             Some(Deferred::Reenable { .. }) | None => {}
+        }
+        // Routing no longer depends on the successor's probe: announce it now.
+        if successor_waits {
+            self.refresh_prefetch();
         }
         if self.backend != Backend::Video {
             return;
@@ -290,7 +304,8 @@ impl App {
 
     /// Starts the probes that the parked request and the gapless successor wait for, at most
     /// one in flight per purpose. A blocking probe cannot be cancelled, so a newer path waits
-    /// until the running one returns; the superseded answer still fills the cache.
+    /// until the running one returns or expires (`expire_probes`); a superseded answer still
+    /// fills the cache.
     pub(super) fn start_probes(&mut self) {
         let wanted = [
             (
@@ -304,22 +319,24 @@ impl App {
             if self
                 .probes
                 .iter()
-                .any(|(q, p, _)| *q == purpose || *p == path)
+                .any(|(q, p, ..)| *q == purpose || *p == path)
             {
                 continue;
             }
             let p = path.clone();
+            // Before the spawn: the job's own repaint request must not come first.
+            self.ctx.request_repaint_after(self.probe_deadline);
             let job = crate::job::spawn("khz-probe", self.ctx.clone(), move |sink, _| {
                 sink.send(Probed(tags::has_video(&p)));
             });
-            self.probes.push((purpose, path, job));
+            self.probes.push((purpose, path, Instant::now(), job));
         }
     }
 
     /// Collects the finished probes. A lost one answers "no video", as a probe error does.
     pub(super) fn handle_probe_events(&mut self) {
         let mut answers = Vec::new();
-        self.probes.retain_mut(|(_, path, job)| {
+        self.probes.retain_mut(|(_, path, _, job)| {
             for ev in job.poll() {
                 let has_video = match ev {
                     Poll::Event(Probed(v)) => v,
@@ -329,13 +346,69 @@ impl App {
             }
             !job.is_finished()
         });
-        if answers.is_empty() {
-            return;
-        }
+        let answered = !answers.is_empty();
         for (path, has_video) in answers {
             self.on_probed(path, has_video);
         }
-        self.start_probes();
+        if self.expire_probes() || answered {
+            self.start_probes();
+        }
+    }
+
+    /// Gives up on a probe older than `probe_deadline` that holds the `Current` slot or that
+    /// the parked request waits for, and returns whether it dropped one. A blocked open cannot
+    /// be cancelled, so its thread is leaked. The parked request plays through the engine;
+    /// nothing is cached, so a later pick probes again.
+    fn expire_probes(&mut self) -> bool {
+        let parked = self.deferred.as_ref().map(Deferred::path);
+        let mut expired = Vec::new();
+        self.probes.retain(|(purpose, path, started, _)| {
+            if *purpose != Purpose::Current && parked != Some(path.as_path()) {
+                return true;
+            }
+            let left = self.probe_deadline.saturating_sub(started.elapsed());
+            if !left.is_zero() {
+                // egui may wake a little early, so ask again.
+                self.ctx.request_repaint_after(left);
+                return true;
+            }
+            expired.push(path.clone());
+            false
+        });
+        if expired.is_empty() {
+            return false;
+        }
+        // Do not start a second thread on the same hung file for the successor.
+        self.prefetch_wait.take_if(|p| expired.contains(p));
+        if self
+            .deferred
+            .as_ref()
+            .is_some_and(|d| expired.iter().any(|p| p == d.path()))
+        {
+            match self.deferred.take() {
+                Some(Deferred::Load { path, play, gain }) => {
+                    let token = self.tokens.begin();
+                    self.send_to_engine(Command::Load {
+                        path,
+                        play,
+                        gain,
+                        token,
+                    });
+                }
+                Some(Deferred::Resume {
+                    path,
+                    at,
+                    gain,
+                    play,
+                }) => {
+                    let token = self.tokens.begin();
+                    self.resume_on(Backend::Engine, path, at, gain, play, token);
+                }
+                // The engine already plays the track.
+                Some(Deferred::Reenable { .. }) | None => {}
+            }
+        }
+        true
     }
 
     /// Caches the answer and replays whatever waited for it.
@@ -344,7 +417,12 @@ impl App {
         if self.deferred.as_ref().is_some_and(|d| d.path() == path) {
             match self.deferred.take() {
                 Some(Deferred::Load { path, play, gain }) => self.t_load(path, play, gain),
-                Some(Deferred::Resume { path, at, gain }) => self.t_resume(path, at, gain),
+                Some(Deferred::Resume {
+                    path,
+                    at,
+                    gain,
+                    play,
+                }) => self.resume(path, at, gain, play),
                 Some(Deferred::Reenable { .. }) => self.reenable_video(),
                 None => {}
             }
@@ -445,7 +523,9 @@ impl App {
 
     /// Resume playback of the loaded track.
     pub fn t_play(&mut self) {
-        if let Some(Deferred::Load { play, .. }) = &mut self.deferred {
+        if let Some(Deferred::Load { play, .. } | Deferred::Resume { play, .. }) =
+            &mut self.deferred
+        {
             *play = true;
         }
         if self.backend != Backend::Video {
@@ -469,7 +549,10 @@ impl App {
                     if let Some(v) = &self.video {
                         v.play();
                     }
-                } else if !matches!(self.deferred, Some(Deferred::Load { .. })) {
+                } else if !matches!(
+                    self.deferred,
+                    Some(Deferred::Load { .. } | Deferred::Resume { .. })
+                ) {
                     // A reload here would replace the newer track that waits for its probe.
                     let (path, gain) = (cur.path.clone(), cur.gain);
                     self.t_load(path, true, gain);
@@ -480,7 +563,9 @@ impl App {
 
     /// Pause playback.
     pub fn t_pause(&mut self) {
-        if let Some(Deferred::Load { play, .. }) = &mut self.deferred {
+        if let Some(Deferred::Load { play, .. } | Deferred::Resume { play, .. }) =
+            &mut self.deferred
+        {
             *play = false;
         }
         if self.backend != Backend::Video {
@@ -542,17 +627,12 @@ impl App {
         };
         self.deferred = None;
         match backend {
-            Backend::Engine => {
-                if self.backend == Backend::Video {
-                    self.leave_video();
-                }
-                self.audio.send(Command::Load {
-                    path,
-                    play,
-                    gain,
-                    token,
-                });
-            }
+            Backend::Engine => self.send_to_engine(Command::Load {
+                path,
+                play,
+                gain,
+                token,
+            }),
             Backend::Video => {
                 let initial = if play {
                     PlayerState::Playing
@@ -566,27 +646,64 @@ impl App {
 
     /// Load a track paused at position `at`.
     pub fn t_resume(&mut self, path: PathBuf, at: Duration, gain: ReplayGain) {
+        self.resume(path, at, gain, false);
+    }
+
+    /// `t_resume`, then playing when `play` is set (Play pressed while the request was parked).
+    fn resume(&mut self, path: PathBuf, at: Duration, gain: ReplayGain, play: bool) {
         let token = self.tokens.begin();
         let Some(backend) = self.route(&path) else {
-            self.deferred = Some(Deferred::Resume { path, at, gain });
+            self.deferred = Some(Deferred::Resume {
+                path,
+                at,
+                gain,
+                play,
+            });
             self.start_probes();
             return;
         };
         self.deferred = None;
+        self.resume_on(backend, path, at, gain, play, token);
+    }
+
+    fn resume_on(
+        &mut self,
+        backend: Backend,
+        path: PathBuf,
+        at: Duration,
+        gain: ReplayGain,
+        play: bool,
+        token: LoadToken,
+    ) {
         match backend {
             Backend::Engine => {
-                if self.backend == Backend::Video {
-                    self.leave_video();
-                }
-                self.audio.send(Command::Resume {
+                self.send_to_engine(Command::Resume {
                     path,
                     at,
                     gain,
                     token,
                 });
+                if play {
+                    self.audio.send(Command::Play);
+                }
             }
-            Backend::Video => self.load_video(path, false, at, gain, PlayerState::Paused),
+            Backend::Video => {
+                let initial = if play {
+                    PlayerState::Playing
+                } else {
+                    PlayerState::Paused
+                };
+                self.load_video(path, play, at, gain, initial);
+            }
         }
+    }
+
+    /// Sends a load or resume to the engine, taking over from mpv first.
+    fn send_to_engine(&mut self, cmd: Command) {
+        if self.backend == Backend::Video {
+            self.leave_video();
+        }
+        self.audio.send(cmd);
     }
 
     /// Tell the engine which track to prefetch for gapless playback (engine only).
@@ -812,7 +929,7 @@ mod tests {
         let got = sent(&ports);
         assert!(got.is_empty(), "{got:?}");
         assert!(matches!(&app.deferred, Some(Deferred::Load { path, .. }) if *path == a));
-        assert!(app.probes.iter().any(|(_, p, _)| *p == a));
+        assert!(app.probes.iter().any(|(_, p, ..)| *p == a));
 
         app.on_probed(a.clone(), false);
         assert_one_load(&sent(&ports), "a.mkv");
@@ -999,7 +1116,7 @@ mod tests {
     }
 
     fn probed_paths(app: &App) -> Vec<PathBuf> {
-        app.probes.iter().map(|(_, p, _)| p.clone()).collect()
+        app.probes.iter().map(|(_, p, ..)| p.clone()).collect()
     }
 
     fn poll_probes_until_cached(app: &mut App, path: &Path) {
@@ -1050,12 +1167,75 @@ mod tests {
         }
     }
 
+    #[test]
+    fn play_and_pause_reach_the_parked_resume() {
+        let z = probe_path("z.mkv");
+        for (presses, want) in [("play", true), ("play pause", false)] {
+            // Replayed by the probe answer, and by switching video off.
+            for video_off in [false, true] {
+                let (mut app, ports) = video_app();
+                app.t_resume(z.clone(), Duration::from_secs(7), ReplayGain::default());
+                for press in presses.split(' ') {
+                    match press {
+                        "pause" => app.t_pause(),
+                        _ => app.t_play(),
+                    }
+                }
+                sent(&ports);
+                if video_off {
+                    app.set_video_enabled(false);
+                } else {
+                    app.on_probed(z.clone(), false);
+                }
+                let got: Vec<Command> = sent(&ports)
+                    .into_iter()
+                    .filter(|c| !matches!(c, Command::PrefetchNext(_)))
+                    .collect();
+                match &got[..] {
+                    [Command::Resume { .. }, Command::Play] if want => {}
+                    [Command::Resume { .. }] if !want => {}
+                    _ => panic!("{presses} {video_off}: {got:?}"),
+                }
+            }
+        }
+    }
+
+    /// The mpv arm of a resume, with no player: it records what mpv would be told.
+    #[test]
+    fn video_resume_keeps_the_play_flag() {
+        for (play, want) in [(true, PlayerState::Playing), (false, PlayerState::Paused)] {
+            let (mut app, _ports) = video_app();
+            let token = app.tokens.begin();
+            app.resume_on(
+                Backend::Video,
+                probe_path("z.mkv"),
+                Duration::from_secs(7),
+                ReplayGain::default(),
+                play,
+                token,
+            );
+            assert!(app.video.is_none());
+            let cur = app.video_cur.as_ref().unwrap();
+            assert_eq!((cur.play, cur.initial), (play, want));
+        }
+    }
+
     /// mpv's finished track stays current while the next pick is probed: Play must not
     /// reload it over that pick.
     #[test]
-    fn play_keeps_the_parked_load_over_a_finished_video() {
+    fn play_keeps_the_parked_request_over_a_finished_video() {
+        for resume in [false, true] {
+            play_over_a_finished_video(resume);
+        }
+    }
+
+    fn play_over_a_finished_video(resume: bool) {
         let (mut app, _ports) = video_app();
-        load(&mut app, "new.mkv");
+        if resume {
+            app.t_resume(probe_path("new.mkv"), Duration::ZERO, ReplayGain::default());
+        } else {
+            load(&mut app, "new.mkv");
+        }
         app.backend = Backend::Video;
         app.state = PlayerState::Stopped;
         app.video_cur = Some(VideoCur {
@@ -1067,7 +1247,11 @@ mod tests {
         });
         app.t_play();
         let new = probe_path("new.mkv");
-        assert!(matches!(&app.deferred, Some(Deferred::Load { path, .. }) if *path == new));
+        assert!(
+            matches!(&app.deferred, Some(d) if *d.path() == new),
+            "resume {resume}: {:?}",
+            app.deferred
+        );
     }
 
     #[test]
@@ -1146,5 +1330,105 @@ mod tests {
             probed_paths(&app),
             [probe_path("next.mkv"), probe_path("pick.mkv")]
         );
+    }
+
+    /// A probe that never answers, holding the slot `purpose`. The sender keeps it alive.
+    fn hang(app: &mut App, purpose: Purpose, name: &str) -> crossbeam_channel::Sender<Probed> {
+        let (tx, job) = crate::job::fake::<Probed>();
+        app.probes
+            .push((purpose, probe_path(name), Instant::now(), job));
+        tx
+    }
+
+    #[test]
+    fn hung_probe_plays_the_parked_request_as_audio() {
+        let hung = probe_path("hung.mkv");
+        // A pick of the successor being probed waits on the `Prefetch` slot.
+        for purpose in [Purpose::Current, Purpose::Prefetch] {
+            for resume in [false, true] {
+                let (mut app, ports) = video_app();
+                let _tx = hang(&mut app, purpose, "hung.mkv");
+                if resume {
+                    app.t_resume(hung.clone(), Duration::from_secs(7), ReplayGain::default());
+                } else {
+                    load(&mut app, "hung.mkv");
+                }
+                app.handle_probe_events();
+                let got = sent(&ports);
+                assert!(got.is_empty(), "{got:?}");
+                assert!(app.deferred.is_some());
+
+                app.probe_deadline = Duration::ZERO;
+                app.handle_probe_events();
+                let got = sent(&ports);
+                match &got[..] {
+                    [
+                        Command::Load {
+                            path, play: true, ..
+                        },
+                    ] if !resume => assert_eq!(*path, hung),
+                    [Command::Resume { path, .. }] if resume => assert_eq!(*path, hung),
+                    _ => panic!("{purpose:?} {resume}: {got:?}"),
+                }
+                assert!(app.deferred.is_none());
+                assert!(app.probes.is_empty());
+                assert!(!app.video_probe.contains_key(&hung));
+            }
+        }
+    }
+
+    #[test]
+    fn expired_probe_frees_the_slot_for_the_next() {
+        let (mut app, ports) = video_app();
+        let b = probe_path("b.mkv");
+        let _tx = hang(&mut app, Purpose::Current, "hung.mkv");
+        load(&mut app, "b.mkv");
+        assert_eq!(probed_paths(&app), [probe_path("hung.mkv")]);
+
+        app.probe_deadline = Duration::ZERO;
+        app.handle_probe_events();
+        assert_eq!(probed_paths(&app), std::slice::from_ref(&b));
+        let got = sent(&ports);
+        assert!(got.is_empty(), "{got:?}");
+
+        app.probe_deadline = PROBE_DEADLINE;
+        poll_probes_until_cached(&mut app, &b);
+        assert_one_load(&sent(&ports), "b.mkv");
+    }
+
+    /// Without a repaint after the deadline an idle window never expires a probe.
+    #[test]
+    fn probes_ask_for_a_repaint_at_the_deadline() {
+        for started_here in [true, false] {
+            let (mut app, _ports) = video_app();
+            let delays = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let seen = delays.clone();
+            app.ctx.set_request_repaint_callback(move |info| {
+                seen.lock().unwrap().push(info.delay);
+            });
+            let _tx = (!started_here).then(|| hang(&mut app, Purpose::Current, "a.mkv"));
+            load(&mut app, "a.mkv");
+            if !started_here {
+                app.handle_probe_events();
+            }
+            let delays = delays.lock().unwrap();
+            assert!(
+                delays
+                    .iter()
+                    .any(|d| *d > Duration::from_secs(4) && *d <= PROBE_DEADLINE),
+                "{started_here}: {delays:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn disabling_video_announces_the_waiting_successor() {
+        let (mut app, ports) = prefetch_app("u.mkv");
+        let _tx = hang(&mut app, Purpose::Prefetch, "u.mkv");
+        app.refresh_prefetch();
+        assert_no_successor(&sent(&ports));
+        app.set_video_enabled(false);
+        assert_successor(&sent(&ports), "u.mkv");
+        assert!(app.prefetch_wait.is_none());
     }
 }

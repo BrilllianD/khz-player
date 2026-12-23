@@ -115,7 +115,9 @@ pub struct App {
     /// Whether a file has video, probed once per session.
     video_probe: HashMap<PathBuf, bool>,
     /// Running video probes, at most one per purpose and one per path.
-    probes: Vec<(transport::Purpose, PathBuf, Job<transport::Probed>)>,
+    probes: Vec<(transport::Purpose, PathBuf, Instant, Job<transport::Probed>)>,
+    /// `transport::PROBE_DEADLINE`; tests shorten it.
+    probe_deadline: Duration,
     /// The load, resume or reenable waiting for its probe; a newer load or a stop replaces it.
     deferred: Option<transport::Deferred>,
     /// The gapless successor waiting for its probe.
@@ -301,6 +303,7 @@ impl App {
             video_error: None,
             video_probe: HashMap::new(),
             probes: Vec::new(),
+            probe_deadline: transport::PROBE_DEADLINE,
             deferred: None,
             prefetch_wait: None,
             last_reopen: None,
