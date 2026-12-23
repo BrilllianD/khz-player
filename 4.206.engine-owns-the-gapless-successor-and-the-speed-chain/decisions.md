@@ -6,3 +6,11 @@ why: next is an unread Decoder independent of speed and output rate; the chain i
 evidence: inferred: open_current builds the chain from self.speed and self.out_rate at switch time; respeed_in_place already keeps the prefetch
 result: open
 
+## 2026-12-23T00:09:10Z — Bronnikov Aleksandr
+
+phase: -
+decision: Gapless key check uses a 1.5 s predecessor, not the planned 1 s
+why: with 1 s the engine is already in the gapless window at the output switch, so the command would not test a prefetched successor
+evidence: measured: 'command 2: already in the gapless window' with 48000 frames; green with 72000
+result: open
+
