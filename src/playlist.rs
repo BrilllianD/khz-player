@@ -121,6 +121,12 @@ impl Playlist {
             .sum()
     }
 
+    /// Queue entries, stale ones included, which `queue_pos` of a row cannot show.
+    #[cfg(test)]
+    pub(crate) fn queue_len(&self) -> usize {
+        self.queue.len()
+    }
+
     /// 0-based position of row `index` in the play queue.
     pub fn queue_pos(&self, index: usize) -> Option<usize> {
         self.queue.iter().position(|&q| q == index)

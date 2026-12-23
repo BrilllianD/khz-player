@@ -82,6 +82,8 @@ fn answer(ctx: &egui::Context, title: &str, line: &str, verb: &str) -> Option<bo
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::library::Track;
+    use crate::playlist::Playlist;
     use egui::{Event, Key, Modifiers, RawInput};
 
     fn key(k: Key) -> Event {
@@ -107,6 +109,22 @@ mod tests {
         )
         .drop_without_applying_deltas();
         out
+    }
+
+    #[test]
+    fn confirmed_clear_empties_the_list_and_runs_after_edit() {
+        let mut cfg = crate::config::Config::default();
+        cfg.video.enabled = false;
+        let (mut app, _ports) = App::for_test(cfg, None);
+        let mut pl = Playlist::new("A");
+        pl.add([Track::from_path("/m/0.mp3".into())]);
+        app.playlists = vec![pl];
+        let before = app.playlist_edits;
+
+        run(&mut app, Confirm::ClearPlaylist(0));
+
+        assert!(app.playlists[0].is_empty());
+        assert_eq!(app.playlist_edits, before + 1);
     }
 
     #[test]

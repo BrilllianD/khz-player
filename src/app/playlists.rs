@@ -1133,6 +1133,8 @@ mod tests {
         let before = app.playlist_edits;
         app.edit_playlist(0, Playlist::crop_selected);
         assert_eq!(app.playlist_edits, before + 1, "crop");
+        // The cursor lands on the lowest removed row.
+        assert_eq!(app.playlists[0].cursor, Some(0), "crop");
         assert_eq!(app.playlists[0].len(), 3);
         let (now_current, _, now_queued) = snapshot(&app.playlists[0]);
         assert_eq!((now_current, now_queued), (current, queued), "crop");
@@ -1144,11 +1146,47 @@ mod tests {
         assert_eq!(app.playlists[0].len(), 3);
         assert_eq!(snapshot(&app.playlists[0]), kept);
 
+        // A copy of the first row right after it, so dropping it shifts every later row.
+        type Dedup = (&'static str, fn(&mut Playlist), &'static str);
+        let dedups: [Dedup; 2] = [
+            ("remove duplicates", Playlist::remove_duplicates, "/m/3"),
+            (
+                "remove duplicate songs",
+                Playlist::remove_duplicate_songs,
+                "/m/9",
+            ),
+        ];
+        for (name, op, copy_path) in dedups {
+            let mut pl = list();
+            let mut copy = pl.tracks[0].clone();
+            copy.path = PathBuf::from(copy_path);
+            pl.add([copy]);
+            pl.selected = [6].into();
+            assert!(pl.move_selected(1));
+            app.playlists = vec![pl];
+            let p = &app.playlists[0];
+            let (current, _, queued) = snapshot(p);
+            let mut left = paths(p);
+            left.remove(1);
+            let before = app.playlist_edits;
+            app.edit_playlist(0, op);
+            let p = &app.playlists[0];
+            assert_eq!(app.playlist_edits, before + 1, "{name}");
+            assert_eq!(paths(p), left, "{name}");
+            let (now_current, _, now_queued) = snapshot(p);
+            assert_eq!((now_current, now_queued), (current, queued), "{name}");
+        }
+
+        app.playlists = vec![list()];
         let before = app.playlist_edits;
         app.clear_playlist(0);
         assert_eq!(app.playlist_edits, before + 1, "clear");
         assert!(app.playlists[0].is_empty());
-        assert_eq!(snapshot(&app.playlists[0]), (None, None, Vec::new()));
+        assert_eq!(
+            (app.playlists[0].current, app.playlists[0].cursor),
+            (None, None)
+        );
+        assert_eq!(app.playlists[0].queue_len(), 0, "clear");
 
         let before = app.playlist_edits;
         app.edit_playlist(9, Playlist::reverse);
