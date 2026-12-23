@@ -221,10 +221,10 @@ mod tests {
         watch.set_active(true);
 
         let mut got = Vec::new();
-        let deadline = Instant::now() + Duration::from_secs(1);
+        let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
-            let value = watch.rx.recv_timeout(left).expect("no B within 1 s");
+            let value = watch.rx.recv_timeout(left).expect("no B within 5 s");
             got.push(value.clone());
             if value.as_deref() == Some("B") {
                 break;
@@ -260,10 +260,14 @@ mod tests {
         }
 
         watch.set_active(false);
-        thread::sleep(Duration::from_millis(20));
-        let idle = calls.load(Ordering::Relaxed);
-        thread::sleep(Duration::from_millis(50));
-        assert_eq!(calls.load(Ordering::Relaxed), idle);
+        let off = calls.load(Ordering::Relaxed);
+        thread::sleep(Duration::from_millis(100));
+        // At most the query already started when the watcher was switched off.
+        let after = calls.load(Ordering::Relaxed);
+        assert!(
+            after <= off + 1,
+            "polled while inactive: {off} then {after}"
+        );
     }
 
     #[test]

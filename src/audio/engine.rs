@@ -1368,127 +1368,88 @@ mod tests {
         let path = dir.join("t.wav");
         crate::library::scanner::tests::write_wav(&path, 8000 * 4);
 
-        let shared = Arc::new(Shared::new(1.0, 0.0));
-        let (ring_a, _ring_a_rx) = rtrb::RingBuffer::new(TEST_RING);
-        let (tx, rx) = crossbeam_channel::unbounded();
-        let (ev_tx, ev_rx) = crossbeam_channel::unbounded();
-        let eng = {
-            let s = shared.clone();
-            std::thread::spawn(move || run(rx, ev_tx, s, ring_a, egui::Context::default()))
-        };
-        let pos = || shared.position_frames() as f64 / shared.out_rate().max(1) as f64;
+        // No engine thread: the test plays the callback. The engine's flush
+        // waits for the sampler thread's ack, so the sample is taken during
+        // the reopen, before the clock is rebased. A sampler that misses the
+        // wait (FLUSH_TIMEOUT) acks late: the engine sets `flush_pending`, and
+        // that run proves nothing, so it is retried. A run where every attempt
+        // was late checks nothing: `checked` fails it.
+        const ATTEMPTS: usize = 20;
+        let mut checked = 0;
+        for _ in 0..ATTEMPTS {
+            let (mut e, events, mut ring_a) = test_engine();
+            e.handle(Command::Resume {
+                path: path.clone(),
+                at: Duration::from_secs(1),
+                gain: ReplayGain::default(),
+                token: 1,
+            });
+            consume(&e, &mut ring_a, 0);
+            events.try_iter().for_each(drop);
+            let shared = e.shared.clone();
+            let pos = |s: &Shared| s.position_frames() as f64 / s.out_rate().max(1) as f64;
+            let p0 = pos(&shared);
+            assert!((p0 - 1.0).abs() < 0.05, "p0 {p0}");
 
-        // Resume paused at 1 s; the test plays the callback and acks the flush.
-        tx.send(Command::Resume {
-            path,
-            at: Duration::from_secs(1),
-            gain: ReplayGain::default(),
-            token: 1,
-        })
-        .unwrap();
-        wait_for(
-            &ev_rx,
-            |e| matches!(e, Event::StateChanged(PlayerState::Paused)),
-            5,
-        );
-        shared.flush.store(false, Ordering::Release);
-        let p0 = pos();
-        assert!((p0 - 1.0).abs() < 0.05, "p0 {p0}");
-
-        // Reopen while paused: the seek waits for an ack that does not come.
-        let (ring_b, ring_b_rx) = rtrb::RingBuffer::new(44100 * 2 * 3 / 10);
-        tx.send(Command::SetOutput {
-            ring: ring_b,
-            rate: 44100,
-            generation: 0,
-        })
-        .unwrap();
-        wait_until(|| shared.flush.load(Ordering::Acquire), 2);
-        let t0 = Instant::now();
-        let mut early = 0;
-        while t0.elapsed() < Duration::from_millis(60) {
-            if shared.flush.load(Ordering::Acquire) && shared.out_rate() == 48000 {
-                early += 1;
+            let sampler = {
+                let shared = shared.clone();
+                std::thread::spawn(move || {
+                    wait_until(|| shared.flush.load(Ordering::Acquire), 5);
+                    let sample = (shared.out_rate(), pos(&shared));
+                    shared.flush.store(false, Ordering::Release);
+                    sample
+                })
+            };
+            let (ring_b, mut ring_b_rx) = rtrb::RingBuffer::new(44100 * 2 * 3 / 10);
+            e.handle(Command::SetOutput {
+                ring: ring_b,
+                rate: 44100,
+                generation: 0,
+            });
+            let (rate, p) = sampler.join().expect("sampler thread");
+            if e.flush_pending {
+                continue;
             }
-            let p = pos();
+            checked += 1;
+            assert_eq!(rate, 48000, "new rate published before the rebase");
+            assert!((p - p0).abs() < 0.005, "position jumped to {p} (was {p0})");
+            assert_eq!(shared.out_rate(), 44100);
             assert!(
-                (p - p0).abs() < 0.005,
-                "position jumped to {p} (was {p0}) at out_rate {}",
-                shared.out_rate()
+                (pos(&shared) - p0).abs() < 0.005,
+                "position after reopen {} (was {p0})",
+                pos(&shared)
             );
-            std::thread::sleep(Duration::from_millis(1));
+            let seen: Vec<Event> = events.try_iter().collect();
+            assert!(
+                seen.iter().any(|ev| matches!(ev, Event::Seeked { .. })),
+                "{seen:?}"
+            );
+            assert!(
+                !seen
+                    .iter()
+                    .any(|ev| matches!(ev, Event::StateChanged(PlayerState::Playing))),
+                "paused engine started playing across a reopen"
+            );
+            assert_eq!(e.state, PlayerState::Paused);
+
+            // Play at the new rate: 4410 frames are 0.1 s at 44.1 kHz.
+            e.handle(Command::Play);
+            e.fill();
+            assert!(ring_b_rx.slots() > 0, "nothing reached the new ring");
+            while ring_b_rx.pop().is_ok() {}
+            shared.consumed.fetch_add(4410, Ordering::AcqRel);
+            let p1 = pos(&shared);
+            assert!(
+                (p1 - (p0 + 0.1)).abs() < 0.002,
+                "position {p1}, want {}",
+                p0 + 0.1
+            );
+            break;
         }
-
         assert!(
-            early > 0,
-            "sampler never saw the old rate before the rebase"
+            checked > 0,
+            "every attempt acked after FLUSH_TIMEOUT: nothing was checked"
         );
-
-        let mut seen = Vec::new();
-        loop {
-            let e = ev_rx
-                .recv_timeout(Duration::from_secs(5))
-                .expect("timed out waiting for Seeked");
-            let done = matches!(e, Event::Seeked { .. });
-            seen.push(e);
-            if done {
-                break;
-            }
-        }
-        wait_until(|| shared.out_rate() == 44100, 2);
-        assert!(
-            (pos() - p0).abs() < 0.005,
-            "position after reopen {} (was {p0})",
-            pos()
-        );
-        seen.extend(ev_rx.try_iter());
-        assert!(
-            !seen
-                .iter()
-                .any(|e| matches!(e, Event::StateChanged(PlayerState::Playing))),
-            "paused engine started playing across a reopen"
-        );
-
-        // Play at the new rate: 4410 frames are 0.1 s at 44.1 kHz.
-        shared.flush.store(false, Ordering::Release);
-        tx.send(Command::Play).unwrap();
-        wait_for(
-            &ev_rx,
-            |e| matches!(e, Event::StateChanged(PlayerState::Playing)),
-            5,
-        );
-        wait_until(|| ring_b_rx.slots() > 0, 2);
-        // Let the fill that follows Play finish, so it cannot refill the drained ring.
-        let mut last = ring_b_rx.slots();
-        let mut stable = Instant::now();
-        while stable.elapsed() < Duration::from_millis(50) {
-            std::thread::sleep(Duration::from_millis(5));
-            let now = ring_b_rx.slots();
-            if now != last {
-                last = now;
-                stable = Instant::now();
-            }
-        }
-        // No command from here on: only the engine tick can refill the drained ring.
-        let mut ring_b_rx = ring_b_rx;
-        while ring_b_rx.pop().is_ok() {}
-        wait_until(|| ring_b_rx.slots() > 0, 2);
-        shared.consumed.fetch_add(4410, Ordering::AcqRel);
-        let p1 = pos();
-        assert!(
-            (p1 - (p0 + 0.1)).abs() < 0.002,
-            "position {p1}, want {}",
-            p0 + 0.1
-        );
-
-        tx.send(Command::Pause).unwrap();
-        wait_for(
-            &ev_rx,
-            |e| matches!(e, Event::StateChanged(PlayerState::Paused)),
-            5,
-        );
-        tx.send(Command::Shutdown).unwrap();
-        eng.join().unwrap();
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -2321,65 +2282,43 @@ mod tests {
         (e, events, ring)
     }
 
-    /// Runs the engine against the real output callback at real time: plays a
-    /// 4 s tone at 1.5x in `mode`, switches to `to` after 0.75 s of audio and
+    /// Steps the engine against the real output callback on this thread: plays
+    /// a 4 s tone at 1.5x in `mode`, switches to `to` after 0.75 s of audio and
     /// records the left channel. Returns the recording and the frame index at
     /// which `to` was sent.
-    fn realtime_speed_change(mode: SpeedMode, to: f32) -> (Vec<f32>, usize) {
-        let dir = crate::config::test_dir("engine-realtime-speed");
+    fn stepped_speed_change(mode: SpeedMode, to: f32) -> (Vec<f32>, usize) {
+        let dir = crate::config::test_dir("engine-stepped-speed");
         let path = dir.join("t.wav");
         write_tone_wav(&path, 48000, 0, 48000 * 4, 440.0);
 
-        let shared = Arc::new(Shared::new(1.0, 0.0));
-        let (ring_tx, ring_rx) = rtrb::RingBuffer::new(TEST_RING);
-        let rec = Arc::new(std::sync::Mutex::new(Vec::<f32>::new()));
-        let stop = Arc::new(AtomicBool::new(false));
-        let cb = {
-            let mut cb = crate::audio::output::test_callback(shared.clone(), ring_rx, 48000);
-            let rec = rec.clone();
-            let stop = stop.clone();
-            std::thread::spawn(move || {
-                let mut data = vec![0.0f32; 2048];
-                let start = Instant::now();
-                let mut frames = 0u64;
-                while !stop.load(Ordering::Acquire) {
-                    cb(&mut data);
-                    rec.lock().unwrap().extend(data.iter().step_by(2).copied());
-                    frames += 1024;
-                    // Absolute deadlines: a late wake-up does not shift the clock.
-                    let deadline = start + Duration::from_secs_f64(frames as f64 / 48000.0);
-                    if let Some(left) = deadline.checked_duration_since(Instant::now()) {
-                        std::thread::sleep(left);
-                    }
+        let (mut e, _events, ring) = test_engine();
+        e.handle(Command::SetSpeedMode(mode));
+        e.handle(Command::SetSpeed(1.5));
+        let mut cb = crate::audio::output::test_callback(e.shared.clone(), ring, 48000);
+        e.load(path, true, ReplayGain::default(), 1);
+        let mut data = vec![0.0f32; 2048];
+        let mut rec = Vec::<f32>::new();
+        let mut at = None;
+        for _ in 0..200 {
+            e.fill();
+            e.check_progress();
+            cb(&mut data);
+            rec.extend(data.iter().step_by(2).copied());
+            match at {
+                None if rec.len() >= 36000 => {
+                    at = Some(rec.len());
+                    e.handle(Command::SetSpeed(to));
                 }
-            })
-        };
-        let (tx, rx) = crossbeam_channel::unbounded();
-        let (ev_tx, _events) = crossbeam_channel::unbounded();
-        let eng = {
-            let s = shared.clone();
-            std::thread::spawn(move || run(rx, ev_tx, s, ring_tx, egui::Context::default()))
-        };
-
-        tx.send(Command::SetSpeedMode(mode)).unwrap();
-        tx.send(Command::SetSpeed(1.5)).unwrap();
-        tx.send(Command::Load {
-            path,
-            play: true,
-            gain: ReplayGain::default(),
-            token: 1,
-        })
-        .unwrap();
-        let recorded = || rec.lock().unwrap().len();
-        wait_until(|| recorded() >= 36000, 5);
-        let at = recorded();
-        tx.send(Command::SetSpeed(to)).unwrap();
-        wait_until(|| recorded() >= at + 36000, 5);
-        stop.store(true, Ordering::Release);
-        tx.send(Command::Shutdown).unwrap();
-        eng.join().unwrap();
-        cb.join().unwrap();
-        let rec = Arc::try_unwrap(rec).unwrap().into_inner().unwrap();
+                Some(at) if rec.len() >= at + 36000 => break,
+                _ => {}
+            }
+        }
+        let at = at.expect("speed change sent");
+        assert!(
+            rec.len() >= at + 36000,
+            "recording too short: {}",
+            rec.len()
+        );
         std::fs::remove_dir_all(dir).unwrap();
         (rec, at)
     }
@@ -2423,7 +2362,7 @@ mod tests {
             // Printed only: Varispeed keeps the flush re-anchor (C2).
             (SpeedMode::Varispeed, 1.45),
         ] {
-            let (rec, at) = realtime_speed_change(mode, to);
+            let (rec, at) = stepped_speed_change(mode, to);
             let (window, ratio, run) = change_glitch(&rec, at);
             println!(
                 "{mode:?} 1.5 -> {to}: worst window {window} ratio {ratio:.3}, \
