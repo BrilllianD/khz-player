@@ -434,4 +434,204 @@ mod tests {
         );
         assert_eq!(ports.shared.volume.load(), 0.5);
     }
+
+    const KEY_PATH: &str = "/nonexistent/khz-key/a.mkv";
+
+    /// One key press with what each backend is told, what it answers and the state after.
+    struct Row {
+        name: &'static str,
+        press: fn(&mut App),
+        engine_sent: fn(&[Command]) -> bool,
+        engine_reply: Option<PlayerState>,
+        mpv_sent: Vec<MpvCall>,
+        mpv_reply: Option<VideoEvent>,
+        state: PlayerState,
+    }
+
+    fn mpv_load(play: bool, secs: u64) -> MpvCall {
+        MpvCall::Load {
+            path: KEY_PATH.into(),
+            play,
+            start: Duration::from_secs(secs),
+        }
+    }
+
+    fn winamp_rows(cfg: &Config) -> Vec<Row> {
+        use PlayerState::{Paused, Playing, Stopped};
+        let speed = MpvCall::SetSpeed {
+            speed: cfg.speed,
+            pitch_correction: cfg.speed_mode == SpeedMode::Tempo,
+        };
+        let started = || Some(VideoEvent::Started(KEY_PATH.into()));
+        let play: fn(&mut App) = |app| app.t_play();
+        let pause: fn(&mut App) = |app| app.t_pause();
+        let engine_play: fn(&[Command]) -> bool = |c| matches!(c, [Command::Play]);
+        let engine_pause: fn(&[Command]) -> bool = |c| matches!(c, [Command::Pause]);
+        vec![
+            Row {
+                name: "t_load",
+                press: |app| app.t_load(KEY_PATH.into(), true, ReplayGain::default()),
+                engine_sent: |c| matches!(c, [Command::Load { play: true, .. }]),
+                engine_reply: Some(Playing),
+                mpv_sent: vec![
+                    MpvCall::SetVolume {
+                        volume: cfg.volume,
+                        sleep_gain: 1.0,
+                    },
+                    MpvCall::SetDevice(None),
+                    speed.clone(),
+                    mpv_load(true, 0),
+                ],
+                mpv_reply: started(),
+                state: Playing,
+            },
+            Row {
+                name: "t_play while Playing",
+                press: play,
+                engine_sent: engine_play,
+                engine_reply: None,
+                mpv_sent: vec![MpvCall::Seek(Duration::ZERO)],
+                mpv_reply: Some(VideoEvent::Seeked(Duration::ZERO)),
+                state: Playing,
+            },
+            Row {
+                name: "t_pause",
+                press: pause,
+                engine_sent: engine_pause,
+                engine_reply: Some(Paused),
+                mpv_sent: vec![MpvCall::Pause],
+                mpv_reply: Some(VideoEvent::Paused(true)),
+                state: Paused,
+            },
+            Row {
+                name: "t_pause while Paused",
+                press: pause,
+                engine_sent: engine_pause,
+                engine_reply: None,
+                mpv_sent: vec![],
+                mpv_reply: None,
+                state: Paused,
+            },
+            Row {
+                name: "t_play while Paused",
+                press: play,
+                engine_sent: engine_play,
+                engine_reply: Some(Playing),
+                mpv_sent: vec![MpvCall::Play],
+                mpv_reply: Some(VideoEvent::Paused(false)),
+                state: Playing,
+            },
+            Row {
+                name: "t_seek",
+                press: |app| app.t_seek(Duration::from_secs(3)),
+                engine_sent: |c| matches!(c, [Command::Seek(t)] if *t == Duration::from_secs(3)),
+                engine_reply: None,
+                mpv_sent: vec![MpvCall::Seek(Duration::from_secs(3))],
+                mpv_reply: None,
+                state: Playing,
+            },
+            Row {
+                name: "t_stop",
+                press: |app| app.t_stop(),
+                engine_sent: |c| matches!(c, [Command::Stop]),
+                engine_reply: Some(Stopped),
+                mpv_sent: vec![MpvCall::Stop],
+                mpv_reply: None,
+                state: Stopped,
+            },
+            Row {
+                name: "t_seek while Stopped",
+                press: |app| app.t_seek(Duration::from_secs(1)),
+                engine_sent: |c| matches!(c, [Command::Seek(t)] if *t == Duration::from_secs(1)),
+                engine_reply: None,
+                mpv_sent: vec![],
+                mpv_reply: None,
+                state: Stopped,
+            },
+            Row {
+                name: "t_play while Stopped",
+                press: play,
+                engine_sent: engine_play,
+                engine_reply: Some(Playing),
+                mpv_sent: vec![speed.clone(), mpv_load(true, 0)],
+                mpv_reply: started(),
+                state: Playing,
+            },
+            Row {
+                name: "t_resume",
+                press: |app| {
+                    app.t_resume(
+                        KEY_PATH.into(),
+                        Duration::from_secs(7),
+                        ReplayGain::default(),
+                    )
+                },
+                engine_sent: |c| matches!(c, [Command::Resume { at, .. }] if *at == Duration::from_secs(7)),
+                engine_reply: Some(Paused),
+                mpv_sent: vec![speed, mpv_load(false, 7)],
+                mpv_reply: started(),
+                state: Paused,
+            },
+        ]
+    }
+
+    #[test]
+    fn winamp_rules_on_both_players() {
+        for backend in [Backend::Engine, Backend::Video] {
+            let video = backend == Backend::Video;
+            let (mut app, ports) = App::for_test(Config::default(), None);
+            app.video_probe.insert(KEY_PATH.into(), video);
+            let (tx, rx) = crossbeam_channel::unbounded();
+            app.audio.events = rx;
+            sent(&ports);
+            ports.video.take_calls();
+            while ports.mpris.try_recv().is_ok() {}
+
+            for (i, row) in winamp_rows(&app.cfg).into_iter().enumerate() {
+                let at = format!(
+                    "row `{}` on {}",
+                    row.name,
+                    if video { "mpv" } else { "engine" }
+                );
+                let before = app.state;
+                (row.press)(&mut app);
+
+                let got = sent(&ports);
+                let engine_ok = match (video, i) {
+                    (false, _) => (row.engine_sent)(&got),
+                    // The hand-over silences the engine; after it the engine hears nothing.
+                    (true, 0) => matches!(got[..], [Command::Stop, Command::PrefetchNext(None)]),
+                    (true, _) => got.is_empty(),
+                };
+                assert!(engine_ok, "{at}: engine commands {got:?}");
+                let want = if video { row.mpv_sent } else { vec![] };
+                assert_eq!(ports.video.take_calls(), want, "{at}: mpv calls");
+
+                if video {
+                    // A started track drops the engine's successor; nothing else reaches it.
+                    let started = matches!(row.mpv_reply, Some(VideoEvent::Started(_)));
+                    if let Some(ev) = row.mpv_reply {
+                        ports.video.emit(ev);
+                        app.handle_video_events();
+                    }
+                    let got = sent(&ports);
+                    let reply_ok = match got[..] {
+                        [Command::PrefetchNext(None)] => started,
+                        [] => !started,
+                        _ => false,
+                    };
+                    assert!(reply_ok, "{at}: engine commands on the reply {got:?}");
+                } else {
+                    // Only the engine's reply changes the state.
+                    assert_eq!(app.state, before, "{at}: state before the reply");
+                    if let Some(state) = row.engine_reply {
+                        tx.send(Event::StateChanged(state)).unwrap();
+                        app.handle_audio_events();
+                    }
+                }
+                assert_eq!(app.state, row.state, "{at}: state");
+            }
+            assert_eq!(app.backend, backend);
+        }
+    }
 }
