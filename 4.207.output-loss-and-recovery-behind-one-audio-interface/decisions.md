@@ -14,3 +14,11 @@ why: C5 fixes tick(&mut self) with no arguments and the grep forbids opened_sink
 evidence: inferred: outline-constraints C5 and src/app/events.rs:246-262
 result: open
 
+## 2026-12-23T01:01:49Z — Bronnikov Aleksandr
+
+phase: -
+decision: Test seam: boxed opener closure on AudioHandle plus Output with Option<cpal::Stream> and output::test_parts
+why: cpal::Stream cannot be built without a device; a fake Output is the smallest way to test reopen at handle and App level
+evidence: inferred: src/audio/output.rs:32-36
+result: open
+
