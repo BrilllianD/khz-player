@@ -1,4 +1,5 @@
 use super::*;
+use crate::job::{self, Terminal};
 
 /// Where the tracks of an add request go.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -23,6 +24,21 @@ pub(super) struct AddJob {
     played: bool,
     /// Paths of a `Fill` request that got no track back yet.
     unanswered: HashSet<PathBuf>,
+}
+
+/// Paths a `remove-dead` job found missing on disk.
+pub(super) struct DeadPaths(pub(super) HashSet<PathBuf>);
+
+impl Terminal for DeadPaths {
+    fn is_terminal(&self) -> bool {
+        true
+    }
+}
+
+/// A running "Remove missing files" request.
+pub(super) struct DeadCheck {
+    job: Job<DeadPaths>,
+    target: AddTarget,
 }
 
 pub(super) const QUEUE_REFUSED: &str = "Queue works on the playing playlist only";
@@ -99,6 +115,57 @@ impl App {
     /// True when an earlier add request will start, or has just started, a track.
     pub(super) fn play_add_pending(&self) -> bool {
         self.add_job.as_ref().is_some_and(|j| j.play) || self.add_queue.iter().any(|r| r.play)
+    }
+
+    /// Removes the rows of `list` whose files are gone. The files are checked on a job;
+    /// the rows are removed by path when it reports.
+    pub fn remove_missing_files(&mut self, list: usize) {
+        let Some(pl) = self.playlists.get(list) else {
+            return;
+        };
+        let paths: HashSet<PathBuf> = pl.tracks.iter().map(|t| t.path.clone()).collect();
+        let paths: Vec<PathBuf> = paths.into_iter().collect();
+        let job = job::spawn("remove-dead", self.ctx.clone(), move |sink, cancel| {
+            let mut dead = HashSet::new();
+            for p in paths {
+                if cancel.is_set() {
+                    break;
+                }
+                if !p.exists() {
+                    dead.insert(p);
+                }
+            }
+            sink.send(DeadPaths(dead));
+        });
+        self.dead_checks.push(DeadCheck {
+            job,
+            target: AddTarget::List(list),
+        });
+    }
+
+    pub(super) fn handle_dead_events(&mut self) {
+        let mut results = Vec::new();
+        let mut lost = 0;
+        self.dead_checks.retain_mut(|c| {
+            for ev in c.job.poll() {
+                match ev {
+                    Poll::Event(DeadPaths(dead)) => results.push((c.target, dead)),
+                    Poll::Lost => lost += 1,
+                }
+            }
+            !c.job.is_finished()
+        });
+        for (target, dead) in results {
+            if let AddTarget::List(i) = target
+                && let Some(pl) = self.playlists.get_mut(i)
+                && pl.remove_paths(&dead) > 0
+            {
+                self.after_playlist_edit();
+            }
+        }
+        for _ in 0..lost {
+            self.toast("Removing missing files stopped unexpectedly".to_string());
+        }
     }
 
     pub(super) fn handle_add_events(&mut self) {
@@ -271,6 +338,14 @@ impl App {
         for r in &mut self.add_queue {
             r.target = retarget(r.target, idx);
         }
+        self.dead_checks.retain_mut(|c| {
+            c.target = retarget(c.target, idx);
+            let keep = c.target != AddTarget::Dropped;
+            if !keep {
+                c.job.cancel();
+            }
+            keep
+        });
         self.dl.queue.retarget(idx);
         let (active, playing_list, was_playing) =
             lists_after_delete(self.active, self.playing_list, idx, self.playlists.len());
@@ -748,5 +823,42 @@ mod tests {
         let (app, got) = delete_b(0);
         assert!(got.is_empty(), "{got:?}");
         assert_eq!(app.playing_list, 0);
+    }
+
+    fn wait_dead(app: &mut App) {
+        let start = std::time::Instant::now();
+        loop {
+            app.handle_dead_events();
+            if app.dead_checks.is_empty() {
+                return;
+            }
+            assert!(
+                start.elapsed() < std::time::Duration::from_secs(5),
+                "remove-dead did not finish"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn remove_missing_files_runs_off_thread() {
+        let dir = crate::config::test_dir("app-remove-dead");
+        let live = dir.join("live.mp3");
+        std::fs::write(&live, b"").unwrap();
+        let (mut app, _ports) = App::for_test(Config::default(), None);
+        app.playlists[0].add([
+            Track::from_path(dir.join("dead0.mp3")),
+            Track::from_path(live.clone()),
+            Track::from_path(dir.join("dead2.mp3")),
+        ]);
+        app.playlists[0].set_current(1);
+
+        app.remove_missing_files(0);
+        assert_eq!(app.playlists[0].len(), 3);
+
+        wait_dead(&mut app);
+        assert_eq!(app.playlists[0].len(), 1);
+        assert_eq!(app.playlists[0].tracks[0].path, live);
+        assert_eq!(app.playlists[0].current, Some(0));
     }
 }

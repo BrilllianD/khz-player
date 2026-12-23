@@ -1,4 +1,5 @@
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeSet, HashSet, VecDeque};
+use std::path::PathBuf;
 
 use rand::seq::SliceRandom;
 use serde::{Deserialize, Serialize};
@@ -226,16 +227,17 @@ impl Playlist {
         self.remove(&inverse);
     }
 
-    /// Removes entries whose files no longer exist.
-    pub fn remove_dead(&mut self) {
-        let dead: BTreeSet<usize> = self
+    /// Removes every entry whose path is in `paths`; returns how many rows went.
+    pub fn remove_paths(&mut self, paths: &HashSet<PathBuf>) -> usize {
+        let rows: BTreeSet<usize> = self
             .tracks
             .iter()
             .enumerate()
-            .filter(|(_, t)| !t.path.exists())
+            .filter(|(_, t)| paths.contains(&t.path))
             .map(|(i, _)| i)
             .collect();
-        self.remove(&dead);
+        self.remove(&rows);
+        rows.len()
     }
 
     pub fn remove_duplicates(&mut self) {
@@ -1415,7 +1417,7 @@ mod tests {
         assert_eq!(p.current, Some(1));
         assert!(p.shuffle_order.is_empty() && p.dirty);
 
-        // remove_dead
+        // remove_paths
         let dir = crate::config::test_dir("playlist-dead");
         let live = dir.join("live.mp3");
         std::fs::write(&live, b"").unwrap();
@@ -1426,7 +1428,8 @@ mod tests {
             Track::from_path(dir.join("dead2.mp3")),
         ]);
         shuffled_at(&mut p, 1);
-        p.remove_dead();
+        let dead = [dir.join("dead0.mp3"), dir.join("dead2.mp3")].into();
+        assert_eq!(p.remove_paths(&dead), 2);
         assert_eq!(p.tracks.len(), 1);
         assert_eq!(p.current, Some(0));
         assert_eq!(p.tracks[0].path, live);

@@ -36,7 +36,7 @@ mod ui_state;
 
 pub use downloads::{DownloadRow, DownloadState};
 use persist::should_save;
-use playlists::{AddJob, AddRequest, AddTarget};
+use playlists::{AddJob, AddRequest, AddTarget, DeadCheck};
 pub use ui_state::UiState;
 
 pub const DOUBLE_ZOOM: f32 = 2.0;
@@ -180,6 +180,7 @@ pub struct App {
     dialog: Option<Receiver<dialog::Picked>>,
     add_queue: std::collections::VecDeque<AddRequest>,
     add_job: Option<AddJob>,
+    dead_checks: Vec<DeadCheck>,
     dl: downloads::Downloads,
 
     mpris: Mpris,
@@ -341,6 +342,7 @@ impl App {
             eq_hold: false,
             add_queue: Default::default(),
             add_job: None,
+            dead_checks: Vec::new(),
             dl: Default::default(),
             mpris,
             last_mpris_pos: Instant::now(),
@@ -766,6 +768,7 @@ impl eframe::App for App {
         self.handle_sleep(now);
         self.handle_scan_events();
         self.handle_add_events();
+        self.handle_dead_events();
         self.handle_download_events();
         self.handle_dialog();
         self.handle_mpris(ctx);

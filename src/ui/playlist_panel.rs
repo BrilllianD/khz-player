@@ -473,6 +473,7 @@ fn footer(app: &mut App, ui: &mut Ui) {
             }
         });
         let mut remove_sel = false;
+        let mut remove_missing = false;
         let mut clear = false;
         ui.menu_button("REM", |ui| {
             let pl = &mut app.playlists[app.active];
@@ -486,8 +487,7 @@ fn footer(app: &mut App, ui: &mut Ui) {
                 ui.close();
             }
             if ui.button("Remove missing files").clicked() {
-                pl.remove_dead();
-                edited = true;
+                remove_missing = true;
                 ui.close();
             }
             if ui.button("Remove duplicates").clicked() {
@@ -617,6 +617,9 @@ fn footer(app: &mut App, ui: &mut Ui) {
         });
         if remove_sel {
             app.remove_selected();
+        }
+        if remove_missing {
+            app.remove_missing_files(app.active);
         }
         if clear {
             confirm_dialog::request(app, Confirm::ClearPlaylist(app.active));

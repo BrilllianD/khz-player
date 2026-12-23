@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- "Remove missing files" no longer freezes the window on a large or slow list, and edits made while
+  it checks are kept.
 - A finished download no longer stalls the window while its tags are read and the library is
   updated.
 - Tempo mode no longer repeats the last fraction of a second of a track when the next track (or a
