@@ -1,1 +1,1 @@
-Audit epic 193. Slices 1-7, 9-19, 21 done (follow-ups 220, 221). Next: Slice 20 (yman 215: README speed_mode, man KEYS, every_binding_is_in_man_and_readme test, design.md refresh). Slice 8 waits on yman 190. Owed hand checks: REM/MISC/SORT menus, PipeWire thread count (D15), device unplug/replug, real libmpv video window after Slice 18.
+Audit epic 193. Slices 1-7, 9-21 done (follow-ups 220, 221). Left: Slice 8, waits on yman 190. Owed hand checks: REM/MISC/SORT menus, PipeWire thread count (D15), device unplug/replug, real libmpv video window after Slice 18.
