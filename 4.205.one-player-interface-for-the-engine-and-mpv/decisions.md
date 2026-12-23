@@ -38,3 +38,11 @@ why: A started track calls refresh_prefetch, which drops the engine successor on
 evidence: measured: without it the row 't_play while Playing' on mpv failed with [PrefetchNext(None)]
 result: open
 
+## 2026-12-23T03:42:08Z — Bronnikov Aleksandr
+
+phase: -
+decision: Slice 19: ui reads the engine-published speed through a plain App::speed() getter in src/app/playback.rs; the speed-wait check (speed_wait_since, speed_repaint, SPEED_PUBLISH_WAIT) stays in src/ui/main_panel.rs
+why: Smallest interface; the wait is a paint concern that already takes ctx and app.ui, and its pure part speed_repaint is already unit-tested there; moving it would add an App method returning repaint delays for no extra protection
+evidence: inferred: src/ui/main_panel.rs:150-161 is the only outside reader of App.audio; benches/perf.rs and src/main.rs touch neither field
+result: open
+
