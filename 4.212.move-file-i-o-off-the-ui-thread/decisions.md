@@ -30,3 +30,11 @@ why: a scan that ends while the job runs may have loaded the library before or a
 evidence: inferred: src/app/events.rs:396 replaces library at scan end; scanner and job both write through separate connections
 result: open
 
+## 2026-12-23T00:53:11Z — Bronnikov Aleksandr
+
+phase: -
+decision: 212c: remove-missing check runs on a remove-dead job per request, kept in a Vec with an AddTarget that delete_playlist retargets; the result is a set of dead paths applied by path via Playlist::remove_paths; Playlist::remove_dead is deleted
+why: indices go stale when the list is edited while the job runs; AddTarget plus retarget already handles deleted lists for add and download jobs
+evidence: measured: src/app/playlists.rs:265-274 retargets add_job, add_queue and dl.queue
+result: open
+
