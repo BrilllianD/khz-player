@@ -22,3 +22,11 @@ why: fill must have no tempo branch (C5); a gain_before_dsp query would keep one
 evidence: inferred: engine.rs fill 1016-1086 at 6c421ef applies gain per mode
 result: open
 
+## 2026-12-23T00:30:23Z — Bronnikov Aleksandr
+
+phase: -
+decision: Slice 11 key check compares engine output bit for bit to a reference pipeline built from Decoder, Stretcher and Resampler
+why: proves numbers unchanged without golden hashes from an old checkout
+evidence: inferred: same chunk sequence and float expressions give identical bits
+result: open
+
