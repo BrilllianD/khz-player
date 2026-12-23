@@ -565,6 +565,26 @@ impl App {
         });
     }
 
+    /// Runs a submitted text prompt; false (nothing done) when `text` is blank.
+    pub fn submit_prompt(&mut self, kind: PromptKind, text: &str, keep_video: bool) -> bool {
+        let text = text.trim();
+        if text.is_empty() {
+            return false;
+        }
+        match kind {
+            PromptKind::AddPath => self.add_paths(vec![PathBuf::from(text)], false),
+            PromptKind::ImportM3u => self.import_m3u_as_new(Path::new(text)),
+            PromptKind::ExportM3u => self.export_m3u(Path::new(text)),
+            PromptKind::NewPlaylist => {
+                self.new_playlist(text.to_string());
+            }
+            PromptKind::RenamePlaylist(i) => self.rename_playlist(i, text.to_string()),
+            PromptKind::SavePreset => self.save_user_preset(text.to_string()),
+            PromptKind::Download => self.start_download(text, keep_video),
+        }
+        true
+    }
+
     /// Opens the settings dialog.
     pub fn open_settings(&mut self) {
         self.ui.modals.settings_open = true;
@@ -1454,5 +1474,13 @@ mod tests {
             }
         }
         assert!(leaks.is_empty(), "{leaks:#?}");
+    }
+
+    #[test]
+    fn blank_prompt_does_nothing() {
+        let (mut app, _ports) = App::for_test(Config::default(), None);
+        let n = app.playlists.len();
+        assert!(!app.submit_prompt(PromptKind::NewPlaylist, "   ", false));
+        assert_eq!(app.playlists.len(), n);
     }
 }

@@ -8,13 +8,14 @@ pub mod library_panel;
 pub mod library_select;
 pub mod main_panel;
 pub mod playlist_panel;
+pub mod prompt_dialog;
 pub mod search;
 pub mod settings;
 pub mod widgets;
 
-use egui::{Align2, Frame, Id, Margin, Modal, Panel, RichText};
+use egui::{Align2, Frame, Id, Margin, Panel, RichText};
 
-use crate::app::{App, PromptKind};
+use crate::app::App;
 
 pub const MAIN_W: f32 = 560.0;
 pub const MAIN_H: f32 = 206.0;
@@ -174,7 +175,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         app.ui.library_focus = false;
     }
 
-    prompt_modal(app, &ctx);
+    prompt_dialog::show(app, &ctx);
     confirm_dialog::show(app, &ctx);
     jump_dialog::show(app, &ctx);
     info_dialog::show(app, &ctx);
@@ -182,79 +183,6 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     settings::show(app, &ctx);
     toasts(app, &ctx);
     resize_grip(&ctx, &app.theme);
-}
-
-fn prompt_modal(app: &mut App, ctx: &egui::Context) {
-    let Some(prompt) = &mut app.ui.modals.prompt else {
-        return;
-    };
-    let title = match prompt.kind {
-        PromptKind::AddPath => "Add file, folder or playlist",
-        PromptKind::ImportM3u => "Import M3U as new playlist",
-        PromptKind::ExportM3u => "Export playlist to M3U",
-        PromptKind::NewPlaylist => "New playlist name",
-        PromptKind::RenamePlaylist(_) => "Rename playlist",
-        PromptKind::SavePreset => "Save EQ preset as",
-        PromptKind::Download => "Download URL (yt-dlp)",
-    };
-    let keep_label = format!("Keep video (mp4, up to {}p)", app.cfg.download.max_height);
-    let mut submit = false;
-    let mut cancel = false;
-    let resp = Modal::new(Id::new("prompt")).show(ctx, |ui| {
-        ui.set_width(420.0);
-        ui.label(RichText::new(title).strong());
-        let te = ui.add(
-            egui::TextEdit::singleline(&mut prompt.text)
-                .desired_width(f32::INFINITY)
-                .id(Id::new("prompt-text")),
-        );
-        if prompt.focus {
-            te.request_focus();
-            prompt.focus = false;
-        }
-        if te.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-            submit = true;
-        }
-        if matches!(prompt.kind, PromptKind::Download) {
-            ui.checkbox(&mut app.ui.prompt_keep_video, keep_label.as_str());
-        }
-        ui.horizontal(|ui| {
-            if ui.button("OK").clicked() {
-                submit = true;
-            }
-            if ui.button("Cancel").clicked() {
-                cancel = true;
-            }
-        });
-    });
-    if resp.should_close() {
-        cancel = true;
-    }
-    if submit {
-        let p = app.ui.modals.prompt.as_mut().expect("prompt");
-        if p.text.trim().is_empty() {
-            p.focus = true;
-            return;
-        }
-        let p = app.ui.modals.prompt.take().expect("prompt");
-        let text = p.text.trim().to_string();
-        match p.kind {
-            PromptKind::AddPath => app.add_paths(vec![std::path::PathBuf::from(&text)], false),
-            PromptKind::ImportM3u => app.import_m3u_as_new(std::path::Path::new(&text)),
-            PromptKind::ExportM3u => app.export_m3u(std::path::Path::new(&text)),
-            PromptKind::NewPlaylist => {
-                app.new_playlist(text);
-            }
-            PromptKind::RenamePlaylist(i) => app.rename_playlist(i, text),
-            PromptKind::SavePreset => app.save_user_preset(text),
-            PromptKind::Download => {
-                let kv = app.ui.prompt_keep_video;
-                app.start_download(&text, kv)
-            }
-        }
-    } else if cancel {
-        app.ui.modals.prompt = None;
-    }
 }
 
 fn toasts(app: &App, ctx: &egui::Context) {
