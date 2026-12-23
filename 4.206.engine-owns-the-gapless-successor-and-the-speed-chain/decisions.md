@@ -14,3 +14,11 @@ why: with 1 s the engine is already in the gapless window at the output switch, 
 evidence: measured: 'command 2: already in the gapless window' with 48000 frames; green with 72000
 result: open
 
+## 2026-12-23T00:30:23Z — Bronnikov Aleksandr
+
+phase: -
+decision: Slice 11: ReplayGain moves into Chain adapters (process/finish/drain take gain; varispeed scales after the resampler, Tempo before the stretcher)
+why: fill must have no tempo branch (C5); a gain_before_dsp query would keep one
+evidence: inferred: engine.rs fill 1016-1086 at 6c421ef applies gain per mode
+result: open
+
