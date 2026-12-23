@@ -14,3 +14,11 @@ why: App::logic needs eframe::Frame and cannot run in a unit test
 evidence: measured: src/app/mod.rs:753 fn logic(&mut self, ctx, _frame: &mut eframe::Frame)
 result: open
 
+## 2026-12-23T01:17:09Z — Bronnikov Aleksandr
+
+phase: -
+decision: App::submit_prompt(kind, text, keep_video) -> bool returns false for blank text; the dialog restores the prompt with focus; all 7 kinds are tested through App::for_test
+why: Keeps the blank-text rule out of the UI module and testable; cfg(test) project_dirs() is None, so preset and adder writes go to the temp fallback dir
+evidence: measured: src/config.rs:287-290 cfg(test) project_dirs returns None; src/ui/mod.rs:233-238 blank check
+result: open
+
