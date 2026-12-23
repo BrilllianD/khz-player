@@ -224,7 +224,7 @@ pub fn key(cache: &mut Cache, searching: bool, k: TreeKey) -> Option<Act> {
     match k {
         TreeKey::Cursor(mv, extend) => {
             let keys = cache.line_keys(searching);
-            if let Some(t) = step(cache.sel.cursor_pos(&keys), keys.len(), mv, cache.page_rows) {
+            if let Some(t) = mv.target(cache.sel.cursor_pos(&keys), keys.len(), cache.page_rows) {
                 cache.sel.set_cursor(&keys, t, extend);
                 cache.scroll_to = Some(t);
             }
@@ -605,27 +605,6 @@ impl Cache {
         let rows: Vec<Row> = self.lines(searching).iter().map(|line| line.row).collect();
         rows.into_iter().map(|row| self.key(row)).collect()
     }
-}
-
-/// Target line of one cursor move over `n` lines; `page` is the visible row count.
-fn step(from: Option<usize>, n: usize, mv: Move, page: usize) -> Option<usize> {
-    if n == 0 {
-        return None;
-    }
-    let Some(f) = from else {
-        return Some(if mv == Move::Last { n - 1 } else { 0 });
-    };
-    let f = f.min(n - 1);
-    let clamp = |v: isize| v.clamp(0, n as isize - 1) as usize;
-    Some(match mv {
-        Move::By(d) => clamp(f as isize + d),
-        Move::Page(d) => {
-            let p = page.saturating_sub(1).max(1) as isize;
-            clamp(f as isize + d * p)
-        }
-        Move::First => 0,
-        Move::Last => n - 1,
-    })
 }
 
 /// Scroll offset that brings `line` into a view of `(offset, height)`: the
@@ -1841,19 +1820,6 @@ mod tests {
             panic!("a double click on the only visible selected track must play it");
         };
         assert_eq!(v, [1]);
-    }
-
-    #[test]
-    fn step_moves_and_clamps() {
-        assert_eq!(step(None, 5, Move::By(1), 3), Some(0));
-        assert_eq!(step(None, 5, Move::Last, 3), Some(4));
-        assert_eq!(step(Some(0), 5, Move::By(-1), 3), Some(0));
-        assert_eq!(step(Some(4), 5, Move::By(1), 3), Some(4));
-        assert_eq!(step(Some(1), 20, Move::Page(1), 10), Some(10));
-        assert_eq!(step(Some(1), 20, Move::Page(-1), 10), Some(0));
-        assert_eq!(step(Some(9), 5, Move::By(0), 3), Some(4));
-        assert_eq!(step(Some(2), 0, Move::First, 3), None);
-        assert_eq!(step(Some(2), 20, Move::Page(1), 0), Some(3));
     }
 
     #[test]

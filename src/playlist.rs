@@ -42,6 +42,31 @@ pub enum Move {
     Last,
 }
 
+impl Move {
+    /// Row reached from `from` in a list of `n` rows; `page` is the rows in
+    /// view. Without a cursor, `Last` goes to the last row and every other
+    /// move to the first. `None` for an empty list.
+    pub fn target(self, from: Option<usize>, n: usize, page: usize) -> Option<usize> {
+        if n == 0 {
+            return None;
+        }
+        let Some(f) = from else {
+            return Some(if self == Move::Last { n - 1 } else { 0 });
+        };
+        let f = f.min(n - 1);
+        let clamp = |v: isize| v.clamp(0, n as isize - 1) as usize;
+        Some(match self {
+            Move::By(d) => clamp(f as isize + d),
+            Move::Page(d) => {
+                let step = page.saturating_sub(1).max(1) as isize;
+                clamp(f as isize + d * step)
+            }
+            Move::First => 0,
+            Move::Last => n - 1,
+        })
+    }
+}
+
 /// What `Playlist::sort` orders by; text keys ignore case.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SortKey {
@@ -389,7 +414,8 @@ impl Playlist {
 
     /// Moves the cursor and selects the row (or, with `extend`, the range from
     /// the anchor). `page` is the rows in view. Returns the new cursor row, or
-    /// `None` for an empty list. The first key press selects row 0.
+    /// `None` for an empty list. With no cursor or selection, `Move::target`
+    /// picks the row.
     pub fn move_cursor(&mut self, mv: Move, page: usize, extend: bool) -> Option<usize> {
         let n = self.len();
         if n == 0 {
@@ -399,19 +425,7 @@ impl Playlist {
             .cursor
             .or_else(|| self.selected.first().copied())
             .map(|c| c.min(n - 1));
-        let clamp = |v: isize| v.clamp(0, n as isize - 1) as usize;
-        let t = match from {
-            None => 0,
-            Some(f) => match mv {
-                Move::By(d) => clamp(f as isize + d),
-                Move::Page(d) => {
-                    let step = page.saturating_sub(1).max(1) as isize;
-                    clamp(f as isize + d * step)
-                }
-                Move::First => 0,
-                Move::Last => n - 1,
-            },
-        };
+        let t = mv.target(from, n, page).expect("n > 0");
         if extend {
             let a = self.anchor.filter(|&a| a < n).or(from).unwrap_or(t);
             self.anchor = Some(a);
@@ -1052,11 +1066,32 @@ mod tests {
     }
 
     #[test]
-    fn move_cursor_first_key_selects_row_zero() {
+    fn move_target_rules() {
+        assert_eq!(Move::By(1).target(None, 5, 3), Some(0));
+        assert_eq!(Move::Last.target(None, 5, 3), Some(4));
+        assert_eq!(Move::First.target(None, 5, 3), Some(0));
+        assert_eq!(Move::By(-1).target(Some(0), 5, 3), Some(0));
+        assert_eq!(Move::By(1).target(Some(4), 5, 3), Some(4));
+        assert_eq!(Move::Page(1).target(Some(1), 20, 10), Some(10));
+        assert_eq!(Move::Page(-1).target(Some(1), 20, 10), Some(0));
+        assert_eq!(Move::By(0).target(Some(9), 5, 3), Some(4));
+        assert_eq!(Move::By(-1).target(Some(9), 5, 3), Some(3));
+        assert_eq!(Move::First.target(Some(2), 0, 3), None);
+        assert_eq!(Move::Page(1).target(Some(2), 20, 0), Some(3));
+    }
+
+    #[test]
+    fn move_cursor_without_cursor_starts_at_an_edge() {
         let mut p = pl(5);
-        assert_eq!(p.move_cursor(Move::Last, 10, false), Some(0));
+        assert_eq!(p.move_cursor(Move::Last, 10, false), Some(4));
+        assert_eq!(p.selected, [4].into());
+        assert_eq!(p.anchor, Some(4));
+        let mut p = pl(5);
+        assert_eq!(p.move_cursor(Move::By(1), 10, false), Some(0));
         assert_eq!(p.selected, [0].into());
-        assert_eq!(p.anchor, Some(0));
+        let mut p = pl(5);
+        p.move_cursor(Move::Last, 10, true);
+        assert_eq!(p.selected, [4].into());
     }
 
     #[test]

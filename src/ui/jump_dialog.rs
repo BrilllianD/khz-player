@@ -44,21 +44,9 @@ fn row_at_cursor(hits: &[usize], cursor: usize) -> Option<usize> {
     hits.get(cursor).copied()
 }
 
-/// One cursor step over `len` hits, clamped to the list; an empty list gives 0.
+/// One cursor step over `len` hits by `Move::target`; an empty list gives 0.
 fn step_cursor(cursor: usize, len: usize, mv: Move, page: usize) -> usize {
-    if len == 0 {
-        return 0;
-    }
-    let clamp = |v: isize| v.clamp(0, len as isize - 1) as usize;
-    match mv {
-        Move::By(d) => clamp(cursor as isize + d),
-        Move::Page(d) => {
-            let step = page.saturating_sub(1).max(1) as isize;
-            clamp(cursor as isize + d * step)
-        }
-        Move::First => 0,
-        Move::Last => len - 1,
-    }
+    mv.target(Some(cursor), len, page).unwrap_or(0)
 }
 
 pub fn show(app: &mut App, ctx: &egui::Context) {

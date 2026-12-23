@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- End in the playlist with no row focused now goes to the last row, as in the library, instead of
+  the first.
 - Following the system default output no longer stops for good when the sound server stalls, and
   no longer leaves a background thread and socket behind each time the server connection is
   retried.
