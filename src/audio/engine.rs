@@ -2285,21 +2285,31 @@ mod tests {
     #[test]
     fn chain_output_marks_and_gain_match_the_reference() {
         let dir = crate::config::test_dir("engine-chain-reference");
-        let [a, b44, b48] = ["a.wav", "b44.wav", "b48.wav"].map(|n| dir.join(n));
+        let [a, a_odd, b44, b48] =
+            ["a.wav", "a_odd.wav", "b44.wav", "b48.wav"].map(|n| dir.join(n));
+        write_tone_wav(&a, 44100, 0, 44100, 440.0);
         // At 1.5x, 44105 frames are a length where carrying the chain into a
-        // track at another rate puts the mark one frame off draining it.
-        write_tone_wav(&a, 44100, 0, 44105, 440.0);
+        // track at another rate puts the mark one frame off draining it. That
+        // rests on rounding; `can_carry` itself is covered directly by
+        // `tempo_holds_then_drains_or_carries` in chain.rs.
+        write_tone_wav(&a_odd, 44100, 0, 44105, 440.0);
         write_tone_wav(&b44, 44100, 0, 44100, 440.0);
         write_tone_wav(&b48, 48000, 0, 48000, 440.0);
         let (gain_a, gain_b) = (gain_db(-6.0), gain_db(-3.0));
 
-        for (case, mode, speed, b) in [
-            ("tempo, carried chain", SpeedMode::Tempo, 1.5, &b44),
-            ("tempo, rate change", SpeedMode::Tempo, 1.5, &b48),
-            ("varispeed, rate change", SpeedMode::Varispeed, 1.25, &b48),
+        for (case, mode, speed, a, b) in [
+            ("tempo, carried chain", SpeedMode::Tempo, 1.5, &a, &b44),
+            ("tempo, rate change", SpeedMode::Tempo, 1.5, &a_odd, &b48),
+            (
+                "varispeed, rate change",
+                SpeedMode::Varispeed,
+                1.25,
+                &a_odd,
+                &b48,
+            ),
         ] {
-            let (out, ts_a, mark) = engine_output(mode, speed, (&a, gain_a), (b, gain_b));
-            let (want, offset) = reference_output(mode, speed, (&a, gain_a), (b, gain_b));
+            let (out, ts_a, mark) = engine_output(mode, speed, (a, gain_a), (b, gain_b));
+            let (want, offset) = reference_output(mode, speed, (a, gain_a), (b, gain_b));
             assert_eq!(out.len(), want.len(), "{case}: length");
             let first = out
                 .iter()

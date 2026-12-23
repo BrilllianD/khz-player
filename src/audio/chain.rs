@@ -139,7 +139,7 @@ impl Chain {
     }
 
     /// Appends everything buffered. Tempo frames were scaled on the way in, and
-    /// the chain is reset, also on error.
+    /// the Tempo state is reset, also on error.
     pub(crate) fn drain(&mut self, gain: f32, out: &mut Vec<f32>) -> anyhow::Result<()> {
         match &mut self.adapter {
             Adapter::Varispeed => {
