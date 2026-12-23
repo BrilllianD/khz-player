@@ -1392,4 +1392,67 @@ mod tests {
         cfg.window.library_w = Some(100.0);
         assert_eq!(window_size(&cfg).x, ui::MAIN_W + 260.0);
     }
+
+    /// One frame of global keys through `App::frame_keys`, the gate `App::logic` uses.
+    fn keys_one_frame(app: &mut App, ctx: &egui::Context, events: Vec<egui::Event>) -> Vec<Action> {
+        let input = egui::RawInput {
+            events,
+            ..Default::default()
+        };
+        let mut out = Vec::new();
+        ctx.run_ui(input, |ui| out = app.frame_keys(ui.ctx()))
+            .drop_without_applying_deltas();
+        out
+    }
+
+    type Opener = (&'static str, fn(&mut App));
+
+    #[test]
+    fn every_opener_gates_shortcuts() {
+        // Press and release: a key still held makes egui mark the next press as a repeat,
+        // which no binding fires, so the gated frame would be empty without any gate.
+        let space = || {
+            [true, false]
+                .map(|pressed| egui::Event::Key {
+                    key: Key::Space,
+                    physical_key: Some(Key::Space),
+                    pressed,
+                    repeat: false,
+                    modifiers: Modifiers::NONE,
+                })
+                .to_vec()
+        };
+        let openers: [Opener; 6] = [
+            ("settings", |a| a.open_settings()),
+            ("jobs", |a| a.open_jobs()),
+            ("jump", |a| a.open_jump()),
+            ("prompt", |a| a.open_prompt(PromptKind::NewPlaylist, "")),
+            ("info", |a| a.open_info(lib_track("x"))),
+            ("confirm", |a| {
+                a.playlists[a.active].add([lib_track("x")]);
+                a.request_confirm(Confirm::ClearPlaylist(a.active));
+            }),
+        ];
+        let mut leaks = Vec::new();
+        for (name, open) in openers {
+            let (mut app, _ports) = App::for_test(Config::default(), None);
+            let ctx = egui::Context::default();
+            assert_eq!(
+                keys_one_frame(&mut app, &ctx, space()),
+                [Action::TogglePlay],
+                "{name}: Space before the opener"
+            );
+            app.ui.key_nav = true;
+            open(&mut app);
+            let open_state = app.ui.modals.any_open();
+            let fired = keys_one_frame(&mut app, &ctx, space());
+            if !open_state || !fired.is_empty() || app.ui.key_nav {
+                leaks.push(format!(
+                    "{name}: any_open {open_state}, fired {fired:?}, key_nav {}",
+                    app.ui.key_nav
+                ));
+            }
+        }
+        assert!(leaks.is_empty(), "{leaks:#?}");
+    }
 }
