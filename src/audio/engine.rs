@@ -2129,6 +2129,190 @@ mod tests {
         (e, events, ring)
     }
 
+    /// Plays `a` with `b` prefetched at 48 kHz and returns everything pushed to
+    /// the ring, A's track start and the mark at which B takes over.
+    fn engine_output(
+        mode: SpeedMode,
+        speed: f32,
+        a: (&Path, ReplayGain),
+        b: (&Path, ReplayGain),
+    ) -> (Vec<f32>, i64, i64) {
+        let (mut e, events, mut ring) = test_engine();
+        e.handle(Command::SetSpeedMode(mode));
+        e.handle(Command::SetSpeed(speed));
+        e.shared
+            .rg_mode
+            .store(crate::audio::RG_TRACK, Ordering::Relaxed);
+        e.load(a.0.to_path_buf(), true, a.1, 1);
+        consume(&e, &mut ring, 0);
+        let ts_a = e.shared.track_start.load(Ordering::Acquire);
+        prefetch_now_gain(&mut e, b.0.to_path_buf(), b.1);
+
+        let _guard = Watchdog::new(events.clone());
+        let mut out = Vec::new();
+        let mut mark = None;
+        let mut seen = Vec::new();
+        for _ in 0..5000 {
+            e.fill();
+            mark = mark.or_else(|| e.transitions.front().map(|t| t.0));
+            e.check_progress();
+            seen.extend(events.try_iter());
+            while let Ok(s) = ring.pop() {
+                out.push(s);
+            }
+            e.shared
+                .consumed
+                .store(out.len() as u64 / 2, Ordering::Release);
+            if seen
+                .iter()
+                .any(|ev| matches!(ev, Event::TrackEnded { token: 2 }))
+            {
+                break;
+            }
+        }
+        let count = |pred: fn(&Event) -> bool| seen.iter().filter(|ev| pred(ev)).count();
+        assert_eq!(
+            count(|ev| matches!(ev, Event::Advanced { token: 2, .. })),
+            1,
+            "{seen:?}"
+        );
+        assert_eq!(count(|ev| matches!(ev, Event::Error { .. })), 0, "{seen:?}");
+        assert_eq!(
+            count(|ev| matches!(ev, Event::TrackEnded { token: 1 })),
+            0,
+            "{seen:?}"
+        );
+        assert_eq!(
+            count(|ev| matches!(ev, Event::TrackEnded { token: 2 })),
+            1,
+            "{seen:?}"
+        );
+        (out, ts_a, mark.expect("no transition mark"))
+    }
+
+    /// The same two tracks through `Decoder`, `Stretcher` and `Resampler`
+    /// directly, without `Chain`: the output at 48 kHz and where B starts,
+    /// counted from the start of A.
+    fn reference_output(
+        mode: SpeedMode,
+        speed: f32,
+        a: (&Path, ReplayGain),
+        b: (&Path, ReplayGain),
+    ) -> (Vec<f32>, i64) {
+        use crate::audio::resample::Resampler;
+        use crate::audio::stretch::Stretcher;
+
+        let shared = Shared::new(1.0, 0.0);
+        shared
+            .rg_mode
+            .store(crate::audio::RG_TRACK, Ordering::Relaxed);
+        let decode = |(path, gain): (&Path, ReplayGain)| {
+            let mut decoder = Decoder::open(path).unwrap();
+            let rate = decoder.info.sample_rate;
+            let mut chunks = Vec::new();
+            loop {
+                let mut scratch = Vec::new();
+                if !decoder.next_frames(&mut scratch).unwrap() {
+                    break;
+                }
+                chunks.push(scratch);
+            }
+            (rate, shared.rg_factor(&gain), chunks)
+        };
+        let tracks = [decode(a), decode(b)];
+        let mut out: Vec<f32> = Vec::new();
+        let mut offset = 0;
+
+        if mode != SpeedMode::Tempo || speed == 1.0 {
+            for (i, (rate, g, chunks)) in tracks.into_iter().enumerate() {
+                let mut resampler = Resampler::new(rate, 48000, speed).unwrap();
+                let apply = |part: &mut [f32]| {
+                    if g != 1.0 {
+                        part.iter_mut().for_each(|s| *s *= g);
+                    }
+                };
+                for chunk in chunks {
+                    let start = out.len();
+                    resampler.process(&chunk, &mut out).unwrap();
+                    apply(&mut out[start..]);
+                }
+                let start = out.len();
+                resampler.finish(&mut out).unwrap();
+                apply(&mut out[start..]);
+                if i == 0 {
+                    offset = (out.len() / 2) as i64;
+                }
+            }
+            return (out, offset);
+        }
+
+        let new_chain = |rate: u32| {
+            let mut stretch = Stretcher::new(2, rate);
+            stretch.set_tempo(speed);
+            (stretch, Resampler::new(rate, 48000, 1.0).unwrap())
+        };
+        let drain = |stretch: &mut Stretcher, resampler: &mut Resampler, out: &mut Vec<f32>| {
+            let mut stretched = Vec::new();
+            stretch.finish(&mut stretched);
+            resampler.process(&stretched, out).unwrap();
+            resampler.finish(out).unwrap();
+        };
+        let [(rate_a, g_a, chunks_a), (rate_b, g_b, chunks_b)] = tracks;
+        let (mut stretch, mut resampler) = new_chain(rate_a);
+        for (i, (g, chunks)) in [(g_a, chunks_a), (g_b, chunks_b)].into_iter().enumerate() {
+            for mut chunk in chunks {
+                if g != 1.0 {
+                    chunk.iter_mut().for_each(|s| *s *= g);
+                }
+                let mut stretched = Vec::new();
+                stretch.process(&chunk, &mut stretched);
+                resampler.process(&stretched, &mut out).unwrap();
+            }
+            if i == 0 {
+                if rate_a == rate_b {
+                    offset = (stretch.expected_out() * 48000.0 / rate_a as f64).round() as i64;
+                } else {
+                    drain(&mut stretch, &mut resampler, &mut out);
+                    offset = (out.len() / 2) as i64;
+                    (stretch, resampler) = new_chain(rate_b);
+                }
+            }
+        }
+        drain(&mut stretch, &mut resampler, &mut out);
+        (out, offset)
+    }
+
+    #[test]
+    fn chain_output_marks_and_gain_match_the_reference() {
+        let dir = crate::config::test_dir("engine-chain-reference");
+        let [a, b44, b48] = ["a.wav", "b44.wav", "b48.wav"].map(|n| dir.join(n));
+        // At 1.5x, 44105 frames are a length where carrying the chain into a
+        // track at another rate puts the mark one frame off draining it.
+        write_tone_wav(&a, 44100, 0, 44105, 440.0);
+        write_tone_wav(&b44, 44100, 0, 44100, 440.0);
+        write_tone_wav(&b48, 48000, 0, 48000, 440.0);
+        let (gain_a, gain_b) = (gain_db(-6.0), gain_db(-3.0));
+
+        for (case, mode, speed, b) in [
+            ("tempo, carried chain", SpeedMode::Tempo, 1.5, &b44),
+            ("tempo, rate change", SpeedMode::Tempo, 1.5, &b48),
+            ("varispeed, rate change", SpeedMode::Varispeed, 1.25, &b48),
+        ] {
+            let (out, ts_a, mark) = engine_output(mode, speed, (&a, gain_a), (b, gain_b));
+            let (want, offset) = reference_output(mode, speed, (&a, gain_a), (b, gain_b));
+            assert_eq!(out.len(), want.len(), "{case}: length");
+            let first = out
+                .iter()
+                .zip(&want)
+                .position(|(x, y)| x.to_bits() != y.to_bits());
+            if let Some(i) = first {
+                panic!("{case}: sample {i} is {}, want {}", out[i], want[i]);
+            }
+            assert_eq!(mark, ts_a + offset, "{case}: mark");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// Steps the engine against the real output callback on this thread: plays
     /// a 4 s tone at 1.5x in `mode`, switches to `to` after 0.75 s of audio and
     /// records the left channel. Returns the recording and the frame index at
