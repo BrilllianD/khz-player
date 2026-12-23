@@ -46,3 +46,11 @@ why: a job that panics on load would otherwise respawn and toast without end
 evidence: inferred: flush_download_pending starts a new job each frame while reload_owed is set
 result: open
 
+## 2026-12-23T01:22:51Z — Bronnikov Aleksandr
+
+phase: -
+decision: The owed library reload is cleared when an upsert's reload is applied, not when the pending upsert starts
+why: A batch whose rows all fail to upsert reloads nothing, so clearing at start would drop the owed reload
+evidence: measured: with the clear at start, test failed_pending_upsert_keeps_the_owed_reload fails with 0 reload jobs instead of 1
+result: open
+
