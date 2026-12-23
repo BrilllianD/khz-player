@@ -630,6 +630,7 @@ impl App {
                             if self.scan.is_none() && self.library_gen == spawned_at {
                                 self.library = tracks;
                                 self.library_gen += 1;
+                                self.dl.reload_owed = false;
                             } else {
                                 self.dl.reload_owed = true;
                             }
@@ -683,6 +684,7 @@ fn upsert_and_reload(conn: &Connection, tracks: &[Track]) -> Upserted {
 mod tests {
     use super::*;
     use crate::library::Meta;
+    use crate::library::scanner::ScanEvent;
 
     const T: AddTarget = AddTarget::List(0);
 
@@ -703,13 +705,13 @@ mod tests {
         }
     }
 
+    /// Makes every insert of a track titled `bad` fail.
+    const FAIL_BAD: &str = "CREATE TEMP TRIGGER fail_bad BEFORE INSERT ON tracks \
+         WHEN NEW.title = 'bad' BEGIN SELECT RAISE(ABORT, 'boom'); END;";
+
     fn failing_db() -> Connection {
         let conn = db::open_memory().unwrap();
-        conn.execute_batch(
-            "CREATE TEMP TRIGGER fail_bad BEFORE INSERT ON tracks \
-             WHEN NEW.title = 'bad' BEGIN SELECT RAISE(ABORT, 'boom'); END;",
-        )
-        .unwrap();
+        conn.execute_batch(FAIL_BAD).unwrap();
         conn
     }
 
@@ -1361,7 +1363,7 @@ mod tests {
         let file = root.join("in.opus");
         let mut app = app_with_upsert(&root, &file);
         let library_gen = app.library_gen;
-        let (_scan_tx, scan) = job::fake::<crate::library::scanner::ScanEvent>();
+        let (scan_tx, scan) = job::fake::<ScanEvent>();
         app.scan = Some(scan);
         let library = app.library.clone();
 
@@ -1370,14 +1372,64 @@ mod tests {
         assert_eq!(app.library_gen, library_gen);
         assert!(app.dl.upserts_started.is_empty());
 
-        // The scan fails or is lost: it reloads nothing, so the owed reload runs.
-        app.scan = None;
+        // The scan fails: it reloads nothing, so the owed reload runs.
+        scan_tx.send(ScanEvent::Error("boom".into())).unwrap();
+        app.handle_scan_events();
         app.handle_download_events();
         assert_eq!(app.dl.upserts_started.len(), 1);
         assert!(app.dl.upserts_started[0].tracks.is_empty());
         finish_upserts(&mut app);
         assert!(app.library.iter().any(|t| t.path == file));
         assert!(app.dl.upserts_started.is_empty());
+    }
+
+    /// An App that owes a reload and has `next` pending: a scan dropped the first
+    /// upsert's reload, then failed. The upsert of `next` is started.
+    fn app_owing_with_pending(root: &Path, next: Track) -> App {
+        let mut app = app_with_upsert(root, &root.join("in.opus"));
+        let (scan_tx, scan) = job::fake::<ScanEvent>();
+        app.scan = Some(scan);
+        finish_upserts(&mut app);
+        let path = next.path.clone();
+        send(
+            &mut app,
+            0,
+            DownloadEvent::File {
+                path,
+                track: Some(next),
+            },
+        );
+        scan_tx.send(ScanEvent::Error("boom".into())).unwrap();
+        app.handle_scan_events();
+        app.handle_download_events();
+        assert_eq!(app.dl.upserts_started.len(), 1);
+        assert_eq!(app.dl.upserts_started[0].tracks.len(), 1);
+        app
+    }
+
+    #[test]
+    fn pending_upsert_reload_pays_the_owed_one() {
+        let root = crate::config::test_dir("dl-owed-pending");
+        let next = track(root.join("next.opus").to_str().unwrap(), "next");
+        let mut app = app_owing_with_pending(&root, next);
+
+        finish_upserts(&mut app);
+        assert_eq!(app.library.len(), 2);
+        assert!(app.dl.upserts_started.is_empty(), "a redundant reload");
+    }
+
+    #[test]
+    fn failed_pending_upsert_keeps_the_owed_reload() {
+        let root = crate::config::test_dir("dl-owed-failed-pending");
+        let next = track(root.join("next.opus").to_str().unwrap(), "bad");
+        let mut app = app_owing_with_pending(&root, next);
+        app.db.as_ref().unwrap().execute_batch(FAIL_BAD).unwrap();
+
+        finish_upserts(&mut app);
+        assert_eq!(app.dl.upserts_started.len(), 1);
+        assert!(app.dl.upserts_started[0].tracks.is_empty());
+        finish_upserts(&mut app);
+        assert!(app.library.iter().any(|t| t.path == root.join("in.opus")));
     }
 
     #[test]
