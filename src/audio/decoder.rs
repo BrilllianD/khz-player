@@ -294,6 +294,12 @@ fn is_regular_file(file: &File) -> bool {
     file.metadata().is_ok_and(|m| m.is_file())
 }
 
+/// A track length in seconds as a `Duration`; `None` when it is not positive or does not fit one.
+fn track_duration(secs: Option<f64>) -> Option<Duration> {
+    secs.filter(|s| s.is_finite() && *s > 0.0)
+        .and_then(|s| Duration::try_from_secs_f64(s).ok())
+}
+
 impl Decoder {
     pub fn open(path: &Path) -> anyhow::Result<Self> {
         let mut file = File::open(path).with_context(|| format!("open {}", path.display()))?;
@@ -379,9 +385,7 @@ impl Decoder {
                     Some(n as f64 / r as f64)
                 }),
         };
-        let duration = secs
-            .filter(|s| s.is_finite() && *s > 0.0)
-            .map(Duration::from_secs_f64);
+        let duration = track_duration(secs);
         let duration = chain.as_deref().map(chain_duration).or(duration);
         let decoder = codecs()
             .make_audio_decoder(&params, &AudioDecoderOptions::default())
@@ -958,6 +962,22 @@ pub(crate) mod fixtures {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn track_duration_drops_out_of_range() {
+        for secs in [
+            None,
+            Some(f64::NAN),
+            Some(f64::INFINITY),
+            Some(0.0),
+            Some(-1.0),
+            Some(1e30),
+            Some(u64::MAX as f64),
+        ] {
+            assert_eq!(track_duration(secs), None, "{secs:?}");
+        }
+        assert_eq!(track_duration(Some(2.5)), Some(Duration::from_millis(2500)));
+    }
 
     #[test]
     fn ticks_to_frames_identity_and_scaled() {

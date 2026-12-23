@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- A playlist line `#EXTINF:nan` (or `inf`) no longer gives the entry a length of 0:00, and an
+  absurdly large length reported by a file or by mpv no longer crashes the player.
 - The khz-player-git Arch package now depends on fontconfig and installs the license file, like
   the khz-player package.
 - End in the playlist with no row focused now goes to the last row, as in the library, instead of

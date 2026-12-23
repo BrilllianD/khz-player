@@ -109,15 +109,18 @@ impl Mapper {
                 }
             }
             Raw::Duration(Some(s)) if s.is_finite() && s > 0.0 => {
-                let d = Duration::from_secs_f64(s);
-                if self.duration != Some(d) {
+                if let Ok(d) = Duration::try_from_secs_f64(s)
+                    && self.duration != Some(d)
+                {
                     self.duration = Some(d);
                     out.push(VideoEvent::Duration(d));
                 }
             }
             Raw::Duration(_) => {}
             Raw::TimePos(Some(s)) if s.is_finite() && s >= 0.0 => {
-                self.position = Duration::from_secs_f64(s);
+                if let Ok(d) = Duration::try_from_secs_f64(s) {
+                    self.position = d;
+                }
             }
             Raw::TimePos(_) => {}
             Raw::Pause(b) => {
@@ -154,8 +157,11 @@ impl Mapper {
             Raw::PlaybackRestart(t) => {
                 if self.seeking {
                     self.seeking = false;
-                    if let Some(s) = t.filter(|s| s.is_finite() && *s >= 0.0) {
-                        self.position = Duration::from_secs_f64(s);
+                    if let Some(d) = t
+                        .filter(|s| s.is_finite() && *s >= 0.0)
+                        .and_then(|s| Duration::try_from_secs_f64(s).ok())
+                    {
+                        self.position = d;
                     }
                     out.push(VideoEvent::Seeked(self.position));
                 }
@@ -266,6 +272,21 @@ mod tests {
         assert!(m.feed(Raw::Duration(None)).is_empty());
         assert!(m.feed(Raw::Duration(Some(0.0))).is_empty());
         assert!(m.feed(Raw::Duration(Some(f64::NAN))).is_empty());
+    }
+
+    #[test]
+    fn huge_mpv_values_are_ignored() {
+        let mut m = Mapper::new();
+        started(&mut m, "/a");
+        assert!(m.feed(Raw::Duration(Some(1e30))).is_empty());
+        m.feed(Raw::TimePos(Some(4.0)));
+        m.feed(Raw::TimePos(Some(1e30)));
+        assert_eq!(m.position(), Duration::from_secs(4));
+        m.feed(Raw::Seek);
+        assert_eq!(
+            m.feed(Raw::PlaybackRestart(Some(1e30))),
+            vec![VideoEvent::Seeked(Duration::from_secs(4))]
+        );
     }
 
     #[test]

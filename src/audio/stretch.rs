@@ -88,7 +88,7 @@ impl Stretcher {
     }
 
     /// Tempo used by the tests; the engine keeps its own copy.
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub fn tempo(&self) -> f32 {
         self.tempo as f32
     }
@@ -154,7 +154,7 @@ impl Stretcher {
     /// `latency_frames()` were fed). Holds only without a `change_tempo` since
     /// the last reset.
     /// Used by the tests that check the hold; the engine's mark uses its counters.
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub fn latency_frames(&self) -> usize {
         (self.delay as f64 * self.tempo).round() as usize
     }
