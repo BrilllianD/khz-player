@@ -394,7 +394,7 @@ impl App {
             cover_rx,
             cover_req: None,
             sink_watch: SinkWatch::inert(),
-            open_video: Box::new(move |_| Ok(Box::new(fake.clone()) as Box<dyn MpvPort>)),
+            open_video: Box::new(move |_| Ok(Box::new(fake.port()) as Box<dyn MpvPort>)),
         });
         let ports = TestPorts {
             commands,

@@ -30,7 +30,7 @@ pub(crate) enum MpvCall {
     Raise,
 }
 
-/// Told of each call as it happens, and `None` when a clone (the app's port) is dropped.
+/// Told of each call as it happens, and `None` when the app's port (from `port`) is dropped.
 type Observer = Box<dyn FnMut(Option<&MpvCall>) + Send>;
 
 #[derive(Default)]
@@ -41,21 +41,37 @@ struct Inner {
     position: Duration,
 }
 
-/// Clones share one log, so a test keeps one and hands another to the app.
+/// Clones share one log, so a test keeps one and hands `port()` to the app.
+/// Only a port reports its drop to the observer; a plain clone does not.
 #[derive(Clone, Default)]
-pub(crate) struct FakeMpv(Arc<Mutex<Inner>>);
+pub(crate) struct FakeMpv(Arc<Mutex<Inner>>, bool);
 
 impl FakeMpv {
     fn inner(&self) -> MutexGuard<'_, Inner> {
         self.0.lock().unwrap()
     }
 
-    fn call(&self, c: MpvCall) {
-        let mut inner = self.inner();
-        if let Some(f) = &mut inner.observer {
-            f(Some(&c));
+    /// The handle the app owns: dropping it means the app closed mpv.
+    pub(crate) fn port(&self) -> Self {
+        Self(Arc::clone(&self.0), true)
+    }
+
+    /// Runs the observer without the lock held, so it may use the fake.
+    fn notify(&self, c: Option<&MpvCall>) {
+        let Ok(mut inner) = self.0.lock() else { return };
+        let Some(mut f) = inner.observer.take() else {
+            return;
+        };
+        drop(inner);
+        f(c);
+        if let Ok(mut inner) = self.0.lock() {
+            inner.observer.get_or_insert(f);
         }
-        inner.calls.push(c);
+    }
+
+    fn call(&self, c: MpvCall) {
+        self.notify(Some(&c));
+        self.inner().calls.push(c);
     }
 
     /// Lets a test put the calls in one log with what else the app does.
@@ -80,11 +96,9 @@ impl FakeMpv {
 
 impl Drop for FakeMpv {
     fn drop(&mut self) {
-        // Not `inner()`: a panic here while a test unwinds would abort.
-        if let Ok(mut inner) = self.0.lock()
-            && let Some(f) = &mut inner.observer
-        {
-            f(None);
+        // `notify` never panics on a poisoned lock: a panic here while a test unwinds would abort.
+        if self.1 {
+            self.notify(None);
         }
     }
 }
