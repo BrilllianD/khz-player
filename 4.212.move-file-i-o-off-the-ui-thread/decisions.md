@@ -22,3 +22,11 @@ why: Blocking probes cannot be cancelled, and one thread per miss could pile up 
 evidence: inferred: tags::has_video is blocking file I/O with no timeout
 result: open
 
+## 2026-12-23T00:53:11Z — Bronnikov Aleksandr
+
+phase: -
+decision: 212b: library upsert and reload run on a library-upsert job with its own connection (db::default_path); the reload is applied only when no scan runs and library_gen is unchanged since the spawn, else a reload-only job follows (scan running: dropped, the scan end reloads)
+why: a scan that ends while the job runs may have loaded the library before or after the job's commit; applying either snapshot blindly can install stale data
+evidence: inferred: src/app/events.rs:396 replaces library at scan end; scanner and job both write through separate connections
+result: open
+
