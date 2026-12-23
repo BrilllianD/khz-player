@@ -193,8 +193,9 @@ fn connect_nonblocking(path: &Path) -> io::Result<UnixStream> {
     let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
     addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
     let bytes = path.as_os_str().as_bytes();
-    // The last byte of `sun_path` stays zero and ends the path.
-    if bytes.len() >= addr.sun_path.len() {
+    // The last byte of `sun_path` stays zero and ends the path, so a NUL inside
+    // it would cut it short and name another socket.
+    if bytes.len() >= addr.sun_path.len() || bytes.contains(&0) {
         return Err(io::ErrorKind::InvalidInput.into());
     }
     for (to, &from) in addr.sun_path.iter_mut().zip(bytes) {
@@ -475,13 +476,15 @@ mod tests {
         (path, listener)
     }
 
+    /// The handshake limit `connect_within` passes.
+    const TEST_LIMIT: Duration = Duration::from_millis(500);
+
     /// Connects on another thread; fails the test if that takes over `within`.
     fn connect_within(path: &Path, within: Duration) -> Result<PulseConn, ClientError> {
         let (tx, rx) = crossbeam_channel::bounded(1);
         let path = path.to_owned();
         thread::spawn(move || {
-            let limit = Duration::from_millis(500);
-            let _ = tx.send(connect_bounded(c"test", &path, None, limit));
+            let _ = tx.send(connect_bounded(c"test", &path, None, TEST_LIMIT));
         });
         rx.recv_timeout(within).expect("still connecting")
     }
@@ -512,9 +515,28 @@ mod tests {
             }
         });
 
+        let started = Instant::now();
         let got = connect_within(&path, Duration::from_secs(2)).map(drop);
+        let took = started.elapsed();
         assert!(
             matches!(&got, Err(ClientError::Io(e)) if e.kind() == io::ErrorKind::TimedOut),
+            "{got:?}"
+        );
+        // The allowance is for scheduling only.
+        let bound = TEST_LIMIT + Duration::from_millis(250);
+        assert!(took <= bound, "timed out after {took:?}, bound {bound:?}");
+    }
+
+    #[test]
+    fn nul_byte_in_the_socket_path_is_rejected() {
+        let (path, _listener) = listener("sink-nul");
+        // The kernel would stop at the NUL and reach the listener.
+        let mut malformed = path.into_os_string();
+        malformed.push("\0other");
+
+        let got = connect_nonblocking(Path::new(&malformed)).map(drop);
+        assert!(
+            matches!(&got, Err(e) if e.kind() == io::ErrorKind::InvalidInput),
             "{got:?}"
         );
     }
