@@ -338,6 +338,12 @@ impl App {
         self.mark_cfg();
     }
 
+    /// Speed the engine has published, which trails `cfg.speed` until the engine
+    /// rebases its clock; the UI waits on the difference.
+    pub fn speed(&self) -> f32 {
+        self.audio.speed()
+    }
+
     /// Applies a speed action (keys, settings, indicator, MPRIS in Slice 3).
     pub fn speed_action(&mut self, a: Action) {
         if let Some(v) = speed_for(self.cfg.speed, a) {
@@ -897,6 +903,17 @@ mod tests {
 
     fn sent(ports: &crate::app::TestPorts) -> Vec<Command> {
         ports.commands.try_iter().collect()
+    }
+
+    #[test]
+    fn speed_is_what_the_engine_published() {
+        let (mut app, ports) = engine_app();
+        assert_eq!(app.speed(), 1.0);
+        app.speed_action(Action::SetSpeed(1.5));
+        assert_eq!(app.cfg.speed, 1.5);
+        assert_eq!(app.speed(), 1.0, "the engine has not published yet");
+        ports.shared.speed.store(1.25);
+        assert_eq!(app.speed(), 1.25);
     }
 
     /// `prev` on row 1 of three, in `state`, `secs` seconds into the track.

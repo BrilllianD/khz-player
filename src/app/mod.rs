@@ -106,9 +106,9 @@ pub struct App {
     theme_watch: Option<ThemeWatcher>,
     pub nerd_font: bool,
 
-    pub audio: AudioHandle,
+    audio: AudioHandle,
     /// mpv window player, created on the first video track.
-    pub video: Option<Box<dyn MpvPort>>,
+    video: Option<Box<dyn MpvPort>>,
     /// Creates `video`; tests give a fake.
     open_video: OpenVideo,
     /// Which backend owns the current track.

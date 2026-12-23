@@ -23,13 +23,14 @@ Key choices: glow over wgpu (compile time, binary size); own audio engine (symph
 src/
   main.rs            tracing init, load config, spawn engine/mpris/theme-watcher, eframe::run_native
   lib.rs             library crate: every module except the entry point, so benches can reach it
-  app/mod.rs         App (eframe::App): owns state, frame loop, dispatches to ui/*
+  app/mod.rs         App (eframe::App): owns state, frame loop, dispatches to ui/*; `audio` and `video` are private, ui/* reaches playback only through App methods (`t_*`, `position`, `speed`)
   app/downloads.rs   FIFO queue, one running job, library upsert or playlist-only, flush after scan
   app/eq.rs          per-track AUTO preset memory
   app/events.rs      drains engine, video, scan and cover events; output loss and reopen
   app/persist.rs     debounced config save, window size, session restore
   app/playback.rs    sleep timer, stop-after, ReplayGain publish, volume and balance inputs
   app/playlists.rs   add jobs, scan start, play queue, entry refresh
+  app/player.rs      `Player` trait, `EnginePlayer` and `MpvPlayer` adapters: load, resume, play, pause, stop, seek, speed, volume, sleep gain
   app/transport.rs   `Backend` Engine/Video, `LoadTokens`, `t_*` transport calls, only place that sends engine commands
   job.rs             shared background job: named thread, event channel, cancel, `Poll::Lost`
   download.rs        yt-dlp argv, `KHZ|` line parser, process-group cancel, per-job temp dir, tool probe

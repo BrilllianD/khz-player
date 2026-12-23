@@ -149,7 +149,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
     }
     // The engine publishes after its clock rebase, so the frame may come first.
     // A dead engine never publishes: the repaint requests stop after the wait.
-    let speed = app.audio.speed();
+    let speed = app.speed();
     let cfg_speed = app.cfg.speed;
     if speed == cfg_speed {
         app.ui.speed_wait_since = None;
