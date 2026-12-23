@@ -807,6 +807,66 @@ mod routing_tests {
     }
 
     #[test]
+    fn lost_output_returns_with_one_notice_each() {
+        use crate::audio::{Command, output};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let (mut app, ports) = App::for_test(Config::default(), None);
+        app.audio.set_retry(Duration::ZERO);
+        let up = Arc::new(AtomicBool::new(false));
+        let device = up.clone();
+        app.audio.set_opener(Box::new(move |_, _, _| {
+            if !device.load(Ordering::Relaxed) {
+                anyhow::bail!("gone");
+            }
+            Ok(output::test_parts(48000, None, false))
+        }));
+        let state = app.state;
+        let toasts = |app: &App, text: &str| app.ui.toasts.iter().filter(|t| t.0 == text).count();
+        // The generation of every ring handed to the engine since the last call.
+        let handed = || -> Vec<u64> {
+            std::iter::from_fn(|| ports.commands.try_recv().ok())
+                .filter_map(|c| match c {
+                    Command::SetOutput {
+                        rate, generation, ..
+                    } => {
+                        assert_eq!(rate, 48000);
+                        Some(generation)
+                    }
+                    _ => None,
+                })
+                .collect()
+        };
+
+        let mut generations = Vec::new();
+        for cycle in 1..=2 {
+            up.store(false, Ordering::Relaxed);
+            app.audio.simulate_loss();
+            for _ in 0..5 {
+                app.handle_output();
+            }
+            assert_eq!(toasts(&app, "Audio device lost, retrying"), cycle);
+            assert_eq!(toasts(&app, "Audio output restored"), cycle - 1);
+            assert!(handed().is_empty());
+
+            up.store(true, Ordering::Relaxed);
+            app.handle_output();
+            assert_eq!(toasts(&app, "Audio output restored"), cycle);
+            let new = handed();
+            assert_eq!(new.len(), 1);
+            generations.extend(new);
+
+            app.handle_output();
+            app.handle_output();
+            assert_eq!(app.ui.toasts.len(), 2 * cycle);
+            assert!(handed().is_empty());
+            assert_eq!(app.state, state);
+        }
+        assert!(generations[0] < generations[1], "{generations:?}");
+    }
+
+    #[test]
     fn video_load_error_clears_now() {
         let (mut app, _ports) = App::for_test(Config::default(), None);
         let path = PathBuf::from("/m/v.mkv");
