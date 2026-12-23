@@ -39,7 +39,7 @@ pub struct Gate {
     pub system_default: bool,
     /// `Backend::Video`: mpv owns playback.
     pub video_owns: bool,
-    /// `AudioHandle::reopening() || AudioHandle::device_lost()`.
+    /// Filled by `AudioHandle::follow_sink`: the output is lost or reopening.
     pub reopening: bool,
 }
 

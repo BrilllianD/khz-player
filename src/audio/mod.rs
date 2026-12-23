@@ -10,10 +10,11 @@ pub mod sink_watch;
 pub mod spectrum;
 pub mod stretch;
 
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, Sender};
 use serde::{Deserialize, Serialize};
@@ -21,8 +22,36 @@ use serde::{Deserialize, Serialize};
 pub use decoder::TrackInfo;
 pub(crate) use shared::Shared;
 pub use shared::{RG_ALBUM, RG_OFF, RG_TRACK};
+use sink_watch::{Follow, Gate};
 
 use crate::library::ReplayGain;
+
+/// Minimum time between attempts to reopen a lost audio output.
+const REOPEN_INTERVAL: Duration = Duration::from_secs(2);
+
+/// What happened to the output, for the app to show and apply; `AudioHandle::tick` hands
+/// these out.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OutputNotice {
+    /// `start` opened no output.
+    Unavailable(String),
+    /// `start` opened the default because the configured device is missing.
+    Fallback,
+    /// A reopen failed; at most once per failing streak.
+    Lost,
+    /// A reopen succeeded. `restored`: it was not asked for, or it ends a failing streak.
+    Opened {
+        rate: u32,
+        fallback: bool,
+        restored: bool,
+    },
+}
+
+/// Opens an output stream; `output::open` outside tests.
+pub(crate) type Opener = Box<
+    dyn FnMut(Arc<Shared>, egui::Context, Option<&str>) -> anyhow::Result<output::OutputParts>
+        + Send,
+>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum PlayerState {
@@ -151,11 +180,18 @@ pub struct AudioHandle {
     pub events: Receiver<Event>,
     shared: Arc<Shared>,
     pub tap: Option<rtrb::Consumer<f32>>,
-    pub init_error: Option<String>,
-    /// The configured device was not found and the default is in use.
-    pub device_fallback: bool,
+    /// The device last given to `start` or `switch_output`; None is the default.
+    device: Option<String>,
     /// The opened stream's PulseAudio sink name; None when there is no stream.
-    pub opened_sink: Option<String>,
+    opened_sink: Option<String>,
+    /// Not yet returned by `tick`.
+    notices: VecDeque<OutputNotice>,
+    /// The last reopen attempt.
+    last_reopen: Option<Instant>,
+    /// The output is down and that was reported; ends with the next successful open.
+    failing: bool,
+    retry: Duration,
+    open: Opener,
     _output: Option<output::Output>,
     repaint: egui::Context,
     thread: Option<std::thread::JoinHandle<()>>,
@@ -169,17 +205,11 @@ impl AudioHandle {
     pub fn start(volume: f32, balance: f32, device: Option<&str>, repaint: egui::Context) -> Self {
         let shared = Arc::new(Shared::new(volume, balance));
         let opened = output::open(shared.clone(), repaint.clone(), device);
-        let (ring, tap, out, init_error, device_fallback, opened_sink) = match opened {
+        let (ring, tap, out, first, sink) = match opened {
             Ok(p) => {
                 shared.out_rate.store(p.rate, Ordering::Relaxed);
-                (
-                    p.ring,
-                    Some(p.tap),
-                    Some(p.output),
-                    None,
-                    p.fell_back,
-                    p.sink,
-                )
+                let first = p.fell_back.then_some(OutputNotice::Fallback);
+                (p.ring, Some(p.tap), Some(p.output), first, p.sink)
             }
             Err(e) => {
                 tracing::error!("audio output unavailable: {e:#}");
@@ -187,12 +217,15 @@ impl AudioHandle {
                 // still work; flushes must not wait for a callback that never runs.
                 shared.device_lost.store(true, Ordering::Release);
                 let (ring, _) = rtrb::RingBuffer::new(2);
-                (ring, None, None, Some(format!("{e:#}")), false, None)
+                let first = Some(OutputNotice::Unavailable(format!("{e:#}")));
+                (ring, None, None, first, None)
             }
         };
-        let mut handle =
-            Self::assemble(shared, ring, tap, out, init_error, device_fallback, repaint);
-        handle.opened_sink = opened_sink;
+        let mut handle = Self::assemble(shared, ring, tap, out, repaint);
+        handle.device = device.map(str::to_owned);
+        handle.opened_sink = sink;
+        handle.failing = matches!(first, Some(OutputNotice::Unavailable(_)));
+        handle.notices.extend(first);
         handle
     }
 
@@ -202,8 +235,6 @@ impl AudioHandle {
         ring: rtrb::Producer<f32>,
         tap: Option<rtrb::Consumer<f32>>,
         output: Option<output::Output>,
-        init_error: Option<String>,
-        device_fallback: bool,
         repaint: egui::Context,
     ) -> Self {
         let (tx, rx) = crossbeam_channel::unbounded();
@@ -227,9 +258,13 @@ impl AudioHandle {
             events: ev_rx,
             shared,
             tap,
-            init_error,
-            device_fallback,
+            device: None,
             opened_sink: None,
+            notices: VecDeque::new(),
+            last_reopen: None,
+            failing: false,
+            retry: REOPEN_INTERVAL,
+            open: Box::new(output::open),
             _output: output,
             repaint,
             thread: Some(thread),
@@ -243,7 +278,7 @@ impl AudioHandle {
         let shared = Arc::new(Shared::new(1.0, 0.0));
         shared.device_lost.store(true, Ordering::Release);
         let (ring, _) = rtrb::RingBuffer::new(2);
-        Self::assemble(shared, ring, None, None, None, false, repaint)
+        Self::assemble(shared, ring, None, None, repaint)
     }
 
     /// A handle with no output and no engine thread; the test owns the command receiver,
@@ -260,9 +295,13 @@ impl AudioHandle {
                 events: ev_rx,
                 shared: shared.clone(),
                 tap: None,
-                init_error: None,
-                device_fallback: false,
+                device: None,
                 opened_sink: None,
+                notices: VecDeque::new(),
+                last_reopen: None,
+                failing: false,
+                retry: REOPEN_INTERVAL,
+                open: Box::new(output::open),
                 _output: None,
                 repaint,
                 thread: None,
@@ -280,9 +319,99 @@ impl AudioHandle {
         self.exited.load(Ordering::Acquire) || self.thread.as_ref().is_some_and(|t| t.is_finished())
     }
 
-    /// Opens `device`, or the default, again after a device loss or a failed start
-    /// and hands the new ring to the engine. Returns the new output rate.
-    pub fn reopen(&mut self, device: Option<&str>) -> anyhow::Result<u32> {
+    /// Call once a frame: the next pending notice, else, while the output is lost, a reopen
+    /// attempt at most every `REOPEN_INTERVAL`. The engine keeps its track and state.
+    pub fn tick(&mut self) -> Option<OutputNotice> {
+        self.tick_at(Instant::now())
+    }
+
+    fn tick_at(&mut self, now: Instant) -> Option<OutputNotice> {
+        let lost = self.device_lost() && !self.engine_stopped();
+        if lost {
+            // Nothing else may repaint while paused or stopped.
+            self.repaint.request_repaint_after(self.retry);
+        }
+        if let Some(n) = self.notices.pop_front() {
+            if !self.notices.is_empty() {
+                self.repaint.request_repaint();
+            }
+            return Some(n);
+        }
+        let recent = self
+            .last_reopen
+            .is_some_and(|t| now.duration_since(t) < self.retry);
+        if !lost || recent {
+            return None;
+        }
+        self.reopen(false, now)
+    }
+
+    /// Moves playback to `device`, or the default; `tick` reports the outcome.
+    pub fn switch_output(&mut self, device: Option<&str>) {
+        self.device = device.map(str::to_owned);
+        self.reopen_asked();
+    }
+
+    /// Follows a default-sink change made in a mixer while "System default" is
+    /// selected. `Follow` bounds it to one reopen per observed change; true when
+    /// it reopened.
+    pub fn follow_sink(
+        &mut self,
+        follow: &mut Follow,
+        seen: Option<&str>,
+        system_default: bool,
+        video_owns: bool,
+    ) -> bool {
+        let gate = Gate {
+            system_default,
+            video_owns,
+            reopening: self.reopening() || self.device_lost(),
+        };
+        if !follow.step(seen, self.opened_sink.as_deref(), gate) {
+            return false;
+        }
+        tracing::info!("default sink changed to {seen:?}; reopening the output");
+        self.reopen_asked();
+        true
+    }
+
+    /// A reopen nobody lost the device for.
+    fn reopen_asked(&mut self) {
+        if self.engine_stopped() {
+            return;
+        }
+        let notice = self.reopen(true, Instant::now());
+        self.notices.extend(notice);
+        self.repaint.request_repaint();
+    }
+
+    /// Opens the device again and hands the new ring to the engine. `manual`: asked for,
+    /// not a loss.
+    fn reopen(&mut self, manual: bool, now: Instant) -> Option<OutputNotice> {
+        self.last_reopen = Some(now);
+        match self.open_again() {
+            Ok((rate, fallback)) => {
+                let was_failing = std::mem::take(&mut self.failing);
+                Some(OutputNotice::Opened {
+                    rate,
+                    fallback,
+                    restored: !manual || was_failing,
+                })
+            }
+            Err(e) => {
+                tracing::debug!("reopen audio output: {e:#}");
+                // The engine died during the call: the app reports that instead.
+                if self.engine_stopped() || self.failing {
+                    return None;
+                }
+                self.failing = true;
+                Some(OutputNotice::Lost)
+            }
+        }
+    }
+
+    /// Returns the new output rate and whether the default stands in for the device.
+    fn open_again(&mut self) -> anyhow::Result<(u32, bool)> {
         // Close the old stream first: a device that is still there may not
         // allow a second stream, and its callback must stop counting `consumed`
         // before the engine resyncs to the new ring.
@@ -298,7 +427,8 @@ impl AudioHandle {
         let generation = self.shared.reopen_gen.fetch_add(1, Ordering::AcqRel) + 1;
         self.shared.reopening.store(true, Ordering::Release);
         self.shared.device_lost.store(false, Ordering::Release);
-        let p = match output::open(self.shared.clone(), self.repaint.clone(), device) {
+        let device = self.device.as_deref();
+        let p = match (self.open)(self.shared.clone(), self.repaint.clone(), device) {
             Ok(p) => p,
             Err(e) => {
                 self.shared.device_lost.store(true, Ordering::Release);
@@ -309,8 +439,6 @@ impl AudioHandle {
         self._output = Some(p.output);
         self.tap = Some(p.tap);
         self.opened_sink = p.sink;
-        self.init_error = None;
-        self.device_fallback = p.fell_back;
         let sent = self.tx.send(Command::SetOutput {
             ring: p.ring,
             rate: p.rate,
@@ -324,7 +452,7 @@ impl AudioHandle {
             self.shared.device_lost.store(true, Ordering::Release);
             anyhow::bail!("audio engine stopped");
         }
-        Ok(p.rate)
+        Ok((p.rate, p.fell_back))
     }
 
     pub fn send(&self, cmd: Command) {
@@ -387,13 +515,29 @@ impl AudioHandle {
     }
 
     /// True when the stream reported a fatal error or never opened.
-    pub fn device_lost(&self) -> bool {
+    fn device_lost(&self) -> bool {
         self.shared.device_lost.load(Ordering::Acquire)
     }
 
-    /// True while `reopen` is between retiring the old stream and handing the new one to the engine.
-    pub fn reopening(&self) -> bool {
+    /// True while a reopen is between retiring the old stream and handing the new one to the engine.
+    fn reopening(&self) -> bool {
         self.shared.reopening.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_opener(&mut self, f: Opener) {
+        self.open = f;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_retry(&mut self, d: Duration) {
+        self.retry = d;
+    }
+
+    /// Marks the device lost, as the stream's error callback would.
+    #[cfg(test)]
+    pub(crate) fn simulate_loss(&self) {
+        self.shared.device_lost.store(true, Ordering::Release);
     }
 }
 
@@ -447,6 +591,78 @@ impl Drop for AudioHandle {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    /// Makes `h` open fake outputs at 44.1 kHz after `failures` failed attempts; returns
+    /// the number of attempts.
+    fn script_opener(h: &mut AudioHandle, failures: usize) -> Arc<AtomicUsize> {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = calls.clone();
+        h.set_opener(Box::new(move |_, _, _| {
+            if seen.fetch_add(1, Ordering::Relaxed) < failures {
+                anyhow::bail!("gone");
+            }
+            Ok(output::test_parts(44100, None, false))
+        }));
+        calls
+    }
+
+    #[test]
+    fn tick_retries_at_the_interval_and_reports_loss_once() {
+        let (mut h, commands, _shared) = AudioHandle::for_test(egui::Context::default());
+        let calls = script_opener(&mut h, 2);
+        h.set_retry(Duration::from_secs(2));
+        h.simulate_loss();
+        let t0 = Instant::now();
+        let at = |s| t0 + Duration::from_secs(s);
+        let n = || calls.load(Ordering::Relaxed);
+
+        assert_eq!(h.tick_at(t0), Some(OutputNotice::Lost));
+        assert_eq!(h.tick_at(at(1)), None);
+        assert_eq!(n(), 1);
+        assert_eq!(h.tick_at(at(2)), None);
+        assert_eq!(n(), 2);
+        let opened = OutputNotice::Opened {
+            rate: 44100,
+            fallback: false,
+            restored: true,
+        };
+        assert_eq!(h.tick_at(at(4)), Some(opened));
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(Command::SetOutput { rate: 44100, .. })
+        ));
+        assert!(commands.try_recv().is_err());
+        assert_eq!(h.tick_at(at(10)), None);
+        assert_eq!(n(), 3);
+    }
+
+    #[test]
+    fn manual_switch_without_loss_is_not_restored() {
+        let (mut h, _commands, _shared) = AudioHandle::for_test(egui::Context::default());
+        script_opener(&mut h, 0);
+        h.switch_output(None);
+        assert_eq!(
+            h.tick(),
+            Some(OutputNotice::Opened {
+                rate: 44100,
+                fallback: false,
+                restored: false,
+            })
+        );
+        assert_eq!(h.tick(), None);
+    }
+
+    #[test]
+    fn follow_waits_while_lost() {
+        let (mut h, _commands, _shared) = AudioHandle::for_test(egui::Context::default());
+        let calls = script_opener(&mut h, 0);
+        let mut follow = Follow::default();
+        assert!(!h.follow_sink(&mut follow, Some("a"), true, false));
+        h.simulate_loss();
+        assert!(!h.follow_sink(&mut follow, Some("b"), true, false));
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+    }
 
     #[test]
     fn snap_speed_clamps_rounds_and_rejects_non_finite() {

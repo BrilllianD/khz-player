@@ -1,13 +1,11 @@
 use super::playlists::refresh_entries;
 use super::*;
-use crate::audio::sink_watch::Gate;
+use crate::audio::OutputNotice;
 use crate::library::art;
 use crate::playlist::Repeat;
 use crate::ui::playlist_panel::ScrollMode;
 use transport::Backend;
 
-/// Minimum time between attempts to reopen a lost audio output.
-const REOPEN_INTERVAL: Duration = Duration::from_secs(2);
 pub(super) const DEVICE_FALLBACK_MSG: &str = "Output device not found, using the system default";
 pub(super) const ENGINE_STOPPED_MSG: &str = "Audio engine stopped";
 
@@ -182,55 +180,31 @@ impl App {
         }
     }
 
-    /// Reopens the audio output after the device went away or never opened,
-    /// at most every `REOPEN_INTERVAL`. The engine keeps its track and state.
-    pub(super) fn handle_output_loss(&mut self, now: Instant) {
-        let lost = self.audio.device_lost();
-        if !lost && self.audio.init_error.is_none() {
-            return;
+    /// Shows and applies what the audio output reports, one notice a call.
+    pub(super) fn handle_output(&mut self) {
+        if let Some(n) = self.audio.tick() {
+            self.on_output_notice(n);
         }
-        if self.audio.engine_stopped() {
-            return;
-        }
-        // Nothing else may repaint while paused or stopped.
-        self.ctx.request_repaint_after(REOPEN_INTERVAL);
-        if self
-            .last_reopen
-            .is_some_and(|t| now.duration_since(t) < REOPEN_INTERVAL)
-        {
-            return;
-        }
-        self.reopen_output(now, false);
     }
 
-    /// Reopens the output on `cfg.output_device`. `manual`: asked for in the settings, not a loss.
-    fn reopen_output(&mut self, now: Instant, manual: bool) {
-        if self.audio.engine_stopped() {
-            return;
-        }
-        self.last_reopen = Some(now);
-        match self.audio.reopen(self.cfg.output_device.as_deref()) {
-            Ok(rate) => {
-                let was_failing = std::mem::take(&mut self.reopen_failing);
+    fn on_output_notice(&mut self, n: OutputNotice) {
+        match n {
+            OutputNotice::Unavailable(e) => self.toast(format!("Audio output unavailable: {e}")),
+            OutputNotice::Fallback => self.notice(DEVICE_FALLBACK_MSG),
+            OutputNotice::Lost => self.toast("Audio device lost, retrying"),
+            OutputNotice::Opened {
+                rate,
+                fallback,
+                restored,
+            } => {
                 self.spectrum = Spectrum::new(rate);
                 if let Some(v) = &self.video {
                     v.set_device(self.cfg.output_device.as_deref());
                 }
-                if self.audio.device_fallback {
+                if fallback {
                     self.notice(DEVICE_FALLBACK_MSG);
-                } else if !manual || was_failing {
+                } else if restored {
                     self.notice("Audio output restored");
-                }
-            }
-            Err(e) => {
-                tracing::debug!("reopen audio output: {e:#}");
-                // The engine died during the call: `check_engine` reports it.
-                if self.audio.engine_stopped() {
-                    return;
-                }
-                if !self.reopen_failing {
-                    self.reopen_failing = true;
-                    self.toast("Audio device lost, retrying");
                 }
             }
         }
@@ -238,26 +212,22 @@ impl App {
 
     /// Moves playback to `cfg.output_device`; the caller has already written it.
     pub fn switch_output(&mut self) {
-        self.reopen_output(Instant::now(), true);
+        self.audio.switch_output(self.cfg.output_device.as_deref());
+        self.handle_output();
     }
 
-    /// Follows a default-sink change made in a mixer while "System default" is
-    /// selected. `Follow` bounds it to one reopen per observed change.
-    pub(super) fn follow_default_sink(&mut self, now: Instant) {
+    /// Lets the output follow the default sink while "System default" is selected.
+    pub(super) fn follow_default_sink(&mut self) {
         let system_default = self.cfg.output_device.is_none();
         self.sink_watch.set_active(system_default);
         let seen = self.sink_watch.latest().map(str::to_owned);
-        let gate = Gate {
+        if self.audio.follow_sink(
+            &mut self.sink_follow,
+            seen.as_deref(),
             system_default,
-            video_owns: self.backend == Backend::Video,
-            reopening: self.audio.reopening() || self.audio.device_lost(),
-        };
-        if self
-            .sink_follow
-            .step(seen.as_deref(), self.audio.opened_sink.as_deref(), gate)
-        {
-            tracing::info!("default sink changed to {seen:?}; reopening the output");
-            self.reopen_output(now, true);
+            self.backend == Backend::Video,
+        ) {
+            self.handle_output();
         }
     }
 

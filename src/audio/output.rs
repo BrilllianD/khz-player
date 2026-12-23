@@ -30,7 +30,8 @@ const WORK_FRAMES: usize = 8192;
 const CLOSE_TIMEOUT: Duration = Duration::from_millis(500);
 
 pub struct Output {
-    _stream: cpal::Stream,
+    /// Always `Some` outside tests.
+    _stream: Option<cpal::Stream>,
     /// Set by `retire`: the callback then outputs silence and touches nothing.
     retired: Arc<AtomicBool>,
 }
@@ -47,6 +48,24 @@ pub struct OutputParts {
     pub fell_back: bool,
     /// Opened device's sink name when its host is PulseAudio, else None.
     pub sink: Option<String>,
+}
+
+/// Parts with no device behind them, so tests can reopen without hardware.
+#[cfg(test)]
+pub(crate) fn test_parts(rate: u32, sink: Option<&str>, fell_back: bool) -> OutputParts {
+    let (ring, _) = rtrb::RingBuffer::new(2);
+    let (_, tap) = rtrb::RingBuffer::new(TAP_CAPACITY);
+    OutputParts {
+        output: Output {
+            _stream: None,
+            retired: Arc::new(AtomicBool::new(false)),
+        },
+        ring,
+        tap,
+        rate,
+        fell_back,
+        sink: sink.map(str::to_owned),
+    }
 }
 
 /// `wanted` as a device id of `host`; None when it does not parse or names another host.
@@ -170,7 +189,7 @@ pub fn open(
             // The stream may have started and run a callback: retire it so it goes
             // silent and its close is bounded.
             retire(Output {
-                _stream: stream,
+                _stream: Some(stream),
                 retired,
             });
             continue;
@@ -182,7 +201,7 @@ pub fn open(
         );
         return Ok(OutputParts {
             output: Output {
-                _stream: stream,
+                _stream: Some(stream),
                 retired,
             },
             ring: ring_tx,

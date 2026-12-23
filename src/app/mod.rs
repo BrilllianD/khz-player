@@ -122,10 +122,6 @@ pub struct App {
     deferred: Option<transport::Deferred>,
     /// The gapless successor waiting for its probe.
     prefetch_wait: Option<PathBuf>,
-    /// Last attempt to reopen the audio output.
-    last_reopen: Option<Instant>,
-    /// The user was told the output is gone; cleared when it is back.
-    reopen_failing: bool,
     /// Polls the pulse default sink while "System default" is selected.
     sink_watch: SinkWatch,
     /// The follow decision: the last default sink name a reopen acted on.
@@ -307,8 +303,6 @@ impl App {
             probe_deadline: transport::PROBE_DEADLINE,
             deferred: None,
             prefetch_wait: None,
-            last_reopen: None,
-            reopen_failing: false,
             sink_watch,
             sink_follow: Follow::default(),
             engine_stop_reported: false,
@@ -470,14 +464,6 @@ impl App {
         for e in cfg_error.into_iter().chain(presets_error) {
             app.toast(e);
         }
-        if let Some(e) = app.audio.init_error.clone() {
-            app.toast(format!("Audio output unavailable: {e}"));
-            app.reopen_failing = true;
-        }
-        if app.audio.device_fallback {
-            app.notice(events::DEVICE_FALLBACK_MSG);
-        }
-
         if !args.is_empty() {
             app.add_paths(args, true);
         } else if let Some(t) = app.playlists[app.active].current_track() {
@@ -763,8 +749,8 @@ impl eframe::App for App {
         self.handle_cover_events();
         let want = self.cover.as_deref().filter(|_| self.cfg.show_cover);
         self.ui.cover_tex.sync(ctx, want);
-        self.handle_output_loss(now);
-        self.follow_default_sink(now);
+        self.handle_output();
+        self.follow_default_sink();
         self.handle_sleep(now);
         self.handle_scan_events();
         self.handle_add_events();
