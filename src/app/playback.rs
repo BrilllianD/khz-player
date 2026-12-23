@@ -329,15 +329,14 @@ impl App {
     }
 
     /// `v` is on the grid. Equal to `cfg.speed`: nothing. Otherwise
-    /// `update_cfg(|c| c.speed = v)`, `self.audio.set_speed(v)`, `self.refresh_prefetch()`,
-    /// in that order. Slice 3 adds its MPRIS and mpv calls here.
+    /// `update_cfg(|c| c.speed = v)`, `self.audio.set_speed(v)`, in that order, then mpv's
+    /// speed and the MPRIS anchor and rate. The engine keeps the prefetched successor.
     fn apply_speed(&mut self, v: f32) {
         if v == self.cfg.speed {
             return;
         }
         self.update_cfg(|c| c.speed = v);
         self.audio.set_speed(v);
-        self.refresh_prefetch();
         if let Some(video) = &self.video {
             video.set_speed(v, self.cfg.speed_mode == SpeedMode::Tempo);
         }
@@ -351,15 +350,14 @@ impl App {
     }
 
     /// Stores the speed mode; equal to `cfg.speed_mode`: nothing. Otherwise
-    /// `update_cfg`, `self.audio.set_speed_mode(m)`, `self.refresh_prefetch()`,
-    /// mpv's pitch flag and a fresh MPRIS anchor, in that order.
+    /// `update_cfg`, `self.audio.set_speed_mode(m)`, mpv's pitch flag and a fresh MPRIS
+    /// anchor, in that order.
     pub fn set_speed_mode(&mut self, m: SpeedMode) {
         if m == self.cfg.speed_mode {
             return;
         }
         self.update_cfg(|c| c.speed_mode = m);
         self.audio.set_speed_mode(m);
-        self.refresh_prefetch();
         if let Some(video) = &self.video {
             video.set_speed(self.cfg.speed, m == SpeedMode::Tempo);
         }
@@ -512,6 +510,44 @@ mod tests {
         app.speed_action(Action::SetSpeed(1.5));
         assert!(ports.commands.try_recv().is_err());
         assert!(drain_mpris(&ports).is_empty());
+    }
+
+    #[test]
+    fn speed_paths_do_not_reannounce_the_successor() {
+        let (mut app, ports) = engine_app();
+        let mut pl = list_of(3);
+        pl.set_current(0);
+        app.playlists = vec![pl];
+        app.active = 0;
+        app.playing_list = 0;
+        app.now = Some(crate::audio::decoder::TrackInfo {
+            path: "/m/0.mp3".into(),
+            sample_rate: 48_000,
+            channels: 2,
+            duration: None,
+            kbps: None,
+            codec: String::new(),
+        });
+        assert!(app.cfg.gapless);
+
+        app.speed_action(Action::SetSpeed(1.5));
+        app.set_speed_mode(SpeedMode::Tempo);
+        let commands = sent(&ports);
+        assert!(
+            matches!(
+                commands[..],
+                [Command::SetSpeed(_), Command::SetSpeedMode(SpeedMode::Tempo)]
+            ),
+            "{commands:?}"
+        );
+
+        // The same setup does announce a successor when asked to.
+        app.refresh_prefetch();
+        let commands = sent(&ports);
+        assert!(
+            matches!(commands[..], [Command::PrefetchNext(Some(_))]),
+            "{commands:?}"
+        );
     }
 
     #[test]

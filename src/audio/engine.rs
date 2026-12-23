@@ -696,8 +696,8 @@ impl Engine {
     /// Switches to a reopened output. Whatever sat in the old ring is gone, so
     /// the current track restarts from the position last heard (during a pending
     /// flush: the last seek target), resampled to the new rate. When that seek
-    /// fails, it resumes at the decoder position instead. The state is kept: paused stays paused. The prefetched
-    /// decoder is dropped; the app announces the next track again.
+    /// fails, it resumes at the decoder position instead. The state is kept: paused stays paused.
+    /// The prefetched successor is kept.
     /// The UI keeps the old rate with the old clock until the clock is rebased:
     /// the rate is published after the rebase, on every exit.
     fn set_output(&mut self, ring: rtrb::Producer<f32>, rate: u32, generation: u64) {
@@ -790,12 +790,11 @@ impl Engine {
     /// Re-anchors the clock at the heard position at `speed`: the ring holds
     /// audio resampled for the old speed, so it is flushed and the resampler
     /// rebuilt. With no current decoder only the clock is rebased, and the ring
-    /// is kept. The prefetched decoder is dropped; the app announces the next
-    /// track again. The state is kept: paused stays paused.
+    /// is kept. The prefetched successor is kept. The state is kept: paused
+    /// stays paused.
     fn respeed(&mut self, speed: f32) {
         let (pos, decoded) = self.resume_point();
         self.speed = speed;
-        self.cancel_prefetch();
         if self.cur.is_none() {
             self.rebase(self.consumed() - time_to_frames(pos, self.out_rate, speed));
             return;
@@ -818,7 +817,6 @@ impl Engine {
         let (pos, decoded) = self.resume_point();
         self.ring = ring;
         self.out_rate = rate;
-        self.cancel_prefetch();
         // Frames resampled for the old rate.
         self.buf.clear();
         self.buf_pos = 0;
@@ -848,7 +846,8 @@ impl Engine {
     }
 
     /// Rebuilds the chain and seeks to `pos`; a failed seek resumes at
-    /// `decoded` instead. Keeps the state, and drops the prefetched decoder.
+    /// `decoded` instead. Keeps the state; a chain error stops, which drops the
+    /// prefetched decoder.
     fn restart_at(&mut self, pos: Duration, decoded: Duration) {
         let Some(cur) = self.cur.as_mut() else {
             self.transitions.clear();
@@ -2109,7 +2108,7 @@ mod tests {
         e.fill();
         consume(&e, &mut ring, 4800);
         e.handle(Command::Pause);
-        prefetch_now(&mut e, b);
+        prefetch_now(&mut e, b.clone());
         events.try_iter().for_each(drop);
 
         assert!(e.handle(Command::SetSpeedMode(SpeedMode::Tempo)));
@@ -2131,7 +2130,10 @@ mod tests {
         );
         assert_eq!(e.state, PlayerState::Paused);
         assert_eq!(e.mode, SpeedMode::Tempo);
-        assert!(e.next.is_none(), "prefetched successor not dropped");
+        assert!(
+            e.next.as_ref().is_some_and(|n| n.0 == b),
+            "prefetched successor dropped"
+        );
 
         // The same mode twice is a no-op. Ack the seek's flush first.
         consume(&e, &mut ring, 0);
@@ -2216,6 +2218,97 @@ mod tests {
         assert!(
             (rms - want).abs() <= want * 0.10,
             "rms {rms}, want {want} (factor {factor})"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn prefetched_successor_survives_speed_mode_and_output_changes() {
+        for case in ["speed", "mode", "output"] {
+            let dir = crate::config::test_dir(&format!("engine-survives-{case}"));
+            let [a, b] = ["a.wav", "b.wav"].map(|n| dir.join(n));
+            // 1 s: at 1.5x the ring alone holds 0.45 s of it.
+            crate::library::scanner::tests::write_wav(&a, 8000);
+            crate::library::scanner::tests::write_wav(&b, 800);
+            let (mut e, events, mut ring) = test_engine();
+            if case == "mode" {
+                e.handle(Command::SetSpeed(1.5));
+            }
+            e.load(a, true, ReplayGain::default(), 1);
+            consume(&e, &mut ring, 0);
+            prefetch_now(&mut e, b.clone());
+            e.fill();
+            consume(&e, &mut ring, 2400);
+            e.fill();
+            assert!(e.transitions.is_empty(), "{case}: already in the window");
+            events.try_iter().for_each(drop);
+
+            match case {
+                "speed" => {
+                    e.handle(Command::SetSpeed(1.5));
+                }
+                "mode" => {
+                    e.handle(Command::SetSpeedMode(SpeedMode::Tempo));
+                }
+                _ => {
+                    let (new_ring, new_rx) = rtrb::RingBuffer::new(44100 * 2 * 3 / 10);
+                    e.handle(Command::SetOutput {
+                        ring: new_ring,
+                        rate: 44100,
+                        generation: 0,
+                    });
+                    ring = new_rx;
+                }
+            }
+            assert!(
+                e.next.as_ref().is_some_and(|n| n.0 == b && n.3 == 2),
+                "{case}: prefetched successor dropped"
+            );
+
+            let mut got = Vec::new();
+            for _ in 0..2000 {
+                e.fill();
+                e.check_progress();
+                consume(&e, &mut ring, 777);
+                got.extend(
+                    events.try_iter().filter(|ev| {
+                        matches!(ev, Event::Advanced { .. } | Event::TrackEnded { .. })
+                    }),
+                );
+                if matches!(got.last(), Some(Event::TrackEnded { .. })) {
+                    break;
+                }
+            }
+            assert!(
+                matches!(
+                    &got[..],
+                    [
+                        Event::Advanced { info, token: 2 },
+                        Event::TrackEnded { token: 2 }
+                    ] if info.path == b
+                ),
+                "{case}: {got:?}"
+            );
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn open_in_flight_survives_a_speed_change() {
+        let dir = crate::config::test_dir("engine-survives-in-flight");
+        let [a, b] = ["a.wav", "b.wav"].map(|n| dir.join(n));
+        crate::library::scanner::tests::write_wav(&a, 4000);
+        crate::library::scanner::tests::write_wav(&b, 800);
+        let (mut e, _events, mut ring) = test_engine();
+        e.load(a, true, ReplayGain::default(), 1);
+        consume(&e, &mut ring, 0);
+        e.prefetch(Some((b.clone(), ReplayGain::default(), 2)));
+        e.handle(Command::SetSpeed(1.5));
+        let r = recv_prefetch(&e);
+        e.prefetched(r);
+        assert!(
+            e.next.as_ref().is_some_and(|n| n.0 == b && n.3 == 2),
+            "the open in flight was dropped"
         );
         std::fs::remove_dir_all(dir).unwrap();
     }

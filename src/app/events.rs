@@ -213,7 +213,6 @@ impl App {
             Ok(rate) => {
                 let was_failing = std::mem::take(&mut self.reopen_failing);
                 self.spectrum = Spectrum::new(rate);
-                self.refresh_prefetch();
                 if let Some(v) = &self.video {
                     v.set_device(self.cfg.output_device.as_deref());
                 }
