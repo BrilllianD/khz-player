@@ -6,3 +6,11 @@ why: Smallest change that routes every t_* and every volume/speed/sleep-gain cal
 evidence: measured: events.rs WindowClosed sets video=None but keeps video_cur; t_play Stopped+!loaded reloads from video_cur
 result: open
 
+## 2026-12-23T03:05:35Z — Bronnikov Aleksandr
+
+phase: -
+decision: Slice 18: low-level seam trait video::MpvPort (VideoPlayer, stub, cfg(test) FakeMpv call log); App.video becomes Option<Box<dyn MpvPort>> opened through an App.open_video opener, which for_test points at the fake shared through TestPorts.video
+why: The mpv adapter's Winamp rules can only be tested below the adapter; mirrors the engine's command channel
+evidence: inferred: AudioHandle::for_test already gives the engine side a channel seam; no mpv fake exists
+result: open
+
