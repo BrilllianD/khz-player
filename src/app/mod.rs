@@ -1488,7 +1488,9 @@ mod tests {
     fn prompt_submit_routes_each_kind() {
         let dir = crate::config::test_dir("prompt-routes");
         let path = |name: &str| dir.join(name).display().to_string();
-        std::fs::write(dir.join("mix.m3u"), "#EXTM3U\n").unwrap();
+        // The comment line is one the exporter never writes, so an export over this file shows.
+        let mix = b"#EXTM3U\n# fixture, not written by export\n";
+        std::fs::write(dir.join("mix.m3u"), mix).unwrap();
         // One fresh App per case, with the playlist count before the submit. Every case
         // also checks that only a rename changes an existing playlist name and only an
         // export writes a file.
@@ -1513,7 +1515,7 @@ mod tests {
             }
             assert!(app.submit_prompt(kind, text, keep_video));
             assert_eq!(names(&app)[..n0], expected[..]);
-            assert_eq!(std::fs::read(dir.join("mix.m3u")).unwrap(), b"#EXTM3U\n");
+            assert_eq!(std::fs::read(dir.join("mix.m3u")).unwrap(), mix);
             let mut files: Vec<_> = std::fs::read_dir(&dir)
                 .unwrap()
                 .map(|e| e.unwrap().file_name())
