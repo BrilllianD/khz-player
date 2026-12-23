@@ -1317,6 +1317,53 @@ mod tests {
         assert!(app.dl.upserts_started.is_empty());
     }
 
+    /// An App with one upsert started for `file` inside the library root.
+    fn app_with_upsert(root: &Path, file: &Path) -> App {
+        let mut app = app_with_root(root, root);
+        app.start_download("https://e/x", false);
+        send(&mut app, 0, read_event(file));
+        assert_eq!(app.dl.upserts_started.len(), 1);
+        app
+    }
+
+    #[test]
+    fn stale_reload_after_scan_is_replaced() {
+        let root = crate::config::test_dir("dl-stale-reload");
+        let file = root.join("in.opus");
+        let mut app = app_with_upsert(&root, &file);
+        let in_library = |app: &App| app.library.iter().any(|t| t.path == file);
+
+        // A scan ended while the upsert ran.
+        app.library = Vec::new();
+        app.library_gen += 1;
+        let library_gen = app.library_gen;
+
+        finish_upserts(&mut app);
+        assert!(!in_library(&app), "a stale reload was applied");
+        assert_eq!(app.library_gen, library_gen);
+        assert_eq!(app.dl.upserts_started.len(), 1);
+        assert!(app.dl.upserts_started[0].tracks.is_empty());
+
+        finish_upserts(&mut app);
+        assert!(in_library(&app));
+        assert_eq!(app.library_gen, library_gen + 1);
+    }
+
+    #[test]
+    fn reload_dropped_while_scan_runs() {
+        let root = crate::config::test_dir("dl-reload-during-scan");
+        let file = root.join("in.opus");
+        let mut app = app_with_upsert(&root, &file);
+        let library_gen = app.library_gen;
+        let (_scan_tx, scan) = job::fake::<crate::library::scanner::ScanEvent>();
+        app.scan = Some(scan);
+
+        finish_upserts(&mut app);
+        assert!(app.library.is_empty(), "applied while the scan runs");
+        assert_eq!(app.library_gen, library_gen);
+        assert!(app.dl.upserts_started.is_empty());
+    }
+
     #[test]
     fn file_event_track_is_used() {
         let dir = crate::config::test_dir("dl-event-track");

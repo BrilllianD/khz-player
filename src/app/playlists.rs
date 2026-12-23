@@ -861,4 +861,68 @@ mod tests {
         assert_eq!(app.playlists[0].tracks[0].path, live);
         assert_eq!(app.playlists[0].current, Some(0));
     }
+
+    /// The names of the files in list `i`.
+    fn names(app: &App, i: usize) -> Vec<String> {
+        let tracks = app.playlists[i].tracks.iter();
+        tracks
+            .map(|t| t.path.file_name().unwrap().to_string_lossy().into_owned())
+            .collect()
+    }
+
+    #[test]
+    fn remove_missing_applies_by_path_after_edit() {
+        let dir = crate::config::test_dir("app-remove-dead-edit");
+        for live in ["live1.mp3", "live3.mp3"] {
+            std::fs::write(dir.join(live), b"").unwrap();
+        }
+        let track = |name: &str| Track::from_path(dir.join(name));
+        let (mut app, _ports) = App::for_test(Config::default(), None);
+        app.playlists[0].add([track("dead0.mp3"), track("live1.mp3"), track("dead2.mp3")]);
+
+        app.remove_missing_files(0);
+        app.playlists[0].remove(&[0].into());
+        app.playlists[0].add([track("live3.mp3")]);
+        assert_eq!(names(&app, 0), ["live1.mp3", "dead2.mp3", "live3.mp3"]);
+
+        wait_dead(&mut app);
+        assert_eq!(names(&app, 0), ["live1.mp3", "live3.mp3"]);
+    }
+
+    #[test]
+    fn remove_missing_follows_list_delete() {
+        let dir = crate::config::test_dir("app-remove-dead-delete");
+        let live = dir.join("live.mp3");
+        std::fs::write(&live, b"").unwrap();
+        let abc = || {
+            let (mut app, _ports) = App::for_test(Config::default(), None);
+            app.playlists = ["A", "B", "C"].map(Playlist::new).into();
+            for pl in &mut app.playlists {
+                pl.add([
+                    Track::from_path(dir.join("dead.mp3")),
+                    Track::from_path(live.clone()),
+                ]);
+            }
+            app
+        };
+        let both = ["dead.mp3", "live.mp3"];
+
+        // A list before the checked one goes: the result follows the checked list.
+        let mut app = abc();
+        app.remove_missing_files(1);
+        app.delete_playlist(0);
+        wait_dead(&mut app);
+        assert_eq!(app.playlists[0].name, "B");
+        assert_eq!(names(&app, 0), ["live.mp3"]);
+        assert_eq!(names(&app, 1), both);
+
+        // The checked list goes: the result lands nowhere.
+        let mut app = abc();
+        app.remove_missing_files(1);
+        app.delete_playlist(1);
+        wait_dead(&mut app);
+        assert_eq!(app.playlists[1].name, "C");
+        assert_eq!(names(&app, 0), both);
+        assert_eq!(names(&app, 1), both);
+    }
 }
