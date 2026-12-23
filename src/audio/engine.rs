@@ -3940,8 +3940,11 @@ mod tests {
         e.load(a, true, ReplayGain::default(), 1);
         prefetch_now(&mut e, b.clone());
 
-        // Left channel of every consumed frame: `heard.len()` is `consumed`.
+        // Left channel of every frame the callback wrote, silence included.
         let mut heard: Vec<f32> = Vec::new();
+        // `heard` index just past the last frame taken from the ring: whatever
+        // follows is the final padding.
+        let mut audio_end = 0;
         let mut advanced = Vec::new();
         let mut mark = None;
         let mut sent = 0;
@@ -3949,6 +3952,10 @@ mod tests {
         let mut ended = false;
         for _ in 0..2000 {
             e.fill();
+            if mark.is_none() {
+                mark = e.transitions.front().map(|&(m, ..)| m);
+            }
+            let crossed = mark.is_some_and(|m| e.consumed() >= m);
             e.check_progress();
             for ev in events.try_iter() {
                 match ev {
@@ -3965,9 +3972,11 @@ mod tests {
                     _ => {}
                 }
             }
-            if mark.is_none() {
-                mark = e.transitions.front().map(|&(m, ..)| m);
-            }
+            assert!(
+                !crossed || !advanced.is_empty(),
+                "no Advanced on the first progress check past the mark {mark:?}, consumed {}",
+                e.consumed()
+            );
             if ended {
                 break;
             }
@@ -4003,15 +4012,18 @@ mod tests {
             let before = e.consumed();
             cb(&mut data);
             let n = (e.consumed() - before) as usize;
-            heard.extend(data.iter().step_by(2).take(n).copied());
+            if n > 0 {
+                audio_end = heard.len() + n;
+            }
+            heard.extend(data.iter().step_by(2).copied());
         }
         assert_eq!(sent, 3, "not every command was sent");
         assert!(ended, "no TrackEnded");
         let mark = mark.expect("no gapless transition");
         assert_eq!(advanced.len(), 1, "Advanced seen at {advanced:?}");
         assert!(advanced[0] >= mark, "Advanced at {advanced:?}, mark {mark}");
-        // All of B, one second at 1.5x, is heard from its mark.
-        let b_frames = heard.len() as i64 - mark;
+        // All of B, one second at 1.5x, is consumed from its mark.
+        let b_frames = e.consumed() - mark;
         assert!(
             (b_frames - 32000).abs() <= 480,
             "{b_frames} frames heard from the mark"
@@ -4020,7 +4032,7 @@ mod tests {
         let from = switched_at.expect("output switched") + 4800;
         let mut run = 0;
         let mut worst = 0;
-        for s in &heard[from..heard.len() - 4800] {
+        for s in &heard[from..audio_end - 4800] {
             if s.abs() < 0.01 {
                 run += 1;
                 worst = worst.max(run);
