@@ -481,10 +481,21 @@ mod tests {
 
     /// Connects on another thread; fails the test if that takes over `within`.
     fn connect_within(path: &Path, within: Duration) -> Result<PulseConn, ClientError> {
+        connect_timed(path, within).0
+    }
+
+    /// Like `connect_within`, plus the time `connect_bounded` took, measured
+    /// on the worker so thread start-up and delivery do not count.
+    fn connect_timed(
+        path: &Path,
+        within: Duration,
+    ) -> (Result<PulseConn, ClientError>, Duration) {
         let (tx, rx) = crossbeam_channel::bounded(1);
         let path = path.to_owned();
         thread::spawn(move || {
-            let _ = tx.send(connect_bounded(c"test", &path, None, TEST_LIMIT));
+            let started = Instant::now();
+            let got = connect_bounded(c"test", &path, None, TEST_LIMIT);
+            let _ = tx.send((got, started.elapsed()));
         });
         rx.recv_timeout(within).expect("still connecting")
     }
@@ -515,9 +526,8 @@ mod tests {
             }
         });
 
-        let started = Instant::now();
-        let got = connect_within(&path, Duration::from_secs(2)).map(drop);
-        let took = started.elapsed();
+        let (got, took) = connect_timed(&path, Duration::from_secs(2));
+        let got = got.map(drop);
         assert!(
             matches!(&got, Err(ClientError::Io(e)) if e.kind() == io::ErrorKind::TimedOut),
             "{got:?}"
@@ -533,6 +543,8 @@ mod tests {
         // The kernel would stop at the NUL and reach the listener.
         let mut malformed = path.into_os_string();
         malformed.push("\0other");
+        // Short enough that only the NUL check can refuse it.
+        assert!(malformed.len() < 108, "fixture path too long: {malformed:?}");
 
         let got = connect_nonblocking(Path::new(&malformed)).map(drop);
         assert!(
