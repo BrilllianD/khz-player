@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.6.1 — 2026-12-24
+
 - A playlist line `#EXTINF:nan` (or `inf`, or a negative fraction such as `-0.5`) no longer gives
   the entry a length of 0:00, and an absurdly large length reported by a file or by mpv no longer
   crashes the player.
@@ -57,6 +59,8 @@
   stuck output; such samples are cleaned before they reach the speakers.
 - Gapless playback: a failed seek near the end of a track no longer drops the queued next
   track, and playback stops exactly at the end when the queued next track is withdrawn.
+- Changing the speed, the speed mode or the output device no longer drops the queued next track, so
+  the following transition stays gapless.
 - The README now describes the `speed_mode` setting (whether the pitch follows the speed or stays)
   instead of saying the pitch always follows, and the man page lists every key, including Ctrl+F,
   Ctrl+PgDn / Ctrl+PgUp, `]` / `[` and Backspace.

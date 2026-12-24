@@ -16,7 +16,7 @@
 # is khz-player-git, which clones GitHub; it stays as it is.
 
 pkgname=khz-player
-pkgver=${KHZ_PLAYER_VERSION:-0.6.0}
+pkgver=${KHZ_PLAYER_VERSION:-0.6.1}
 pkgrel=1
 pkgdesc='Winamp-classic style music player'
 arch=('x86_64')
