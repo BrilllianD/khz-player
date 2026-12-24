@@ -673,8 +673,7 @@ mod tests {
     #[test]
     fn start_on_the_default_device_reports_the_fallback() {
         let open: Opener = Box::new(|_, _, _| Ok(output::test_parts(44100, None, true)));
-        let mut h =
-            AudioHandle::start_with(open, 1.0, 0.0, Some("gone"), egui::Context::default());
+        let mut h = AudioHandle::start_with(open, 1.0, 0.0, Some("gone"), egui::Context::default());
         assert_eq!(h.tick(), Some(OutputNotice::Fallback));
         assert_eq!(h.tick(), None);
     }

@@ -555,7 +555,10 @@ mod tests {
         assert!(
             matches!(
                 commands[..],
-                [Command::SetSpeed(_), Command::SetSpeedMode(SpeedMode::Tempo)]
+                [
+                    Command::SetSpeed(_),
+                    Command::SetSpeedMode(SpeedMode::Tempo)
+                ]
             ),
             "{commands:?}"
         );

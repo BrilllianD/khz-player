@@ -1142,12 +1142,13 @@ exit 0"#,
         assert!(!root.join("job-2-1").exists());
         assert!(root.join("other").is_dir());
         assert!(root.join("job-file").is_file());
-        assert!(root
-            .join("job-link")
-            .symlink_metadata()
-            .unwrap()
-            .file_type()
-            .is_symlink());
+        assert!(
+            root.join("job-link")
+                .symlink_metadata()
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
         let absent = base.join("absent");
         sweep_stale_jobs(&absent);
         assert!(!absent.exists());
@@ -1273,8 +1274,7 @@ exit 0"#
             "{evs:?}"
         );
         assert!(
-            !evs.iter()
-                .any(|e| matches!(e, DownloadEvent::Failed(_))),
+            !evs.iter().any(|e| matches!(e, DownloadEvent::Failed(_))),
             "{evs:?}"
         );
     }
@@ -1363,9 +1363,7 @@ exit 0"#,
             Some(gate),
         );
         let evs = drain(&mut job);
-        let files: Vec<PathBuf> = (0..n)
-            .map(|i| dest.join(format!("f{i}.opus")))
-            .collect();
+        let files: Vec<PathBuf> = (0..n).map(|i| dest.join(format!("f{i}.opus"))).collect();
         match evs.last() {
             Some(DownloadEvent::Done { files: got }) => {
                 assert_eq!(got, &files, "queued File events were dropped");

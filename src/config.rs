@@ -811,7 +811,12 @@ fn sync_dir(dir: &Path) {
 /// `path`, syncs the parent directory and the parent of each directory
 /// `create_dir_all` created. Removes `tmp` on failure only when this call
 /// created it.
-fn write_via(tmp: &Path, path: &Path, bytes: &[u8], created_dirs: &[PathBuf]) -> anyhow::Result<()> {
+fn write_via(
+    tmp: &Path,
+    path: &Path,
+    bytes: &[u8],
+    created_dirs: &[PathBuf],
+) -> anyhow::Result<()> {
     use std::io::Write;
     let existing = existing_regular_file(path);
     let mut f = create_private_tmp(tmp, existing.as_ref())?;
@@ -917,13 +922,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(
             steps,
-            [
-                "file_sync",
-                "rename",
-                "dir_sync",
-                "dir_sync",
-                "dir_sync"
-            ]
+            ["file_sync", "rename", "dir_sync", "dir_sync", "dir_sync"]
         );
     }
 

@@ -374,7 +374,12 @@ mod tests {
         std::fs::write(&real, "#EXTM3U\nreal.mp3\n").unwrap();
         std::os::unix::fs::symlink(&real, &link).unwrap();
         write(&link, &[Track::from_path("/new.mp3".into())]).unwrap();
-        assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_file());
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_file()
+        );
         assert_eq!(
             std::fs::read_to_string(&real).unwrap(),
             "#EXTM3U\nreal.mp3\n"

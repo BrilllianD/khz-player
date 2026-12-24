@@ -547,7 +547,8 @@ impl CallbackState {
         // load and the pop may have lowered it. Frames popped past it belong
         // to the revoked successor and are dropped.
         let limit = shared.play_until.load(Ordering::Acquire);
-        let mut got = (got.len() / 2).min(limit.saturating_sub(consumed).min(frames as u64) as usize);
+        let mut got =
+            (got.len() / 2).min(limit.saturating_sub(consumed).min(frames as u64) as usize);
         if got > 0 {
             // The commit point: a revoke store that precedes this in the
             // total order is seen by the load below; one ordered after it

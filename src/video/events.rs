@@ -454,10 +454,7 @@ mod tests {
             .collect();
         assert!(faded.windows(2).all(|w| w[0] > w[1]), "{faded:?}");
         let amp = ((mpv_sleep_volume(v, 0.25) / 100.0).powi(3)) as f32;
-        assert!(
-            (amp - channel_gains(v, 0.0).0 * 0.25).abs() < 1e-5,
-            "{amp}"
-        );
+        assert!((amp - channel_gains(v, 0.0).0 * 0.25).abs() < 1e-5, "{amp}");
         assert_eq!(mpv_sleep_volume(v, f32::NAN), plain);
     }
 
