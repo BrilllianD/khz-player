@@ -18,6 +18,10 @@
   push their neighbours when the pointer is over them.
 - The playlist footer text no longer runs over the ADD to LIST buttons: when space is short it
   leaves out the download progress, then the selection, and shows the full text in a tooltip.
+- A download that makes no progress for 5 minutes now ends with the last error yt-dlp reported, and
+  the next one starts; before, a stream of retry messages could keep it going for hours. Retries of
+  the media file are now shown in the download list, and long silent work such as merging a big
+  video or recording a live stream is no longer cut off while its file grows.
 
 ## 0.6.1 — 2026-12-24
 

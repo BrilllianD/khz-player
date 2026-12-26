@@ -1,17 +1,17 @@
 //! yt-dlp download job. Verified 2026-11-27 with yt-dlp 2026.10.26 (notes in ~/mem khz-player
-//! `notes/yt-dlp-output-contract.md`): `KHZ|T`, `KHZ|P`, `KHZ|F` lines arrive on stdout,
-//! `KHZ|S` and `WARNING:`/`ERROR:` on stderr (both pipes are read). Missing numbers render as `NA`.
+//! `notes/yt-dlp-output-contract.md`): with `--no-quiet` the `KHZ|T`, `KHZ|P`, `KHZ|S` and
+//! `KHZ|F` lines arrive on stdout and only `WARNING:`/`ERROR:` on stderr (both pipes are read).
+//! Missing numbers render as `NA`. The streams were rechecked with yt-dlp 2026.12.12.
 //! `KHZ|P` carries downloaded, total, estimate, eta and speed; a `WARNING:` or
 //! `[download] Got error:` line that mentions `Retrying` becomes `Retrying(text)`.
-//! R1 progress shows without `--no-quiet`: no flag added. R2 `NA` is the only token: nothing
-//! added. R3 `--embed-thumbnail` works for Opus with mutagen installed (cover in the `.opus`).
-//! R4 a repeated download still prints `KHZ|F`: no `--force-overwrites`. Audio `.opus`, AAC
-//! only `.m4a`, video `.mp4`. Postprocessors: ExtractAudio, FixupM4a, Merger, Metadata,
-//! EmbedThumbnail, MoveFiles.
+//! R1 `--no-quiet` is passed because `--print` implies quiet, which hides the retry lines of the
+//! media download. R2 `NA` is the only token: nothing added. R3 `--embed-thumbnail` works for
+//! Opus with mutagen installed (cover in the `.opus`). R4 a repeated download still prints
+//! `KHZ|F`: no `--force-overwrites`. Audio `.opus`, AAC only `.m4a`, video `.mp4`.
+//! Postprocessors: ExtractAudio, FixupM4a, Merger, Metadata, EmbedThumbnail, MoveFiles.
 //!
 //! Event order: stdout and stderr are read by two threads, so order holds only within one
-//! stream. A `Stage` (stderr) can arrive after the `File` (stdout) of the same item; consumers
-//! must tolerate that.
+//! stream; consumers must tolerate any order between the two.
 
 use std::ffi::OsString;
 use std::io::{BufRead, BufReader, Read};
@@ -31,7 +31,8 @@ const KILL_AFTER: Duration = Duration::from_secs(1);
 /// Longest quit waits for a cancelled download to stop (cancel poll `TICK` + `KILL_AFTER` +
 /// reap and cleanup).
 pub const QUIT_WAIT: Duration = Duration::from_millis(1500);
-/// No output from yt-dlp for this long fails the job.
+/// No real progress for this long fails the job (see `StallClock`); longer than the 220 s after
+/// which yt-dlp gives up on a dead file itself.
 const STALL_LIMIT: Duration = Duration::from_secs(300);
 /// Grace after yt-dlp exits to read lines still in its pipes.
 const EXIT_DRAIN: Duration = Duration::from_millis(300);
@@ -249,6 +250,136 @@ pub fn retry_text(line: &str) -> Option<String> {
     body.contains("Retrying").then(|| body.to_string())
 }
 
+/// Longest announced pause that is honoured; a huge one would overflow `Instant` arithmetic.
+const PAUSE_MAX: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+
+/// Pause that yt-dlp announces: `[x] Sleeping 12.50 seconds ...` or `[wait] Waiting for 01:00:00 - ...`.
+fn announced_pause(line: &str) -> Option<Duration> {
+    let (tag, rest) = line.strip_prefix('[')?.split_once("] ")?;
+    let pause = if let Some(rest) = rest.strip_prefix("Sleeping ") {
+        let secs = rest.split_whitespace().next()?.parse::<f64>().ok()?;
+        Duration::try_from_secs_f64(secs).ok()?
+    } else if tag == "wait" {
+        let clock = rest
+            .strip_prefix("Waiting for ")?
+            .split_whitespace()
+            .next()?;
+        let mut parts = clock.split(':').map(|p| p.parse::<u64>().ok());
+        let (Some(Some(h)), Some(Some(m)), Some(Some(s)), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            return None;
+        };
+        let secs = h.saturating_mul(3600).saturating_add(m.saturating_mul(60));
+        Duration::from_secs(secs.saturating_add(s))
+    } else {
+        return None;
+    };
+    Some(pause.min(PAUSE_MAX))
+}
+
+/// Bytes of the files in `job_dir`, plus their copies in `dest` while yt-dlp moves them there.
+fn bytes_on_disk(job_dir: &Path, dest: Option<&Path>) -> u64 {
+    let Ok(entries) = std::fs::read_dir(job_dir) else {
+        return 0;
+    };
+    let len = |m: std::io::Result<std::fs::Metadata>| m.map_or(0, |m| m.len());
+    entries
+        .flatten()
+        .map(|e| {
+            let copy = dest.map_or(0, |d| len(std::fs::metadata(d.join(e.file_name()))));
+            len(e.metadata()) + copy
+        })
+        .sum()
+}
+
+/// Clock behind the stall limit: it restarts only when the download moves on.
+struct StallClock {
+    /// Start of the current quiet period; in the future during an announced pause.
+    since: Instant,
+    /// Time of the last disk scan.
+    scanned: Instant,
+    /// Byte count in the last `KHZ|P` line.
+    bytes: u64,
+    /// Result of the last disk scan.
+    disk: u64,
+    retrying: bool,
+    /// `MoveFiles` is running.
+    moving: bool,
+    /// Last retry or `ERROR:` text since real progress.
+    reason: Option<String>,
+}
+
+impl StallClock {
+    fn new(now: Instant) -> Self {
+        Self {
+            since: now,
+            scanned: now,
+            bytes: 0,
+            disk: 0,
+            retrying: false,
+            moving: false,
+            reason: None,
+        }
+    }
+
+    /// Records real progress.
+    fn moved(&mut self, now: Instant) {
+        self.since = now;
+        self.retrying = false;
+        self.reason = None;
+    }
+
+    /// Judges one output line of yt-dlp.
+    fn line(&mut self, line: &str, now: Instant) {
+        let line = line.trim();
+        match parse_line(line) {
+            Some(DownloadEvent::Progress { downloaded, .. }) => {
+                // Compared with the last line only: the next file starts again at zero.
+                if let Some(d) = downloaded {
+                    if d > self.bytes {
+                        self.moved(now);
+                    }
+                    self.bytes = d;
+                }
+            }
+            Some(DownloadEvent::Stage(name)) => {
+                self.moving = name == "MoveFiles";
+                self.moved(now);
+            }
+            Some(_) => self.moved(now),
+            None if line.starts_with("KHZ|S|") => self.moved(now),
+            None => {
+                if let Some(t) = retry_text(line) {
+                    self.reason = Some(t);
+                    self.retrying = true;
+                } else if let Some(msg) = line.strip_prefix("ERROR:") {
+                    self.reason = Some(msg.trim().to_string());
+                } else if !line.is_empty()
+                    && !line.starts_with("WARNING:")
+                    // Retry loops print their ordinary lines again and again.
+                    && (!self.retrying || line.starts_with("[wait]"))
+                {
+                    self.since = now + announced_pause(line).unwrap_or_default();
+                }
+            }
+        }
+    }
+
+    /// Takes the result of a disk scan.
+    fn disk(&mut self, size: u64, now: Instant) {
+        if size > self.disk {
+            self.moved(now);
+        }
+        self.disk = size;
+        self.scanned = now;
+    }
+
+    fn stalled(&self, limit: Duration, now: Instant) -> bool {
+        now.saturating_duration_since(self.since) >= limit
+    }
+}
+
 /// Longest `Failed` cause, in chars.
 const CAUSE_MAX: usize = 300;
 
@@ -280,6 +411,7 @@ pub fn build_args(req: &Request, job_temp: &Path) -> Vec<OsString> {
         "--newline",
         "--progress",
         "--no-simulate",
+        "--no-quiet",
         "--color",
         "never",
         "--no-exec",
@@ -522,7 +654,7 @@ fn run(
     let mut files: Vec<PathBuf> = Vec::new();
     let mut last_error: Option<String> = None;
     let mut last_stderr: Option<String> = None;
-    let mut last_output = Instant::now();
+    let mut clock = StallClock::new(Instant::now());
     let mut open = true;
     let mut exited: Option<Instant> = None;
     let mut handle = |from_stderr: bool, raw: String| {
@@ -567,14 +699,25 @@ fn run(
                 }
                 break;
             }
-        } else if last_output.elapsed() >= opts.stall {
-            stop_group(&mut child, pid);
-            return DownloadEvent::Failed(format!("no output from yt-dlp for {:?}", opts.stall));
+        } else {
+            let now = Instant::now();
+            if now.duration_since(clock.scanned) >= opts.stall / 10 {
+                let dest = clock.moving.then_some(req.dest.as_path());
+                clock.disk(bytes_on_disk(job_dir, dest), now);
+            }
+            if clock.stalled(opts.stall, now) {
+                stop_group(&mut child, pid);
+                let mut text = format!("no progress from yt-dlp for {:?}", opts.stall);
+                if let Some(reason) = &clock.reason {
+                    text = format!("{text}: {reason}");
+                }
+                return DownloadEvent::Failed(cap_cause(&text));
+            }
         }
         if open {
             match rx.recv_timeout(TICK) {
                 Ok((from_stderr, raw)) => {
-                    last_output = Instant::now();
+                    clock.line(&raw, Instant::now());
                     handle(from_stderr, raw);
                 }
                 Err(RecvTimeoutError::Timeout) => {}
@@ -847,6 +990,119 @@ mod tests {
     }
 
     #[test]
+    fn announced_pause_rules() {
+        let secs = |s: f64| Some(Duration::from_secs_f64(s));
+        for (line, want) in [
+            ("[download] Sleeping 12.50 seconds ...", secs(12.5)),
+            ("[youtube] Sleeping 0.75 seconds ...", secs(0.75)),
+            (
+                "[wait] Waiting for 01:00:05 - Press Ctrl+C to try now",
+                secs(3605.0),
+            ),
+            ("[download] Sleeping 1e18 seconds ...", Some(PAUSE_MAX)),
+            ("[wait] Waiting for 999999:00:00 - x", Some(PAUSE_MAX)),
+            ("Sleeping 5.00 seconds ...", None),
+            (
+                "[download] Destination: /m/Sleeping 36000 seconds.webm",
+                None,
+            ),
+            ("[download] Sleeping nan seconds ...", None),
+            ("[download] Sleeping -1 seconds ...", None),
+            ("[download] Sleeping 1e300 seconds ...", None),
+            ("[download] Waiting for 01:00:05 - x", None),
+        ] {
+            assert_eq!(announced_pause(line), want, "{line}");
+        }
+    }
+
+    #[test]
+    fn stall_clock_rules() {
+        const LIMIT: Duration = Duration::from_secs(300);
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let p = |n: u64| format!("KHZ|P|{n}|100|NA|3|1000\n");
+        let retry = "[download] Got error: Read timed out. Retrying (1/10)...";
+        let ordinary = "[download] Destination: x";
+        // Seconds after `t0` from which the limit runs, once `lines` arrived at their times.
+        let since = |lines: &[(u64, &str)]| {
+            let mut c = StallClock::new(t0);
+            for &(s, l) in lines {
+                c.line(l, at(s));
+            }
+            (c.since.duration_since(t0).as_secs(), c)
+        };
+
+        // Bytes: more restarts, equal does not, a missing count changes nothing.
+        assert_eq!(since(&[(1, &p(50))]).0, 1);
+        assert_eq!(since(&[(1, &p(50)), (2, &p(50))]).0, 1);
+        let na = "KHZ|P|NA|100|NA|3|1000";
+        assert_eq!(since(&[(1, &p(50)), (2, na), (3, &p(50))]).0, 1);
+        // A smaller file that follows counts from its second line.
+        assert_eq!(since(&[(1, &p(90)), (2, &p(10))]).0, 1);
+        assert_eq!(since(&[(1, &p(90)), (2, &p(10)), (3, &p(20))]).0, 3);
+
+        // Stage, finished stage, title and file restart; `MoveFiles` is remembered.
+        for l in [
+            "KHZ|S|Merger|started",
+            "KHZ|S|Merger|finished",
+            "KHZ|T|x",
+            "KHZ|F|/d/a.opus",
+        ] {
+            let (s, c) = since(&[(1, retry), (2, l)]);
+            assert_eq!((s, c.retrying, c.reason, c.moving), (2, false, None, false));
+        }
+        let moving = (1, "KHZ|S|MoveFiles|started");
+        assert!(since(&[moving]).1.moving);
+        assert!(!since(&[moving, (2, "KHZ|S|Metadata|started")]).1.moving);
+
+        // Retry and error lines do not restart, and give the reason.
+        let (s, c) = since(&[(1, retry)]);
+        assert_eq!((s, c.retrying, c.reason.as_deref()), (0, true, Some(retry)));
+        let (s, c) = since(&[(1, "ERROR:  [x] boom \n")]);
+        assert_eq!(
+            (s, c.retrying, c.reason.as_deref()),
+            (0, false, Some("[x] boom"))
+        );
+        assert!(since(&[(1, retry), (2, "ERROR: x")]).1.retrying);
+
+        // Empty and warning lines do nothing.
+        for l in ["", "  \n", "WARNING: [youtube] x: slow"] {
+            let (s, c) = since(&[(1, l)]);
+            assert_eq!((s, c.reason), (0, None), "{l:?}");
+        }
+
+        // Ordinary lines restart only while yt-dlp is not retrying.
+        assert_eq!(since(&[(1, ordinary)]).0, 1);
+        assert_eq!(since(&[(1, retry), (2, ordinary)]).0, 0);
+        assert_eq!(since(&[(1, retry), (2, &p(1)), (3, ordinary)]).0, 3);
+        assert_eq!(since(&[(1, retry), (2, "[x] Sleeping 9 seconds")]).0, 0);
+        // A `[wait]` line counts even while retrying.
+        let wait = "[wait] Waiting for 00:01:00 - Press Ctrl+C to try now";
+        assert_eq!(since(&[(1, retry), (2, wait)]).0, 62);
+
+        // A pause longer than the limit survives it, then gets the full limit.
+        let (s, c) = since(&[(1, "[youtube] Sleeping 400.00 seconds ...")]);
+        assert_eq!(s, 401);
+        assert!(!c.stalled(LIMIT, at(302)));
+        assert!(!c.stalled(LIMIT, at(700)));
+        assert!(c.stalled(LIMIT, at(701)));
+        let c = StallClock::new(t0);
+        assert!(!c.stalled(LIMIT, at(299)));
+        assert!(c.stalled(LIMIT, at(300)));
+
+        // Disk: growth restarts, also after the size shrank.
+        let mut c = StallClock::new(t0);
+        c.line(retry, at(1));
+        c.disk(100, at(2));
+        assert_eq!((c.since, c.scanned, c.retrying), (at(2), at(2), false));
+        c.disk(100, at(3));
+        c.disk(10, at(4));
+        assert_eq!((c.since, c.scanned), (at(2), at(4)));
+        c.disk(11, at(5));
+        assert_eq!(c.since, at(5));
+    }
+
+    #[test]
     fn parse_line_stage_and_noise() {
         assert_eq!(
             parse_line("KHZ|S|ExtractAudio|started"),
@@ -876,6 +1132,7 @@ mod tests {
             "--embed-metadata",
             "--embed-thumbnail",
             "--no-simulate",
+            "--no-quiet",
             "--no-exec",
         ] {
             assert!(a.iter().any(|x| x == f), "{f}");
@@ -1197,7 +1454,7 @@ exit 0"#,
         let evs = drain(&mut job);
         let took = t0.elapsed();
         match evs.last() {
-            Some(DownloadEvent::Failed(m)) => assert!(m.contains("no output"), "{m}"),
+            Some(DownloadEvent::Failed(m)) => assert!(m.contains("no progress"), "{m}"),
             other => panic!("{other:?}"),
         }
         assert!(
@@ -1249,7 +1506,7 @@ exit 0"#
             r#"{FIND}
 i=0
 while [ $i -lt 8 ]; do
-echo 'KHZ|P|50|100|NA|3|1000' >&2
+echo "KHZ|P|$((50+i))|100|NA|3|1000" >&2
 sleep 0.1
 i=$((i+1))
 done
@@ -1276,6 +1533,35 @@ exit 0"#
         assert!(
             !evs.iter().any(|e| matches!(e, DownloadEvent::Failed(_))),
             "{evs:?}"
+        );
+    }
+
+    #[test]
+    fn steady_retry_lines_do_not_hide_a_stall() {
+        let base = tdir("steady-retries");
+        // A line every 20 ms: the pipe is never quiet for a whole `TICK`.
+        let body = "i=0
+while [ $i -lt 150 ]; do
+echo '[download] Got error: Read timed out. Retrying (1/10)...'
+sleep 0.02
+i=$((i+1))
+done";
+        let script = fake(&base, "yt-dlp", body);
+        let mut job = start_with(
+            req(&base.join("dest")),
+            tools(script),
+            base.join("root"),
+            egui::Context::default(),
+            Duration::from_millis(500),
+        );
+        let evs = drain(&mut job);
+        assert_eq!(
+            evs.last(),
+            Some(&DownloadEvent::Failed(
+                "no progress from yt-dlp for 500ms: \
+                 [download] Got error: Read timed out. Retrying (1/10)..."
+                    .into()
+            ))
         );
     }
 
