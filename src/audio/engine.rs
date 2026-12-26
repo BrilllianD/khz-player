@@ -4009,6 +4009,203 @@ mod tests {
     }
 
     #[test]
+    fn revoke_before_at_and_after_the_mark() {
+        let dir = crate::config::test_dir("engine-revoke-positions");
+        let [a, b] = ["a.wav", "b.wav"].map(|n| dir.join(n));
+        write_tone_wav(&a, 48000, 0, 48000, 440.0);
+        write_tone_wav(&b, 48000, 0, 48000, 440.0);
+        for tempo in [false, true] {
+            for offset in [-1i64, 0, 1] {
+                let case = format!(
+                    "{}, revoke at mark{offset:+}",
+                    if tempo { "Tempo 1.5" } else { "varispeed" }
+                );
+                let (mut e, events, ring) = if tempo {
+                    tempo_engine(1.5)
+                } else {
+                    test_engine()
+                };
+                let mut cb = crate::audio::output::test_callback(e.shared.clone(), ring, 48000);
+                let shared = e.shared.clone();
+                let mut heard: Vec<f32> = Vec::new();
+                // Plays one buffer and returns it with the frame it starts at.
+                let mut play = |heard: &mut Vec<f32>, frames: usize| {
+                    let mut data = vec![1.0f32; frames * 2];
+                    let before = shared.consumed.load(Ordering::Acquire);
+                    cb(&mut data);
+                    let n = (shared.consumed.load(Ordering::Acquire) - before) as usize;
+                    heard.extend(data.iter().step_by(2).take(n));
+                    (before as i64, data)
+                };
+                e.load(a.clone(), true, ReplayGain::default(), 1);
+                prefetch_now(&mut e, b.clone());
+                for _ in 0..1000 {
+                    e.fill();
+                    if !e.transitions.is_empty() {
+                        break;
+                    }
+                    e.check_progress();
+                    play(&mut heard, 1024);
+                }
+                let mark = e.transitions.front().map(|&(m, ..)| m).expect(&case);
+                let at = mark + offset;
+                assert!(e.consumed() < at, "{case}: already at {}", e.consumed());
+                for _ in 0..1000 {
+                    let left = at - e.consumed();
+                    if left == 0 {
+                        break;
+                    }
+                    e.fill();
+                    play(&mut heard, left.min(1024) as usize);
+                }
+                assert_eq!(e.consumed(), at, "{case}: position not reached");
+                e.handle(Command::PrefetchNext(None));
+
+                let late = offset > 0;
+                let last = if late { 2 } else { 1 };
+                let mut advanced = 0;
+                let mut ended = false;
+                for _ in 0..2000 {
+                    e.fill();
+                    e.check_progress();
+                    for ev in events.try_iter() {
+                        match ev {
+                            Event::Advanced { token, .. } => {
+                                assert!(late, "{case}: Advanced");
+                                assert_eq!(token, 2, "{case}: Advanced token");
+                                advanced += 1;
+                            }
+                            Event::TrackEnded { token } => {
+                                assert_eq!(token, last, "{case}: TrackEnded token");
+                                ended = true;
+                            }
+                            _ => {}
+                        }
+                    }
+                    if ended {
+                        break;
+                    }
+                    let (before, data) = play(&mut heard, 1024);
+                    if !late {
+                        let consumed = e.consumed();
+                        assert!(consumed <= mark, "{case}: consumed {consumed}, mark {mark}");
+                        let past = (mark - before).max(0) as usize * 2;
+                        assert!(
+                            data.iter().skip(past).all(|&s| s == 0.0),
+                            "{case}: audio past mark {mark}"
+                        );
+                    }
+                }
+                assert!(ended, "{case}: no TrackEnded, consumed {}", e.consumed());
+                if late {
+                    assert_eq!(advanced, 1, "{case}: Advanced count");
+                    let mut silent = 0;
+                    let around = mark as usize - 2400..mark as usize + 2400;
+                    for (i, s) in heard[around.clone()].iter().enumerate() {
+                        silent = if s.abs() < 1e-4 { silent + 1 } else { 0 };
+                        assert!(silent <= 240, "{case}: silence at {}", around.start + i);
+                    }
+                    assert_eq!(e.shared.play_limit(), None, "{case}: limit left");
+                } else {
+                    let consumed = e.consumed();
+                    assert!(
+                        (mark - 2..=mark).contains(&consumed),
+                        "{case}: consumed {consumed}, mark {mark}"
+                    );
+                    for _ in 0..10 {
+                        e.check_progress();
+                        let (_, data) = play(&mut heard, 1024);
+                        assert!(
+                            data.iter().all(|&s| s == 0.0),
+                            "{case}: audio after TrackEnded"
+                        );
+                    }
+                }
+            }
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn late_revoke_cuts_only_the_uncrossed_successor() {
+        let dir = crate::config::test_dir("engine-late-revoke-chain");
+        let [a, b, c] = ["a.wav", "b.wav", "c.wav"].map(|n| dir.join(n));
+        write_tone_wav(&a, 48000, 0, 24000, 440.0);
+        write_tone_wav(&b, 48000, 0, 4000, 440.0);
+        write_tone_wav(&c, 48000, 0, 48000, 440.0);
+        let (mut e, events, ring) = test_engine();
+        let mut cb = crate::audio::output::test_callback(e.shared.clone(), ring, 48000);
+        let mut data = vec![0.0f32; 1024 * 2];
+        e.load(a, true, ReplayGain::default(), 1);
+        prefetch_now(&mut e, b);
+        for _ in 0..1000 {
+            e.fill();
+            if !e.transitions.is_empty() {
+                break;
+            }
+            e.check_progress();
+            cb(&mut data);
+        }
+        assert_eq!(e.transitions.len(), 1, "B not queued");
+        e.prefetch(Some((c, ReplayGain::default(), 3)));
+        let r = recv_prefetch(&e);
+        e.prefetched(r);
+        for _ in 0..1000 {
+            e.fill();
+            if e.transitions.len() == 2 {
+                break;
+            }
+            cb(&mut data);
+        }
+        let marks: Vec<i64> = e.transitions.iter().map(|&(m, ..)| m).collect();
+        assert_eq!(marks, [24000, 28000]);
+        for _ in 0..1000 {
+            if e.consumed() > marks[0] {
+                break;
+            }
+            e.fill();
+            cb(&mut data);
+        }
+        let consumed = e.consumed();
+        assert!(
+            consumed > marks[0] && consumed < marks[1],
+            "consumed {consumed} not between the marks"
+        );
+        e.handle(Command::PrefetchNext(None));
+
+        let mut advanced = Vec::new();
+        let mut ended = false;
+        for _ in 0..2000 {
+            e.fill();
+            e.check_progress();
+            for ev in events.try_iter() {
+                match ev {
+                    Event::Advanced { token, .. } => advanced.push(token),
+                    Event::TrackEnded { token } => {
+                        assert_eq!(token, 2, "TrackEnded token");
+                        ended = true;
+                    }
+                    _ => {}
+                }
+            }
+            if ended {
+                break;
+            }
+            cb(&mut data);
+        }
+        assert_eq!(advanced, [2], "Advanced tokens");
+        assert!(ended, "no TrackEnded, consumed {}", e.consumed());
+        assert_eq!(e.consumed(), 28000);
+        for _ in 0..10 {
+            e.check_progress();
+            data.fill(1.0);
+            cb(&mut data);
+            assert!(data.iter().all(|&s| s == 0.0), "audio after TrackEnded");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn gapless_pair_through_the_real_callback_is_continuous() {
         let dir = crate::config::test_dir("engine-gapless-pair-callback");
         let [a, b] = ["a.wav", "b.wav"].map(|n| dir.join(n));

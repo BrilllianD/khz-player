@@ -968,6 +968,42 @@ mod tests {
         );
     }
 
+    /// The engine refuses a revoke once the successor is audible and sends
+    /// `Advanced` for it: the app follows, unless the user has picked another track.
+    #[test]
+    fn late_advanced_after_a_revoke_is_followed() {
+        let revoked = || {
+            let (mut app, ports) = prefetch_app("b.flac");
+            app.video_probe.insert(probe_path("b.flac"), false);
+            app.refresh_prefetch();
+            let got = sent(&ports);
+            let [Command::PrefetchNext(Some((_, _, token)))] = &got[..] else {
+                panic!("{got:?}");
+            };
+            let token = *token;
+            app.toggle_stop_after();
+            assert_no_successor(&sent(&ports));
+            let b = probe_path("b.flac");
+            (app, ports, adv(b.to_str().unwrap(), token))
+        };
+
+        let (mut app, ports, ev) = revoked();
+        assert!(app.tokens.accept(&ev), "late Advanced rejected");
+        let Event::Advanced { info, .. } = ev else {
+            unreachable!()
+        };
+        app.on_track_started(info, true);
+        assert_eq!(app.playlists[0].current, Some(1));
+        assert_eq!(app.now.as_ref().unwrap().path, probe_path("b.flac"));
+        assert!(app.stop_after);
+        assert_no_successor(&sent(&ports));
+
+        let (mut app, _ports, ev) = revoked();
+        load(&mut app, "z.mkv");
+        assert!(app.deferred.is_some(), "z.mkv not parked on its probe");
+        assert!(!app.tokens.accept(&ev), "Advanced accepted over a new pick");
+    }
+
     /// A known video never reaches the engine, known audio does, and an unprobed file
     /// reaches nothing until its answer.
     #[test]
