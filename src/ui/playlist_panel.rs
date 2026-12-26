@@ -934,18 +934,6 @@ mod tests {
     /// The painted texts of one playlist panel `width` points wide, with their rects, and
     /// the horizontal button padding.
     fn painted(app: &mut App, width: f32) -> (Vec<(String, Rect)>, f32) {
-        fn collect(shape: &egui::Shape, clip: Rect, out: &mut Vec<(String, Rect)>) {
-            match shape {
-                egui::Shape::Text(t) => {
-                    let r = t.visual_bounding_rect();
-                    if clip.intersects(r) {
-                        out.push((t.galley.text().to_owned(), r));
-                    }
-                }
-                egui::Shape::Vec(v) => v.iter().for_each(|s| collect(s, clip, out)),
-                _ => {}
-            }
-        }
         let ctx = egui::Context::default();
         app.theme.apply(&ctx);
         let mut texts = Vec::new();
@@ -955,10 +943,7 @@ mod tests {
                 ..Default::default()
             };
             let out = ctx.run_ui(input, |ui| show(app, ui));
-            texts.clear();
-            for c in &out.shapes {
-                collect(&c.shape, c.clip_rect, &mut texts);
-            }
+            texts = crate::ui::painted_texts(&out);
             out.drop_without_applying_deltas();
         }
         (texts, ctx.global_style().spacing.button_padding.x)

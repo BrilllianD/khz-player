@@ -243,6 +243,28 @@ fn resize_grip(ctx: &egui::Context, theme: &crate::theme::Theme) {
         });
 }
 
+/// Every painted text of `out` that shows inside its clip rect, with the rect of its glyphs.
+#[cfg(test)]
+pub(crate) fn painted_texts(out: &egui::FullOutput) -> Vec<(String, egui::Rect)> {
+    fn collect(shape: &egui::Shape, clip: egui::Rect, out: &mut Vec<(String, egui::Rect)>) {
+        match shape {
+            egui::Shape::Text(t) => {
+                let r = t.visual_bounding_rect();
+                if clip.intersects(r) {
+                    out.push((t.galley.text().to_owned(), r));
+                }
+            }
+            egui::Shape::Vec(v) => v.iter().for_each(|s| collect(s, clip, out)),
+            _ => {}
+        }
+    }
+    let mut found = Vec::new();
+    for c in &out.shapes {
+        collect(&c.shape, c.clip_rect, &mut found);
+    }
+    found
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -308,28 +330,13 @@ mod tests {
         size: Vec2,
         events: Vec<Event>,
     ) -> Vec<(String, Rect)> {
-        fn collect(shape: &egui::Shape, clip: Rect, out: &mut Vec<(String, Rect)>) {
-            match shape {
-                egui::Shape::Text(t) => {
-                    let r = t.visual_bounding_rect();
-                    if clip.intersects(r) {
-                        out.push((t.galley.text().to_owned(), r));
-                    }
-                }
-                egui::Shape::Vec(v) => v.iter().for_each(|s| collect(s, clip, out)),
-                _ => {}
-            }
-        }
         let input = egui::RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
             events,
             ..Default::default()
         };
         let out = ctx.run_ui(input, |ui| show(app, ui));
-        let mut found = Vec::new();
-        for c in &out.shapes {
-            collect(&c.shape, c.clip_rect, &mut found);
-        }
+        let found = painted_texts(&out);
         out.drop_without_applying_deltas();
         found
     }
