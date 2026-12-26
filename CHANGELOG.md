@@ -11,6 +11,7 @@
   whose video check got no answer within 5 seconds plays as audio without waiting again. It is
   still joined to the previous track without a gap if it opens in time, and once the mount
   answers, a video file opens in the video window again the next time it starts.
+- The Omarchy plugin now finds the running player; before, its widget never appeared on the bar.
 
 ## 0.6.1 — 2026-12-24
 

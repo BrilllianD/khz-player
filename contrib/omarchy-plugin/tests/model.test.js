@@ -20,6 +20,14 @@ const qml = {
 const firefoxPlaying = { identity: "Mozilla Firefox", isPlaying: true }
 const khzPaused = { identity: "khz-player", isPlaying: false }
 
+// Stands for Quickshell's V4Sequence: indexes and length, but not a JS array.
+function qmlList(items) {
+  const list = Object.create(Array.prototype)
+  items.forEach((item, i) => { list[i] = item })
+  list.length = items.length
+  return list
+}
+
 // --- pickPlayer -----------------------------------------------------------
 
 test("pickPlayer gives null for an empty or missing player list", () => {
@@ -35,6 +43,12 @@ test("pickPlayer never falls back to another player", () => {
 test("pickPlayer takes the khz-player from an array and from Mpris.players", () => {
   assert.equal(Model.pickPlayer([firefoxPlaying, khzPaused]), khzPaused)
   assert.equal(Model.pickPlayer({ values: [firefoxPlaying, khzPaused] }), khzPaused)
+})
+
+test("pickPlayer reads a QML list that is not a JS array", () => {
+  assert.equal(Array.isArray(qmlList([khzPaused])), false)
+  assert.equal(Model.pickPlayer({ values: qmlList([firefoxPlaying, khzPaused]) }), khzPaused)
+  assert.equal(Model.pickPlayer(qmlList([firefoxPlaying, khzPaused])), khzPaused)
 })
 
 test("pickPlayer ignores the playerctld proxy", () => {

@@ -36,10 +36,13 @@ function isProxyPlayer(player) {
 }
 
 // The one khz-player player, or null. Never falls back to another player.
+// Mpris.players.values is not a JS array, so a list is anything with a numeric
+// length; Array.isArray must not be used. The argument is tested first: an
+// array has a `values` method of its own.
 function pickPlayer(players) {
   var list = null
-  if (Array.isArray(players)) list = players
-  else if (players && Array.isArray(players.values)) list = players.values
+  if (players && typeof players.length === "number") list = players
+  else if (players && players.values && typeof players.values.length === "number") list = players.values
   if (!list) return null
   for (var i = 0; i < list.length; i++) {
     var player = list[i]
