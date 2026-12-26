@@ -14,3 +14,7 @@ checked: confirmed
 
 on it: slice 3 task 1
 
+## 2026-12-26T02:23:00Z — Bronnikov Aleksandr
+
+Fixed in 424129a, tests fe795d3. Live Quickshell finds the player started before or after the shell. Reviewed, approved.
+
