@@ -10,3 +10,7 @@ on it (Task 1 of slice 1)
 
 f086a06: slice 1 Task 1 done (late revoke keeps the successor); not pushed. Tasks 2 and 3 remain, so 220 stays open.
 
+## 2026-12-26T01:55:58Z — Bronnikov Aleksandr
+
+29391f5: slice-1 Task 2 done: a revoke in Tempo mode keeps the predecessor's stretched tail. Task 3 (key check tests) remains.
+
