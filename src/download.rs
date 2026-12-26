@@ -369,7 +369,11 @@ impl StallClock {
     /// Takes the result of a disk scan.
     fn disk(&mut self, size: u64, now: Instant) {
         if size > self.disk {
-            self.moved(now);
+            // A scan runs late and may find bytes written before an announced pause: growth
+            // never moves the clock back.
+            self.since = self.since.max(now);
+            self.retrying = false;
+            self.reason = None;
         }
         self.disk = size;
         self.scanned = now;
@@ -1086,6 +1090,10 @@ mod tests {
         assert!(!c.stalled(LIMIT, at(302)));
         assert!(!c.stalled(LIMIT, at(700)));
         assert!(c.stalled(LIMIT, at(701)));
+        // Growth seen by a scan during the pause does not end the pause.
+        let mut c = since(&[(1, "[youtube] Sleeping 400.00 seconds ...")]).1;
+        c.disk(100, at(20));
+        assert_eq!(c.since, at(401));
         let c = StallClock::new(t0);
         assert!(!c.stalled(LIMIT, at(299)));
         assert!(c.stalled(LIMIT, at(300)));
