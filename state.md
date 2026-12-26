@@ -3,3 +3,4 @@ Roadmap (user approved, 2026-12-26): 0.6.2 fixes, 0.7.0 interface, 0.8.0 DJ pane
 Before the 0.6.2 release: hand checks by the user, yman 222 (/mem/projects/khz-player/runs/khz-audit-193/hand-checks.md) and /mem/projects/khz-player/runs/khz-0.6.2-hand-checks.md; the full ci.yml list locally (GitHub CI is disabled manually); then the `release` skill, Arch package to ~/pkgs. Bugs found go into 0.6.2. Close 193 after 222.
 Next: 0.7.0 from slice 6 (233 interface scale), then 7 (232 playlist text size). 234 (Engine::load blocks on a hung mount) is in no slice yet.
 Last release: 0.6.1, 2026-12-24, package only, no GitHub release.
+Hand checks 222 on 0.6.1 paused 2026-12-26 after blocks A and B; next is C1 (resume point at the end of hand-checks.md). Bugs filed: 235, 236, 237, 238, 239.
