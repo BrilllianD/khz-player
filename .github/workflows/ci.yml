@@ -21,6 +21,10 @@ jobs:
           toolchain: ${{ steps.rust.outputs.version }}
           components: clippy, rustfmt
       - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "26.13.1"
+      - run: node --test contrib/omarchy-plugin/tests/
       - run: cargo fmt --check
       - run: cargo test --locked
       - run: cargo clippy --all-targets --locked -- -D warnings
