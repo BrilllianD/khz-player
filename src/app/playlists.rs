@@ -236,6 +236,40 @@ impl App {
         self.after_entries_refreshed(r);
     }
 
+    /// Gives mpv's length of the playing video to its rows that have none, and to the rows
+    /// that got an earlier value from this load (the length of a growing file changes).
+    pub(super) fn fill_length(&mut self) {
+        let (Some(cur), Some(now)) = (&mut self.video_cur, &self.now) else {
+            return;
+        };
+        let Some(ms) = now.duration.filter(|_| now.path == cur.path) else {
+            return;
+        };
+        let ms = u64::try_from(ms.as_millis()).unwrap_or(u64::MAX);
+        let old = cur.filled_ms;
+        if old.is_some_and(|o| o / 1000 == ms / 1000) {
+            return;
+        }
+        let qualifies =
+            |t: &Track| t.path == cur.path && (t.duration_ms.is_none() || t.duration_ms == old);
+        // Not marked dirty: playlists store only paths.
+        let mut changed = false;
+        for t in self.playlists.iter_mut().flat_map(|p| p.tracks.iter_mut()) {
+            if qualifies(t) {
+                t.duration_ms = Some(ms);
+                changed = true;
+            }
+        }
+        let now = self.now_track.clone().filter(&qualifies).map(|mut t| {
+            t.duration_ms = Some(ms);
+            t
+        });
+        if changed || now.is_some() {
+            cur.filled_ms = Some(ms);
+            self.after_entries_refreshed(Refreshed { changed, now });
+        }
+    }
+
     /// Follows entry changes: the playing track's title and MPRIS metadata, the prefetched next gain.
     pub(super) fn after_entries_refreshed(&mut self, r: Refreshed) {
         if let Some(fresh) = r.now {
@@ -597,7 +631,12 @@ pub(super) fn refresh_entries(
             if let Some(f) = by_path.get(t.path.as_path())
                 && replace(t, f)
             {
-                *t = (*f).clone();
+                let mut new = (*f).clone();
+                // The same file may have got its length from playback, which the DB lacks.
+                if t.meta == new.meta && t.size == new.size {
+                    new.duration_ms = new.duration_ms.or(t.duration_ms);
+                }
+                *t = new;
                 changed = true;
             }
         }
@@ -798,6 +837,25 @@ mod tests {
         assert!(!r.changed && r.now.is_none());
         let r = refresh_entries(&mut pls, None, &[track("/a", Some(9.0))], |_, _| false);
         assert!(!r.changed);
+
+        // A length the fresh row lacks stays while the file's time and size are the same.
+        let sized = |size, duration_ms| Track {
+            path: "/a".into(),
+            meta: Meta::Read { mtime: 1 },
+            size,
+            duration_ms,
+            ..Default::default()
+        };
+        for (fresh, want) in [
+            (sized(10, None), Some(5000)),
+            (sized(11, None), None),
+            (sized(10, Some(7000)), Some(7000)),
+            (sized(11, Some(7000)), Some(7000)),
+        ] {
+            pls[0].tracks = vec![sized(10, Some(5000))];
+            refresh_entries(&mut pls, None, &[fresh], |_, _| true);
+            assert_eq!(pls[0].tracks[0].duration_ms, want);
+        }
     }
 
     #[test]

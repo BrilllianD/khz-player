@@ -115,6 +115,8 @@ impl App {
     }
 
     pub(super) fn apply_video_events(&mut self, evs: Vec<VideoEvent>) {
+        // mpv can send many lengths a frame: rows are filled once for the batch.
+        let mut length_changed = false;
         for ev in evs {
             let cur_path = self.video_cur.as_ref().map(|c| c.path.clone());
             if self.backend != Backend::Video || !video_event_applies(&ev, cur_path.as_deref()) {
@@ -145,6 +147,7 @@ impl App {
                         && Some(&n.path) == cur_path.as_ref()
                     {
                         n.duration = Some(d);
+                        length_changed = true;
                     }
                 }
                 VideoEvent::Seeked(pos) => self.mpris.send(MprisUpdate::Seeked(pos)),
@@ -173,9 +176,12 @@ impl App {
                         c.loaded = false;
                     }
                     self.set_state(PlayerState::Stopped);
-                    return;
+                    break;
                 }
             }
+        }
+        if length_changed {
+            self.fill_length();
         }
     }
 
@@ -876,6 +882,7 @@ mod routing_tests {
             loaded: true,
             play: false,
             initial: PlayerState::Playing,
+            filled_ms: None,
         });
         app.apply_video_events(vec![VideoEvent::Ended {
             path: path.clone(),
@@ -1001,6 +1008,104 @@ mod routing_tests {
         app.set_volume(0.6);
         assert_eq!(app.sleep_gain, 0.25);
         assert_eq!(ports.shared.sleep_gain.load(), 0.25);
+    }
+
+    #[test]
+    fn video_length_fills_rows_and_mpris() {
+        let (mut app, ports) = App::for_test(Config::default(), None);
+        let row = |p: &str| Track::from_path(PathBuf::from(p));
+        let own = Track {
+            duration_ms: Some(7000),
+            ..row("/m/v.mkv")
+        };
+        let mut a = Playlist::new("A");
+        a.add([row("/m/v.mkv"), row("/m/other.mkv")]);
+        a.set_current(0);
+        let mut b = Playlist::new("B");
+        b.add([row("/m/v.mkv"), own.clone()]);
+        app.playlists = vec![a, b];
+        app.playing_list = 0;
+        app.backend = Backend::Video;
+        let cur = |path: &str| {
+            Some(transport::VideoCur {
+                path: path.into(),
+                gain: Default::default(),
+                loaded: true,
+                play: true,
+                initial: PlayerState::Playing,
+                filled_ms: None,
+            })
+        };
+        let lengths = |app: &App| -> Vec<Vec<Option<u64>>> {
+            app.playlists
+                .iter()
+                .map(|p| p.tracks.iter().map(|t| t.duration_ms).collect())
+                .collect()
+        };
+        let secs = |s: f64| VideoEvent::Duration(Duration::from_secs_f64(s));
+        let micros = |s: f64| Some((s * 1e6) as i64);
+        let player = Recorder::default();
+        let m = || player.metadata.borrow().clone();
+        let length = || m().length().map(|l| l.as_micros());
+
+        app.video_cur = cur("/m/v.mkv");
+        app.on_track_started(info("/m/v.mkv"), false);
+        app.on_cover_ready(Path::new("/m/v.mkv"), Some("/c/v.jpg".into()));
+        assert_eq!(fold(&ports, &player), [true]);
+        let id = m().trackid();
+
+        app.apply_video_events(vec![secs(90.021)]);
+        assert_eq!(
+            lengths(&app),
+            [vec![Some(90021), None], vec![Some(90021), Some(7000)]]
+        );
+        assert_eq!(fold(&ports, &player), [false]);
+        assert_eq!(length(), micros(90.021));
+        assert_eq!(m().trackid(), id);
+        assert_eq!(m().art_url().as_deref(), Some("file:///c/v.jpg"));
+
+        app.apply_video_events(vec![secs(90.021)]);
+        assert!(fold(&ports, &player).is_empty());
+
+        app.apply_video_events(vec![secs(91.5)]);
+        assert_eq!(
+            lengths(&app),
+            [vec![Some(91500), None], vec![Some(91500), Some(7000)]]
+        );
+        assert_eq!(fold(&ports, &player), [false]);
+        assert_eq!(length(), micros(91.5));
+        assert_eq!(m().trackid(), id);
+
+        // The playing row is gone from the lists: a new load still publishes the length.
+        app.playlists = vec![Playlist::new("A")];
+        app.video_cur = cur("/m/v.mkv");
+        app.on_track_started(info("/m/v.mkv"), false);
+        fold(&ports, &player);
+        app.apply_video_events(vec![secs(30.0)]);
+        assert_eq!(fold(&ports, &player), [false]);
+        assert_eq!(length(), micros(30.0));
+
+        // A track that starts with a length keeps it.
+        let mut list = Playlist::new("A");
+        list.add([own]);
+        list.set_current(0);
+        app.playlists = vec![list];
+        app.video_cur = cur("/m/v.mkv");
+        let mut started = info("/m/v.mkv");
+        started.duration = Some(Duration::from_secs(7));
+        app.on_track_started(started, false);
+        fold(&ports, &player);
+        app.apply_video_events(vec![secs(30.0)]);
+        assert_eq!(lengths(&app), [vec![Some(7000)]]);
+        assert!(fold(&ports, &player).is_empty());
+
+        // A newer load is waiting to start: the shown track's length is not its length.
+        app.playlists[0].add([row("/m/v.mkv"), row("/m/w.mkv")]);
+        app.video_cur = cur("/m/w.mkv");
+        app.apply_video_events(vec![secs(40.0)]);
+        app.fill_length();
+        assert_eq!(lengths(&app), [vec![Some(7000), None, None]]);
+        assert!(fold(&ports, &player).is_empty());
     }
 
     #[test]

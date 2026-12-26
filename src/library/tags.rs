@@ -9,7 +9,7 @@ use lofty::tag::{Tag, TagType};
 use symphonia::core::codecs::CodecParameters;
 use symphonia::core::codecs::video::well_known::CODEC_ID_MJPEG;
 use symphonia::core::formats::probe::Hint;
-use symphonia::core::formats::{FormatOptions, Track as SymTrack};
+use symphonia::core::formats::{FormatOptions, FormatReader, Track as SymTrack};
 use symphonia::core::io::MediaSourceStream;
 use symphonia::core::meta::MetadataOptions;
 
@@ -188,6 +188,15 @@ pub fn read(path: &Path) -> Track {
         Ok(f) => f,
         Err(e) => {
             tracing::debug!("tags {}: {e}", path.display());
+            // lofty cannot parse Matroska; the container still gives the length.
+            let matroska = path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+                ["mkv", "webm", "mka"]
+                    .iter()
+                    .any(|m| e.eq_ignore_ascii_case(m))
+            });
+            if matroska {
+                t.duration_ms = matroska_ms(path);
+            }
             return t;
         }
     };
@@ -297,23 +306,34 @@ fn is_real_video(t: &SymTrack) -> bool {
 /// Matroska attachments) are not tracks; a cover stored as an MJPEG or one-frame
 /// video stream is ignored too. Blocking file I/O.
 pub fn has_video(path: &Path) -> bool {
-    let Ok(file) = std::fs::File::open(path) else {
-        return false;
-    };
+    open_format(path).is_some_and(|r| r.tracks().iter().any(is_real_video))
+}
+
+/// The container reader of `path`; `None` when it cannot be opened or recognised.
+fn open_format(path: &Path) -> Option<Box<dyn FormatReader>> {
+    let file = std::fs::File::open(path).ok()?;
     let mss = MediaSourceStream::new(Box::new(file), Default::default());
     let mut hint = Hint::new();
     if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
         hint.with_extension(ext);
     }
-    let Ok(reader) = symphonia::default::get_probe().probe(
-        &hint,
-        mss,
-        FormatOptions::default(),
-        MetadataOptions::default(),
-    ) else {
-        return false;
-    };
-    reader.tracks().iter().any(is_real_video)
+    symphonia::default::get_probe()
+        .probe(
+            &hint,
+            mss,
+            FormatOptions::default(),
+            MetadataOptions::default(),
+        )
+        .ok()
+}
+
+/// The length a Matroska container declares, in ms.
+fn matroska_ms(path: &Path) -> Option<u64> {
+    let reader = open_format(path)?;
+    let info = reader.media_info();
+    let secs = info.time_base?.calc_duration(info.duration?)?.as_secs_f64();
+    let dur = crate::audio::decoder::track_duration(Some(secs))?;
+    u64::try_from(dur.as_millis()).ok()
 }
 
 #[cfg(test)]
@@ -482,6 +502,59 @@ mod tests {
         let t = super::read(&w);
         let _ = std::fs::remove_file(&w);
         assert_eq!(t.path, w);
+    }
+
+    #[test]
+    fn matroska_length_is_read() {
+        use crate::audio::decoder::fixtures::ffmpeg_fixture;
+        let inputs = [
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=size=160x120:rate=25:duration=2",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=48000:duration=2",
+        ];
+        let mkv = ["-c:v", "mpeg4", "-c:a", "aac"];
+        for (name, codec) in [
+            ("len.mkv", &mkv[..]),
+            (
+                "len-upper.MKV",
+                &["-c:v", "mpeg4", "-c:a", "aac", "-f", "matroska"],
+            ),
+            ("len.webm", &["-vn", "-c:a", "libopus"]),
+        ] {
+            let mut args = inputs.to_vec();
+            args.extend(codec);
+            let Some(p) = ffmpeg_fixture(&args, name) else {
+                return;
+            };
+            let t = super::read(&p);
+            let _ = std::fs::remove_file(&p);
+            let ms = t.duration_ms.unwrap_or_else(|| panic!("{name}: no length"));
+            assert!((1900..=2150).contains(&ms), "{name}: {ms}");
+        }
+
+        // A live recording declares no length.
+        let mut args = inputs.to_vec();
+        args.extend(mkv);
+        args.extend(["-live", "1"]);
+        let Some(p) = ffmpeg_fixture(&args, "len-live.mkv") else {
+            return;
+        };
+        let t = super::read(&p);
+        let _ = std::fs::remove_file(&p);
+        assert_eq!(t.duration_ms, None);
+
+        let dir = crate::config::test_dir("tags-matroska");
+        let text = dir.join("x.mkv");
+        std::fs::write(&text, b"not a video").unwrap();
+        let t = super::read(&text);
+        assert_eq!(t.duration_ms, None);
+        assert!(matches!(t.meta, Meta::Read { .. }), "{:?}", t.meta);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

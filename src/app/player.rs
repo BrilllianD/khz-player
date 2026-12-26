@@ -16,6 +16,8 @@ pub(super) struct VideoCur {
     pub(super) play: bool,
     /// State to enter on `Started`: Playing, Stopped (load paused) or Paused (resume).
     pub(super) initial: PlayerState,
+    /// Length in ms that `fill_length` gave to rows during this load.
+    pub(super) filled_ms: Option<u64>,
 }
 
 /// What is left for the app to do after `Player::play`.
@@ -157,6 +159,7 @@ impl MpvPlayer<'_> {
             loaded: true,
             play,
             initial,
+            filled_ms: None,
         });
     }
 

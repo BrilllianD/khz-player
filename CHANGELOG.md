@@ -26,6 +26,8 @@
   (or the time asked for); before, they jumped to the nearest keyframe.
 - Messages now appear in the top right corner, below the window buttons, and only failures have the
   red frame; confirmations such as "Saved …" have a neutral one.
+- `.mkv` and `.webm` files now show their length in the playlist, and desktop media controls get it
+  too. For `.webm` files already in the library, use Settings > Library > Re-read all tags once.
 
 ## 0.6.1 — 2026-12-24
 

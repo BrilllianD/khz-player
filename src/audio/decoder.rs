@@ -295,7 +295,7 @@ fn is_regular_file(file: &File) -> bool {
 }
 
 /// A track length in seconds as a `Duration`; `None` when it is not positive or does not fit one.
-fn track_duration(secs: Option<f64>) -> Option<Duration> {
+pub(crate) fn track_duration(secs: Option<f64>) -> Option<Duration> {
     secs.filter(|s| s.is_finite() && *s > 0.0)
         .and_then(|s| Duration::try_from_secs_f64(s).ok())
 }

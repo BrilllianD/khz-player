@@ -1221,6 +1221,7 @@ mod tests {
             loaded: false,
             play: true,
             initial: PlayerState::Playing,
+            filled_ms: None,
         });
         app.t_play();
         let new = probe_path("new.mkv");
@@ -1250,6 +1251,7 @@ mod tests {
                     loaded: true,
                     play: true,
                     initial: PlayerState::Playing,
+                    filled_ms: None,
                 });
             }
             sent(&ports);
