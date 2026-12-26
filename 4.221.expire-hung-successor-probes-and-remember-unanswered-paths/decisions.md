@@ -6,3 +6,11 @@ why: One list serves as record, thread count and late-answer channel
 evidence: inferred: read of src/app/transport.rs, src/job.rs and src/audio/engine.rs at 29391f5
 result: open
 
+## 2026-12-26T02:02:00Z — Bronnikov Aleksandr
+
+phase: -
+decision: At most 4 unanswered probes (5 leaked threads); beyond that unknown files play as audio unprobed
+why: Bounds threads on a dead mount while gapless keeps working for healthy tracks
+evidence: guess: the value 4 is not measured
+result: open
+
