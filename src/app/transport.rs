@@ -1555,6 +1555,79 @@ mod tests {
     }
 
     #[test]
+    fn hung_files_never_stop_gapless() {
+        let (mut app, ports) = prefetch_app("h0.mkv");
+        let mut senders = Vec::new();
+        for i in 0..8 {
+            let name = format!("h{i}.mkv");
+            app.playlists[0].tracks[1] = crate::library::Track::from_path(probe_path(&name));
+            if app.hung.len() < MAX_HUNG {
+                senders.push(hang(&mut app, Purpose::Prefetch, &name));
+            }
+            app.refresh_prefetch();
+            expire(&mut app);
+            let got = sent(&ports);
+            assert_successor(&got[got.len().saturating_sub(1)..], &name);
+            assert!(app.probes.is_empty(), "{name}: {:?}", probed_paths(&app));
+            assert!(app.hung.len() <= MAX_HUNG, "{name}: {:?}", hung_paths(&app));
+        }
+
+        senders[0].send(Probed(false)).unwrap();
+        app.handle_probe_events();
+        sent(&ports);
+        let good = probe_path("good.flac");
+        app.playlists[0].tracks[1] = crate::library::Track::from_path(good.clone());
+        app.refresh_prefetch();
+        assert_eq!(app.prefetch_wait.as_ref(), Some(&good));
+        assert_no_successor(&sent(&ports));
+        poll_probes_until_cached(&mut app, &good);
+        assert_successor(&sent(&ports), "good.flac");
+    }
+
+    /// A named pipe with no writer blocks the probe thread in `open`, as a hung mount does.
+    #[cfg(unix)]
+    #[test]
+    fn a_blocked_open_expires_and_recovers() {
+        let dir = crate::config::test_dir("hung-fifo");
+        let pipe = dir.join("pipe.mkv");
+        let made = std::process::Command::new("mkfifo")
+            .arg(&pipe)
+            .status()
+            .is_ok_and(|s| s.success());
+        if !made {
+            return;
+        }
+        let name = pipe.to_str().unwrap();
+        let (mut app, ports) = prefetch_app(name);
+        app.probe_deadline = Duration::from_millis(50);
+        app.refresh_prefetch();
+        assert_eq!(probed_paths(&app), std::slice::from_ref(&pipe));
+        sent(&ports);
+        std::thread::sleep(Duration::from_millis(60));
+        app.handle_probe_events();
+        assert_successor(&sent(&ports), name);
+        assert_eq!(hung_paths(&app), std::slice::from_ref(&pipe));
+
+        for _ in 0..3 {
+            app.refresh_prefetch();
+            assert!(app.probes.is_empty(), "{:?}", probed_paths(&app));
+        }
+
+        // Read and write: a write-only open would block if the probe were not reading.
+        drop(
+            std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&pipe)
+                .unwrap(),
+        );
+        poll_probes_until_cached(&mut app, &pipe);
+        assert!(app.hung.is_empty());
+        assert_eq!(app.video_probe.get(&pipe), Some(&false));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn disabling_video_announces_the_waiting_successor() {
         let (mut app, ports) = prefetch_app("u.mkv");
         let _tx = hang(&mut app, Purpose::Prefetch, "u.mkv");
