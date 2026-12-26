@@ -14,3 +14,7 @@ f086a06: slice 1 Task 1 done (late revoke keeps the successor); not pushed. Task
 
 29391f5: slice-1 Task 2 done: a revoke in Tempo mode keeps the predecessor's stretched tail. Task 3 (key check tests) remains.
 
+## 2026-12-26T02:06:02Z — Bronnikov Aleksandr
+
+f086a06, 29391f5, 7922f08, fix wave 52b51f2; review approved. Hand checks: /mem/projects/khz-player/runs/khz-0.6.2-hand-checks.md
+
