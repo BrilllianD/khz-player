@@ -7,6 +7,8 @@
   current track.
 - With the tempo speed mode, stop-after-current turned on in the last moments of a track no longer
   cuts its end and no longer stalls the output for a second.
+- A file on a hung network mount no longer stops gapless playback for the tracks after it. A file
+  whose video check got no answer within 5 seconds plays as audio without waiting again.
 
 ## 0.6.1 — 2026-12-24
 

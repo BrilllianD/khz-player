@@ -122,6 +122,9 @@ pub struct App {
     video_probe: HashMap<PathBuf, bool>,
     /// Running video probes, at most one per purpose and one per path.
     probes: Vec<(transport::Purpose, PathBuf, Instant, Job<transport::Probed>)>,
+    /// Probes that passed the deadline: their paths play as audio until the blocked thread
+    /// answers.
+    hung: Vec<(PathBuf, Job<transport::Probed>)>,
     /// `transport::PROBE_DEADLINE`; tests shorten it.
     probe_deadline: Duration,
     /// The load, resume or reenable waiting for its probe; a newer load or a stop replaces it.
@@ -315,6 +318,7 @@ impl App {
             video_error: None,
             video_probe: HashMap::new(),
             probes: Vec::new(),
+            hung: Vec::new(),
             probe_deadline: transport::PROBE_DEADLINE,
             deferred: None,
             prefetch_wait: None,
