@@ -14,3 +14,11 @@ why: Bounds threads on a dead mount while gapless keeps working for healthy trac
 evidence: guess: the value 4 is not measured
 result: open
 
+## 2026-12-26T02:02:01Z — Bronnikov Aleksandr
+
+phase: -
+decision: An explicit pick of an unanswered path plays as audio at once and does not probe again
+why: The task says not re-probed; each retry costs 5 s and a thread
+evidence: inferred: yman 221 body
+result: open
+
