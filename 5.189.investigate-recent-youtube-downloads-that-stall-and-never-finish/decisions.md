@@ -22,3 +22,11 @@ why: neither matched this user: node is configured and yt-dlp was 2026.12.06 on 
 evidence: measured: /etc/yt-dlp.conf and pacman.log
 result: open
 
+## 2026-12-26T02:40:49Z — Bronnikov Aleksandr
+
+phase: -
+decision: Pass --no-quiet to yt-dlp
+why: the print option makes yt-dlp quiet, so media retries were invisible and the row looked frozen for up to about 220 s
+evidence: measured: yt-dlp 2026.12.12 against a stalling localhost server prints no Got error lines without the flag and all of them with it
+result: open
+
