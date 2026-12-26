@@ -195,7 +195,8 @@ keys to the player.
   file dialog (`L`, eject button), ADD > "Type a path…" or the library.
 
 The playlist footer shows the count and length of the selected tracks next to
-the totals. Its menus hold the rest: ADD, REM (remove missing files,
+the totals; a narrow window shortens this text, and the full text is in its
+tooltip. Its menus hold the rest: ADD, REM (remove missing files,
 duplicates by path or by tags), SEL, MISC (sort, reverse, randomize) and LIST
 (new, rename, delete, import and export M3U).
 Deleting a playlist (LIST or the tab's right-click menu) or clearing a non-empty one asks first.
@@ -206,8 +207,9 @@ Deleting a playlist (LIST or the tab's right-click menu) or clearing a non-empty
 (mp4, up to …p)" keeps the video (H.264 + AAC preferred, height capped by `max_height`);
 unchecked, only the audio is downloaded, in the site's own codec (no transcode).
 
-- One download runs at a time, the rest wait. The footer shows `DL 42%`; click it, or use ADD >
-  "Downloads…", for the list with Cancel and the yt-dlp and ffmpeg versions.
+- One download runs at a time, the rest wait. The footer shows `DL 42%` when there is room; click
+  it, or use ADD > "Downloads…", which always works, for the list with Cancel and the yt-dlp and
+  ffmpeg versions.
 - Destination: `[download] folder`, else `<first library folder>/Downloads`, else
   `~/Music/Downloads`. A file inside a library folder goes into the library; every file is
   appended to the playlist that was open when the download was requested, never started (to the

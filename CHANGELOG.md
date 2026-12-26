@@ -16,6 +16,8 @@
   one, as in the window.
 - Playlist tabs, library sort headers, dropdown items and jump dialog rows no longer grow and
   push their neighbours when the pointer is over them.
+- The playlist footer text no longer runs over the ADD to LIST buttons: when space is short it
+  leaves out the download progress, then the selection, and shows the full text in a tooltip.
 
 ## 0.6.1 — 2026-12-24
 

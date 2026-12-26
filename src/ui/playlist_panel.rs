@@ -3,7 +3,9 @@
 use std::collections::HashSet;
 use std::path::PathBuf;
 
-use egui::{Align2, FontId, Rect, RichText, Sense, Ui, pos2, vec2};
+use egui::{
+    Align2, FontId, Rect, RichText, Sense, TextStyle, TextWrapMode, Ui, WidgetText, pos2, vec2,
+};
 
 use super::widgets;
 use crate::app::{App, Confirm, PromptKind, ScrollMode};
@@ -419,6 +421,58 @@ fn scroll_target(row: usize, (top, height): (f32, f32), mode: ScrollMode) -> Opt
     }
 }
 
+/// What the footer shows when `avail` points are free.
+#[derive(Debug, PartialEq)]
+struct FooterFit {
+    /// The info text; wider than `avail` only when it has to be elided.
+    info: String,
+    /// Whether the download label is painted.
+    dl: bool,
+    /// Everything, for the tooltip; `None` when nothing was shortened.
+    full: Option<String>,
+}
+
+/// Fits the footer into `avail` points: the download label goes first, then the
+/// selection, and last the totals are elided. `adding` and `sel` carry their own
+/// separators and may be empty; `gap` separates the info text from the label.
+fn footer_fit(
+    adding: &str,
+    sel: &str,
+    totals: &str,
+    dl: Option<&str>,
+    avail: f32,
+    gap: f32,
+    width: impl Fn(&str) -> f32,
+) -> FooterFit {
+    let line = format!("{adding}{sel}{totals}");
+    let full = match dl {
+        Some(d) => format!("{d}  {line}"),
+        None => line.clone(),
+    };
+    let line_w = width(&line);
+    if let Some(d) = dl
+        && line_w + gap + width(d) <= avail
+    {
+        return FooterFit {
+            info: line,
+            dl: true,
+            full: None,
+        };
+    }
+    if line_w <= avail {
+        return FooterFit {
+            info: line,
+            dl: false,
+            full: dl.map(|_| full),
+        };
+    }
+    FooterFit {
+        info: format!("{adding}{totals}"),
+        dl: false,
+        full: Some(full),
+    }
+}
+
 fn footer(app: &mut App, ui: &mut Ui) {
     let theme = app.theme.clone();
     ui.add_space(3.0);
@@ -589,6 +643,23 @@ fn footer(app: &mut App, ui: &mut Ui) {
         let dl = app.download_label();
         let mut open_jobs = false;
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            // The space right of the menus; taken before anything is added.
+            let avail = ui.available_width();
+            let width = |s: &str| {
+                WidgetText::from(RichText::new(s).monospace())
+                    .into_galley(
+                        ui,
+                        Some(TextWrapMode::Extend),
+                        f32::INFINITY,
+                        TextStyle::Monospace,
+                    )
+                    .size()
+                    .x
+            };
+            // Not even an ellipsis fits: anything painted would cover a button.
+            if avail < width("…") {
+                return;
+            }
             let pl = &app.playlists[app.active];
             let total = std::time::Duration::from_millis(pl.total_duration_ms());
             let sel = if pl.selected.is_empty() {
@@ -601,16 +672,19 @@ fn footer(app: &mut App, ui: &mut Ui) {
                 )
             };
             let adding = if app.adding() { "adding… " } else { "" };
-            ui.label(
-                RichText::new(format!(
-                    "{adding}{sel}{} tracks {}",
-                    pl.len(),
-                    format_duration(total)
-                ))
-                .monospace()
-                .color(theme.text_dim),
+            let totals = format!("{} tracks {}", pl.len(), format_duration(total));
+            let gap = ui.spacing().item_spacing.x;
+            let fit = footer_fit(adding, &sel, &totals, dl.as_deref(), avail, gap, width);
+            let info = ui.add(
+                egui::Label::new(RichText::new(fit.info).monospace().color(theme.text_dim))
+                    .truncate()
+                    // egui's tooltip would show only the shortened text.
+                    .show_tooltip_when_elided(false),
             );
-            if let Some(s) = dl {
+            if let Some(full) = fit.full {
+                info.on_hover_text(full);
+            }
+            if let Some(s) = dl.filter(|_| fit.dl) {
                 let l = ui.add(
                     egui::Label::new(RichText::new(s).monospace().color(theme.accent))
                         .sense(Sense::click()),
@@ -790,5 +864,142 @@ mod tests {
         );
         assert_eq!(scroll_target(9, view, n), Some(9.0 * ROW_H));
         assert_eq!(scroll_target(0, (f32::NAN, 170.0), n), Some(0.0));
+    }
+
+    #[test]
+    fn footer_fit_drops_in_order() {
+        let width = |s: &str| s.chars().count() as f32;
+        let fit = |adding, sel, dl, avail: usize| {
+            footer_fit(adding, sel, "9 tracks 1:00", dl, avail as f32, 3.0, width)
+        };
+        let shows = |info: &str, dl, full: Option<&str>| FooterFit {
+            info: info.into(),
+            dl,
+            full: full.map(Into::into),
+        };
+        let sel = "2 sel 0:10 / ";
+        let line = "2 sel 0:10 / 9 tracks 1:00";
+        let n = line.len();
+        let full = "DL 1  2 sel 0:10 / 9 tracks 1:00";
+        let dl = Some("DL 1");
+        // Everything, down to an exact fit of line, gap and label.
+        assert_eq!(fit("", sel, dl, n + 7), shows(line, true, None));
+        assert_eq!(fit("", sel, dl, n + 6), shows(line, false, Some(full)));
+        // The label goes first; the selection stays while the line fits.
+        assert_eq!(fit("", sel, dl, n), shows(line, false, Some(full)));
+        // Then the selection; the label does not come back into its room.
+        assert_eq!(
+            fit("", sel, dl, n - 1),
+            shows("9 tracks 1:00", false, Some(full))
+        );
+        // Totals alone, fitting or to be elided.
+        for avail in [13, 12] {
+            assert_eq!(
+                fit("", sel, dl, avail),
+                shows("9 tracks 1:00", false, Some(full))
+            );
+        }
+        // No download.
+        assert_eq!(fit("", sel, None, n), shows(line, false, None));
+        assert_eq!(
+            fit("", sel, None, n - 1),
+            shows("9 tracks 1:00", false, Some(line))
+        );
+        // No selection.
+        assert_eq!(fit("", "", dl, 20), shows("9 tracks 1:00", true, None));
+        assert_eq!(
+            fit("", "", dl, 19),
+            shows("9 tracks 1:00", false, Some("DL 1  9 tracks 1:00"))
+        );
+        assert_eq!(fit("", "", None, 13), shows("9 tracks 1:00", false, None));
+        assert_eq!(
+            fit("", "", None, 12),
+            shows("9 tracks 1:00", false, Some("9 tracks 1:00"))
+        );
+        // `adding` stays in front at every step.
+        let line = "adding… 2 sel 0:10 / 9 tracks 1:00";
+        let full = "DL 1  adding… 2 sel 0:10 / 9 tracks 1:00";
+        let n = line.chars().count();
+        assert_eq!(fit("adding… ", sel, dl, n + 7), shows(line, true, None));
+        assert_eq!(
+            fit("adding… ", sel, dl, n + 6),
+            shows(line, false, Some(full))
+        );
+        assert_eq!(
+            fit("adding… ", sel, dl, n - 1),
+            shows("adding… 9 tracks 1:00", false, Some(full))
+        );
+    }
+
+    /// The painted texts of one playlist panel `width` points wide, with their rects, and
+    /// the horizontal button padding.
+    fn painted(app: &mut App, width: f32) -> (Vec<(String, Rect)>, f32) {
+        fn collect(shape: &egui::Shape, clip: Rect, out: &mut Vec<(String, Rect)>) {
+            match shape {
+                egui::Shape::Text(t) => {
+                    let r = t.visual_bounding_rect();
+                    if clip.intersects(r) {
+                        out.push((t.galley.text().to_owned(), r));
+                    }
+                }
+                egui::Shape::Vec(v) => v.iter().for_each(|s| collect(s, clip, out)),
+                _ => {}
+            }
+        }
+        let ctx = egui::Context::default();
+        app.theme.apply(&ctx);
+        let mut texts = Vec::new();
+        for _ in 0..3 {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(width, 330.0))),
+                ..Default::default()
+            };
+            let out = ctx.run_ui(input, |ui| show(app, ui));
+            texts.clear();
+            for c in &out.shapes {
+                collect(&c.shape, c.clip_rect, &mut texts);
+            }
+            out.drop_without_applying_deltas();
+        }
+        (texts, ctx.global_style().spacing.button_padding.x)
+    }
+
+    #[test]
+    fn footer_text_stays_right_of_the_menus() {
+        const MENUS: [&str; 5] = ["ADD", "REM", "SEL", "MISC", "LIST"];
+        let mut cfg = crate::config::Config::default();
+        cfg.download.folder = Some(crate::config::test_dir("footer-dl"));
+        let (mut app, _ports) = App::for_test(cfg, None);
+        let pl = &mut app.playlists[app.active];
+        pl.tracks = (0..1000)
+            .map(|i| Track {
+                path: format!("/nonexistent/khz/{i}.mp3").into(),
+                duration_ms: Some(3_600_000),
+                ..Default::default()
+            })
+            .collect();
+        pl.select_all();
+        app.start_download("https://e/x", false);
+        assert_eq!(app.download_label().as_deref(), Some("DL 1"));
+        for width in [560.0, 400.0, 300.0, 200.0, 120.0] {
+            let (texts, pad) = painted(&mut app, width);
+            let find = |name: &str| texts.iter().find(|(t, _)| t == name).map(|(_, r)| *r);
+            let row_y = find("ADD").expect("ADD is painted").center().y;
+            // A LIST button outside the window leaves no room for any footer text.
+            let limit = find("LIST").map_or(f32::INFINITY, |r| r.right() + pad);
+            let row: Vec<_> = texts
+                .iter()
+                .filter(|(t, r)| (r.center().y - row_y).abs() <= 6.0 && !MENUS.contains(&&**t))
+                .collect();
+            for (t, r) in &row {
+                assert!(
+                    r.left() >= limit,
+                    "width {width}: {t:?} at {r:?} is left of {limit}"
+                );
+            }
+            if width == 560.0 {
+                assert!(row.iter().any(|(t, _)| t.contains("tracks")), "{row:?}");
+            }
+        }
     }
 }
