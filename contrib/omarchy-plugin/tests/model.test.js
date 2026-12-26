@@ -61,6 +61,38 @@ test("pickPlayer matches the identity exactly", () => {
   assert.equal(Model.pickPlayer([{ identity: "KHZ-Player" }]), null)
 })
 
+test("khz-player is found at any place in a live list", () => {
+  const proxy = {
+    identity: "khz-player",
+    desktopEntry: "khz-player",
+    dbusName: "org.mpris.MediaPlayer2.playerctld",
+    isPlaying: true
+  }
+  const orders = {
+    "proxy first": [proxy, firefoxPlaying, khzPaused],
+    "khz-player first": [khzPaused, proxy, firefoxPlaying],
+    "empty slot first": [null, khzPaused]
+  }
+  for (const [name, items] of Object.entries(orders)) {
+    assert.equal(Model.pickPlayer({ values: qmlList(items) }), khzPaused, name)
+  }
+})
+
+test("without khz-player nothing is picked from a live list", () => {
+  const proxy = { identity: "khz-player", dbusName: "org.mpris.MediaPlayer2.playerctld" }
+  for (const items of [[], [firefoxPlaying], [proxy], [proxy, firefoxPlaying]]) {
+    const names = JSON.stringify(items.map((p) => p.dbusName || p.identity))
+    assert.equal(Model.pickPlayer({ values: qmlList(items) }), null, names)
+  }
+  assert.equal(Model.pickPlayer({}), null)
+})
+
+test("the widget shows and the panel drives only the picked player", () => {
+  assert.match(qml["BarWidget.qml"], /^\s*visible: player !== null$/m)
+  assert.deepEqual(qml["Panel.qml"].match(/\bproperty var player\b.*$/gm),
+    ["property var player: hostWidget ? hostWidget.player : null"])
+})
+
 // --- keyAction ------------------------------------------------------------
 
 test("keyAction maps every row of the key table", () => {
