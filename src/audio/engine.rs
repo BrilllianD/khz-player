@@ -789,11 +789,19 @@ impl Engine {
         let i = self.transitions.iter().take_while(|t| late(t)).count();
         if let Some(&(mark, ..)) = self.transitions.get(i) {
             self.transitions.truncate(i);
+            // In Tempo the predecessor's last frames can still be in `buf` and
+            // in the stretcher: keep those up to the mark.
+            let ahead = (mark - self.pushed_total).max(0) as usize;
+            if (self.buf.len() - self.buf_pos) / 2 < ahead
+                && let Some(cur) = self.cur.as_mut()
+                && let Err(e) = cur.chain.drain(1.0, &mut self.buf)
+            {
+                tracing::warn!("chain drain: {e:#}");
+            }
+            self.buf.truncate(self.buf_pos + ahead * 2);
+            self.pushed_total = self.pushed_total.min(mark);
             self.cur = None;
             self.eof = true;
-            self.buf.clear();
-            self.buf_pos = 0;
-            self.pushed_total = mark;
         }
         self.announce_heard();
     }
@@ -3924,6 +3932,79 @@ mod tests {
             assert!(silent <= 240, "silence at frame {}", around.start + i);
         }
         assert_eq!(e.shared.play_limit(), None);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn revoke_keeps_the_stretched_tail() {
+        let dir = crate::config::test_dir("engine-revoke-tail");
+        let [a, b] = ["a.wav", "b.wav"].map(|n| dir.join(n));
+        write_tone_wav(&a, 48000, 0, 48000, 440.0);
+        write_tone_wav(&b, 48000, 0, 48000, 440.0);
+        let (mut e, events, ring) = tempo_engine(1.5);
+        let mut cb = crate::audio::output::test_callback(e.shared.clone(), ring, 48000);
+        let mut data = vec![0.0f32; 1024 * 2];
+        let shared = e.shared.clone();
+        let mut heard: Vec<f32> = Vec::new();
+        let mut play = |heard: &mut Vec<f32>| {
+            let before = shared.consumed.load(Ordering::Acquire);
+            cb(&mut data);
+            let n = (shared.consumed.load(Ordering::Acquire) - before) as usize;
+            heard.extend(data.iter().step_by(2).take(n));
+        };
+        e.load(a, true, ReplayGain::default(), 1);
+        prefetch_now(&mut e, b);
+        for _ in 0..1000 {
+            e.fill();
+            if !e.transitions.is_empty() {
+                break;
+            }
+            e.check_progress();
+            play(&mut heard);
+        }
+        let mark = e.transitions.front().map(|&(m, ..)| m).expect("mark");
+        assert!(
+            mark > e.pushed_total,
+            "precondition: mark {mark}, pushed {}",
+            e.pushed_total
+        );
+        e.handle(Command::PrefetchNext(None));
+
+        let mut ended = false;
+        for _ in 0..100 {
+            e.fill();
+            e.check_progress();
+            for ev in events.try_iter() {
+                match ev {
+                    Event::TrackEnded { token } => {
+                        assert_eq!(token, 1);
+                        ended = true;
+                    }
+                    Event::Advanced { .. } => panic!("Advanced after revoke"),
+                    _ => {}
+                }
+            }
+            if ended {
+                break;
+            }
+            play(&mut heard);
+        }
+        assert!(
+            ended,
+            "no TrackEnded, consumed {} mark {mark}",
+            e.consumed()
+        );
+        let consumed = e.consumed();
+        assert!(
+            (consumed - mark).abs() <= 2,
+            "consumed {consumed}, mark {mark}"
+        );
+        let end = consumed as usize;
+        let mut silent = 0;
+        for (i, s) in heard[end - 4800..end - 240].iter().enumerate() {
+            silent = if s.abs() < 1e-4 { silent + 1 } else { 0 };
+            assert!(silent <= 240, "silence at frame {}", end - 4800 + i);
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
 

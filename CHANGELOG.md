@@ -5,6 +5,8 @@
 - Turning on stop-after-current, turning off gapless playback or changing the order just as the
   next track begins no longer cuts that track to silence: it keeps playing and is shown as the
   current track.
+- With the tempo speed mode, stop-after-current turned on in the last moments of a track no longer
+  cuts its end and no longer stalls the output for a second.
 
 ## 0.6.1 — 2026-12-24
 
