@@ -605,7 +605,7 @@ fn import_problem(path: &Path) -> Option<String> {
 
 /// Result of `refresh_entries`.
 pub(super) struct Refreshed {
-    /// Some playlist entry was replaced.
+    /// Some playlist entry now differs.
     pub changed: bool,
     /// Fresh data for the playing track, when it is in `fresh`.
     pub now: Option<Track>,
@@ -636,8 +636,10 @@ pub(super) fn refresh_entries(
                 if t.meta == new.meta && t.size == new.size {
                     new.duration_ms = new.duration_ms.or(t.duration_ms);
                 }
-                *t = new;
-                changed = true;
+                if *t != new {
+                    *t = new;
+                    changed = true;
+                }
             }
         }
     }
@@ -856,6 +858,12 @@ mod tests {
             refresh_entries(&mut pls, None, &[fresh], |_, _| true);
             assert_eq!(pls[0].tracks[0].duration_ms, want);
         }
+
+        // The kept length leaves the row equal to the old one: nothing changed.
+        pls[0].tracks = vec![sized(10, Some(5000))];
+        let r = refresh_entries(&mut pls, None, &[sized(10, None)], |o, n| o != n);
+        assert!(!r.changed);
+        assert_eq!(pls[0].tracks[0].duration_ms, Some(5000));
     }
 
     #[test]
