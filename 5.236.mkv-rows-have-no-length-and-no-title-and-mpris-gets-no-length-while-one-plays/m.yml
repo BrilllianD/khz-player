@@ -1,12 +1,13 @@
-status: doing
+status: done
 tags:
 - bug
 - video
 assignee: claude
 created: 2026-12-26T03:17:48Z
-updated: 2026-12-26T04:05:18Z
+updated: 2026-12-26T04:09:16Z
 attachments: []
 links: []
 related:
 - '222'
 type: bug
+closed: 2026-12-26T04:09:16Z
