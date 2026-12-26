@@ -5,6 +5,7 @@ use std::path::PathBuf;
 
 use egui::{Align2, FontId, Rect, RichText, Sense, Ui, pos2, vec2};
 
+use super::widgets;
 use crate::app::{App, Confirm, PromptKind, ScrollMode};
 use crate::audio::PlayerState;
 use crate::dialog::Purpose;
@@ -54,7 +55,7 @@ fn tabs(app: &mut App, ui: &mut Ui) {
                     } else {
                         RichText::new(&p.name)
                     };
-                    let resp = ui.selectable_label(i == app.active, text.monospace());
+                    let resp = widgets::steady_selectable(ui, i == app.active, text.monospace());
                     if resp.clicked() {
                         switch = Some(i);
                     }

@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 
 use egui::{Id, Modal, RichText};
 
+use super::widgets;
 use crate::app::App;
 use crate::audio::{SPEED_MAX, SPEED_MIN, SPEED_STEP, SpeedMode};
 use crate::config::Visualization;
@@ -86,14 +87,13 @@ fn section_split(
     let line_x = split_row(
         ui,
         |ui| {
-            // A selectable is frameless at rest and framed when hovered; egui sizes the framed
-            // button 2 * stroke larger on both axes. Reserve the framed size so hover moves nothing.
+            // The section list has one common width: that of its widest item.
             let size = SECTIONS
                 .iter()
                 .map(|(_, l)| steady_size(ui, l))
                 .fold(egui::Vec2::ZERO, egui::Vec2::max);
             for (s, label) in SECTIONS {
-                let r = ui.add(egui::Button::selectable(sel.get() == s, label).min_size(size));
+                let r = widgets::steady_selectable_min(ui, sel.get() == s, label, size);
                 if r.clicked() {
                     sel.set(s);
                 }
@@ -195,9 +195,9 @@ fn hint(ui: &mut egui::Ui, text: impl Into<String>, color: egui::Color32) {
     });
 }
 
-/// The size of the framed selectable `text`: egui frames it when hovered or selected and then
-/// sizes it by the stroke width on both sides and both axes, so reserve the widest stroke at
-/// rest too. The height is clamped to `interact_size.y` as egui does.
+/// The size of the framed selectable `text`, stroke included on both sides and both axes, with
+/// the height clamped to `interact_size.y` as egui does. It gives the section list its common
+/// width.
 fn steady_size(ui: &egui::Ui, text: &str) -> egui::Vec2 {
     let font = egui::TextStyle::Button.resolve(ui.style());
     let galley = ui
@@ -216,11 +216,6 @@ fn steady_size(ui: &egui::Ui, text: &str) -> egui::Vec2 {
     )
 }
 
-/// A selectable button whose size does not change when it is hovered (see `steady_size`).
-fn steady_selectable(ui: &mut egui::Ui, selected: bool, text: &str) -> egui::Response {
-    ui.add(egui::Button::selectable(selected, text).min_size(steady_size(ui, text)))
-}
-
 /// The Visualization choices, in order; a click sets `*v`.
 fn visualization_row(ui: &mut egui::Ui, v: &mut Visualization) -> Vec<egui::Response> {
     let mut out = Vec::with_capacity(3);
@@ -229,7 +224,7 @@ fn visualization_row(ui: &mut egui::Ui, v: &mut Visualization) -> Vec<egui::Resp
         (Visualization::Scope, "Scope"),
         (Visualization::Off, "Off"),
     ] {
-        let r = steady_selectable(ui, *v == choice, label);
+        let r = widgets::steady_selectable(ui, *v == choice, label);
         if r.clicked() {
             *v = choice;
         }
@@ -422,12 +417,13 @@ fn playback(app: &mut App, ui: &mut egui::Ui) {
             egui::ComboBox::from_id_salt("speed-mode")
                 .selected_text(shown)
                 .show_ui(ui, |ui| {
-                    ui.selectable_value(
+                    widgets::steady_value(
+                        ui,
                         &mut mode,
                         SpeedMode::Varispeed,
                         "Varispeed (pitch follows)",
                     );
-                    ui.selectable_value(&mut mode, SpeedMode::Tempo, "Tempo (keeps pitch)");
+                    widgets::steady_value(ui, &mut mode, SpeedMode::Tempo, "Tempo (keeps pitch)");
                 });
         });
         if mode != app.cfg.speed_mode {
@@ -513,10 +509,15 @@ fn audio(app: &mut App, ui: &mut egui::Ui) {
             egui::ComboBox::from_id_salt("rg-mode")
                 .selected_text(shown)
                 .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut mode, M::Off, "Off");
-                    ui.selectable_value(&mut mode, M::Track, "Track");
-                    ui.selectable_value(&mut mode, M::Album, "Album");
-                    ui.selectable_value(&mut mode, M::Auto, "Auto (album; track when shuffled)");
+                    widgets::steady_value(ui, &mut mode, M::Off, "Off");
+                    widgets::steady_value(ui, &mut mode, M::Track, "Track");
+                    widgets::steady_value(ui, &mut mode, M::Album, "Album");
+                    widgets::steady_value(
+                        ui,
+                        &mut mode,
+                        M::Auto,
+                        "Auto (album; track when shuffled)",
+                    );
                 });
         });
         let enabled = mode != M::Off;
@@ -545,9 +546,9 @@ fn audio(app: &mut App, ui: &mut egui::Ui) {
             egui::ComboBox::from_id_salt("output-device")
                 .selected_text(shown)
                 .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut sel, None, "System default");
+                    widgets::steady_value(ui, &mut sel, None, "System default");
                     for (id, desc) in &devices {
-                        ui.selectable_value(&mut sel, Some(id.clone()), desc);
+                        widgets::steady_value(ui, &mut sel, Some(id.clone()), desc);
                     }
                 });
             if ui.small_button("Refresh").clicked() {

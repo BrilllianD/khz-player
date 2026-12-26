@@ -63,9 +63,12 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                         if !app.user_presets.is_empty() {
                             ui.label(egui::RichText::new("User").color(theme.text_dim));
                             for p in &app.user_presets {
-                                if ui
-                                    .selectable_label(app.cfg.eq.preset == p.name, &p.name)
-                                    .clicked()
+                                if widgets::steady_selectable(
+                                    ui,
+                                    app.cfg.eq.preset == p.name,
+                                    &p.name,
+                                )
+                                .clicked()
                                 {
                                     chosen = Some(p.clone());
                                 }
@@ -77,8 +80,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                             .iter()
                             .filter(|b| !app.user_presets.iter().any(|u| u.name == b.name))
                         {
-                            if ui
-                                .selectable_label(app.cfg.eq.preset == p.name, &p.name)
+                            if widgets::steady_selectable(ui, app.cfg.eq.preset == p.name, &p.name)
                                 .clicked()
                             {
                                 chosen = Some(p.clone());

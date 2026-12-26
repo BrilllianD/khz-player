@@ -1,0 +1,5 @@
+disallowed-methods = [
+    { path = "egui::Ui::selectable_label", reason = "grows on hover; use ui::widgets::steady_selectable" },
+    { path = "egui::Ui::selectable_value", reason = "grows on hover; use ui::widgets::steady_value" },
+    { path = "egui::Button::selectable", reason = "grows on hover; use ui::widgets::steady_selectable_min" },
+]

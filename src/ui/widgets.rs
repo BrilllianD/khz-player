@@ -1,12 +1,60 @@
 //! Custom-painted Winamp-style widgets.
 
 use egui::{
-    Align2, Color32, CornerRadius, FontId, Pos2, Rect, Response, Sense, Stroke, StrokeKind, Ui,
-    Vec2, pos2, vec2,
+    Align2, Color32, CornerRadius, FontId, IntoAtoms, Pos2, Rect, Response, Sense, Stroke,
+    StrokeKind, Ui, Vec2, pos2, vec2,
 };
 
 use crate::audio::spectrum::BARS;
 use crate::theme::Theme;
+
+/// A selectable label with the same size at rest, hovered and pressed. Use it instead of
+/// `Ui::selectable_label`.
+pub fn steady_selectable<'a>(ui: &mut Ui, selected: bool, text: impl IntoAtoms<'a>) -> Response {
+    steady_selectable_min(ui, selected, text, Vec2::ZERO)
+}
+
+/// `steady_selectable` with a minimum size. egui takes the border stroke width off the button's
+/// inner margin and gives it back only when the frame is drawn, which an unselected selectable
+/// does not do at rest. So the resting stroke, never visible there, is removed while such a
+/// button is added.
+pub fn steady_selectable_min<'a>(
+    ui: &mut Ui,
+    selected: bool,
+    text: impl IntoAtoms<'a>,
+    min_size: Vec2,
+) -> Response {
+    let rest = ui.visuals().widgets.inactive.bg_stroke;
+    if !selected {
+        ui.visuals_mut().widgets.inactive.bg_stroke = Stroke::NONE;
+    }
+    let r = ui.add(
+        egui::Button::new(text)
+            .selected(selected)
+            .frame_when_inactive(selected)
+            .frame(true)
+            .min_size(min_size),
+    );
+    if !selected {
+        ui.visuals_mut().widgets.inactive.bg_stroke = rest;
+    }
+    r
+}
+
+/// `Ui::selectable_value` built on `steady_selectable`.
+pub fn steady_value<'a, V: PartialEq>(
+    ui: &mut Ui,
+    current: &mut V,
+    value: V,
+    text: impl IntoAtoms<'a>,
+) -> Response {
+    let mut r = steady_selectable(ui, *current == value, text);
+    if r.clicked() && *current != value {
+        *current = value;
+        r.mark_changed();
+    }
+    r
+}
 
 /// Inset "LCD" background.
 pub fn lcd(ui: &Ui, rect: Rect, theme: &Theme) {
@@ -401,6 +449,66 @@ pub fn small_label(ui: &Ui, pos: Pos2, align: Align2, text: &str, color: Color32
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// One frame with an unselected and a selected button and a label in a row: their rects and
+    /// the two buttons' responses.
+    fn selectable_row(ctx: &egui::Context, events: Vec<egui::Event>) -> ([Rect; 3], [Response; 2]) {
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(400.0, 200.0))),
+            events,
+            ..Default::default()
+        };
+        let mut out = None;
+        ctx.run_ui(input, |ui| {
+            ui.horizontal(|ui| {
+                let rest = ui.visuals().widgets.inactive.bg_stroke;
+                let off = steady_selectable(ui, false, "Folders");
+                let on = steady_selectable(ui, true, "Tracks");
+                assert_eq!(ui.visuals().widgets.inactive.bg_stroke, rest);
+                let after = ui.label("after");
+                out = Some(([off.rect, on.rect, after.rect], [off, on]));
+            });
+        })
+        .drop_without_applying_deltas();
+        out.unwrap()
+    }
+
+    #[test]
+    fn steady_selectable_keeps_its_size() {
+        for tall in [false, true] {
+            let ctx = egui::Context::default();
+            Theme::winamp().apply(&ctx);
+            if tall {
+                ctx.all_styles_mut(|st| {
+                    st.text_styles
+                        .insert(egui::TextStyle::Button, FontId::proportional(18.0));
+                    st.spacing.button_padding.y = 4.0;
+                });
+            }
+            let settle = |events: Vec<egui::Event>| {
+                selectable_row(&ctx, events);
+                selectable_row(&ctx, vec![]);
+                selectable_row(&ctx, vec![])
+            };
+            let (rest, _) = settle(vec![]);
+            for i in 0..2 {
+                let pos = rest[i].center();
+                let (hover, r) = settle(vec![egui::Event::PointerMoved(pos)]);
+                assert!(r[i].hovered(), "tall={tall} button {i}");
+                assert_eq!(hover, rest, "tall={tall} button {i} hovered");
+                let press = |pressed| egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                };
+                let (down, r) = settle(vec![press(true)]);
+                assert!(r[i].is_pointer_button_down_on(), "tall={tall} button {i}");
+                assert_eq!(down, rest, "tall={tall} button {i} pressed");
+                settle(vec![press(false), egui::Event::PointerGone]);
+            }
+        }
+    }
 
     #[test]
     fn one_line_flattens_controls() {

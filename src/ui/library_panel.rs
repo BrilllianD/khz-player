@@ -5,6 +5,7 @@ use std::path::PathBuf;
 
 use egui::{Align2, FontId, Rect, RichText, Sense, Ui, pos2, vec2};
 
+use super::widgets;
 use crate::app::{Act, App, TreeKey};
 use crate::config::{Config, LibraryView, TrackSort};
 use crate::library::views::{self, Node};
@@ -335,10 +336,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                 } else {
                     s.label().to_string()
                 };
-                if ui
-                    .selectable_label(active, RichText::new(text).small())
-                    .clicked()
-                {
+                if widgets::steady_selectable(ui, active, RichText::new(text).small()).clicked() {
                     clicked = Some(s);
                 }
             }
@@ -377,7 +375,9 @@ fn view_combo(ui: &mut Ui, current: LibraryView) -> Option<LibraryView> {
         .selected_text(current.label())
         .show_ui(ui, |ui| {
             for view in LibraryView::ALL {
-                if ui.selectable_label(view == current, view.label()).clicked() && view != current {
+                if widgets::steady_selectable(ui, view == current, view.label()).clicked()
+                    && view != current
+                {
                     picked = Some(view);
                 }
             }

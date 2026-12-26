@@ -5,7 +5,7 @@ use egui::{Id, Key, Modal, RichText};
 use crate::app::{App, JumpState, ScrollMode};
 use crate::library::Track;
 use crate::playlist::Move;
-use crate::ui::search;
+use crate::ui::{search, widgets};
 
 const MAX_SHOWN: usize = 200;
 const LIST_H: f32 = 360.0;
@@ -118,7 +118,8 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                     let tag = queue_pos[n]
                         .map(|k| format!(" [{}]", k + 1))
                         .unwrap_or_default();
-                    let r = ui.selectable_label(
+                    let r = widgets::steady_selectable(
+                        ui,
                         sel,
                         RichText::new(format!("{}. {}{}", i + 1, t.display_name(), tag))
                             .monospace()
