@@ -6,3 +6,7 @@ Slice 1 of ~/.claude/plans/khz-0.7/outline.md
 
 on it (Task 1 of slice 1)
 
+## 2026-12-26T01:54:06Z — Bronnikov Aleksandr
+
+f086a06: slice 1 Task 1 done (late revoke keeps the successor); not pushed. Tasks 2 and 3 remain, so 220 stays open.
+
