@@ -28,6 +28,18 @@ pub(super) const PROBE_DEADLINE: Duration = Duration::from_secs(5);
 /// How many unanswered probes are kept before unknown files are no longer probed.
 pub(super) const MAX_HUNG: usize = 4;
 
+/// Moves the answer of `job`, when there is one, into `answers`; `false` once it is finished.
+fn poll_probe(path: &Path, job: &mut Job<Probed>, answers: &mut Vec<(PathBuf, bool)>) -> bool {
+    for ev in job.poll() {
+        let has_video = match ev {
+            Poll::Event(Probed(v)) => v,
+            Poll::Lost => false,
+        };
+        answers.push((path.to_path_buf(), has_video));
+    }
+    !job.is_finished()
+}
+
 /// Answer of one video probe job.
 #[derive(Debug)]
 pub(super) struct Probed(pub(super) bool);
@@ -330,22 +342,24 @@ impl App {
         }
     }
 
-    /// Collects the finished probes. A lost one answers "no video", as a probe error does.
+    /// Collects the finished probes, the expired ones in `hung` included. A lost one answers
+    /// "no video", as a probe error does. A late answer only counts from the next start of
+    /// its track; a late "has video" also has the successor chosen again.
     pub(super) fn handle_probe_events(&mut self) {
         let mut answers = Vec::new();
-        self.probes.retain_mut(|(_, path, _, job)| {
-            for ev in job.poll() {
-                let has_video = match ev {
-                    Poll::Event(Probed(v)) => v,
-                    Poll::Lost => false,
-                };
-                answers.push((path.clone(), has_video));
-            }
-            !job.is_finished()
-        });
+        self.probes
+            .retain_mut(|(_, path, _, job)| poll_probe(path, job, &mut answers));
+        let mut late = Vec::new();
+        self.hung
+            .retain_mut(|(path, job)| poll_probe(path, job, &mut late));
+        let late_video = late.iter().any(|&(_, has_video)| has_video);
+        answers.append(&mut late);
         let answered = !answers.is_empty();
         for (path, has_video) in answers {
             self.on_probed(path, has_video);
+        }
+        if late_video {
+            self.refresh_prefetch();
         }
         if self.expire_probes() || answered {
             self.start_probes();
@@ -354,7 +368,8 @@ impl App {
 
     /// Gives up on every probe older than `probe_deadline` and returns whether there was one.
     /// A blocked open cannot be cancelled, so its thread is leaked and its path is remembered
-    /// in `hung`. A parked request that now `plays_unprobed` plays through the engine.
+    /// in `hung`. A parked request that now `plays_unprobed` plays through the engine, and a
+    /// successor that does is announced.
     fn expire_probes(&mut self) -> bool {
         let mut expired = false;
         for (purpose, path, started, job) in std::mem::take(&mut self.probes) {
@@ -384,6 +399,8 @@ impl App {
             .is_some_and(|p| self.plays_unprobed(p))
         {
             self.prefetch_wait = None;
+            // Choose again: stop-after-current or the list may have changed meanwhile.
+            self.refresh_prefetch();
         }
         true
     }
@@ -1450,6 +1467,91 @@ mod tests {
         app.video_probe.insert(video.clone(), true);
         assert_eq!(app.plays_as_video(&video), Some(true));
         assert_eq!(app.plays_as_video(&probe_path("new.mkv")), Some(false));
+    }
+
+    #[test]
+    fn expired_successor_is_announced() {
+        for stop_after in [false, true] {
+            let (mut app, ports) = prefetch_app("hung.mkv");
+            let _tx = hang(&mut app, Purpose::Prefetch, "hung.mkv");
+            app.refresh_prefetch();
+            sent(&ports);
+            app.stop_after = stop_after;
+            expire(&mut app);
+            let got = sent(&ports);
+            if stop_after {
+                assert_no_successor(&got);
+            } else {
+                assert_successor(&got, "hung.mkv");
+            }
+            assert!(app.prefetch_wait.is_none());
+        }
+    }
+
+    #[test]
+    fn expired_current_path_is_announced_for_repeat_one() {
+        let (mut app, ports) = prefetch_app("b.flac");
+        app.cfg.repeat = crate::playlist::Repeat::One;
+        app.deferred = Some(Deferred::Reenable {
+            path: probe_path("cur.flac"),
+        });
+        let _tx = hang(&mut app, Purpose::Current, "cur.flac");
+        app.refresh_prefetch();
+        sent(&ports);
+        expire(&mut app);
+        assert_successor(&sent(&ports), "cur.flac");
+        assert!(app.deferred.is_none());
+    }
+
+    /// The successor `hung.mkv`, announced as audio after its probe expired, then answered.
+    fn answer_late(has_video: bool) -> (App, Vec<Command>) {
+        let (mut app, ports) = prefetch_app("hung.mkv");
+        let tx = hang(&mut app, Purpose::Prefetch, "hung.mkv");
+        app.refresh_prefetch();
+        expire(&mut app);
+        sent(&ports);
+        tx.send(Probed(has_video)).unwrap();
+        app.handle_probe_events();
+        assert!(app.hung.is_empty());
+        assert_eq!(
+            app.video_probe.get(&probe_path("hung.mkv")),
+            Some(&has_video)
+        );
+        let got = sent(&ports);
+        (app, got)
+    }
+
+    #[test]
+    fn late_video_answer_revokes_the_announced_successor() {
+        let (_app, got) = answer_late(true);
+        assert_no_successor(&got);
+    }
+
+    #[test]
+    fn late_audio_answer_changes_nothing_audible() {
+        let (_app, got) = answer_late(false);
+        assert!(got.is_empty(), "{got:?}");
+    }
+
+    #[test]
+    fn late_video_answer_leaves_the_playing_track() {
+        let (mut app, ports) = prefetch_app("b.flac");
+        app.video_probe.insert(probe_path("b.flac"), false);
+        let cur = probe_path("cur.flac");
+        let (tx, job) = crate::job::fake::<Probed>();
+        app.hung.push((cur.clone(), job));
+        tx.send(Probed(true)).unwrap();
+        app.handle_probe_events();
+        let got = sent(&ports);
+        assert!(
+            !got.iter().any(|c| matches!(
+                c,
+                Command::Load { .. } | Command::Resume { .. } | Command::Stop
+            )),
+            "{got:?}"
+        );
+        assert_eq!(app.backend, Backend::Engine);
+        assert_eq!(app.plays_as_video(&cur), Some(true));
     }
 
     #[test]
