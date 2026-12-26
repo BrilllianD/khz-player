@@ -14,3 +14,11 @@ why: yt-dlp gives up on dead media itself after 11 attempts of 20 s, about 220 s
 evidence: inferred: DEFAULT_TIMEOUT = 20 and --retries default 10 in yt-dlp 2026.12.12
 result: open
 
+## 2026-12-26T02:40:19Z — Bronnikov Aleksandr
+
+phase: -
+decision: No own hint for a missing JS runtime or an old yt-dlp
+why: neither matched this user: node is configured and yt-dlp was 2026.12.06 on the day of the report
+evidence: measured: /etc/yt-dlp.conf and pacman.log
+result: open
+
