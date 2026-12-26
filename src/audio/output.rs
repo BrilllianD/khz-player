@@ -441,6 +441,30 @@ pub(crate) fn test_callback(
     }
 }
 
+/// `test_callback` with `hook` run between the commit and the `consumed` update.
+#[cfg(test)]
+pub(crate) fn test_callback_after_commit(
+    shared: Arc<Shared>,
+    ring: rtrb::Consumer<f32>,
+    rate: u32,
+    hook: impl FnMut(&Shared) + Send + 'static,
+) -> impl FnMut(&mut [f32]) + Send + 'static {
+    let (tap_tx, tap_rx) = rtrb::RingBuffer::<f32>::new(TAP_CAPACITY);
+    let mut st = CallbackState::new(
+        shared,
+        ring,
+        tap_tx,
+        rate,
+        2,
+        Arc::new(AtomicBool::new(false)),
+    );
+    st.after_commit = Some(Box::new(hook));
+    move |data: &mut [f32]| {
+        let _tap = &tap_rx;
+        st.fill(data);
+    }
+}
+
 #[cfg(test)]
 type CallbackHook = Box<dyn FnMut(&Shared) + Send>;
 
