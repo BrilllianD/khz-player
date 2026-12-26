@@ -288,9 +288,11 @@ impl App {
     }
 
     /// Whether `path`, when the cache has no answer for it, plays as audio without a probe:
-    /// its probe is unanswered, or `MAX_HUNG` probes are.
+    /// its probe is unanswered, or `MAX_HUNG` probes are and none is running for it. A probe
+    /// still within its deadline is waited for.
     fn plays_unprobed(&self, path: &Path) -> bool {
-        self.hung.len() >= MAX_HUNG || self.hung.iter().any(|(p, _)| p == path)
+        self.hung.iter().any(|(p, _)| p == path)
+            || (self.hung.len() >= MAX_HUNG && !self.probes.iter().any(|(_, p, ..)| p == path))
     }
 
     /// Whether `path` plays in the mpv window; `None` while it is not probed yet. The caller
@@ -1089,7 +1091,13 @@ mod tests {
     }
 
     fn poll_probes_until_cached(app: &mut App, path: &Path) {
+        poll_until_cached(app, path, || {});
+    }
+
+    /// `poll_probes_until_cached`, with `before` run ahead of every poll.
+    fn poll_until_cached(app: &mut App, path: &Path, mut before: impl FnMut()) {
         for _ in 0..400 {
+            before();
             app.handle_probe_events();
             if app.video_probe.contains_key(path) {
                 return;
@@ -1469,6 +1477,62 @@ mod tests {
         assert_eq!(app.plays_as_video(&probe_path("new.mkv")), Some(false));
     }
 
+    /// One unanswered probe short of the limit, a `Current` probe past its deadline and a
+    /// running `Prefetch` probe of `name`: the next expiry reaches the limit while `name` is
+    /// still being probed. Returns the senders, the one of `name` first.
+    fn one_short_of_the_limit(app: &mut App, name: &str) -> Vec<crossbeam_channel::Sender<Probed>> {
+        let mut senders = vec![hang(app, Purpose::Prefetch, name)];
+        senders.push(hang(app, Purpose::Current, "slow.mkv"));
+        app.probes[1].2 = Instant::now().checked_sub(PROBE_DEADLINE).unwrap();
+        for i in 1..MAX_HUNG {
+            let (tx, job) = crate::job::fake::<Probed>();
+            app.hung.push((probe_path(&format!("h{i}.mkv")), job));
+            senders.push(tx);
+        }
+        senders
+    }
+
+    #[test]
+    fn a_successor_still_probed_at_the_limit_waits_for_its_probe() {
+        for answers in [true, false] {
+            let (mut app, ports) = prefetch_app("u.mkv");
+            let senders = one_short_of_the_limit(&mut app, "u.mkv");
+            app.refresh_prefetch();
+            sent(&ports);
+            app.handle_probe_events();
+            assert_eq!(app.hung.len(), MAX_HUNG);
+            let got = sent(&ports);
+            assert!(got.is_empty(), "{got:?}");
+            assert_eq!(app.prefetch_wait, Some(probe_path("u.mkv")));
+
+            if answers {
+                senders[0].send(Probed(true)).unwrap();
+                app.handle_probe_events();
+                assert_no_successor(&sent(&ports));
+            } else {
+                expire(&mut app);
+                assert_successor(&sent(&ports), "u.mkv");
+            }
+            assert!(app.prefetch_wait.is_none());
+        }
+    }
+
+    #[test]
+    fn a_load_still_probed_at_the_limit_stays_parked() {
+        let (mut app, ports) = video_app();
+        let senders = one_short_of_the_limit(&mut app, "c.mkv");
+        load(&mut app, "c.mkv");
+        app.handle_probe_events();
+        assert_eq!(app.hung.len(), MAX_HUNG);
+        let got = sent(&ports);
+        assert!(got.is_empty(), "{got:?}");
+        assert!(app.deferred.is_some());
+
+        senders[0].send(Probed(false)).unwrap();
+        app.handle_probe_events();
+        assert_one_load(&sent(&ports), "c.mkv");
+    }
+
     #[test]
     fn expired_successor_is_announced() {
         for stop_after in [false, true] {
@@ -1613,15 +1677,17 @@ mod tests {
             assert!(app.probes.is_empty(), "{:?}", probed_paths(&app));
         }
 
-        // Read and write: a write-only open would block if the probe were not reading.
-        drop(
-            std::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(&pipe)
-                .unwrap(),
-        );
-        poll_probes_until_cached(&mut app, &pipe);
+        // Repeated: the probe thread may reach its `open` only after an earlier writer is
+        // gone. Read and write: a write-only open would block if the probe were not reading.
+        poll_until_cached(&mut app, &pipe, || {
+            drop(
+                std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(&pipe)
+                    .unwrap(),
+            );
+        });
         assert!(app.hung.is_empty());
         assert_eq!(app.video_probe.get(&pipe), Some(&false));
         let _ = std::fs::remove_dir_all(&dir);
