@@ -4,7 +4,7 @@ Winamp-classic style music player in Rust. Design: `docs/design.md`.
 
 Before committing: `cargo test && cargo clippy --all-targets -- -D warnings`.
 
-Knowledge base: ~/mem/projects/khz-player/README.md
+Knowledge base: /mem/projects/khz-player/README.md
 
 ## Tasks (yman)
 
