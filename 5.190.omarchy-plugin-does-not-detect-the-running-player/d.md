@@ -6,3 +6,7 @@ Review 2026-12-22, context for the re-check: pickPlayer requires Array.isArray(p
 
 Cause proven live (Quickshell 0.3.2, offscreen, isolated bus, fake khz-player): Mpris.players.values is a V4Sequence, Array.isArray returns false, so pickPlayer always returns null, whether the player starts before or after the shell. Accepting any list with a numeric length fixes both orders and the binding updates. Script: ~/.claude/plans/khz-0.7/slice-3-live/run.sh
 
+## 2026-12-26T02:09:58Z — Bronnikov Aleksandr
+
+checked: confirmed
+
