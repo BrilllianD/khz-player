@@ -43,8 +43,12 @@ Panel {
     if (!p) return
     if (a.action === "previous") { if (p.canGoPrevious) p.previous() }
     else if (a.action === "next") { if (p.canGoNext) p.next() }
-    else if (a.action === "play") { p.play() }
-    else if (a.action === "pauseToggle") { if (p.isPlaying) p.pause(); else p.play() }
+    else if (a.action === "play" || a.action === "pauseToggle") {
+      var call = Model.transportCall(a.action, p)
+      if (call === "restart") p.position = 0
+      else if (call === "play") p.play()
+      else if (call === "pause") p.pause()
+    }
     else if (a.action === "stop") { p.stop() }
     else if (a.action === "togglePlaying") { p.togglePlaying() }
     else if (a.action === "seek") { if (p.canSeek) p.seek(a.value) }

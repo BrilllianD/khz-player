@@ -354,7 +354,8 @@ o.bind("SUPER + ALT + M", "khz-player", { panel = "brillliand.khz-player" })
 
 Clicking the play/pause glyph toggles playback; clicking the title opens the panel with
 the cover, title, artist, time, seek, transport and volume. While it is open: `Z`
-previous, `X` play, `C` pause/resume, `V` stop, `B` next, `Space` play/pause,
+previous, `X` play (restarts a playing track; one of unknown length keeps playing, because it
+cannot be rewound over MPRIS), `C` pause/resume, `V` stop, `B` next, `Space` play/pause,
 `←`/`→` seek 5 s, `↑`/`↓` volume, `[`/`]` slower/faster, `Escape` close. The speed keys
 change khz-player's MPRIS `Rate`, which it publishes from 0.6.0 on.
 

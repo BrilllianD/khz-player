@@ -168,6 +168,22 @@ test("barLabel keeps markup as text and cuts by code point", () => {
   assert.equal(emoji, "😀".repeat(39) + "…")
 })
 
+test("transportCall does for X and C what the window does in each state", () => {
+  const { Stopped, Playing, Paused } = Model.PlaybackState
+  assert.deepEqual([Stopped, Playing, Paused], [0, 1, 2])
+  const call = (action, playbackState, canSeek = true) =>
+    Model.transportCall(action, { playbackState, canSeek })
+
+  assert.equal(call("play", Stopped), "play")
+  assert.equal(call("play", Playing), "restart")
+  assert.equal(call("play", Playing, false), null)
+  assert.equal(call("play", Paused), "play")
+
+  assert.equal(call("pauseToggle", Stopped), null)
+  assert.equal(call("pauseToggle", Playing), "pause")
+  assert.equal(call("pauseToggle", Paused), "play")
+})
+
 test("every QML Text sink is plain text", () => {
   for (const [name, source] of Object.entries(qml)) {
     const sinks = source.match(/\bText\s*\{/g) || []

@@ -12,6 +12,8 @@
   still joined to the previous track without a gap if it opens in time, and once the mount
   answers, a video file opens in the video window again the next time it starts.
 - The Omarchy plugin now finds the running player; before, its widget never appeared on the bar.
+- In the Omarchy panel `X` now restarts the playing track and `C` no longer starts a stopped
+  one, as in the window.
 
 ## 0.6.1 — 2026-12-24
 

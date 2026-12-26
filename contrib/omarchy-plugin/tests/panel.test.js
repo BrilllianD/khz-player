@@ -10,6 +10,8 @@ const assert = require("node:assert/strict")
 const fs = require("node:fs")
 const path = require("node:path")
 
+const Model = require("../Model.js")
+
 const panel = fs.readFileSync(path.join(__dirname, "..", "Panel.qml"), "utf8")
 
 // The source of the QML object whose opening brace is at `openIndex`, counting
@@ -67,4 +69,48 @@ test("the key handler accepts every key the table handles", () => {
   assert.match(handler, /Model\.keyAction\(event\.key,\s*event\.modifiers\)/)
   assert.equal((handler.match(/event\.accepted\s*=\s*true/g) || []).length, 1)
   assert.match(handler, /if\s*\(a\)\s*\{[^}]*root\.apply\(a\)\s*event\.accepted\s*=\s*true/)
+})
+
+// A fake player that sends what Quickshell's MprisPlayer sends: play() and
+// pause() are dropped when the cached state already matches, a position write
+// is dropped without canSeek, and the cached state does not change until the
+// player answers.
+function fakePlayer(playbackState, canSeek) {
+  const { Playing, Paused } = Model.PlaybackState
+  const calls = []
+  return {
+    calls,
+    playbackState,
+    canSeek,
+    get isPlaying() { return this.playbackState === Playing },
+    play() { if (this.playbackState !== Playing) calls.push("Play") },
+    pause() { if (this.playbackState !== Paused) calls.push("Pause") },
+    stop() { calls.push("Stop") },
+    set position(value) { if (this.canSeek) calls.push(`SetPosition ${value}`) }
+  }
+}
+
+test("X and C send what the window would do in each state", () => {
+  const marker = "function apply(a)"
+  const markerIndex = panel.indexOf(marker)
+  assert.notEqual(markerIndex, -1, "Panel.qml has no apply function")
+  const block = objectBlock(panel, panel.indexOf("{", markerIndex))
+  assert.notEqual(block, null, "unclosed apply function")
+  const apply = new Function("root", "Model", "a", block.slice(1, -1))
+
+  const { Stopped, Playing, Paused } = Model.PlaybackState
+  const sent = (key, state, canSeek = true) => {
+    const player = fakePlayer(state, canSeek)
+    apply({ player }, Model, Model.keyAction(key, 0))
+    return player.calls
+  }
+
+  assert.deepEqual(sent(Model.Key.X, Playing), ["SetPosition 0"])
+  assert.deepEqual(sent(Model.Key.X, Playing, false), [])
+  assert.deepEqual(sent(Model.Key.X, Paused), ["Play"])
+  assert.deepEqual(sent(Model.Key.X, Stopped), ["Play"])
+
+  assert.deepEqual(sent(Model.Key.C, Playing), ["Pause"])
+  assert.deepEqual(sent(Model.Key.C, Paused), ["Play"])
+  assert.deepEqual(sent(Model.Key.C, Stopped), [])
 })

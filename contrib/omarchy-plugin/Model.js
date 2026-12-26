@@ -76,6 +76,24 @@ function keyAction(key, modifiers) {
   }
 }
 
+// Quickshell's MprisPlaybackState values.
+var PlaybackState = { Stopped: 0, Playing: 1, Paused: 2 }
+
+// "play", "pause", "restart" or null (send nothing) for the actions "play" (X)
+// and "pauseToggle" (C), so that both act as in the khz-player window. X while
+// playing must not call play(): Quickshell drops it when the player is already
+// playing, so the track is restarted by setting its position. A track that
+// cannot seek is left playing.
+function transportCall(action, player) {
+  var state = player.playbackState
+  if (action === "play") {
+    if (state !== PlaybackState.Playing) return "play"
+    return player.canSeek ? "restart" : null
+  }
+  if (state === PlaybackState.Playing) return "pause"
+  return state === PlaybackState.Paused ? "play" : null
+}
+
 function two(value) {
   return value < 10 ? "0" + value : String(value)
 }
@@ -152,6 +170,8 @@ if (typeof module !== "undefined") module.exports = {
   isProxyPlayer: isProxyPlayer,
   pickPlayer: pickPlayer,
   keyAction: keyAction,
+  PlaybackState: PlaybackState,
+  transportCall: transportCall,
   formatTime: formatTime,
   barLabel: barLabel,
   artSource: artSource,
