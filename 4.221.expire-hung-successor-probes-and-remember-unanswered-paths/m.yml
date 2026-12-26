@@ -1,12 +1,13 @@
-status: doing
+status: done
 tags:
 - audit
 - bug
 assignee: claude
 created: 2026-12-23T00:50:00Z
-updated: 2026-12-26T02:06:02Z
+updated: 2026-12-26T02:16:52Z
 attachments: []
 links: []
 related:
 - '212'
 type: feature
+closed: 2026-12-26T02:16:52Z
