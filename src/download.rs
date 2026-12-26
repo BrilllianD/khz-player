@@ -1565,6 +1565,125 @@ done";
         );
     }
 
+    /// A job for the fake `body` under `base`, with a short stall limit.
+    fn stall_job(base: &Path, body: &str, limit: Duration) -> Job<DownloadEvent> {
+        let script = fake(base, "yt-dlp", body);
+        start_with(
+            req(&base.join("dest")),
+            tools(script),
+            base.join("root"),
+            egui::Context::default(),
+            limit,
+        )
+    }
+
+    #[test]
+    fn key_check_endless_retries_end_with_reason() {
+        const LIMIT: Duration = Duration::from_millis(500);
+        let base = tdir("keycheck-retries");
+        let body = format!(
+            r#"echo $$ > {b}/pid
+echo 'KHZ|T|x'
+echo 'KHZ|P|50|100|NA|3|1000'
+while :; do
+sleep 0.05
+echo '[download] Got error: Read timed out. Retrying (1/10)...'
+echo 'Sleeping 5.00 seconds ...'
+echo '[download] Destination: a'
+echo 'KHZ|P|50|100|NA|3|1000'
+echo 'WARNING: [youtube] x: Read timed out. Retrying (1/3)...' >&2
+done"#,
+            b = base.display()
+        );
+        let t0 = Instant::now();
+        let mut job = stall_job(&base, &body, LIMIT);
+        let evs = drain(&mut job);
+        let took = t0.elapsed();
+        match evs.last() {
+            Some(DownloadEvent::Failed(m)) => {
+                assert!(m.contains("no progress"), "{m}");
+                assert!(m.contains("Read timed out"), "{m}");
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(
+            evs.iter().any(|e| matches!(e, DownloadEvent::Retrying(_))),
+            "{evs:?}"
+        );
+        assert!(
+            took < LIMIT + KILL_AFTER + Duration::from_secs(2),
+            "{took:?}"
+        );
+        let pid: i32 = std::fs::read_to_string(base.join("pid"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert!(gone(pid), "yt-dlp {pid} still alive");
+        assert_eq!(std::fs::read_dir(base.join("root")).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn key_check_slow_growth_is_never_killed() {
+        const LIMIT: Duration = Duration::from_millis(500);
+        let base = tdir("keycheck-growth");
+        let body = format!(
+            r#"{FIND}
+i=0
+while [ $i -lt 15 ]; do
+echo "KHZ|P|$((50+i))|100|NA|3|1000"
+echo '[download] Got error: Read timed out. Retrying (1/10)...'
+sleep 0.1
+i=$((i+1))
+done
+echo "KHZ|F|$H/a.opus"
+exit 0"#
+        );
+        let t0 = Instant::now();
+        let mut job = stall_job(&base, &body, LIMIT);
+        let evs = drain(&mut job);
+        let took = t0.elapsed();
+        assert_eq!(
+            evs.last(),
+            Some(&DownloadEvent::Done {
+                files: vec![base.join("dest").join("a.opus")]
+            }),
+            "{evs:?}"
+        );
+        assert!(took >= LIMIT * 2, "{took:?}");
+    }
+
+    #[test]
+    fn key_check_silent_work_on_disk_is_never_killed() {
+        let base = tdir("keycheck-disk");
+        let body = format!(
+            r#"{FIND}
+grow() {{
+i=0
+while [ $i -lt 12 ]; do
+printf x >> "$1"
+sleep 0.1
+i=$((i+1))
+done
+}}
+echo '[download] Got error: Read timed out. Retrying (1/10)...'
+grow "$T/a.opus"
+echo 'KHZ|S|MoveFiles|started'
+grow "$H/a.opus"
+echo "KHZ|F|$H/a.opus"
+exit 0"#
+        );
+        let mut job = stall_job(&base, &body, Duration::from_millis(500));
+        let evs = drain(&mut job);
+        assert_eq!(
+            evs.last(),
+            Some(&DownloadEvent::Done {
+                files: vec![base.join("dest").join("a.opus")]
+            }),
+            "{evs:?}"
+        );
+    }
+
     #[test]
     fn exit_status_reported_and_leader_reaped() {
         let base = tdir("reap");

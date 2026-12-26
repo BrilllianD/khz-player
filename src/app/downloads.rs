@@ -1185,6 +1185,16 @@ mod tests {
     }
 
     #[test]
+    fn failed_download_starts_the_next() {
+        let dir = crate::config::test_dir("dl-failed-next");
+        let mut app = app_abc(&dir, 0);
+        app.start_download("https://e/1", false);
+        app.start_download("https://e/2", false);
+        send(&mut app, 0, DownloadEvent::Failed("no progress".into()));
+        assert_eq!(app.dl.started[1].req.url, "https://e/2");
+    }
+
+    #[test]
     fn retry_keeps_target() {
         let dir = crate::config::test_dir("dl-retry");
         let file = dir.join("x.opus");
