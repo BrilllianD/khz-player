@@ -14,3 +14,11 @@ why: The revoke clears buf and drops the stretcher while mark can exceed pushed_
 evidence: inferred: src/audio/engine.rs:786-803 with the carried mark at 952-985; not reproduced, the task starts with a failing test
 result: open
 
+## 2026-12-26T02:04:31Z — Bronnikov Aleksandr
+
+phase: -
+decision: Once a drained stream is consumed to its end, announce_heard announces every queued successor, even one whose mark lies past pushed_total
+why: The review fix F1 (no TrackEnded while a transition is queued) alone hangs playback in Tempo on an empty successor whose carried mark is one frame past the last pushed frame
+evidence: measured: tempo 1.5, 44.1 kHz, A 30011 frames, B 0 frames: mark 21777, pushed 21776, no TrackEnded; test empty_successor_past_the_last_frame_still_ends (52b51f2)
+result: open
+
