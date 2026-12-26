@@ -246,7 +246,10 @@ fn resize_grip(ctx: &egui::Context, theme: &crate::theme::Theme) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use egui::{Pos2, Rect, vec2};
+    use crate::config::{Config, LibraryView};
+    use crate::library::Track;
+    use crate::playlist::Playlist;
+    use egui::{Event, PointerButton, Pos2, Rect, Vec2, vec2};
 
     #[test]
     fn library_width_not_saved_while_pinned() {
@@ -295,5 +298,224 @@ mod tests {
         frame(&ctx, 1600.0, false);
         frame(&ctx, 500.0, false);
         assert!(frame(&ctx, 1600.0, false) < 700.0);
+    }
+
+    /// One frame of the whole window, `size` points large, after `events`: every painted text
+    /// that shows inside its clip rect, with the rect of its glyphs.
+    fn texts(
+        app: &mut App,
+        ctx: &egui::Context,
+        size: Vec2,
+        events: Vec<Event>,
+    ) -> Vec<(String, Rect)> {
+        fn collect(shape: &egui::Shape, clip: Rect, out: &mut Vec<(String, Rect)>) {
+            match shape {
+                egui::Shape::Text(t) => {
+                    let r = t.visual_bounding_rect();
+                    if clip.intersects(r) {
+                        out.push((t.galley.text().to_owned(), r));
+                    }
+                }
+                egui::Shape::Vec(v) => v.iter().for_each(|s| collect(s, clip, out)),
+                _ => {}
+            }
+        }
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+            events,
+            ..Default::default()
+        };
+        let out = ctx.run_ui(input, |ui| show(app, ui));
+        let mut found = Vec::new();
+        for c in &out.shapes {
+            collect(&c.shape, c.clip_rect, &mut found);
+        }
+        out.drop_without_applying_deltas();
+        found
+    }
+
+    fn themed(app: &mut App, size: Vec2, zoom: f32) -> egui::Context {
+        let ctx = egui::Context::default();
+        app.theme.apply(&ctx);
+        ctx.set_zoom_factor(zoom);
+        texts(app, &ctx, size, Vec::new());
+        assert_eq!(ctx.pixels_per_point(), zoom);
+        ctx
+    }
+
+    /// The texts after `frames` frames, `events` arriving in the first one.
+    fn settle(
+        app: &mut App,
+        ctx: &egui::Context,
+        size: Vec2,
+        events: Vec<Event>,
+        frames: usize,
+    ) -> Vec<(String, Rect)> {
+        let mut found = texts(app, ctx, size, events);
+        for _ in 1..frames {
+            found = texts(app, ctx, size, Vec::new());
+        }
+        found
+    }
+
+    fn click(app: &mut App, ctx: &egui::Context, size: Vec2, pos: Pos2) -> Vec<(String, Rect)> {
+        let button = |pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        texts(app, ctx, size, vec![Event::PointerMoved(pos)]);
+        texts(app, ctx, size, vec![button(true)]);
+        texts(app, ctx, size, vec![button(false)]);
+        settle(app, ctx, size, vec![Event::PointerGone], 5)
+    }
+
+    /// Puts the pointer on the centre of each text of `rest` in turn: all of them stay put.
+    fn sweep(app: &mut App, ctx: &egui::Context, size: Vec2, rest: &[(String, Rect)], state: &str) {
+        for (target, at) in rest {
+            let events = vec![Event::PointerMoved(at.center())];
+            let now = settle(app, ctx, size, events, 3);
+            for (t, r) in rest {
+                assert!(
+                    now.iter().any(|(t2, r2)| t2 == t
+                        && (r2.min - r.min).length() <= 0.01
+                        && (r2.max - r.max).length() <= 0.01),
+                    "{state}: pointer on {target:?} moved {t:?} from {r:?} to {:?}",
+                    now.iter()
+                        .filter(|(t2, _)| t2 == t)
+                        .map(|(_, r2)| *r2)
+                        .collect::<Vec<_>>()
+                );
+            }
+        }
+    }
+
+    fn has(found: &[(String, Rect)], text: &str) -> bool {
+        found.iter().any(|(t, _)| t == text)
+    }
+
+    #[test]
+    fn hover_moves_no_text() {
+        let size = vec2(980.0, 736.0);
+        for zoom in [1.0, 2.0] {
+            let mut cfg = Config {
+                show_library: true,
+                show_eq: true,
+                show_playlist: true,
+                library_view: LibraryView::TrackList,
+                ..Config::default()
+            };
+            cfg.eq.preset.clear();
+            let (mut app, _ports) = App::for_test(cfg, None);
+            app.playlists = ["one", "two", "three"].map(Playlist::new).into();
+            app.active = 0;
+            app.playlists[0].tracks = (0..3)
+                .map(|i| Track {
+                    path: format!("/nonexistent/khz/{i}.mp3").into(),
+                    duration_ms: Some(60_000),
+                    ..Default::default()
+                })
+                .collect();
+            let ctx = themed(&mut app, size, zoom);
+
+            let rest = settle(&mut app, &ctx, size, Vec::new(), 5);
+            for text in ["one", "two", "three", "Title", "Tracks", "Presets"] {
+                assert!(has(&rest, text), "{text}: {rest:?}");
+            }
+            sweep(&mut app, &ctx, size, &rest, &format!("zoom {zoom}"));
+
+            // The closed view list is one of the texts that read "Tracks".
+            let rest = settle(&mut app, &ctx, size, vec![Event::PointerGone], 5);
+            let open = rest
+                .iter()
+                .filter(|(t, _)| t == "Tracks")
+                .find_map(|(_, r)| {
+                    let open = click(&mut app, &ctx, size, r.center());
+                    has(&open, "Folders").then_some(open)
+                })
+                .expect("the library view list opens");
+            sweep(
+                &mut app,
+                &ctx,
+                size,
+                &open,
+                &format!("zoom {zoom}, view list"),
+            );
+
+            // A click outside closes the list.
+            let closed = click(&mut app, &ctx, size, Pos2::new(2.0, 2.0));
+            assert!(!has(&closed, "Folders"), "{closed:?}");
+            let presets = closed.iter().find(|(t, _)| t == "Presets").unwrap().1;
+            let open = click(&mut app, &ctx, size, presets.center());
+            let first = app.builtin_presets[0].name.clone();
+            assert!(has(&open, &first), "{first}: {open:?}");
+            sweep(
+                &mut app,
+                &ctx,
+                size,
+                &open,
+                &format!("zoom {zoom}, preset list"),
+            );
+        }
+    }
+
+    #[test]
+    fn footer_clear_of_buttons_at_minimum_width() {
+        const MENUS: [&str; 5] = ["ADD", "REM", "SEL", "MISC", "LIST"];
+        let size = vec2(MAIN_W, 736.0);
+        for zoom in [1.0, 2.0] {
+            // (tracks, each one's duration, whether all are selected)
+            for (n, duration_ms, all) in [(12_345, 3_600_000, true), (3, 60_000, false)] {
+                let mut cfg = Config {
+                    show_library: false,
+                    ..Config::default()
+                };
+                cfg.download.folder = Some(crate::config::test_dir("window-footer-dl"));
+                let (mut app, _ports) = App::for_test(cfg, None);
+                let pl = &mut app.playlists[app.active];
+                pl.tracks = (0..n)
+                    .map(|i| Track {
+                        path: format!("/nonexistent/khz/{i}.mp3").into(),
+                        duration_ms: Some(duration_ms),
+                        ..Default::default()
+                    })
+                    .collect();
+                if all {
+                    pl.select_all();
+                } else {
+                    pl.selected.insert(0);
+                }
+                app.start_download("https://e/x", false);
+                assert_eq!(app.download_label().as_deref(), Some("DL 1"));
+
+                let ctx = themed(&mut app, size, zoom);
+                let found = settle(&mut app, &ctx, size, Vec::new(), 3);
+                let list = found
+                    .iter()
+                    .find(|(t, _)| t == "LIST")
+                    .expect("LIST is painted")
+                    .1;
+                let limit = list.right() + ctx.global_style().spacing.button_padding.x;
+                let row: Vec<_> = found
+                    .iter()
+                    .filter(|(t, r)| {
+                        (r.center().y - list.center().y).abs() <= 6.0 && !MENUS.contains(&&**t)
+                    })
+                    .collect();
+                assert!(row.iter().any(|(t, _)| t.contains("tracks")), "{row:?}");
+                for (t, r) in &row {
+                    assert!(
+                        r.left() >= limit && r.right() <= size.x,
+                        "zoom {zoom}, {n} tracks: {t:?} at {r:?} leaves {limit}..{}",
+                        size.x
+                    );
+                }
+                if !all {
+                    assert!(row.iter().any(|(t, _)| t.contains("1 sel")), "{row:?}");
+                    assert!(row.iter().any(|(t, _)| t == "DL 1"), "{row:?}");
+                }
+            }
+        }
     }
 }
