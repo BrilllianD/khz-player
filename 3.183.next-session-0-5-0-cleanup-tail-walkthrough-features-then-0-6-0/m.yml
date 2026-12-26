@@ -1,12 +1,13 @@
-status: todo
+status: done
 tags:
 - plan
 assignee: claude
 created: 2026-12-20T10:26:36Z
-updated: 2026-12-20T14:46:27Z
+updated: 2026-12-26T01:44:32Z
 attachments: []
 links:
 - file:///home/bronnikov/.claude/plans/generic-coalescing-comet-of-bb9b2980-5407-4fca-9387-c59d55093fa3.md
 related:
 - '119'
 type: feature
+closed: 2026-12-26T01:44:32Z

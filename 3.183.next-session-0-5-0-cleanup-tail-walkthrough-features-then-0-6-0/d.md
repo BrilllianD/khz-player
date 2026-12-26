@@ -22,3 +22,7 @@ Release walkthrough must also cover slice 15 Task 1 Step 11 hand check (skipped:
 
 0.5.0 walkthrough also needs the slice 17b hand checks: click the library tree, its border turns accent; Down, Down, Shift+Down, Enter appends three rows' tracks in tree order and nothing plays; End scrolls to the last line; Delete and Ctrl+Down leave the playlist as is; Up does not change the volume; Space pauses; click the playlist, Up moves the playlist cursor again; Ctrl+F, type, Esc, Down moves the tree cursor.
 
+## 2026-12-26T01:44:32Z — Bronnikov Aleksandr
+
+0.5.0 and 0.6.0 are released; the next plan is ~/.claude/plans/khz-0.7/outline.md. Closed on the user's OK.
+
