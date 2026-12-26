@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Turning on stop-after-current, turning off gapless playback or changing the order just as the
+  next track begins no longer cuts that track to silence: it keeps playing and is shown as the
+  current track.
+
 ## 0.6.1 — 2026-12-24
 
 - A playlist line `#EXTINF:nan` (or `inf`, or a negative fraction such as `-0.5`) no longer gives

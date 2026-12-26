@@ -460,6 +460,8 @@ struct CallbackState {
     #[cfg(test)]
     before_pop: Option<CallbackHook>,
     #[cfg(test)]
+    before_commit: Option<CallbackHook>,
+    #[cfg(test)]
     after_commit: Option<CallbackHook>,
     #[cfg(test)]
     before_flush_ack: Option<CallbackHook>,
@@ -491,6 +493,8 @@ impl CallbackState {
             retired,
             #[cfg(test)]
             before_pop: None,
+            #[cfg(test)]
+            before_commit: None,
             #[cfg(test)]
             after_commit: None,
             #[cfg(test)]
@@ -531,10 +535,10 @@ impl CallbackState {
 
         let work = &mut self.work[..frames * 2];
         let consumed = shared.consumed.load(Ordering::Acquire);
-        let until = shared
-            .play_until
-            .load(Ordering::Acquire)
-            .saturating_sub(consumed);
+        // Read once: a limit caps the pop, and `commit` compares against this
+        // value. Without a limit it is at least `1 << 63` and caps nothing.
+        let seen = shared.play_until.load(Ordering::Acquire);
+        let until = seen.saturating_sub(consumed);
         let avail = (self.ring.slots() / 2)
             .min(frames)
             .min(until.min(frames as u64) as usize);
@@ -542,30 +546,27 @@ impl CallbackState {
         if let Some(hook) = self.before_pop.as_mut() {
             hook(shared);
         }
-        let (got, _) = self.ring.pop_partial_slice(&mut work[..avail * 2]);
-        // Re-check the limit after popping: a revoke that landed between the
-        // load and the pop may have lowered it. Frames popped past it belong
-        // to the revoked successor and are dropped.
-        let limit = shared.play_until.load(Ordering::Acquire);
-        let mut got =
-            (got.len() / 2).min(limit.saturating_sub(consumed).min(frames as u64) as usize);
-        if got > 0 {
-            // The commit point: a revoke store that precedes this in the
-            // total order is seen by the load below; one ordered after it
-            // crossed a mark the frames were already committed before.
-            shared.consumed.fetch_add(got as u64, Ordering::SeqCst);
+        let (popped, _) = self.ring.pop_partial_slice(&mut work[..avail * 2]);
+        let popped = popped.len() / 2;
+        #[cfg(test)]
+        if let Some(hook) = self.before_commit.as_mut() {
+            hook(shared);
+        }
+        // The commit point, before `consumed` moves: a revoke either wins and
+        // limits this chunk, or sees the committed frame and is refused.
+        // Frames popped past a limit belong to the revoked successor and are
+        // dropped.
+        let mut got = 0;
+        if popped > 0 {
+            let end = shared.commit(seen, consumed + popped as u64);
+            got = end.saturating_sub(consumed) as usize;
         }
         #[cfg(test)]
         if let Some(hook) = self.after_commit.as_mut() {
             hook(shared);
         }
-        let limit = shared.play_until.load(Ordering::SeqCst);
-        let kept = (limit.saturating_sub(consumed) as usize).min(got);
-        if kept < got {
-            shared
-                .consumed
-                .fetch_sub((got - kept) as u64, Ordering::SeqCst);
-            got = kept;
+        if got > 0 {
+            shared.consumed.fetch_add(got as u64, Ordering::SeqCst);
         }
         work[got * 2..].fill(0.0);
         for s in &mut work[..got * 2] {
@@ -907,13 +908,13 @@ mod tests {
     }
 
     #[test]
-    fn fill_honors_limit_set_between_second_load_and_commit() {
+    fn revoke_between_pop_and_commit_wins() {
         let shared = Arc::new(Shared::new(1.0, 0.0));
         let (ring, mut st) = playing_tone(&shared);
-        // playing_tone has consumed 256 frames. The limit arrives after the
-        // callback's second play_until load and before its consumed commit.
-        st.after_commit = Some(Box::new(|shared| {
-            shared.play_until.store(356, Ordering::SeqCst);
+        // playing_tone has consumed 256 frames. The revoke arrives after the
+        // pop and before the commit.
+        st.before_commit = Some(Box::new(|shared| {
+            assert!(shared.revoke_at(356), "revoke before the commit is late");
         }));
 
         let mut out = vec![1.0f32; 200 * 2];
@@ -929,6 +930,25 @@ mod tests {
             8192 - (4096 - 456) * 2,
             "popped frames not dropped"
         );
+    }
+
+    #[test]
+    fn revoke_between_commit_and_consumed_is_late() {
+        let shared = Arc::new(Shared::new(1.0, 0.0));
+        let (_ring, mut st) = playing_tone(&shared);
+        // The commit covers frame 456 while `consumed` still reads 256.
+        st.after_commit = Some(Box::new(|shared| {
+            assert!(!shared.revoke_at(356), "revoke after the commit won");
+        }));
+
+        let mut out = vec![1.0f32; 200 * 2];
+        st.fill(&mut out);
+
+        assert_eq!(shared.consumed.load(Ordering::Acquire), 456);
+        for i in 0..200 {
+            assert!((out[i * 2] - tone(256 + i)).abs() < 1e-3, "frame {i}");
+        }
+        assert_eq!(shared.play_limit(), None);
     }
 
     #[test]

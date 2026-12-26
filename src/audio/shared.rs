@@ -11,6 +11,9 @@ pub const RG_OFF: u8 = 0;
 pub const RG_TRACK: u8 = 1;
 pub const RG_ALBUM: u8 = 2;
 
+/// `play_until` values below this are limits; the rest are `!end`.
+const NO_LIMIT: u64 = 1 << 63;
+
 #[derive(Default)]
 pub struct AtomicF32(AtomicU32);
 
@@ -31,9 +34,12 @@ pub struct Shared {
     pub out_rate: AtomicU32,
     /// Frames taken from the ring by the callback since startup (monotonic).
     pub consumed: AtomicU64,
-    /// Frame in the `consumed` domain at which the callback stops taking
-    /// frames from the ring; `u64::MAX` means no limit. Set by the engine when
-    /// it revokes a gapless successor, reset by the callback's flush ack.
+    /// Where a gapless revoke and the callback's commit meet. A value below
+    /// `1 << 63` is a limit: the frame in the `consumed` domain at which the
+    /// callback stops taking frames from the ring, set by `revoke_at`. Any
+    /// other value means no limit and equals `!end`, where `end` is the frame
+    /// the callback has committed up to (`commit`) since the last flush ack.
+    /// The flush ack stores `u64::MAX` (`!0`).
     pub play_until: AtomicU64,
     /// Value of `consumed` that corresponds to position 0 of the current track.
     /// Negative after seeking forward early in the session.
@@ -97,6 +103,46 @@ impl Shared {
             device_lost: AtomicBool::new(false),
             reopening: AtomicBool::new(false),
             reopen_gen: AtomicU64::new(0),
+        }
+    }
+
+    /// The limit set by a revoke, if one is in force.
+    pub fn play_limit(&self) -> Option<u64> {
+        let v = self.play_until.load(Ordering::Acquire);
+        (v < NO_LIMIT).then_some(v)
+    }
+
+    /// Callback side. `seen` is the `play_until` value read at the start of the chunk.
+    /// Returns the frame up to which the popped frames may be played.
+    pub fn commit(&self, seen: u64, end: u64) -> u64 {
+        if seen < NO_LIMIT {
+            return end.min(seen);
+        }
+        // One attempt, no loop: the only other writer while a chunk runs is
+        // `revoke_at`, so a failure leaves a limit in `now`.
+        match self
+            .play_until
+            .compare_exchange(seen, !end, Ordering::SeqCst, Ordering::SeqCst)
+        {
+            Ok(_) => end,
+            Err(now) => end.min(now),
+        }
+    }
+
+    /// Engine side. False when the callback has already committed past `mark`.
+    pub fn revoke_at(&self, mark: u64) -> bool {
+        let mut value = self.play_until.load(Ordering::SeqCst);
+        loop {
+            if value >= NO_LIMIT && !value > mark {
+                return false;
+            }
+            match self
+                .play_until
+                .compare_exchange(value, mark, Ordering::SeqCst, Ordering::SeqCst)
+            {
+                Ok(_) => return true,
+                Err(now) => value = now,
+            }
         }
     }
 
@@ -187,6 +233,52 @@ mod tests {
 
     fn near(a: f32, b: f32) {
         assert!((a - b).abs() < 1e-3, "{a} != {b}");
+    }
+
+    #[test]
+    fn commit_without_a_limit_records_the_committed_frame() {
+        let s = Shared::new(1.0, 0.0);
+        assert_eq!(s.play_limit(), None);
+        assert_eq!(s.commit(u64::MAX, 100), 100);
+        assert_eq!(s.play_until.load(Ordering::SeqCst), !100);
+        assert_eq!(s.commit(!100, 300), 300);
+        assert_eq!(s.play_limit(), None);
+    }
+
+    #[test]
+    fn commit_stops_at_a_limit_without_writing() {
+        let s = Shared::new(1.0, 0.0);
+        assert!(s.revoke_at(150));
+        assert_eq!(s.commit(150, 300), 150);
+        assert_eq!(s.commit(150, 120), 120);
+        assert_eq!(s.play_limit(), Some(150));
+    }
+
+    #[test]
+    fn commit_honors_a_limit_set_after_seen_was_read() {
+        let s = Shared::new(1.0, 0.0);
+        let seen = s.play_until.load(Ordering::SeqCst);
+        assert!(s.revoke_at(150));
+        assert_eq!(s.commit(seen, 300), 150);
+        assert_eq!(s.play_limit(), Some(150));
+    }
+
+    #[test]
+    fn revoke_at_is_late_only_past_the_mark() {
+        for (mark, ok) in [(101, true), (100, true), (99, false)] {
+            let s = Shared::new(1.0, 0.0);
+            s.commit(u64::MAX, 100);
+            assert_eq!(s.revoke_at(mark), ok, "committed 100, mark {mark}");
+            assert_eq!(s.play_limit(), ok.then_some(mark), "mark {mark}");
+        }
+    }
+
+    #[test]
+    fn revoke_at_replaces_a_limit() {
+        let s = Shared::new(1.0, 0.0);
+        assert!(s.revoke_at(200));
+        assert!(s.revoke_at(100));
+        assert_eq!(s.play_limit(), Some(100));
     }
 
     #[test]

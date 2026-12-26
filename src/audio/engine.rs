@@ -780,24 +780,30 @@ impl Engine {
         self.pending = None;
     }
 
+    /// Revokes the first successor the callback has not committed to yet, with
+    /// all that follow it. The predecessor ends at its last frame, through the
+    /// EOF branch of `check_progress`. A successor already past its mark stays
+    /// and is announced.
+    fn revoke_successor(&mut self) {
+        let late = |&(mark, ..): &(i64, _, _, _)| !self.shared.revoke_at(mark.max(0) as u64);
+        let i = self.transitions.iter().take_while(|t| late(t)).count();
+        if let Some(&(mark, ..)) = self.transitions.get(i) {
+            self.transitions.truncate(i);
+            self.cur = None;
+            self.eof = true;
+            self.buf.clear();
+            self.buf_pos = 0;
+            self.pushed_total = mark;
+        }
+        self.announce_heard();
+    }
+
     /// Opens `path` on a short-lived thread: a slow disk must not stall
     /// `fill`, and the ring holds only 0.3 s. The result arrives through
     /// `prefetch_rx` and lands in `prefetched`.
     fn prefetch(&mut self, next: Option<(PathBuf, ReplayGain, LoadToken)>) {
         let Some((path, gain, token)) = next else {
-            if let Some(&(mark, ..)) = self.transitions.front() {
-                // The successor is already decoding: revoke it. The predecessor
-                // ends at its last frame, through the EOF branch of `check_progress`.
-                self.shared
-                    .play_until
-                    .store(mark.max(0) as u64, Ordering::SeqCst);
-                self.transitions.clear();
-                self.cur = None;
-                self.eof = true;
-                self.buf.clear();
-                self.buf_pos = 0;
-                self.pushed_total = mark;
-            }
+            self.revoke_successor();
             self.cancel_prefetch();
             return;
         };
@@ -1013,8 +1019,10 @@ impl Engine {
         }
     }
 
-    fn check_progress(&mut self) {
-        self.log_xruns();
+    /// Applies the speed marks and announces the successors whose mark has
+    /// been consumed. The speed marks go first: applied after a transition they
+    /// would overwrite the successor's `track_start`.
+    fn announce_heard(&mut self) {
         self.apply_speed_marks();
         let consumed = self.consumed();
         while let Some(&(mark, ..)) = self.transitions.front() {
@@ -1025,6 +1033,12 @@ impl Engine {
             self.shared.track_start.store(mark, Ordering::Release);
             self.advanced(info, gain, token);
         }
+    }
+
+    fn check_progress(&mut self) {
+        self.log_xruns();
+        self.announce_heard();
+        let consumed = self.consumed();
         if self.state == PlayerState::Playing
             && self.eof
             && self.next.is_none()
@@ -1032,7 +1046,7 @@ impl Engine {
             && consumed >= self.pushed_total
             && !self.cur.as_ref().is_some_and(|c| c.chain.held())
         {
-            if self.shared.play_until.load(Ordering::Acquire) != u64::MAX {
+            if self.shared.play_limit().is_some() {
                 self.flush();
             }
             self.cur = None;
@@ -3839,6 +3853,81 @@ mod tests {
     }
 
     #[test]
+    fn late_revoke_keeps_the_audible_successor() {
+        let dir = crate::config::test_dir("engine-late-revoke");
+        let [a, b] = ["a.wav", "b.wav"].map(|n| dir.join(n));
+        write_tone_wav(&a, 48000, 0, 24000, 440.0);
+        write_tone_wav(&b, 48000, 0, 48000, 440.0);
+        let (mut e, events, ring) = test_engine();
+        let mut cb = crate::audio::output::test_callback(e.shared.clone(), ring, 48000);
+        let mut data = vec![0.0f32; 1024 * 2];
+        let shared = e.shared.clone();
+        let mut heard: Vec<f32> = Vec::new();
+        let mut play = |heard: &mut Vec<f32>| {
+            let before = shared.consumed.load(Ordering::Acquire);
+            cb(&mut data);
+            let n = (shared.consumed.load(Ordering::Acquire) - before) as usize;
+            heard.extend(data.iter().step_by(2).take(n));
+        };
+        e.load(a, true, ReplayGain::default(), 1);
+        prefetch_now(&mut e, b);
+        for _ in 0..1000 {
+            e.fill();
+            if !e.transitions.is_empty() {
+                break;
+            }
+            e.check_progress();
+            play(&mut heard);
+        }
+        let mark = e.transitions.front().map(|&(m, ..)| m).expect("mark");
+        for _ in 0..1000 {
+            if e.consumed() > mark {
+                break;
+            }
+            e.fill();
+            play(&mut heard);
+        }
+        assert!(e.consumed() > mark, "mark {mark} not crossed");
+        e.handle(Command::PrefetchNext(None));
+
+        let mut advanced = 0;
+        let mut ended = false;
+        for _ in 0..2000 {
+            e.fill();
+            e.check_progress();
+            for ev in events.try_iter() {
+                match ev {
+                    Event::Advanced { token, .. } => {
+                        assert_eq!(token, 2);
+                        assert!(!ended, "Advanced after TrackEnded");
+                        advanced += 1;
+                    }
+                    Event::TrackEnded { token } => {
+                        assert_eq!(token, 2, "TrackEnded after a late revoke");
+                        ended = true;
+                    }
+                    _ => {}
+                }
+            }
+            if ended {
+                break;
+            }
+            play(&mut heard);
+        }
+        assert_eq!(advanced, 1, "Advanced count");
+        assert!(ended, "no TrackEnded");
+        assert_eq!(e.consumed(), 72000);
+        let around = mark as usize - 4800..mark as usize + 4800;
+        let mut silent = 0;
+        for (i, s) in heard[around.clone()].iter().enumerate() {
+            silent = if s.abs() < 1e-4 { silent + 1 } else { 0 };
+            assert!(silent <= 240, "silence at frame {}", around.start + i);
+        }
+        assert_eq!(e.shared.play_limit(), None);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn gapless_pair_through_the_real_callback_is_continuous() {
         let dir = crate::config::test_dir("engine-gapless-pair-callback");
         let [a, b] = ["a.wav", "b.wav"].map(|n| dir.join(n));
@@ -3888,8 +3977,8 @@ mod tests {
                 );
             }
             assert_eq!(
-                e.shared.play_until.load(Ordering::Acquire),
-                u64::MAX,
+                e.shared.play_limit(),
+                None,
                 "play_until set during a normal gapless transition"
             );
             if ended {
@@ -3907,7 +3996,7 @@ mod tests {
             for i in 0..(after - before) as usize {
                 heard.push(data[i * 2]);
             }
-            assert_eq!(e.shared.play_until.load(Ordering::Acquire), u64::MAX);
+            assert_eq!(e.shared.play_limit(), None);
         }
         assert_eq!(heard.len(), 96000, "missing or extra frames at the join");
         assert!(ended, "no TrackEnded");
@@ -4132,8 +4221,8 @@ mod tests {
         }
         assert!(loud >= 20000, "only {loud} audible frames after load");
         assert_eq!(
-            e.shared.play_until.load(Ordering::Acquire),
-            u64::MAX,
+            e.shared.play_limit(),
+            None,
             "play_until not cleared after the revoke flush"
         );
         std::fs::remove_dir_all(dir).unwrap();
