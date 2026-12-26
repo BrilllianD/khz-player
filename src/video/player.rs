@@ -185,7 +185,8 @@ impl MpvPort for VideoPlayer {
     fn seek_rel(&self, ms: i64) {
         if self.alive() {
             let s = format!("{:.3}", ms as f64 / 1000.0);
-            Self::log("seek", self.mpv.command("seek", &[&s, "relative"]));
+            // mpv seeks to keyframes for relative seeks by default.
+            Self::log("seek", self.mpv.command("seek", &[&s, "relative+exact"]));
         }
     }
 
@@ -504,6 +505,51 @@ mod tests {
         assert!((0.35..=0.65).contains(&d.as_secs_f64()), "seeked {d:?}");
         let pos = vp.position().as_secs_f64();
         assert!((0.35..=0.65).contains(&pos), "position {pos}");
+    }
+
+    /// With keyframes at 0, 8 and 16 s a keyframe seek lands far from the requested time.
+    #[test]
+    fn relative_seek_ignores_keyframes() {
+        let Some(p) = ffmpeg_fixture(
+            &[
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=duration=20:size=64x48:rate=10",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:duration=20",
+                "-c:v",
+                "mpeg4",
+                "-g",
+                "600",
+                "-force_key_frames",
+                "0,8,16",
+                "-c:a",
+                "aac",
+                "-shortest",
+            ],
+            "video-mpv-sparse.mkv",
+        ) else {
+            return;
+        };
+        let vp = player();
+        vp.load(&p, false, Duration::ZERO);
+        let mut seen = Vec::new();
+        wait_for(&vp, &mut seen, "Started", |e| {
+            matches!(e, VideoEvent::Started(_)).then_some(())
+        });
+        for (ms, want) in [(5000, 4.9..=5.1), (-2000, 2.9..=3.1)] {
+            vp.seek_rel(ms);
+            let d = wait_for(&vp, &mut seen, "Seeked", |e| match e {
+                VideoEvent::Seeked(d) => Some(*d),
+                _ => None,
+            });
+            assert!(want.contains(&d.as_secs_f64()), "seeked {d:?}");
+            let pos = vp.position().as_secs_f64();
+            assert!(want.contains(&pos), "position {pos}");
+        }
     }
 
     #[test]

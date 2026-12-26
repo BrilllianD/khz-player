@@ -22,6 +22,8 @@
   the next one starts; before, a stream of retry messages could keep it going for hours. Retries of
   the media file are now shown in the download list, and long silent work such as merging a big
   video or recording a live stream is no longer cut off while its file grows.
+- Left and Right (and relative seeks from other programs) now move a video by exactly 5 seconds
+  (or the time asked for); before, they jumped to the nearest keyframe.
 
 ## 0.6.1 — 2026-12-24
 
