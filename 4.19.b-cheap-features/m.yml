@@ -1,9 +1,10 @@
-status: todo
-tags:
-- epic
+status: done
+tags: []
 assignee: null
 created: 2026-10-03T18:16:20Z
-updated: 2026-10-03T18:16:20Z
+updated: 2026-12-26T01:44:32Z
 attachments: []
 links: []
 related: []
+type: epic
+closed: 2026-12-26T01:44:32Z
