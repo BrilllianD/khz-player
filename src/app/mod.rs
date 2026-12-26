@@ -40,6 +40,7 @@ use playlists::{AddJob, AddRequest, AddTarget, DeadCheck};
 // Nothing names `Modals` through `app` yet; yman 208 puts it next to `UiState` for the UI.
 #[expect(unused_imports)]
 pub use ui_state::Modals;
+pub use ui_state::Severity;
 pub use ui_state::UiState;
 pub use ui_state::{Act, ScrollMode, TreeKey, tree_key};
 
@@ -530,14 +531,16 @@ impl App {
     pub fn toast(&mut self, msg: impl Into<String>) {
         let msg = msg.into();
         tracing::warn!("{msg}");
-        self.ui.toasts.push((msg, Instant::now()));
+        self.ui
+            .toasts
+            .push((msg, Instant::now(), Severity::Failure));
     }
 
     /// A non-failure message: shown like a toast, logged at info.
     pub fn notice(&mut self, msg: impl Into<String>) {
         let msg = msg.into();
         tracing::info!("{msg}");
-        self.ui.toasts.push((msg, Instant::now()));
+        self.ui.toasts.push((msg, Instant::now(), Severity::Notice));
     }
 
     /// The settings MPRIS clients read, published once at start-up.
@@ -837,7 +840,7 @@ impl eframe::App for App {
             video,
         );
 
-        self.ui.toasts.retain(|(_, t)| t.elapsed() < TOAST_TIME);
+        self.ui.toasts.retain(|(_, t, _)| t.elapsed() < TOAST_TIME);
         let want = zoom(&self.cfg);
         if ctx.zoom_factor() != want {
             ctx.set_zoom_factor(want);

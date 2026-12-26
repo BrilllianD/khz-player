@@ -13,7 +13,7 @@ use crate::library::format_duration;
 use crate::shortcuts::{Action, PAUSE_BUTTON};
 
 const PAD: f32 = 8.0;
-const TITLE_H: f32 = 20.0;
+pub(super) const TITLE_H: f32 = 20.0;
 
 pub fn show(app: &mut App, ui: &mut Ui) {
     let r = ui.max_rect();

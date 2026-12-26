@@ -64,7 +64,7 @@ pub struct UiState {
     pub modals: Modals,
     /// Cover image of the track in the info dialog; set by the cover thread.
     pub info_art: Option<PathBuf>,
-    pub toasts: Vec<(String, Instant)>,
+    pub toasts: Vec<(String, Instant, Severity)>,
     /// Scroll the playlist to this row on the next frame.
     pub scroll_to: Option<(usize, ScrollMode)>,
     /// The playlist has keyboard focus (set by clicks in its panel).
@@ -109,6 +109,13 @@ impl UiState {
     pub fn rows_focus(&self) -> bool {
         self.playlist_focus || self.library_focus
     }
+}
+
+/// What a toast reports; picks its border colour.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Severity {
+    Failure,
+    Notice,
 }
 
 /// Where a scrolled-to row lands in the view.

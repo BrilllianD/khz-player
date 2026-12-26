@@ -15,7 +15,7 @@ pub mod widgets;
 
 use egui::{Align2, Frame, Id, Margin, Panel, RichText};
 
-use crate::app::App;
+use crate::app::{App, Severity};
 
 pub const MAIN_W: f32 = 560.0;
 pub const MAIN_H: f32 = 206.0;
@@ -189,18 +189,33 @@ fn toasts(app: &App, ctx: &egui::Context) {
     if app.ui.toasts.is_empty() {
         return;
     }
+    // Top right, below the title strip. `constrain_to` also keeps tall content off the strip.
+    let mut room = ctx.content_rect();
+    room.min.y += main_panel::TITLE_H;
+    let room = room.shrink(8.0);
+    if !room.is_positive() {
+        return;
+    }
     egui::Area::new(Id::new("toasts"))
-        .anchor(Align2::LEFT_BOTTOM, [8.0, -8.0])
+        .anchor(Align2::RIGHT_TOP, [0.0, 0.0])
+        .constrain_to(room)
+        .layout(egui::Layout::top_down(egui::Align::Max))
         .interactable(false)
         .show(ctx, |ui| {
-            for (msg, _) in app.ui.toasts.iter().rev().take(4) {
+            // A constant width keeps the anchor still, so each frame hugs the right edge.
+            ui.set_width(room.width().min(534.0));
+            for (msg, _, severity) in app.ui.toasts.iter().rev().take(4) {
+                let border = match severity {
+                    Severity::Failure => app.theme.warn,
+                    Severity::Notice => app.theme.frame,
+                };
                 Frame::NONE
                     .fill(app.theme.bg_darker)
-                    .stroke(egui::Stroke::new(1.0, app.theme.warn))
+                    .stroke(egui::Stroke::new(1.0, border))
                     .inner_margin(Margin::symmetric(6, 3))
                     .show(ui, |ui| {
-                        ui.set_max_width(520.0);
-                        ui.label(RichText::new(msg).color(app.theme.text_bright));
+                        let text = RichText::new(msg).color(app.theme.text_bright);
+                        ui.add(egui::Label::new(text).halign(egui::Align::LEFT).wrap());
                     });
             }
         });
@@ -524,5 +539,138 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The frame of the toast that reads `text`: the smallest stroked rect around it, cut to its
+    /// clip rect, and its stroke colour.
+    fn frame_of(out: &egui::FullOutput, text: &str) -> Option<(Rect, egui::Color32)> {
+        fn leaves<'a>(s: &'a egui::Shape, clip: Rect, out: &mut Vec<(&'a egui::Shape, Rect)>) {
+            match s {
+                egui::Shape::Vec(v) => v.iter().for_each(|s| leaves(s, clip, out)),
+                _ => out.push((s, clip)),
+            }
+        }
+        let mut shapes = Vec::new();
+        for c in &out.shapes {
+            leaves(&c.shape, c.clip_rect, &mut shapes);
+        }
+        let at = shapes.iter().find_map(|(s, _)| match s {
+            egui::Shape::Text(t) if t.galley.text() == text => Some(t.visual_bounding_rect()),
+            _ => None,
+        })?;
+        shapes
+            .iter()
+            .filter_map(|(s, clip)| match s {
+                egui::Shape::Rect(r) if r.stroke.width > 0.0 && r.rect.contains_rect(at) => {
+                    Some((r, *clip))
+                }
+                _ => None,
+            })
+            .min_by(|a, b| a.0.rect.area().total_cmp(&b.0.rect.area()))
+            .map(|(r, clip)| (r.rect.intersect(clip), r.stroke.color))
+    }
+
+    /// One more frame, as `texts` draws it, with the whole output.
+    fn output(app: &mut App, ctx: &egui::Context, size: Vec2) -> egui::FullOutput {
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+            ..Default::default()
+        };
+        ctx.run_ui(input, |ui| show(app, ui))
+    }
+
+    #[test]
+    fn toasts_sit_below_the_title_strip() {
+        const FAILURE: &str = "Cannot save";
+        const NOTICE: &str = "Saved list";
+        let small = vec2(MAIN_W, MAIN_H);
+        let top = main_panel::TITLE_H + 8.0;
+        for (size, library) in [(small, false), (vec2(980.0, 736.0), true)] {
+            for zoom in [1.0, 2.0] {
+                let cfg = Config {
+                    show_library: library,
+                    show_eq: library,
+                    show_playlist: library,
+                    ..Config::default()
+                };
+                let (mut app, _ports) = App::for_test(cfg, None);
+                let ctx = themed(&mut app, size, zoom);
+                app.toast(FAILURE);
+                app.notice(NOTICE);
+                settle(&mut app, &ctx, size, Vec::new(), 20);
+                let out = output(&mut app, &ctx, size);
+                let state = format!("{size:?}, zoom {zoom}");
+                for (text, color) in [(FAILURE, app.theme.warn), (NOTICE, app.theme.frame)] {
+                    let (r, stroke) = frame_of(&out, text).expect(text);
+                    assert_eq!(stroke, color, "{state}: {text}");
+                    assert!(
+                        (r.right() - (size.x - 8.0)).abs() <= 1.0 && r.top() >= top,
+                        "{state}: {text} at {r:?}"
+                    );
+                }
+                let found = painted_texts(&out);
+                assert!(has(&found, "x") && has(&found, "_"), "{state}: {found:?}");
+                out.drop_without_applying_deltas();
+            }
+        }
+
+        let (mut app, _ports) = App::for_test(Config::default(), None);
+        let ctx = themed(&mut app, small, 1.0);
+        let long: Vec<String> = (0..4)
+            .map(|i| format!("{i} {}", "word ".repeat(60)))
+            .collect();
+        for msg in &long {
+            app.toast(msg.clone());
+        }
+        settle(&mut app, &ctx, small, Vec::new(), 20);
+        let out = output(&mut app, &ctx, small);
+        let frames: Vec<Rect> = long
+            .iter()
+            .filter_map(|m| frame_of(&out, m))
+            .map(|(r, _)| r)
+            .filter(|r| r.is_positive())
+            .collect();
+        out.drop_without_applying_deltas();
+        assert!(!frames.is_empty());
+        for r in &frames {
+            assert!(
+                r.top() >= top && r.left() >= 0.0 && r.right() <= small.x && r.bottom() <= small.y,
+                "{r:?}"
+            );
+        }
+
+        // A minimised window has no room.
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::ZERO)),
+            ..Default::default()
+        };
+        ctx.run_ui(input, |ui| toasts(&app, ui.ctx()))
+            .drop_without_applying_deltas();
+    }
+
+    #[test]
+    fn toasts_let_clicks_through() {
+        let size = vec2(MAIN_W, MAIN_H);
+        let cfg = Config {
+            show_cover: false,
+            ..Config::default()
+        };
+        let (mut app, _ports) = App::for_test(cfg, None);
+        let ctx = themed(&mut app, size, 1.0);
+        let older = "Saved the playlist to the music folder as an M3U file (one)";
+        app.notice(older);
+        app.notice("Saved the playlist to the music folder as an M3U file (two)");
+        settle(&mut app, &ctx, size, Vec::new(), 20);
+        let out = output(&mut app, &ctx, size);
+        let (r, _) = frame_of(&out, older).expect("the message is painted");
+        out.drop_without_applying_deltas();
+        let pos = Pos2::new(r.right() - 60.0, r.center().y);
+        assert!(
+            (55.0..=100.0).contains(&pos.y),
+            "not on the spectrum: {r:?}"
+        );
+        let before = app.cfg.visualization;
+        click(&mut app, &ctx, size, pos);
+        assert_ne!(app.cfg.visualization, before);
     }
 }

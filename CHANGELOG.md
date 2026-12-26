@@ -24,6 +24,8 @@
   video or recording a live stream is no longer cut off while its file grows.
 - Left and Right (and relative seeks from other programs) now move a video by exactly 5 seconds
   (or the time asked for); before, they jumped to the nearest keyframe.
+- Messages now appear in the top right corner, below the window buttons, and only failures have the
+  red frame; confirmations such as "Saved …" have a neutral one.
 
 ## 0.6.1 — 2026-12-24
 

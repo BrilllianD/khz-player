@@ -1133,7 +1133,7 @@ mod tests {
 
     fn gone_notices(app: &App) -> usize {
         let toasts = app.ui.toasts.iter();
-        toasts.filter(|(m, _)| m == DOWNLOAD_LIST_GONE).count()
+        toasts.filter(|(m, ..)| m == DOWNLOAD_LIST_GONE).count()
     }
 
     #[test]
@@ -1432,7 +1432,7 @@ mod tests {
         let lost_toasts = |app: &App| {
             let toasts = app.ui.toasts.iter();
             toasts
-                .filter(|(m, _)| m == "Library update stopped unexpectedly")
+                .filter(|(m, ..)| m == "Library update stopped unexpectedly")
                 .count()
         };
 
@@ -1464,7 +1464,7 @@ mod tests {
     fn outside_notices(app: &App) -> usize {
         let toasts = app.ui.toasts.iter();
         toasts
-            .filter(|(m, _)| m.contains("outside the library folders"))
+            .filter(|(m, ..)| m.contains("outside the library folders"))
             .count()
     }
 
