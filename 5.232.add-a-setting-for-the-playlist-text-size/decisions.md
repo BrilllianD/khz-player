@@ -94,3 +94,11 @@ why: It depends on the size only, so switching between one and two footer rows n
 evidence: inferred: 10 + 66*size/12 + 5 row heights, from the panel layout code
 result: open
 
+## 2026-12-27T18:39:33Z — Bronnikov Aleksandr
+
+phase: -
+decision: Work is split into slices 7 and 7b
+why: Together they weigh 13, above the limit of 8 for a slice; 7 can ship alone with small menus and shortened totals
+evidence: inferred: weights in slice-7.md and slice-7b.md
+result: open
+
