@@ -62,3 +62,11 @@ why: User's choice, same as the Interface scale row
 evidence: inferred: decision by the user on 2026-12-27, in the task discussion
 result: open
 
+## 2026-12-27T18:39:33Z — Bronnikov Aleksandr
+
+phase: -
+decision: Playlist menus, tooltips and prompts scale with the text size; File info, Downloads and confirmations stay normal. Replaces the decision that menus and Rename keep their normal size
+why: User's answer. Every prompt except Save EQ preset belongs to the playlist; the other dialogs are shared with other panels or keys
+evidence: inferred: user comment of 2026-12-27; callers of open_prompt read in the code
+result: open
+
