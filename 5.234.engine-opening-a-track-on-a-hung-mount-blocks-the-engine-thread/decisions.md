@@ -118,3 +118,11 @@ why: A new core at every pick would flash the window when skipping fast through 
 evidence: guess: 1 s was not measured
 result: open
 
+## 2026-12-27T18:49:04Z — Bronnikov Aleksandr
+
+phase: -
+decision: At most 4 stuck mpv cores; past that a new video is refused. Replaces the assumption that stuck cores are not limited.
+why: The user asked for a limit. 4 equals MAX_HUNG, the unanswered probes the app already accepts; one dead mount still leaves room for healthy videos, and the cost stays small.
+evidence: measured: with null outputs each stuck core costs about 3 MB and 11 threads (libmpv 0.42)
+result: open
+
