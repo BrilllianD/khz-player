@@ -86,3 +86,11 @@ why: Deciding from the current selection would move the footer under the second 
 evidence: inferred: show() reserves the footer height before the list is laid out
 result: open
 
+## 2026-12-27T18:39:33Z — Bronnikov Aleksandr
+
+phase: -
+decision: Minimum playlist height is 200 up to size 15, then room for five rows and a two-row footer, 312 at size 24. Replaces 270
+why: It depends on the size only, so switching between one and two footer rows never resizes the window; 312 is below the default 330
+evidence: inferred: 10 + 66*size/12 + 5 row heights, from the panel layout code
+result: open
+
