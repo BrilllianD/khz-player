@@ -10,6 +10,7 @@ use egui::{
 use super::widgets;
 use crate::app::{App, Confirm, PromptKind, ScrollMode};
 use crate::audio::PlayerState;
+use crate::config::PLAYLIST_TEXT_DEFAULT;
 use crate::dialog::Purpose;
 use crate::library::{Meta, Track, format_duration};
 use crate::playlist::{ClickMods, Playlist, SortKey};
@@ -38,6 +39,30 @@ impl RowMetrics {
     }
 }
 
+/// Text, spacing and widget heights of `ui`, times `k`.
+pub(crate) fn scale_style(ui: &mut Ui, k: f32) {
+    let style = ui.style_mut();
+    for font in style.text_styles.values_mut() {
+        font.size *= k;
+    }
+    let s = &mut style.spacing;
+    s.item_spacing *= k;
+    s.button_padding *= k;
+    s.interact_size.y *= k;
+    s.icon_width *= k;
+    s.icon_width_inner *= k;
+    s.icon_spacing *= k;
+}
+
+/// Least height of the playlist section at a text size: PLAYLIST_MIN_H, or five rows, tabs and
+/// two footer rows.
+pub(crate) fn min_height(size: f32) -> f32 {
+    let k = size / PLAYLIST_TEXT_DEFAULT;
+    // 10: border and margin. 66: tabs 18, gap 3, footer 24 and a second footer row 21.
+    let five_rows = 5.0 * RowMetrics::new(size).height;
+    super::PLAYLIST_MIN_H.max((10.0 + 66.0 * k + five_rows).ceil())
+}
+
 /// A row is greyed when its file failed to play or the tag read found it gone.
 /// No file system access: this runs for every visible row each frame.
 fn row_muted(t: &Track, failed: &HashSet<PathBuf>) -> bool {
@@ -48,8 +73,10 @@ pub fn show(app: &mut App, ui: &mut Ui) {
     let theme = app.theme.clone();
     let full = ui.max_rect().shrink(4.0);
     ui.scope_builder(egui::UiBuilder::new().max_rect(full), |ui| {
+        let k = app.cfg.playlist_text_size / PLAYLIST_TEXT_DEFAULT;
+        scale_style(ui, k);
         tabs(app, ui);
-        let footer_h = 24.0;
+        let footer_h = 24.0 * k;
         let list_h = (ui.available_height() - footer_h).max(40.0);
         let list_rect = Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), list_h));
         ui.painter().rect_filled(list_rect, 0.0, theme.bg_darker);
@@ -66,12 +93,20 @@ fn tabs(app: &mut App, ui: &mut Ui) {
     let mut switch = None;
     let mut action: Option<PromptKind> = None;
     let mut delete = None;
+    let size = app.cfg.playlist_text_size;
+    let k = size / PLAYLIST_TEXT_DEFAULT;
+    let size_id = egui::Id::new("pl-tabs-size");
+    let resized = ui
+        .ctx()
+        .data(|d| d.get_temp::<f32>(size_id))
+        .is_some_and(|old| old != size);
+    ui.ctx().data_mut(|d| d.insert_temp(size_id, size));
     egui::ScrollArea::horizontal()
         .id_salt("pl-tabs")
-        .max_height(22.0)
+        .max_height(22.0 * k)
         .show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 2.0;
+                ui.spacing_mut().item_spacing.x = 2.0 * k;
                 for (i, p) in app.playlists.iter().enumerate() {
                     let playing = i == app.playing_list && app.state != PlayerState::Stopped;
                     let text = if playing {
@@ -80,6 +115,9 @@ fn tabs(app: &mut App, ui: &mut Ui) {
                         RichText::new(&p.name)
                     };
                     let resp = widgets::steady_selectable(ui, i == app.active, text.monospace());
+                    if resized && i == app.active {
+                        resp.scroll_to_me(None);
+                    }
                     if resp.clicked() {
                         switch = Some(i);
                     }
@@ -165,13 +203,16 @@ fn rows(app: &mut App, ui: &mut Ui) {
     let list = list_id(app.playlists[active].id, active);
     let scroll = take_scroll(&mut app.ui.scroll_to, n);
     if n == 0 {
-        ui.painter().text(
-            ui.max_rect().center(),
-            Align2::CENTER_CENTER,
-            "Empty — drop files, press L, or add from the library (Alt+L)",
-            FontId::monospace(11.0),
+        let area = ui.max_rect();
+        let k = m.font / PLAYLIST_TEXT_DEFAULT;
+        let galley = ui.painter().layout(
+            "Empty — drop files, press L, or add from the library (Alt+L)".to_owned(),
+            FontId::monospace(11.0 * k),
             theme.text_dim,
+            area.width() - 16.0,
         );
+        let at = Align2::CENTER_CENTER.anchor_size(area.center(), galley.size());
+        ui.painter().galley(at.min, galley, theme.text_dim);
         return;
     }
     let num_w = m.num_width(n);
@@ -542,9 +583,10 @@ fn footer_fit(
 
 fn footer(app: &mut App, ui: &mut Ui) {
     let theme = app.theme.clone();
-    ui.add_space(3.0);
+    let k = app.cfg.playlist_text_size / PLAYLIST_TEXT_DEFAULT;
+    ui.add_space(3.0 * k);
     ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 3.0;
+        ui.spacing_mut().item_spacing.x = 3.0 * k;
         ui.menu_button("ADD", |ui| {
             let idle = !app.dialog_open();
             if ui
@@ -1031,22 +1073,163 @@ mod tests {
         );
     }
 
+    /// `frames` frames of one playlist panel of `size` points; the last one's output.
+    fn frames(app: &mut App, ctx: &egui::Context, size: egui::Vec2, n: usize) -> egui::FullOutput {
+        let frame = |app: &mut App| {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, size)),
+                ..Default::default()
+            };
+            ctx.run_ui(input, |ui| show(app, ui))
+        };
+        for _ in 1..n {
+            frame(app).drop_without_applying_deltas();
+        }
+        frame(app)
+    }
+
     /// The painted texts of one playlist panel `width` points wide, with their rects, and
-    /// the horizontal button padding.
+    /// the horizontal button padding at text size 12.
     fn painted(app: &mut App, width: f32) -> (Vec<(String, Rect)>, f32) {
         let ctx = egui::Context::default();
         app.theme.apply(&ctx);
-        let mut texts = Vec::new();
-        for _ in 0..3 {
-            let input = egui::RawInput {
-                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(width, 330.0))),
-                ..Default::default()
-            };
-            let out = ctx.run_ui(input, |ui| show(app, ui));
-            texts = crate::ui::painted_texts(&out);
-            out.drop_without_applying_deltas();
-        }
+        let out = frames(app, &ctx, vec2(width, 330.0), 3);
+        let texts = crate::ui::painted_texts(&out);
+        out.drop_without_applying_deltas();
         (texts, ctx.global_style().spacing.button_padding.x)
+    }
+
+    fn rect_of(texts: &[(String, Rect)], name: &str) -> Rect {
+        texts
+            .iter()
+            .find(|(t, _)| t == name)
+            .unwrap_or_else(|| panic!("{name} is not painted: {texts:?}"))
+            .1
+    }
+
+    #[test]
+    fn tabs_and_footer_follow_the_size() {
+        let (mut app, _ports) = App::for_test(crate::config::Config::default(), None);
+        app.playlists = vec![Playlist::new("Default")];
+        app.active = 0;
+        let ctx = egui::Context::default();
+        app.theme.apply(&ctx);
+        let before = ctx.global_style();
+        let at = |app: &mut App, size| {
+            app.update_cfg(|c| c.playlist_text_size = size);
+            let out = frames(app, &ctx, vec2(560.0, 400.0), 3);
+            let texts = crate::ui::painted_texts(&out);
+            out.drop_without_applying_deltas();
+            ["Default", "+", "ADD", "0 tracks 0:00"].map(|n| rect_of(&texts, n).height())
+        };
+        let small = at(&mut app, 12.0);
+        let large = at(&mut app, 24.0);
+        for (s, l) in small.iter().zip(large) {
+            assert!((l - 2.0 * s).abs() <= 1.0, "{small:?} {large:?}");
+        }
+        assert!(ctx.global_style() == before, "the window's style changed");
+        ctx.run_ui(Default::default(), |ui| {
+            let was = ui.style().clone();
+            scale_style(ui, 1.0);
+            assert!(*ui.style() == was);
+        })
+        .drop_without_applying_deltas();
+    }
+
+    #[test]
+    fn active_tab_stays_in_view() {
+        let (mut app, _ports) = App::for_test(crate::config::Config::default(), None);
+        app.playlists = (0..12)
+            .map(|i| Playlist::new(format!("list {i:02}")))
+            .collect();
+        app.active = 5;
+        let ctx = egui::Context::default();
+        app.theme.apply(&ctx);
+        let size = vec2(560.0, 400.0);
+        let panel = Rect::from_min_size(egui::Pos2::ZERO, size).shrink(4.0);
+        for text_size in [12.0, 24.0] {
+            app.update_cfg(|c| c.playlist_text_size = text_size);
+            let out = frames(&mut app, &ctx, size, 60);
+            let tab = rect_of(&crate::ui::painted_texts(&out), "list 05");
+            out.drop_without_applying_deltas();
+            assert!(panel.contains_rect(tab), "size {text_size}: {tab:?}");
+        }
+    }
+
+    #[test]
+    fn empty_hint_fits() {
+        let (mut app, _ports) = App::for_test(crate::config::Config::default(), None);
+        app.playlists = vec![Playlist::new("Default")];
+        app.active = 0;
+        let ctx = egui::Context::default();
+        app.theme.apply(&ctx);
+        for size in [12.0, 24.0] {
+            app.update_cfg(|c| c.playlist_text_size = size);
+            let out = frames(&mut app, &ctx, vec2(560.0, 330.0), 3);
+            let texts = crate::ui::painted_texts(&out);
+            let fill = app.theme.bg_darker;
+            let list = out
+                .shapes
+                .iter()
+                .filter_map(|c| match &c.shape {
+                    egui::Shape::Rect(r) if r.fill == fill => Some(r.rect),
+                    _ => None,
+                })
+                .max_by(|a, b| a.area().total_cmp(&b.area()))
+                .expect("the list background is painted");
+            out.drop_without_applying_deltas();
+            let hint = texts
+                .iter()
+                .find(|(t, _)| t.starts_with("Empty"))
+                .expect("the hint is painted")
+                .1;
+            assert!(
+                list.contains_rect(hint),
+                "size {size}: {hint:?} in {list:?}"
+            );
+            if size == 12.0 {
+                assert!(hint.height() < 16.0, "more than one line: {hint:?}");
+                assert!(
+                    (hint.center() - list.center()).length() <= 2.0,
+                    "{hint:?} in {list:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn five_rows_at_minimum_height() {
+        assert_eq!(min_height(9.0), 200.0);
+        assert_eq!(min_height(12.0), 200.0);
+        assert_eq!(min_height(24.0), 312.0);
+        let (mut app, _ports) = App::for_test(crate::config::Config::default(), None);
+        app.playlists = vec![Playlist::new("Default")];
+        app.active = 0;
+        app.playlists[0].tracks = (0..30)
+            .map(|i| Track {
+                path: format!("/nonexistent/khz/{i}.mp3").into(),
+                ..Default::default()
+            })
+            .collect();
+        let ctx = egui::Context::default();
+        app.theme.apply(&ctx);
+        for size in 9..=24 {
+            let size = size as f32;
+            app.update_cfg(|c| c.playlist_text_size = size);
+            // Less the border of the panel around it.
+            let height = min_height(size) - 2.0;
+            let out = frames(&mut app, &ctx, vec2(560.0, height), 3);
+            let texts = crate::ui::painted_texts(&out);
+            out.drop_without_applying_deltas();
+            let view_id = list_id(app.playlists[0].id, 0).with("view");
+            let (_, list_h, row_h) = ctx
+                .data(|d| d.get_temp::<(f32, f32, f32)>(view_id))
+                .expect("the list was shown");
+            assert!(list_h >= 5.0 * row_h, "size {size}: {list_h} < 5 x {row_h}");
+            for n in 1..=5 {
+                rect_of(&texts, &format!("{n}."));
+            }
+        }
     }
 
     #[test]
@@ -1066,8 +1249,12 @@ mod tests {
         pl.select_all();
         app.start_download("https://e/x", false);
         assert_eq!(app.download_label().as_deref(), Some("DL 1"));
-        for width in [560.0, 400.0, 300.0, 200.0, 120.0] {
+        let sizes = [9.0, 12.0, 18.0, 24.0];
+        let widths = [560.0, 400.0, 300.0, 200.0, 120.0];
+        for (size, width) in sizes.into_iter().flat_map(|s| widths.map(|w| (s, w))) {
+            app.update_cfg(|c| c.playlist_text_size = size);
             let (texts, pad) = painted(&mut app, width);
+            let pad = pad * size / PLAYLIST_TEXT_DEFAULT;
             let find = |name: &str| texts.iter().find(|(t, _)| t == name).map(|(_, r)| *r);
             let row_y = find("ADD").expect("ADD is painted").center().y;
             // A LIST button outside the window leaves no room for any footer text.
@@ -1078,11 +1265,15 @@ mod tests {
                 .collect();
             for (t, r) in &row {
                 assert!(
-                    r.left() >= limit,
-                    "width {width}: {t:?} at {r:?} is left of {limit}"
+                    r.left() >= limit && r.right() <= width,
+                    "size {size}, width {width}: {t:?} at {r:?} leaves {limit}..{width}"
                 );
             }
             if width == 560.0 {
+                for menu in MENUS {
+                    let r = find(menu).expect(menu);
+                    assert!(r.right() <= width, "size {size}: {menu} at {r:?}");
+                }
                 assert!(row.iter().any(|(t, _)| t.contains("tracks")), "{row:?}");
             }
         }

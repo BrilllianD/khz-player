@@ -21,6 +21,7 @@ pub const MAIN_W: f32 = 560.0;
 pub const MAIN_H: f32 = 206.0;
 pub const EQ_H: f32 = 200.0;
 pub const PLAYLIST_H: f32 = 330.0;
+/// Least height of the playlist section at text sizes up to 15; see `playlist_panel::min_height`.
 pub const PLAYLIST_MIN_H: f32 = 200.0;
 pub const LIBRARY_W: f32 = 420.0;
 
@@ -573,11 +574,14 @@ mod tests {
     fn footer_clear_of_buttons_at_minimum_width() {
         const MENUS: [&str; 5] = ["ADD", "REM", "SEL", "MISC", "LIST"];
         let size = vec2(MAIN_W, 736.0);
-        for zoom in [0.75, 1.0, 1.25, 2.0] {
+        let zooms = [0.75, 1.0, 1.25, 2.0];
+        let sizes = [9.0, 12.0, 18.0, 24.0];
+        for (zoom, text_size) in zooms.into_iter().flat_map(|z| sizes.map(|s| (z, s))) {
             // (tracks, each one's duration, whether all are selected)
             for (n, duration_ms, all) in [(12_345, 3_600_000, true), (3, 60_000, false)] {
                 let mut cfg = Config {
                     show_library: false,
+                    playlist_text_size: text_size,
                     ..Config::default()
                 };
                 cfg.download.folder = Some(crate::config::test_dir("window-footer-dl"));
@@ -605,7 +609,12 @@ mod tests {
                     .find(|(t, _)| t == "LIST")
                     .expect("LIST is painted")
                     .1;
-                let limit = list.right() + ctx.global_style().spacing.button_padding.x;
+                let pad = ctx.global_style().spacing.button_padding.x * text_size / 12.0;
+                let limit = list.right() + pad;
+                for menu in MENUS {
+                    let r = found.iter().find(|(t, _)| t == menu).expect(menu).1;
+                    assert!(r.right() <= size.x, "size {text_size}: {menu} at {r:?}");
+                }
                 let row: Vec<_> = found
                     .iter()
                     .filter(|(t, r)| {
@@ -616,11 +625,12 @@ mod tests {
                 for (t, r) in &row {
                     assert!(
                         r.left() >= limit && r.right() <= size.x,
-                        "zoom {zoom}, {n} tracks: {t:?} at {r:?} leaves {limit}..{}",
+                        "zoom {zoom}, size {text_size}, {n} tracks: {t:?} at {r:?} leaves {limit}..{}",
                         size.x
                     );
                 }
-                if !all {
+                // Larger text has no room for more than the totals.
+                if !all && text_size <= 12.0 {
                     assert!(row.iter().any(|(t, _)| t.contains("1 sel")), "{row:?}");
                     assert!(row.iter().any(|(t, _)| t == "DL 1"), "{row:?}");
                 }

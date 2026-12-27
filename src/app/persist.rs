@@ -118,7 +118,7 @@ impl App {
         if self.held[1].is_none()
             && self.cfg.show_playlist
             && self.cfg.window.h != Some(h)
-            && h >= ui::MAIN_H + ui::PLAYLIST_MIN_H
+            && h >= ui::MAIN_H + ui::playlist_panel::min_height(self.cfg.playlist_text_size)
         {
             self.cfg.window.h = Some(h);
             self.mark_cfg();
@@ -717,6 +717,65 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn text_size_keeps_saved_height() {
+        let screen = Some(egui::vec2(1920.0, 1080.0));
+        let above = crate::ui::MAIN_H + crate::ui::EQ_H;
+        let low = |size| {
+            let mut cfg = Config {
+                show_library: false,
+                playlist_text_size: size,
+                ..Default::default()
+            };
+            cfg.window.h = Some(above + 200.0);
+            cfg
+        };
+        // Settles on the real clock, as a resize request does.
+        let settle = |app: &mut App, window: &mut FakeWindow, ctx: &egui::Context| {
+            let now = Instant::now();
+            window.run(app, ctx, now);
+            window.run(app, ctx, now + LATER);
+            assert!(!app.window_settling());
+        };
+
+        let (mut app, _ports) = App::for_test(low(12.0), None);
+        let (mut window, ctx) = FakeWindow::start(&mut app, screen, None);
+        settle(&mut app, &mut window, &ctx);
+        for (size, playlist) in [(24.0, 312.0), (12.0, 200.0)] {
+            app.set_playlist_text_size(&ctx, size);
+            settle(&mut app, &mut window, &ctx);
+            assert_eq!(window.px.y, above + playlist, "size {size}");
+            assert_eq!(app.cfg.window.h, Some(above + 200.0), "size {size}");
+        }
+
+        // The default height and a hidden playlist have room already: no resize.
+        for show_playlist in [true, false] {
+            let mut cfg = low(12.0);
+            cfg.show_playlist = show_playlist;
+            if show_playlist {
+                cfg.window.h = None;
+            }
+            let (mut app, _ports) = App::for_test(cfg, None);
+            let (mut window, ctx) = FakeWindow::start(&mut app, screen, None);
+            settle(&mut app, &mut window, &ctx);
+            let before = (window.px, app.cfg.window.h);
+            app.set_playlist_text_size(&ctx, 24.0);
+            assert!(!app.window_settling(), "shown: {show_playlist}");
+            settle(&mut app, &mut window, &ctx);
+            assert_eq!((window.px, app.cfg.window.h), before);
+        }
+
+        // A restart at the large size, then a resize by the user.
+        let (mut app, _ports) = App::for_test(low(24.0), None);
+        let (mut window, ctx) = FakeWindow::start(&mut app, screen, None);
+        settle(&mut app, &mut window, &ctx);
+        assert_eq!(window.px.y, above + 312.0);
+        assert_eq!(app.cfg.window.h, Some(above + 200.0));
+        window.px.y += 50.0;
+        window.run(&mut app, &ctx, Instant::now() + LATER);
+        assert_eq!(app.cfg.window.h, Some(above + 362.0));
     }
 
     #[test]

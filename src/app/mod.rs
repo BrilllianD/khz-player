@@ -234,7 +234,8 @@ pub fn window_size(cfg: &Config) -> egui::Vec2 {
     }
     if cfg.show_playlist {
         h += cfg.window.h.map_or(ui::PLAYLIST_H, |saved| {
-            (saved - ui::MAIN_H - if cfg.show_eq { ui::EQ_H } else { 0.0 }).max(ui::PLAYLIST_MIN_H)
+            (saved - ui::MAIN_H - if cfg.show_eq { ui::EQ_H } else { 0.0 })
+                .max(ui::playlist_panel::min_height(cfg.playlist_text_size))
         });
     }
     egui::vec2(w, h)
@@ -256,7 +257,7 @@ pub fn needed_size(cfg: &Config) -> egui::Vec2 {
         size.y += ui::EQ_H;
     }
     if cfg.show_playlist {
-        size.y += ui::PLAYLIST_MIN_H;
+        size.y += ui::playlist_panel::min_height(cfg.playlist_text_size);
     }
     size
 }
@@ -834,6 +835,16 @@ impl App {
                 c.ui_scale = 1.0;
                 c.double_size = false;
             });
+        }
+    }
+
+    /// Sets the playlist text size and resizes the window when the playlist's least height
+    /// changes what it asks for. The saved height stays.
+    pub fn set_playlist_text_size(&mut self, ctx: &egui::Context, size: f32) {
+        let before = window_size(&self.cfg);
+        self.update_cfg(|c| c.playlist_text_size = size);
+        if window_size(&self.cfg) != before {
+            self.resize_window(ctx);
         }
     }
 
@@ -1593,6 +1604,11 @@ mod tests {
         cfg.show_library = true;
         cfg.window.library_w = Some(100.0);
         assert_eq!(window_size(&cfg).x, ui::MAIN_W + 260.0);
+        cfg.show_playlist = true;
+        cfg.playlist_text_size = 24.0;
+        cfg.window.h = Some(ui::MAIN_H + 200.0);
+        assert_eq!(window_size(&cfg).y, ui::MAIN_H + 312.0);
+        assert_eq!(needed_size(&cfg).y, ui::MAIN_H + 312.0);
     }
 
     /// One frame of global keys through `App::frame_keys`, the gate `App::logic` uses.

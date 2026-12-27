@@ -2,8 +2,9 @@
 
 ## Unreleased
 
-- Settings, Appearance has a "Playlist text" slider from 9 to 24 for the size of the playlist
-  rows (`playlist_text_size` in `config.toml`, default 12), with its own Reset.
+- Settings, Appearance has a "Playlist text" slider from 9 to 24 for the size of the playlist:
+  rows, tabs, footer and the empty hint (`playlist_text_size` in `config.toml`, default 12), with
+  its own Reset. At large sizes a low window grows so that five rows still show.
 - Settings, Appearance has an "Interface scale" slider from 0.75x to 2x (`ui_scale` in
   `config.toml`). Double size doubles the chosen scale, `Ctrl+0` returns to 1 with double size
   off, and Settings now fits a small window.

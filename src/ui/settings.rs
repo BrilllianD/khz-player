@@ -713,7 +713,8 @@ fn interface_scale_row(app: &mut App, ui: &mut egui::Ui) {
     });
 }
 
-/// The size applies while dragging: only the playlist changes, so nothing moves under the pointer.
+/// The size applies while dragging: the window only grows or shrinks at the bottom, so the
+/// slider stays under the pointer.
 fn playlist_text_row(app: &mut App, ui: &mut egui::Ui) {
     row(ui, "Playlist text", |ui| {
         let mut s = app.cfg.playlist_text_size;
@@ -722,14 +723,14 @@ fn playlist_text_row(app: &mut App, ui: &mut egui::Ui) {
             .fixed_decimals(0)
             .update_while_editing(false);
         if ui.add(slider).changed() {
-            app.update_cfg(|c| c.playlist_text_size = s);
+            app.set_playlist_text_size(ui.ctx(), s);
         }
         let changed = app.cfg.playlist_text_size != PLAYLIST_TEXT_DEFAULT;
         if ui
             .add_enabled(changed, egui::Button::new("Reset"))
             .clicked()
         {
-            app.update_cfg(|c| c.playlist_text_size = PLAYLIST_TEXT_DEFAULT);
+            app.set_playlist_text_size(ui.ctx(), PLAYLIST_TEXT_DEFAULT);
         }
     });
 }
