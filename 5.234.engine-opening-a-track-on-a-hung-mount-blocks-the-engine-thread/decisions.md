@@ -30,3 +30,11 @@ why: Gapless joins must not change, and a load result can never be taken for a s
 evidence: inferred: one shared generation would let a late load result land in next
 result: open
 
+## 2026-12-27T14:42:38Z — Bronnikov Aleksandr
+
+phase: design
+decision: Reads of an already open file and the reopen in seek_heard stay on the engine thread
+why: Moving decoding off the engine thread is a much larger change than opening files
+evidence: inferred: fill calls next_frames, seek_heard calls reopen on the engine thread
+result: open
+
