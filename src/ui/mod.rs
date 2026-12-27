@@ -493,7 +493,7 @@ mod tests {
     fn footer_clear_of_buttons_at_minimum_width() {
         const MENUS: [&str; 5] = ["ADD", "REM", "SEL", "MISC", "LIST"];
         let size = vec2(MAIN_W, 736.0);
-        for zoom in [1.0, 2.0] {
+        for zoom in [0.75, 1.0, 1.25, 2.0] {
             // (tracks, each one's duration, whether all are selected)
             for (n, duration_ms, all) in [(12_345, 3_600_000, true), (3, 60_000, false)] {
                 let mut cfg = Config {

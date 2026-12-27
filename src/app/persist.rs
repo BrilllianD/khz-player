@@ -524,6 +524,10 @@ mod tests {
                 .or_default()
                 .monitor_size = self.monitor.map(|m| m / zoom);
             let out = ctx.run_ui(input, |ui| {
+                // Keys before the zoom, as `App::logic` orders them.
+                for a in app.frame_keys(ui.ctx()) {
+                    app.dispatch(ui.ctx(), a);
+                }
                 app.sync_zoom(ui.ctx(), now);
                 crate::ui::show(app, ui);
             });
@@ -663,6 +667,165 @@ mod tests {
             } else {
                 assert_eq!(window.px, wanted * 2.0);
             }
+        }
+    }
+
+    /// The saved sizes: main width, height and library width.
+    fn saved_window(app: &App) -> (Option<f32>, Option<f32>, Option<f32>) {
+        let w = &app.cfg.window;
+        (w.w, w.h, w.library_w)
+    }
+
+    fn config_with_saved_window() -> Config {
+        let mut cfg = Config {
+            show_library: true,
+            ..Default::default()
+        };
+        cfg.window.w = Some(611.0);
+        cfg.window.h = Some(734.0);
+        cfg.window.library_w = Some(600.0);
+        cfg
+    }
+
+    #[test]
+    fn scale_restart_scale_back_keeps_size() {
+        let file = test_dir("persist-scale-restart").join("config.toml");
+        let small = Some(egui::vec2(1920.0, 1080.0));
+        let large = Some(egui::vec2(2560.0, 1440.0));
+        let windows = [
+            ("floating, no monitor", None, None),
+            ("floating 1920x1080", small, None),
+            ("floating 2560x1440", large, None),
+            ("tiled", small, Some(egui::vec2(950.0, 1040.0))),
+        ];
+        let original = saved_window(&App::for_test(config_with_saved_window(), None).0);
+        let mut cases = Vec::new();
+        for scale in [0.75, 0.85, 1.25, 2.0] {
+            for double in [false, true] {
+                for window in windows {
+                    for early in [false, true] {
+                        cases.push((scale, double, window, early));
+                    }
+                }
+            }
+        }
+        for (scale, double, (name, monitor, tile), early) in cases {
+            let state = format!("{name}, scale {scale}, double {double}, early restart {early}");
+            let mut cfg = config_with_saved_window();
+            cfg.double_size = double;
+            let (mut app, mut _ports) = App::for_test(cfg, None);
+            let (mut window, mut ctx) = FakeWindow::start(&mut app, monitor, tile);
+            let start_px = window.px;
+            let mut now = Instant::now();
+            // Frames with the zoom applied, then, with `wait`, past the settle deadline.
+            macro_rules! stage {
+                ($what:literal, $wait:expr) => {
+                    window.run(&mut app, &ctx, now);
+                    assert_eq!(saved_window(&app), original, "{state}: {}", $what);
+                    if $wait {
+                        now += LATER;
+                        window.run(&mut app, &ctx, now);
+                        assert!(!app.window_settling(), "{state}: {}", $what);
+                        assert_eq!(saved_window(&app), original, "{state}: {}", $what);
+                    }
+                };
+            }
+            macro_rules! restart {
+                () => {
+                    app.cfg.save_to(&file).unwrap();
+                    let (cfg, error) = Config::load_from(&file);
+                    assert_eq!(error, None, "{state}");
+                    (app, _ports) = App::for_test(cfg, None);
+                    (window, ctx) = FakeWindow::start(&mut app, monitor, tile);
+                    now = Instant::now();
+                };
+            }
+            stage!("start", true);
+            app.cfg.ui_scale = scale;
+            stage!("change", !early);
+            restart!();
+            stage!("restart at the scale", true);
+            app.cfg.ui_scale = 1.0;
+            stage!("change back", !early);
+            // Checked on both sides of the restart: the start sizes the window anew, which would
+            // hide a wrong size request.
+            let fits =
+                tile.is_none() && monitor.is_none_or(|m| start_px.x <= m.x && start_px.y <= m.y);
+            if fits {
+                assert_eq!(window.px, start_px, "{state}: change back");
+            }
+            restart!();
+            stage!("restart after the change back", true);
+            assert_eq!(ctx.zoom_factor(), zoom(&app.cfg), "{state}");
+            if fits {
+                assert_eq!(window.px, start_px, "{state}: at the end");
+            }
+            // The user resizes at zoom 1. A width is saved only from `MAIN_W` beside the library,
+            // so the tile has to grow by more than 210 points.
+            app.cfg.double_size = false;
+            stage!("double size off", true);
+            window.px += egui::vec2(300.0, 300.0);
+            window.run(&mut app, &ctx, now + LATER);
+            assert_eq!(
+                saved_window(&app),
+                (Some(window.px.x - 600.0), Some(window.px.y), Some(600.0)),
+                "{state}: user resize"
+            );
+        }
+    }
+
+    #[test]
+    fn ctrl_0_returns_from_zoom_4() {
+        let ctrl_0 = || {
+            vec![
+                egui::Event::ModifiersChanged(egui::Modifiers::CTRL),
+                key_press(egui::Key::Num0, egui::Modifiers::CTRL),
+            ]
+        };
+        for screen in [egui::vec2(1920.0, 1080.0), egui::vec2(2560.0, 1440.0)] {
+            for settings_open in [false, true] {
+                let state = format!("{screen:?}, settings open: {settings_open}");
+                let cfg = config_with_saved_window();
+                let (mut app, _ports) = App::for_test(cfg, None);
+                let original = saved_window(&app);
+                let (mut window, ctx) = FakeWindow::start(&mut app, Some(screen), None);
+                let original_px = window.px;
+                let mut now = Instant::now();
+                window.run(&mut app, &ctx, now);
+                app.cfg.ui_scale = 2.0;
+                app.cfg.double_size = true;
+                window.run(&mut app, &ctx, now);
+                now += LATER;
+                window.run(&mut app, &ctx, now);
+                assert_eq!(ctx.zoom_factor(), 4.0, "{state}");
+                assert_ne!(window.px, original_px, "{state}");
+
+                if settings_open {
+                    app.ui.modals.settings_open = true;
+                    window.run(&mut app, &ctx, now);
+                    let esc = key_press(egui::Key::Escape, egui::Modifiers::NONE);
+                    window.frame(&mut app, &ctx, now, vec![esc]);
+                    window.run(&mut app, &ctx, now);
+                    assert!(!app.ui.modals.settings_open, "{state}");
+                }
+                window.frame(&mut app, &ctx, now, ctrl_0());
+                window.run(&mut app, &ctx, now);
+                now += LATER;
+                window.run(&mut app, &ctx, now);
+                assert_eq!(ctx.zoom_factor(), 1.0, "{state}");
+                assert_eq!(window.px, original_px.min(screen), "{state}");
+                assert_eq!(saved_window(&app), original, "{state}");
+            }
+        }
+    }
+
+    fn key_press(key: egui::Key, modifiers: egui::Modifiers) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
         }
     }
 
