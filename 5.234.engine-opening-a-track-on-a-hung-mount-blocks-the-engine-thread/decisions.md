@@ -142,3 +142,11 @@ why: Same as for a silent file, as the user chose. Turning video on picks nothin
 evidence: guess: the case of turning video on was not asked
 result: open
 
+## 2026-12-27T18:49:05Z — Bronnikov Aleksandr
+
+phase: -
+decision: Quitting with stuck cores waits at most 500 ms for the current core and leaves the others to the end of the process.
+why: They cannot be freed, and settings are saved before any core is closed.
+evidence: measured: a process with 5 stuck cores exits at once (null outputs)
+result: open
+
