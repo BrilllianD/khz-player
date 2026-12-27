@@ -22,3 +22,7 @@ User, 2026-12-27: during the video probe (up to 5 s) the old track keeps soundin
 
 User, 2026-12-27: limit the number of stuck mpv cores. Past the limit a new video is refused with a message until the mount answers or the player restarts; music still plays. Slice 6c goes back to the designer for this.
 
+## 2026-12-27T20:01:15Z — Bronnikov Aleksandr
+
+Done in slices 6b, 6c and 6d (68b8626 to 1d997a5). A file is opened off the engine thread; no answer within 10 s is reported and playback stops; the panel, window title and MPRIS name the file being opened; a stuck mpv is closed on its own thread and at most 4 are kept. Checked in a headless window with real libmpv and an LD_PRELOAD shim that imitates a dead mount. A real network mount is still to be checked by the user in the 0.7.0 gate.
+
