@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- The title bar shows the version, left of the settings button.
 - Dragging the seek bar or seeking with `←` and `→` shows the new time and the track length
   over the bar.
 - `Ctrl+Z` brings back the tracks last removed from a playlist: Del, crop, missing files,

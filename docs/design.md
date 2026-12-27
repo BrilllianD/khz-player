@@ -162,7 +162,7 @@ Drain tap into rolling 2048-sample buffer; Hann; realfft; 20 log bands 50 Hz–1
 
 ```
 Main 560×206 (always)
-  title strip 560×20 "kHz" + [_][x]; drag -> ViewportCommand::StartDrag, close -> Close
+  title strip 560×20 "kHz" + [download] + version + [gear][_][x]; drag -> ViewportCommand::StartDrag, close -> Close
   [digits 180×60 "-02:34"] [marquee 340×20 title]
                            [spectrum 340×60, 20 bars | scope | off; click cycles]
   [kbps][kHz] [mono/stereo LED]  vol 220  bal 100

@@ -16,6 +16,10 @@ const PAD: f32 = 8.0;
 pub(super) const TITLE_H: f32 = 20.0;
 /// How long the seek popup stays after a keyboard seek.
 const SEEK_POPUP: Duration = Duration::from_secs(1);
+/// The version as the title strip shows it.
+const VERSION: &str = concat!("v", env!("CARGO_PKG_VERSION"));
+/// Between the labels of the title strip, and between them and the gear.
+const TITLE_GAP: f32 = 8.0;
 
 pub fn show(app: &mut App, ui: &mut Ui) {
     let r = ui.max_rect();
@@ -27,7 +31,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
 
     // --- title strip -------------------------------------------------------
     let title = Rect::from_min_max(r.min, pos2(r.right(), r.top() + TITLE_H));
-    {
+    let name = {
         let p = ui.painter();
         p.rect_filled(title, 0.0, theme.panel);
         p.hline(
@@ -41,8 +45,8 @@ pub fn show(app: &mut App, ui: &mut Ui) {
             format!("{}  kHz", icons.music),
             FontId::monospace(12.0),
             theme.text_bright,
-        );
-    }
+        )
+    };
     let bsz = vec2(18.0, 14.0);
     let close_r = Rect::from_center_size(pos2(title.right() - 14.0, title.center().y), bsz);
     let min_r = Rect::from_center_size(pos2(title.right() - 36.0, title.center().y), bsz);
@@ -53,14 +57,36 @@ pub fn show(app: &mut App, ui: &mut Ui) {
     } else {
         theme.accent
     };
-    let download = label.as_deref().map(|l| {
-        (
-            pos2(gear_r.left() - 8.0, title.center().y),
-            l,
-            color,
-            app.downloads_active(),
-        )
+    let download_w = label.as_deref().map(|l| {
+        ui.painter()
+            .layout_no_wrap(l.to_owned(), FontId::monospace(11.0), color)
+            .size()
+            .x
     });
+    let version_w = ui
+        .painter()
+        .layout_no_wrap(VERSION.to_owned(), FontId::monospace(11.0), theme.text_dim)
+        .size()
+        .x;
+    let (version_x, download_x) = title_labels(
+        name.right() + TITLE_GAP,
+        gear_r.left() - TITLE_GAP,
+        version_w,
+        download_w,
+    );
+    if let Some(x) = version_x {
+        widgets::small_label(
+            ui,
+            pos2(x, title.center().y),
+            Align2::RIGHT_CENTER,
+            VERSION,
+            theme.text_dim,
+        );
+    }
+    let download = label
+        .as_deref()
+        .zip(download_x)
+        .map(|(l, x)| (pos2(x, title.center().y), l, color, app.downloads_active()));
     // Registered after "title-drag" (inside the helper) so the indicator wins
     // the hit test; the window buttons below stay clickable the same way.
     let (drag, open_jobs) = title_interactions(ui, title, download);
@@ -523,6 +549,24 @@ fn title_interactions(
     (drag, open_jobs)
 }
 
+/// Right ends of the version and of the download label between `left` and `right`; `None` hides one.
+/// The version gives way first.
+fn title_labels(
+    left: f32,
+    right: f32,
+    version_w: f32,
+    download_w: Option<f32>,
+) -> (Option<f32>, Option<f32>) {
+    let room = right - left;
+    let beside = download_w.map_or(0.0, |w| w + TITLE_GAP);
+    let version = (version_w + beside <= room).then_some(right);
+    let download = download_w.filter(|&w| w <= room).map(|_| match version {
+        Some(_) => right - version_w - TITLE_GAP,
+        None => right,
+    });
+    (version, download)
+}
+
 /// True while a running download is retrying, which turns the indicator red.
 fn indicator_warn(rows: &[DownloadRow]) -> bool {
     rows.iter()
@@ -702,6 +746,44 @@ mod tests {
         assert_eq!(marquee_text(&app), "Opening: b");
         app.playlists.clear();
         assert_eq!(marquee_text(&app), "Opening: b");
+    }
+
+    #[test]
+    fn title_labels_drop_the_version_first() {
+        // A strip from 100 to 200: 100 points of room, a version 40 wide.
+        let at = |right: f32, download| title_labels(100.0, right, 40.0, download);
+        // No download: the version alone.
+        assert_eq!(at(200.0, None), (Some(200.0), None));
+        assert_eq!(at(140.0, None), (Some(140.0), None));
+        assert_eq!(at(139.5, None), (None, None));
+        // Both fit, the label left of the version; 40 + 8 + 52 is exactly the room.
+        assert_eq!(at(200.0, Some(30.0)), (Some(200.0), Some(152.0)));
+        assert_eq!(at(200.0, Some(52.0)), (Some(200.0), Some(152.0)));
+        assert_eq!(at(199.5, Some(52.0)), (None, Some(199.5)));
+        // A longer label keeps its right end until the version has to go.
+        assert_eq!(at(200.0, Some(52.5)), (None, Some(200.0)));
+        // The label alone: exactly enough, then too little, which shows neither.
+        assert_eq!(at(200.0, Some(100.0)), (None, Some(200.0)));
+        assert_eq!(at(199.5, Some(100.0)), (None, None));
+    }
+
+    #[test]
+    fn the_strip_shows_the_version() {
+        let mut cfg = crate::config::Config::default();
+        cfg.video.enabled = false;
+        let (mut app, _ports) = App::for_test(cfg, None);
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(560.0, 206.0))),
+            ..Default::default()
+        };
+        let ctx = egui::Context::default();
+        let out = ctx.run_ui(input, |ui| show(&mut app, ui));
+        let texts = super::super::painted_texts(&out);
+        out.drop_without_applying_deltas();
+        let found: Vec<_> = texts.iter().filter(|(t, _)| t == VERSION).collect();
+        assert_eq!(found.len(), 1, "{texts:?}");
+        let y = found[0].1.center().y;
+        assert!((y - TITLE_H / 2.0).abs() < 3.0, "{y}");
     }
 
     #[test]
