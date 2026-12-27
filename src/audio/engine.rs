@@ -4280,13 +4280,18 @@ mod tests {
         for (case, token, frames) in [
             ("seek", 2, 48000),
             ("speed", 2, 38400),
-            ("mode", 2, 48000),
+            ("mode", 2, 38400),
             ("output", 2, 44100),
             ("load", 7, 96000),
             ("seek after the join", 2, 48000),
         ] {
             let (mut e, events, mut ring) = test_engine();
+            if case == "mode" {
+                // At 1.0x a mode change is only stored and leaves the chain alone.
+                e.handle(Command::SetSpeed(1.25));
+            }
             let [a, _] = into_gapless_window(&mut e, &events, &mut ring, &dir);
+            let before = e.consumed();
             match case {
                 "seek" => {
                     e.handle(Command::Seek(Duration::from_millis(500)));
@@ -4330,6 +4335,11 @@ mod tests {
             assert_eq!(ended, Some(token), "{case}");
             let played = e.consumed() - e.shared.track_start.load(Ordering::Acquire);
             assert!((played - frames).abs() <= 1, "{case}: {played} frames");
+            if case == "mode" {
+                // Old audio kept in the ring or the chain would be heard before the restart.
+                let heard = e.consumed() - before;
+                assert!((heard - frames).abs() <= 1, "{case}: {heard} frames heard");
+            }
         }
         std::fs::remove_dir_all(dir).unwrap();
     }
