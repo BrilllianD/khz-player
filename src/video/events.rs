@@ -10,6 +10,59 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use crate::audio::dsp::channel_gains;
+use crate::shortcuts::Action;
+
+/// Name of the script message a bound key sends.
+pub(crate) const KEY_MSG: &str = "khz-key";
+
+const VOLUME_UP: Option<Action> = Some(Action::VolumeDelta(0.02));
+const VOLUME_DOWN: Option<Action> = Some(Action::VolumeDelta(-0.02));
+
+/// Every mpv default key that changes speed, volume or mute; `None`: the key does nothing.
+pub(crate) const WINDOW_KEYS: &[(&str, Option<Action>)] = &[
+    ("]", Some(Action::SpeedDelta(1))),
+    ("[", Some(Action::SpeedDelta(-1))),
+    ("BS", Some(Action::SpeedReset)),
+    ("0", VOLUME_UP),
+    ("*", VOLUME_UP),
+    ("KP_MULTIPLY", VOLUME_UP),
+    ("WHEEL_UP", VOLUME_UP),
+    ("VOLUME_UP", VOLUME_UP),
+    ("9", VOLUME_DOWN),
+    ("/", VOLUME_DOWN),
+    ("KP_DIVIDE", VOLUME_DOWN),
+    ("WHEEL_DOWN", VOLUME_DOWN),
+    ("VOLUME_DOWN", VOLUME_DOWN),
+    ("{", None),
+    ("}", None),
+    ("m", None),
+    ("MUTE", None),
+];
+
+/// The action of a window key; `None` for an unknown name too.
+fn window_key(name: &str) -> Option<Action> {
+    WINDOW_KEYS.iter().find(|(k, _)| *k == name)?.1
+}
+
+/// What the player last asked mpv for; `None` until it did.
+#[derive(Default)]
+pub(crate) struct Levels {
+    pub speed: Option<f64>,
+    pub volume: Option<f64>,
+}
+
+impl Levels {
+    /// The value to write back when mpv reports `got` for `name`; `None` when it is right.
+    /// mpv keeps the volume as a 32-bit float, so a small difference counts as equal.
+    pub(crate) fn restore(&self, name: &str, got: f64) -> Option<f64> {
+        let want = match name {
+            "speed" => self.speed,
+            "volume" => self.volume,
+            _ => None,
+        }?;
+        ((want - got).abs() > 1e-3).then_some(want)
+    }
+}
 
 /// What the app learns about the mpv window.
 #[derive(Debug, Clone, PartialEq)]
@@ -29,6 +82,8 @@ pub enum VideoEvent {
     },
     /// The mpv core shut down without the owner asking for it.
     WindowClosed,
+    /// A key pressed in the mpv window.
+    Key(Action),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -60,6 +115,8 @@ pub(crate) enum Raw {
     Shutdown {
         ours: bool,
     },
+    /// The key name from a `KEY_MSG` script message.
+    Key(String),
 }
 
 pub(crate) struct Mapper {
@@ -171,6 +228,8 @@ impl Mapper {
                     out.push(VideoEvent::WindowClosed);
                 }
             }
+            // Whatever the current file: the app decides whether the key applies.
+            Raw::Key(name) => out.extend(window_key(&name).map(VideoEvent::Key)),
         }
         out
     }
@@ -433,6 +492,52 @@ mod tests {
             vec![VideoEvent::WindowClosed]
         );
         assert!(m.feed(Raw::Shutdown { ours: true }).is_empty());
+    }
+
+    #[test]
+    fn window_keys_map_to_actions() {
+        use Action::{SpeedDelta, SpeedReset, VolumeDelta};
+        let keys = [
+            ("]", Some(SpeedDelta(1))),
+            ("[", Some(SpeedDelta(-1))),
+            ("BS", Some(SpeedReset)),
+            ("0", Some(VolumeDelta(0.02))),
+            ("*", Some(VolumeDelta(0.02))),
+            ("KP_MULTIPLY", Some(VolumeDelta(0.02))),
+            ("WHEEL_UP", Some(VolumeDelta(0.02))),
+            ("VOLUME_UP", Some(VolumeDelta(0.02))),
+            ("9", Some(VolumeDelta(-0.02))),
+            ("/", Some(VolumeDelta(-0.02))),
+            ("KP_DIVIDE", Some(VolumeDelta(-0.02))),
+            ("WHEEL_DOWN", Some(VolumeDelta(-0.02))),
+            ("VOLUME_DOWN", Some(VolumeDelta(-0.02))),
+            ("{", None),
+            ("}", None),
+            ("m", None),
+            ("MUTE", None),
+        ];
+        assert_eq!(WINDOW_KEYS.len(), keys.len());
+        let mut m = Mapper::new();
+        for (key, action) in keys {
+            assert!(WINDOW_KEYS.iter().any(|(k, _)| *k == key), "{key}");
+            let want: Vec<_> = action.map(VideoEvent::Key).into_iter().collect();
+            assert_eq!(m.feed(Raw::Key(key.to_string())), want, "{key}");
+        }
+        for key in ["x", ""] {
+            assert!(m.feed(Raw::Key(key.to_string())).is_empty(), "{key:?}");
+        }
+    }
+
+    #[test]
+    fn levels_restore_foreign_values() {
+        let mut l = Levels::default();
+        assert_eq!(l.restore("speed", 4.0), None);
+        assert_eq!(l.restore("volume", 40.0), None);
+        l.speed = Some(1.05);
+        l.volume = Some(73.68062997);
+        assert_eq!(l.restore("speed", 4.0), Some(1.05));
+        assert_eq!(l.restore("volume", 73.68063354492188), None);
+        assert_eq!(l.restore("time-pos", 4.0), None);
     }
 
     #[test]

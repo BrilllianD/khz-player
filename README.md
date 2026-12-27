@@ -166,6 +166,11 @@ only the Arch package, with no Docker, from a dirty or untagged tree.
 | `Alt+V` | Raise the video window |
 | `Alt+3` | File info of the cursor track (or the playing one) |
 
+In the video window `]` `[` and Backspace change the speed, and `0` `*`, the wheel up and the
+volume-up key raise the volume, `9` `/`, the wheel down and the volume-down key lower it, with the
+same steps as in the player; the video shows the new value. `{`, `}`, `m` and the mute key do
+nothing there.
+
 Clicking the playlist gives it keyboard focus (its border turns the accent
 color); clicking the library gives the tree focus the same way (its border turns
 the accent color and the playlist loses it). Ctrl+F also focuses the library tree,

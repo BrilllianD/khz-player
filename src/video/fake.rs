@@ -28,6 +28,7 @@ pub(crate) enum MpvCall {
     },
     SetDevice(Option<String>),
     Raise,
+    ShowText(String),
 }
 
 /// Told of each call as it happens, and `None` when the app's port (from `port`) is dropped.
@@ -149,6 +150,10 @@ impl MpvPort for FakeMpv {
 
     fn raise(&self) {
         self.call(MpvCall::Raise);
+    }
+
+    fn show_text(&self, text: &str) {
+        self.call(MpvCall::ShowText(text.to_string()));
     }
 
     fn position(&self) -> Duration {

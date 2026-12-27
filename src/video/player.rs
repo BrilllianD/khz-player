@@ -12,7 +12,8 @@ use libmpv2::events::{Event, PropertyData};
 use libmpv2::{Format, Mpv, mpv_end_file_reason, mpv_error};
 
 use super::events::{
-    EndReason, Mapper, Raw, VideoEvent, mpv_audio_device, mpv_secs, mpv_sleep_volume,
+    EndReason, KEY_MSG, Levels, Mapper, Raw, VideoEvent, WINDOW_KEYS, mpv_audio_device, mpv_secs,
+    mpv_sleep_volume,
 };
 use super::{MpvPort, hypr};
 
@@ -29,6 +30,9 @@ pub struct VideoPlayer {
     /// only path the app accepts events for. Matching by path can mislabel a fast-failing older
     /// load; see `start_path`.
     last_load: Arc<Mutex<Option<PathBuf>>>,
+    /// The wanted speed and volume. Held while writing them, so the event thread's guard
+    /// cannot put back an older value.
+    levels: Arc<Mutex<Levels>>,
     pos_ms: Arc<AtomicU64>,
     alive: Arc<AtomicBool>,
     closing: Arc<AtomicBool>,
@@ -74,26 +78,40 @@ impl VideoPlayer {
             ("time-pos", Format::Double, 2),
             ("duration", Format::Double, 3),
             ("eof-reached", Format::Flag, 4),
+            ("speed", Format::Double, 5),
+            ("volume", Format::Double, 6),
+            ("mute", Format::Flag, 7),
         ] {
             mpv.observe_property(name, format, id)
                 .map_err(|e| anyhow!("libmpv: observe {name}: {}", error_text(&e)))?;
         }
         // mpv's own Alt+v (secondary subtitles) is dropped so the key means one thing here.
         Self::log("keybind", mpv.command("keybind", &["Alt+v", "ignore"]));
+        // mpv would change speed, volume and mute itself; these keys go to the app instead.
+        for &(key, action) in WINDOW_KEYS {
+            let command = match action {
+                Some(_) => format!("repeatable script-message {KEY_MSG} \"{key}\""),
+                None => "ignore".to_string(),
+            };
+            Self::log("keybind", mpv.command("keybind", &[key, &command]));
+        }
         let mpv = Arc::new(mpv);
         let (tx, rx) = crossbeam_channel::unbounded();
         let last_load = Arc::new(Mutex::new(None));
+        let levels = Arc::new(Mutex::new(Levels::default()));
         let pos_ms = Arc::new(AtomicU64::new(0));
         let alive = Arc::new(AtomicBool::new(true));
         let closing = Arc::new(AtomicBool::new(false));
         let thread = {
             let (mpv, tx, pos_ms) = (mpv.clone(), tx.clone(), pos_ms.clone());
-            let last_load = last_load.clone();
+            let (last_load, levels) = (last_load.clone(), levels.clone());
             let (alive, closing) = (alive.clone(), closing.clone());
             std::thread::Builder::new()
                 .name("mpv-events".into())
                 .spawn(move || {
-                    event_loop(&mpv, &tx, &last_load, &pos_ms, &alive, &closing, &repaint)
+                    event_loop(
+                        &mpv, &tx, &last_load, &levels, &pos_ms, &alive, &closing, &repaint,
+                    )
                 })?
         };
         Ok(VideoPlayer {
@@ -101,6 +119,7 @@ impl VideoPlayer {
             rx,
             tx,
             last_load,
+            levels,
             pos_ms,
             alive,
             closing,
@@ -110,6 +129,10 @@ impl VideoPlayer {
 
     fn alive(&self) -> bool {
         self.alive.load(Ordering::Acquire)
+    }
+
+    fn osd(&self, text: &str) -> libmpv2::Result<()> {
+        self.mpv.command("show-text", &[text])
     }
 
     fn log<T>(what: &str, r: libmpv2::Result<T>) {
@@ -193,13 +216,19 @@ impl MpvPort for VideoPlayer {
     fn set_volume(&self, v: f32, sleep_gain: f32) {
         if self.alive() {
             let volume = mpv_sleep_volume(v, sleep_gain);
+            let mut levels = self.levels.lock().unwrap();
+            levels.volume = Some(volume);
             Self::log("volume", self.mpv.set_property("volume", volume));
         }
     }
 
     fn set_speed(&self, speed: f32, pitch_correction: bool) {
         if self.alive() {
-            Self::log("speed", self.mpv.set_property("speed", f64::from(speed)));
+            let speed = f64::from(speed);
+            let mut levels = self.levels.lock().unwrap();
+            levels.speed = Some(speed);
+            Self::log("speed", self.mpv.set_property("speed", speed));
+            drop(levels);
             Self::log(
                 "audio-pitch-correction",
                 self.mpv
@@ -236,6 +265,12 @@ impl MpvPort for VideoPlayer {
         Self::log("ontop", self.mpv.set_property("ontop", false));
     }
 
+    fn show_text(&self, text: &str) {
+        if self.alive() {
+            Self::log("show-text", self.osd(text));
+        }
+    }
+
     fn position(&self) -> Duration {
         Duration::from_millis(self.pos_ms.load(Ordering::Relaxed))
     }
@@ -257,10 +292,12 @@ impl Drop for VideoPlayer {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn event_loop(
     mpv: &Mpv,
     tx: &Sender<VideoEvent>,
     last_load: &Mutex<Option<PathBuf>>,
+    levels: &Mutex<Levels>,
     pos_ms: &AtomicU64,
     alive: &AtomicBool,
     closing: &AtomicBool,
@@ -299,7 +336,11 @@ fn event_loop(
                     )),
                     false,
                 ),
-                Event::PropertyChange { name, change, .. } => (property(name, change), false),
+                Event::PropertyChange { name, change, .. } => {
+                    guard_levels(mpv, levels, name, &change);
+                    (property(name, change), false)
+                }
+                Event::ClientMessage(args) => (key_message(&args), false),
                 Event::Shutdown => (
                     Some(Raw::Shutdown {
                         ours: closing.load(Ordering::Acquire),
@@ -348,6 +389,32 @@ fn pick_start(live: Option<PathBuf>, last: Option<&PathBuf>) -> Option<PathBuf> 
     live.or_else(|| last.cloned())
 }
 
+/// Undoes a change of speed, volume or mute that the player did not make, as from the mpv
+/// window's menu or console.
+fn guard_levels(mpv: &Mpv, levels: &Mutex<Levels>, name: &str, change: &PropertyData<'_>) {
+    match change {
+        PropertyData::Double(got) => {
+            let levels = levels.lock().unwrap();
+            if let Some(want) = levels.restore(name, *got) {
+                VideoPlayer::log(name, mpv.set_property(name, want));
+            }
+        }
+        // The player never mutes.
+        PropertyData::Flag(true) if name == "mute" => {
+            VideoPlayer::log(name, mpv.set_property(name, false));
+        }
+        _ => {}
+    }
+}
+
+/// The key of a bound window key's script message; other scripts' messages give `None`.
+fn key_message(args: &[&str]) -> Option<Raw> {
+    match args {
+        [name, key] if *name == KEY_MSG => Some(Raw::Key(key.to_string())),
+        _ => None,
+    }
+}
+
 fn property(name: &str, change: PropertyData<'_>) -> Option<Raw> {
     match (name, change) {
         ("pause", PropertyData::Flag(b)) => Some(Raw::Pause(b)),
@@ -393,6 +460,7 @@ fn error_text(e: &libmpv2::Error) -> String {
 mod tests {
     use super::*;
     use crate::audio::decoder::fixtures::ffmpeg_fixture;
+    use crate::shortcuts::Action;
     use crate::video::MpvPort;
     use std::time::Instant;
 
@@ -599,6 +667,130 @@ mod tests {
         let vp = player();
         vp.load(&p, true, Duration::ZERO);
         drop(vp);
+    }
+
+    fn press(vp: &VideoPlayer, command: &str, key: &str) {
+        vp.mpv.command(command, &[key]).expect(command);
+    }
+
+    fn wait_for_key(vp: &VideoPlayer, seen: &mut Vec<VideoEvent>, key: &str, a: Action) {
+        wait_for(vp, seen, key, |e| (e == &VideoEvent::Key(a)).then_some(()));
+    }
+
+    fn keys(seen: &[VideoEvent]) -> Vec<&VideoEvent> {
+        seen.iter()
+            .filter(|e| matches!(e, VideoEvent::Key(_)))
+            .collect()
+    }
+
+    #[test]
+    fn window_keys_reach_the_app() {
+        let vp = player();
+        let mut seen = Vec::new();
+        for &(key, action) in WINDOW_KEYS {
+            match action {
+                Some(a) => {
+                    press(&vp, "keypress", key);
+                    wait_for_key(&vp, &mut seen, key, a);
+                }
+                // Messages arrive in order: one from `key` would come before that of `]`.
+                None => {
+                    press(&vp, "keypress", key);
+                    press(&vp, "keypress", "]");
+                    wait_for_key(&vp, &mut seen, key, Action::SpeedDelta(1));
+                }
+            }
+            assert!(keys(&seen).is_empty(), "{key}: {seen:?}");
+        }
+    }
+
+    #[test]
+    fn held_window_key_repeats() {
+        let vp = player();
+        let mut seen = Vec::new();
+        press(&vp, "keydown", "]");
+        for i in 1..=3 {
+            wait_for(&vp, &mut seen, &format!("event {i} of the held key"), |e| {
+                (e == &VideoEvent::Key(Action::SpeedDelta(1))).then_some(())
+            });
+        }
+        press(&vp, "keyup", "]");
+    }
+
+    /// The text of `field` in one object of mpv's JSON.
+    fn json_string(object: &str, field: &str) -> Option<String> {
+        let mut chars = object.split_once(&format!("\"{field}\":\""))?.1.chars();
+        let mut out = String::new();
+        loop {
+            match chars.next()? {
+                '"' => return Some(out),
+                '\\' => out.push(chars.next()?),
+                c => out.push(c),
+            }
+        }
+    }
+
+    #[test]
+    fn every_default_level_key_is_bound() {
+        let vp = player();
+        let json = vp.mpv.get_property::<String>("input-bindings").unwrap();
+        let bindings: Vec<(String, String)> = json
+            .split("},{")
+            .filter_map(|o| Some((json_string(o, "key")?, json_string(o, "cmd")?)))
+            .collect();
+        let level: Vec<&str> = bindings
+            .iter()
+            .filter(|(_, cmd)| ["speed", "volume", "mute"].iter().any(|w| cmd.contains(w)))
+            .map(|(key, _)| key.as_str())
+            .collect();
+        assert!(level.len() >= 10, "{level:?}");
+        for key in level {
+            assert!(WINDOW_KEYS.iter().any(|(k, _)| *k == key), "{key} unbound");
+        }
+        for (key, _) in WINDOW_KEYS.iter().filter(|(_, a)| a.is_none()) {
+            assert!(
+                bindings.iter().any(|(k, c)| k == key && c == "ignore"),
+                "{key} not ignored"
+            );
+        }
+    }
+
+    #[test]
+    fn show_text_is_accepted() {
+        assert_eq!(player().osd("Volume: 52%"), Ok(()));
+    }
+
+    #[test]
+    fn foreign_level_changes_are_undone() {
+        let vp = player();
+        vp.set_speed(1.25, true);
+        vp.set_volume(0.5, 1.0);
+        for (command, args) in [
+            ("set", ["speed", "4"].as_slice()),
+            ("add", &["volume", "20"]),
+            ("cycle", &["mute"]),
+        ] {
+            vp.mpv.command(command, args).expect(command);
+        }
+        let want = mpv_sleep_volume(0.5, 1.0);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let speed = vp.mpv.get_property::<f64>("speed").unwrap();
+            let volume = vp.mpv.get_property::<f64>("volume").unwrap();
+            let mute = vp.mpv.get_property::<bool>("mute").unwrap();
+            if speed == 1.25 && (volume - want).abs() < 0.01 && !mute {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "speed {speed}, volume {volume} (want {want}), mute {mute}"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        // The player's own change stays.
+        vp.set_speed(0.75, true);
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(vp.mpv.get_property::<f64>("speed"), Ok(0.75));
     }
 
     /// mpv keeps the speed and the pitch flag across a load; later changes apply live.

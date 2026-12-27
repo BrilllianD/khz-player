@@ -37,7 +37,7 @@ src/
   download.rs        yt-dlp argv, `KHZ|` line parser, process-group cancel, per-job temp dir, tool probe
   dialog.rs          portal file and folder dialogs on their own thread
   video/mod.rs       VideoPlayer API, VideoEvent
-  video/events.rs    pure mpv event mapping, volume and device mapping
+  video/events.rs    pure mpv event mapping, window keys, volume and device mapping
   video/fake.rs      test only: `MpvPort` that logs calls and replays queued events
   video/player.rs    libmpv core with its own window, app-id `khz-player-video`; stub without feature `video`
   video/hypr.rs      focuses the video window through Hyprland's control socket
@@ -187,7 +187,7 @@ Omarchy mapping: bg=background, bg_dark=dark_background, bg_darker=darker_backgr
 Watch parent `~/.local/state/omarchy/current/` NonRecursive (symlink swapped atomically); re-resolve path on each reload.
 
 ### Shortcuts (only when `!ctx.wants_keyboard_input()`)
-Z prev, X play, C pause, V stop, B next, Space toggle, L add files (file dialog), J jump dialog, Ctrl+F library search, Ctrl+PgDn / Ctrl+PgUp next / previous playlist, Ctrl+P settings, +/= and - vol ±2%, Left/Right ±5 s, Up/Down vol ±2% when the playlist is not focused (while focused: Up/Down cursor, Shift extends, PgUp/PgDn page, Home/End ends, Ctrl+Up/Down reorder selected, Delete remove selected, Enter play the cursor row (or first selected), Q queue, Ctrl+A select all; `PLAYLIST_BINDINGS`, consumed first; focus is set by a primary press in the CentralPanel), R repeat cycle Off/All/One, S shuffle, Alt+G EQ, Alt+E playlist, Alt+L library, Alt+3 file info, Ctrl+T elapsed/remaining time, Ctrl+V stop after current (fired on the V release when no plain V press preceded it: egui-winit turns the press into Paste), Ctrl+S sleep timer, Ctrl+D double size, Ctrl+L download URL, ] / [ speed ±0.05 (pitch per `speed_mode`), Backspace speed 1.0, Alt+V raise video window. Toggles ignore key repeat (only seek, volume, cursor and block moves repeat).
+Z prev, X play, C pause, V stop, B next, Space toggle, L add files (file dialog), J jump dialog, Ctrl+F library search, Ctrl+PgDn / Ctrl+PgUp next / previous playlist, Ctrl+P settings, +/= and - vol ±2%, Left/Right ±5 s, Up/Down vol ±2% when the playlist is not focused (while focused: Up/Down cursor, Shift extends, PgUp/PgDn page, Home/End ends, Ctrl+Up/Down reorder selected, Delete remove selected, Enter play the cursor row (or first selected), Q queue, Ctrl+A select all; `PLAYLIST_BINDINGS`, consumed first; focus is set by a primary press in the CentralPanel), R repeat cycle Off/All/One, S shuffle, Alt+G EQ, Alt+E playlist, Alt+L library, Alt+3 file info, Ctrl+T elapsed/remaining time, Ctrl+V stop after current (fired on the V release when no plain V press preceded it: egui-winit turns the press into Paste), Ctrl+S sleep timer, Ctrl+D double size, Ctrl+L download URL, ] / [ speed ±0.05 (pitch per `speed_mode`), Backspace speed 1.0, Alt+V raise video window. In the video window mpv gets the keys; `WINDOW_KEYS` (`video/events.rs`) is the table of those sent to the app or ignored. Toggles ignore key repeat (only seek, volume, cursor and block moves repeat).
 
 ## Persistence
 

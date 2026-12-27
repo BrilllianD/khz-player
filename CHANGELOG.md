@@ -38,6 +38,9 @@
   limit. The limit counts the smaller side of the picture, so a portrait video may be 1080x1920,
   and a video that exists only above the limit is downloaded at its smallest size. Above 1080, and
   for very wide videos, the file may be VP9 or AV1 instead of H.264.
+- The speed and volume keys and the wheel in the video window now act through the player, with
+  its steps, and the video shows the new value; the shown speed and volume stay right. `{`, `}`,
+  `m` and the mute key do nothing there.
 
 ## 0.6.1 — 2026-12-24
 

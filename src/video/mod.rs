@@ -22,6 +22,8 @@ pub trait MpvPort {
     fn set_speed(&self, speed: f32, pitch_correction: bool);
     fn set_device(&self, dev: Option<&str>);
     fn raise(&self);
+    /// Shows `text` over the video for a moment.
+    fn show_text(&self, text: &str);
     fn position(&self) -> Duration;
     fn poll(&self) -> Vec<VideoEvent>;
 }
@@ -86,6 +88,9 @@ mod stub {
             match self.never {}
         }
         fn raise(&self) {
+            match self.never {}
+        }
+        fn show_text(&self, _text: &str) {
             match self.never {}
         }
         fn position(&self) -> Duration {

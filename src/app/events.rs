@@ -178,6 +178,16 @@ impl App {
                     self.set_state(PlayerState::Stopped);
                     break;
                 }
+                VideoEvent::Key(a) => {
+                    let ctx = self.ctx.clone();
+                    self.dispatch(&ctx, a);
+                    // Read after the action: the text shows the new value.
+                    if let Some(v) = &self.video
+                        && let Some(text) = key_text(a, &self.cfg)
+                    {
+                        v.show_text(&text);
+                    }
+                }
             }
         }
         if length_changed {
@@ -653,7 +663,17 @@ fn engine_event_applies(backend: Backend, ev: &Event) -> bool {
     backend == Backend::Engine || matches!(ev, Event::Error { .. } | Event::LoadFailed { .. })
 }
 
-/// Whether a video event concerns the track `cur` that the app believes is loaded.
+/// What the video shows after a window key's action.
+fn key_text(a: Action, cfg: &Config) -> Option<String> {
+    match a {
+        Action::SpeedDelta(_) | Action::SpeedReset => Some(format!("Speed: {:.2}x", cfg.speed)),
+        Action::VolumeDelta(_) => Some(format!("Volume: {:.0}%", cfg.volume * 100.0)),
+        _ => None,
+    }
+}
+
+/// Whether a video event concerns the track `cur` that the app believes is loaded. A key of
+/// the video window applies to any loaded track.
 fn video_event_applies(ev: &VideoEvent, cur: Option<&Path>) -> bool {
     match ev {
         VideoEvent::Started(p) | VideoEvent::Ended { path: p, .. } => cur == Some(p.as_path()),
@@ -868,6 +888,82 @@ mod routing_tests {
             assert_eq!(app.state, state);
         }
         assert!(generations[0] < generations[1], "{generations:?}");
+    }
+
+    #[test]
+    fn video_window_keys_act_through_the_player() {
+        use crate::library::ReplayGain;
+        use crate::video::MpvCall;
+
+        let (mut app, ports) = App::for_test(Config::default(), None);
+        let v = PathBuf::from("/m/v.mkv");
+        app.video_probe.insert(v.clone(), true);
+        app.t_load(v, true, ReplayGain::default());
+        ports.video.take_calls();
+        let updates = || std::iter::from_fn(|| ports.mpris.try_recv().ok()).collect::<Vec<_>>();
+        updates();
+        let press = |app: &mut App, a: Action| {
+            ports.video.emit(VideoEvent::Key(a));
+            app.handle_video_events();
+            ports.video.take_calls()
+        };
+        let text = |t: &str| MpvCall::ShowText(t.to_string());
+
+        let calls = press(&mut app, Action::SpeedDelta(1));
+        assert_eq!(app.cfg.speed, 1.05);
+        assert!(
+            matches!(&calls[..], [MpvCall::SetSpeed { speed, .. }, t]
+                if *speed == 1.05 && *t == text("Speed: 1.05x")),
+            "{calls:?}"
+        );
+        let rate = mpris::rate_of(1.05);
+        assert!(
+            updates()
+                .iter()
+                .any(|u| matches!(u, MprisUpdate::Rate(r) if *r == rate))
+        );
+
+        let before = app.cfg.volume;
+        let calls = press(&mut app, Action::VolumeDelta(-0.02));
+        assert!((before - app.cfg.volume - 0.02).abs() < 1e-6);
+        assert!(
+            matches!(&calls[..], [MpvCall::SetVolume { volume, .. }, t]
+                if *volume == app.cfg.volume && *t == text("Volume: 78%")),
+            "{calls:?}"
+        );
+        assert!(
+            updates()
+                .iter()
+                .any(|u| matches!(u, MprisUpdate::Volume(_)))
+        );
+
+        app.speed_action(Action::SetSpeed(2.0));
+        ports.video.take_calls();
+        assert_eq!(
+            press(&mut app, Action::SpeedDelta(1)),
+            [text("Speed: 2.00x")]
+        );
+
+        app.set_volume(0.5);
+        app.speed_action(Action::SpeedReset);
+        app.for_each_player(|p| p.set_sleep_gain(0.5, 0.5));
+        let calls = ports.video.take_calls();
+        assert!(
+            !calls.is_empty() && !calls.iter().any(|c| matches!(c, MpvCall::ShowText(_))),
+            "{calls:?}"
+        );
+
+        let (speed, volume) = (app.cfg.speed, app.cfg.volume);
+        let cur = app.video_cur.take();
+        for a in [Action::SpeedDelta(1), Action::VolumeDelta(0.02)] {
+            assert_eq!(press(&mut app, a), [], "no loaded video");
+        }
+        app.video_cur = cur;
+        app.backend = Backend::Engine;
+        for a in [Action::SpeedDelta(1), Action::VolumeDelta(0.02)] {
+            assert_eq!(press(&mut app, a), [], "audio backend");
+        }
+        assert_eq!((app.cfg.speed, app.cfg.volume), (speed, volume));
     }
 
     #[test]
@@ -1306,6 +1402,7 @@ mod routing_tests {
             VideoEvent::Paused(true),
             VideoEvent::Duration(Duration::ZERO),
             VideoEvent::Seeked(Duration::ZERO),
+            VideoEvent::Key(Action::SpeedReset),
         ] {
             assert!(video_event_applies(&ev, Some(&a)));
             assert!(!video_event_applies(&ev, None));
