@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Selected items are visible in themes whose selection colour is almost the background, such as
+  rose-pine: the colour is moved toward the text colour.
 - The playlist's menus and tooltips, and its prompts (new, rename, type a path, import, export,
   download), follow the playlist text size; a menu higher than the window scrolls.
 - At playlist text sizes above 12 the footer puts the track totals and the selection on a second

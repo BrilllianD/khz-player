@@ -24,15 +24,40 @@ pub struct Theme {
     pub peak: Color32,
     pub warn: Color32,
     pub dark: bool,
+    /// Translucent tints painted over a list background: odd row, hovered row, current track.
+    pub row_alt: Color32,
+    pub row_hover: Color32,
+    pub row_current: Color32,
 }
+
+/// What a list row is, for [`Theme::row_fill`].
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct RowState {
+    pub selected: bool,
+    pub hovered: bool,
+    pub current: bool,
+    pub odd: bool,
+}
+
+/// How far each row colour stands from the list background (`distance`).
+const STRIPE_DISTANCE: f32 = 12.0;
+const HOVER_DISTANCE: f32 = 28.0;
+const CURRENT_DISTANCE: f32 = 44.0;
+/// How far a selected row stands from every other row ground.
+const SELECTION_DISTANCE: f32 = 20.0;
 
 const fn hex(v: u32) -> Color32 {
     Color32::from_rgb((v >> 16) as u8, (v >> 8) as u8, v as u8)
 }
 
 impl Theme {
+    /// Contrast floor for names (WCAG AA).
+    pub const TEXT_CONTRAST: f32 = 4.5;
+    /// Contrast floor for numbers, marks and greyed names (WCAG for graphics).
+    pub const MARK_CONTRAST: f32 = 3.0;
+
     pub fn winamp() -> Self {
-        Self {
+        let mut t = Self {
             name: "winamp".into(),
             bg: hex(0x000000),
             bg_dark: hex(0x000000),
@@ -51,7 +76,12 @@ impl Theme {
             peak: hex(0xc0c0c0),
             warn: hex(0xff4040),
             dark: true,
-        }
+            row_alt: Color32::TRANSPARENT,
+            row_hover: Color32::TRANSPARENT,
+            row_current: Color32::TRANSPARENT,
+        };
+        t.finish_rows();
+        t
     }
 
     /// Parses Omarchy `colors.toml`. Non-hex values are skipped and each missing
@@ -96,7 +126,87 @@ impl Theme {
             anyhow::bail!("no usable colors");
         }
         t.dark = mode_dark(table.get("mode").and_then(|v| v.as_str()), t.bg);
+        t.finish_rows();
         Ok(t)
+    }
+
+    /// Computes the row tints from the palette, then moves a `selection` that is too close to
+    /// another row ground toward `text`.
+    fn finish_rows(&mut self) {
+        let bgs = [self.bg, self.bg_darker];
+        // Just opaque enough to move the closer background by `target`, at most half opaque.
+        let tint = |color: Color32, target: f32| {
+            let near = bgs
+                .iter()
+                .map(|&bg| distance(bg.blend(color), bg))
+                .fold(f32::INFINITY, f32::min);
+            color.gamma_multiply((target / near.max(1.0)).min(0.5))
+        };
+        self.row_alt = tint(self.text, STRIPE_DISTANCE);
+        self.row_hover = tint(self.text, HOVER_DISTANCE);
+        self.row_current = tint(self.accent, CURRENT_DISTANCE);
+
+        let grounds = bgs.map(|bg| {
+            [
+                bg,
+                bg.blend(self.row_alt),
+                bg.blend(self.row_hover),
+                bg.blend(self.row_current),
+            ]
+        });
+        let apart = |c: &Color32| {
+            bgs.iter().all(|&bg| {
+                grounds
+                    .as_flattened()
+                    .iter()
+                    .all(|&other| distance(bg.blend(*c), other) >= SELECTION_DISTANCE)
+            })
+        };
+        if let Some(c) = (0..=20)
+            .map(|i| self.selection.lerp_to_gamma(self.text, i as f32 / 20.0))
+            .find(apart)
+        {
+            self.selection = c;
+        }
+    }
+
+    /// The one fill of a list row, painted over the list background.
+    pub fn row_fill(&self, s: RowState) -> Option<Color32> {
+        if s.selected {
+            Some(self.selection)
+        } else if s.hovered {
+            Some(self.row_hover)
+        } else if s.current {
+            Some(self.row_current)
+        } else if s.odd {
+            Some(self.row_alt)
+        } else {
+            None
+        }
+    }
+
+    /// `fg`, pushed toward white or black only as far as `min` contrast on `ground` needs.
+    pub fn readable(fg: Color32, ground: Color32, min: f32) -> Color32 {
+        let pole = if contrast(Color32::WHITE, ground) > contrast(Color32::BLACK, ground) {
+            Color32::WHITE
+        } else {
+            Color32::BLACK
+        };
+        (0..=16)
+            .map(|i| fg.lerp_to_gamma(pole, i as f32 / 16.0))
+            .find(|&c| contrast(ground.blend(c), ground) >= min)
+            .unwrap_or(pole)
+    }
+
+    /// Winamp, a dark and a light Omarchy theme.
+    #[cfg(test)]
+    pub(crate) fn test_palettes() -> [Theme; 3] {
+        let omarchy = |text, name| Self::from_omarchy(text, name).expect("test palette");
+        [
+            Self::winamp(),
+            omarchy(OSAKA, "osaka-jade"),
+            omarchy(ROSE_PINE, "rose-pine"),
+        ]
     }
 
     pub fn omarchy_dir() -> Option<PathBuf> {
@@ -243,11 +353,27 @@ fn luminance(c: Color32) -> f32 {
     (0.2126 * c.r() as f32 + 0.7152 * c.g() as f32 + 0.0722 * c.b() as f32) / 255.0
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+/// Euclidean distance of two opaque colours in 8-bit sRGB.
+fn distance(a: Color32, b: Color32) -> f32 {
+    [(a.r(), b.r()), (a.g(), b.g()), (a.b(), b.b())]
+        .into_iter()
+        .map(|(x, y)| (f32::from(x) - f32::from(y)).powi(2))
+        .sum::<f32>()
+        .sqrt()
+}
 
-    const OSAKA: &str = r##"
+/// WCAG contrast ratio of two opaque colours, 1 to 21.
+pub(crate) fn contrast(a: Color32, b: Color32) -> f32 {
+    let relative = |c: Color32| {
+        let l = egui::Rgba::from(c);
+        0.2126 * l.r() + 0.7152 * l.g() + 0.0722 * l.b()
+    };
+    let (a, b) = (relative(a), relative(b));
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+
+#[cfg(test)]
+const OSAKA: &str = r##"
 mode = "dark"
 accent = "#509475"
 selection = "#32473B"
@@ -265,6 +391,29 @@ green = "#549e6a"
 bright_yellow = "#E5C736"
 hyprland_active_border = "rgba(509475ee) 45deg"
 "##;
+
+#[cfg(test)]
+const ROSE_PINE: &str = r##"
+mode = "light"
+accent = "#56949f"
+selection = "#dfdad9"
+muted = "#cecacd"
+background = "#faf4ed"
+dark_background = "#ede7e1"
+darker_background = "#e1dbd5"
+lighter_background = "#f2e9e1"
+foreground = "#575279"
+dark_foreground = "#9893a5"
+light_foreground = "#6e6a86"
+bright_foreground = "#575279"
+red = "#b4637a"
+green = "#286983"
+bright_yellow = "#ea9d34"
+"##;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
 
     #[test]
     fn parses_osaka_jade() {
@@ -318,5 +467,142 @@ hyprland_active_border = "rgba(509475ee) 45deg"
         assert_eq!(parse_hex("ff0000"), None);
         assert_eq!(parse_hex("#ff00"), None);
         assert_eq!(parse_hex("#ééé"), None);
+    }
+
+    /// Grounds of the plain, striped, hovered, current and selected row on `bg`.
+    fn grounds(t: &Theme, bg: Color32) -> [Color32; 5] {
+        [
+            bg,
+            bg.blend(t.row_alt),
+            bg.blend(t.row_hover),
+            bg.blend(t.row_current),
+            bg.blend(t.selection),
+        ]
+    }
+
+    fn assert_tints_visible(t: &Theme) {
+        for bg in [t.bg, t.bg_darker] {
+            let [plain, alt, hover, current, _] = grounds(t, bg);
+            for (what, a, b, min) in [
+                ("alt/plain", alt, plain, 10.0),
+                ("hover/plain", hover, plain, 24.0),
+                ("current/plain", current, plain, 36.0),
+            ] {
+                let d = distance(a, b);
+                assert!(d >= min, "{} on {bg:?}: {what} {d} < {min}", t.name);
+            }
+        }
+    }
+
+    fn assert_rows_distinct(t: &Theme) {
+        assert_tints_visible(t);
+        for bg in [t.bg, t.bg_darker] {
+            let [plain, alt, hover, current, selected] = grounds(t, bg);
+            for (what, a, b, min) in [
+                ("hover/alt", hover, alt, 14.0),
+                ("hover/current", hover, current, 14.0),
+                ("selected/plain", selected, plain, 18.0),
+                ("selected/alt", selected, alt, 18.0),
+                ("selected/hover", selected, hover, 18.0),
+                ("selected/current", selected, current, 18.0),
+            ] {
+                let d = distance(a, b);
+                assert!(d >= min, "{} on {bg:?}: {what} {d} < {min}", t.name);
+            }
+        }
+    }
+
+    #[test]
+    fn row_colours_are_distinct_in_every_test_palette() {
+        let palettes = Theme::test_palettes();
+        for t in &palettes {
+            assert_rows_distinct(t);
+        }
+        let [winamp, osaka, rose] = palettes;
+        assert_eq!(winamp.selection, hex(0x0000c6));
+        assert_eq!(osaka.selection, hex(0x32473b));
+        assert_ne!(rose.selection, hex(0xdfdad9));
+    }
+
+    #[test]
+    fn translucent_selection_is_separated_after_blending() {
+        let text = ROSE_PINE.replace("#dfdad9", "#dfdad940");
+        assert_rows_distinct(&Theme::from_omarchy(&text, "translucent").unwrap());
+    }
+
+    #[test]
+    fn row_tints_follow_the_merged_palette() {
+        let t = Theme::from_omarchy("background = \"#ffffff\"\n", "white").unwrap();
+        let w = Theme::winamp();
+        assert_ne!(t.row_alt, w.row_alt);
+        assert_ne!(t.row_hover, w.row_hover);
+        assert_ne!(t.row_current, w.row_current);
+        assert_tints_visible(&t);
+    }
+
+    #[test]
+    fn row_tints_stay_translucent_when_text_is_the_background() {
+        let text = "background = \"#000000\"\nforeground = \"#000000\"\naccent = \"#000000\"\n";
+        let t = Theme::from_omarchy(text, "blank").unwrap();
+        for tint in [t.row_alt, t.row_hover, t.row_current] {
+            assert!(tint.a() <= 128, "{tint:?}");
+        }
+    }
+
+    #[test]
+    fn row_fill_takes_the_first_state_that_applies() {
+        let t = Theme::winamp();
+        let (sel, hov, cur, alt) = (
+            Some(t.selection),
+            Some(t.row_hover),
+            Some(t.row_current),
+            Some(t.row_alt),
+        );
+        // selected, hovered, current, odd
+        let table = [
+            (false, false, false, false, None),
+            (false, false, false, true, alt),
+            (false, false, true, false, cur),
+            (false, false, true, true, cur),
+            (false, true, false, false, hov),
+            (false, true, false, true, hov),
+            (false, true, true, false, hov),
+            (false, true, true, true, hov),
+            (true, false, false, false, sel),
+            (true, false, false, true, sel),
+            (true, false, true, false, sel),
+            (true, false, true, true, sel),
+            (true, true, false, false, sel),
+            (true, true, false, true, sel),
+            (true, true, true, false, sel),
+            (true, true, true, true, sel),
+        ];
+        for (selected, hovered, current, odd, fill) in table {
+            let s = RowState {
+                selected,
+                hovered,
+                current,
+                odd,
+            };
+            assert_eq!(t.row_fill(s), fill, "{s:?}");
+        }
+    }
+
+    #[test]
+    fn readable_moves_only_a_weak_colour() {
+        let (white, black) = (Color32::WHITE, Color32::BLACK);
+        assert!((contrast(black, white) - 21.0).abs() < 0.1);
+        assert_eq!(Theme::readable(black, white, Theme::TEXT_CONTRAST), black);
+
+        // A mid-grey ground, and a dark one as a light theme's selection may be.
+        for ground in [hex(0x767676), hex(0x26233a)] {
+            let c = Theme::readable(ground, ground, Theme::TEXT_CONTRAST);
+            assert!(contrast(c, ground) >= Theme::TEXT_CONTRAST, "{ground:?}");
+        }
+
+        let t = Theme::winamp();
+        assert!(contrast(t.muted, t.selection) < Theme::MARK_CONTRAST);
+        let fixed = Theme::readable(t.muted, t.selection, Theme::MARK_CONTRAST);
+        assert!(contrast(fixed, t.selection) >= Theme::MARK_CONTRAST);
     }
 }

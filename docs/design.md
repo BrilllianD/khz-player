@@ -185,8 +185,11 @@ Fonts: try `config.font_path`, JetBrainsMono NF, CaskaydiaMono NF, then `fc-matc
 ### Theme
 ```rust
 pub struct Theme { bg, bg_dark, bg_darker, panel, frame, text, text_dim, text_bright, digits,
-                   accent, selection, muted, spectrum_lo, spectrum_hi, peak, warn: Color32, dark: bool }
+                   accent, selection, muted, spectrum_lo, spectrum_hi, peak, warn: Color32, dark: bool,
+                   row_alt, row_hover, row_current: Color32 }
 ```
+`row_alt`, `row_hover` and `row_current` are translucent row tints computed when the theme is built, not read from the file: `text`, `text` and `accent`, each made just opaque enough to move both list backgrounds (`bg`, `bg_darker`) by 12, 28 and 44 (Euclidean distance in 8-bit sRGB), at most half opaque. A `selection` closer than 20 to any plain, striped, hovered or current ground is then moved toward `text` until it is not, so the loaded value may differ from the file's.
+
 Omarchy mapping: bg=background, bg_dark=dark_background, bg_darker=darker_background, panel=lighter_background, frame=muted, text=foreground, text_dim=dark_foreground, text_bright=bright_foreground, digits/accent=accent, selection=selection, spectrum_lo=green, spectrum_hi=bright_yellow, peak=light_foreground, warn=red. Parse as `toml::Table`, accept only `#rrggbb[aa]` strings, skip others (e.g. `hyprland_active_border = "rgba(...) 45deg"`), per-role fallback. Winamp fallback: bg `#000000`, panel `#1e2a3a`, frame `#3b4b6b`, text/digits/accent `#00ff00`, selection `#0000c6`, muted `#5a6a8a`, spectrum `#00ff00`→`#ffff00`, peak `#c0c0c0`.
 
 Watch parent `~/.local/state/omarchy/current/` NonRecursive (symlink swapped atomically); re-resolve path on each reload.
