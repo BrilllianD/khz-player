@@ -14,3 +14,11 @@ why: User wants quality and consistency: portrait gets 1080x1920; supersedes the
 evidence: measured: 09AECdjuZW0 137+140 at 1080; when every format is above the limit yt-dlp takes the smallest, the filter failed
 result: open
 
+## 2026-12-27T01:41:54Z — Bronnikov Aleksandr
+
+phase: -
+decision: The height limit moved from the -f filter into the sort (res:<limit>), counted on the smaller side; no hard limit and no stereo preference
+why: The filter counted height only and the codec sort ranked 360p format 18 above 1080p; portrait and landscape now get the same quality (user decision 2026-12-27 per the plan)
+evidence: measured: yt-dlp 2026.12.12 picks 137+140 or 299+258 at 1080p H.264 with AAC on all four test videos
+result: open
+
