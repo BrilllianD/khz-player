@@ -5,8 +5,8 @@
 - Settings, Appearance has an "Interface scale" slider from 0.75x to 2x (`ui_scale` in
   `config.toml`). Double size doubles the chosen scale, `Ctrl+0` returns to 1 with double size
   off, and Settings now fits a small window.
-- Double size and a restart no longer replace the saved window size when the window is tiled or
-  does not fit the screen.
+- Double size, a restart and showing or hiding the equalizer, playlist or library no longer
+  replace the saved window size when the window is tiled or does not fit the screen.
 
 ## 0.6.2 — 2026-12-27
 

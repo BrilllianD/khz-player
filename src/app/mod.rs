@@ -46,7 +46,8 @@ pub use ui_state::UiState;
 pub use ui_state::{Act, ScrollMode, TreeKey, tree_key};
 
 pub const DOUBLE_ZOOM: f32 = 2.0;
-/// Longest wait after a zoom change for the window to reach its target size.
+/// Longest wait after a start, a zoom change or a resize request for the window to reach its
+/// target size.
 const ZOOM_SETTLE: Duration = Duration::from_secs(2);
 const TOAST_TIME: Duration = Duration::from_secs(5);
 
@@ -827,6 +828,8 @@ impl App {
         // Remember the playlist height so it comes back the same size.
         let size = self.target_size();
         ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
+        // The size that comes of this request is not the user's choice.
+        self.zoom_settle = Some(Instant::now() + ZOOM_SETTLE);
         self.mark_cfg();
     }
 

@@ -150,13 +150,13 @@ impl App {
         zoom(&self.cfg) > 1.0 && (room.x < need.x || room.y < need.y)
     }
 
-    /// True while a zoom change is applied or the window is still growing to it.
+    /// True while a zoom change is applied or the window is still taking a requested size.
     pub fn window_settling(&self) -> bool {
         self.zoom_pending || self.zoom_settle.is_some()
     }
 }
 
-/// After a zoom change the window may still be mid-resize: settled once its
+/// After a zoom change or a resize request the window may still be mid-resize: settled once its
 /// content size is within 2 px of the wanted size on both axes, or at `deadline`.
 pub(super) fn zoom_settled(
     content: egui::Vec2,
@@ -636,6 +636,77 @@ mod tests {
                     saved_size(&app),
                     (Some(window.px.x), Some(window.px.y)),
                     "{state}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn panel_toggle_keeps_saved_size() {
+        let screen = Some(egui::vec2(1920.0, 1080.0));
+        let windows = [
+            ("floating", None),
+            ("tiled", Some(egui::vec2(950.0, 1040.0))),
+        ];
+        let panels = [
+            ("playlist", egui::Key::E),
+            ("equalizer", egui::Key::G),
+            ("library", egui::Key::L),
+        ];
+        for (name, tile) in windows {
+            for (panel, key) in panels {
+                let state = format!("{name}, {panel}");
+                let mut cfg = config_with_saved_window();
+                cfg.show_library = false;
+                let (mut app, _ports) = App::for_test(cfg, None);
+                let original = saved_window(&app);
+                let (mut window, ctx) = FakeWindow::start(&mut app, screen, tile);
+                let start_px = window.px;
+                // Settles on the real clock: a toggle's wait does not start from a test's `now`.
+                let stage = |app: &mut App, window: &mut FakeWindow, events, what| {
+                    let now = Instant::now();
+                    window.frame(app, &ctx, now, events);
+                    window.run(app, &ctx, now);
+                    window.run(app, &ctx, now + LATER);
+                    assert!(!app.window_settling(), "{state}: {what}");
+                    assert_eq!(saved_window(app), original, "{state}: {what}");
+                };
+                let toggle = || {
+                    let mut release = key_press(key, egui::Modifiers::ALT);
+                    if let egui::Event::Key { pressed, .. } = &mut release {
+                        *pressed = false;
+                    }
+                    vec![
+                        egui::Event::ModifiersChanged(egui::Modifiers::ALT),
+                        key_press(key, egui::Modifiers::ALT),
+                        release,
+                        egui::Event::ModifiersChanged(egui::Modifiers::NONE),
+                    ]
+                };
+                let shown =
+                    |app: &App| (app.cfg.show_eq, app.cfg.show_playlist, app.cfg.show_library);
+                let at_start = shown(&app);
+                stage(&mut app, &mut window, Vec::new(), "start");
+                app.cfg.double_size = true;
+                stage(&mut app, &mut window, Vec::new(), "double size");
+                stage(&mut app, &mut window, toggle(), "toggle");
+                assert_ne!(shown(&app), at_start, "{state}");
+                stage(&mut app, &mut window, toggle(), "toggle back");
+                assert_eq!(shown(&app), at_start, "{state}");
+                app.cfg.double_size = false;
+                stage(&mut app, &mut window, Vec::new(), "double size off");
+                if tile.is_some() {
+                    continue;
+                }
+                stage(&mut app, &mut window, toggle(), "toggle at scale 1");
+                stage(&mut app, &mut window, toggle(), "toggle back at scale 1");
+                assert_eq!(window.px, start_px, "{state}");
+                window.px += egui::vec2(100.0, 100.0);
+                window.run(&mut app, &ctx, Instant::now() + LATER);
+                assert_eq!(
+                    saved_size(&app),
+                    (Some(window.px.x), Some(window.px.y)),
+                    "{state}: user resize"
                 );
             }
         }
