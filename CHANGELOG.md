@@ -19,6 +19,7 @@
   track when opening takes longer than a moment.
 - The spectrum bars and the scope come to rest when no sound arrives, for example while a slow
   file opens, instead of standing still.
+- A stuck video no longer freezes the window when another file is picked or the player is closed.
 
 ## 0.6.2 — 2026-12-27
 

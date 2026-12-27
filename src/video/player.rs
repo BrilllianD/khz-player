@@ -15,12 +15,14 @@ use super::events::{
     EndReason, KEY_MSG, Levels, Mapper, Raw, VideoEvent, WINDOW_KEYS, mpv_audio_device, mpv_secs,
     mpv_sleep_volume,
 };
-use super::{MpvPort, hypr};
+use super::{Closer, MpvPort, hypr};
 
 const WAIT_SECS: f64 = 0.5;
 
 pub struct VideoPlayer {
-    mpv: Arc<Mpv>,
+    /// Taken only by `drop`, which closes it through `closer`.
+    mpv: Option<Arc<Mpv>>,
+    closer: Closer,
     rx: Receiver<VideoEvent>,
     /// For events made on the caller's side (a path mpv cannot be given).
     tx: Sender<VideoEvent>,
@@ -41,12 +43,16 @@ pub struct VideoPlayer {
 
 impl VideoPlayer {
     /// Creates the mpv core and its event thread. The window appears with the first file.
-    pub fn new(repaint: egui::Context) -> anyhow::Result<Self> {
-        Self::with_options(repaint, &[])
+    pub fn new(repaint: egui::Context, closer: Closer) -> anyhow::Result<Self> {
+        Self::with_options(repaint, closer, &[])
     }
 
     /// `extra` options are applied after the defaults (tests use them for a null output).
-    fn with_options(repaint: egui::Context, extra: &[(&str, &str)]) -> anyhow::Result<Self> {
+    fn with_options(
+        repaint: egui::Context,
+        closer: Closer,
+        extra: &[(&str, &str)],
+    ) -> anyhow::Result<Self> {
         let mpv = Mpv::with_initializer(|init| {
             for (k, v) in [
                 ("ytdl", "no"),
@@ -115,7 +121,8 @@ impl VideoPlayer {
                 })?
         };
         Ok(VideoPlayer {
-            mpv,
+            mpv: Some(mpv),
+            closer,
             rx,
             tx,
             last_load,
@@ -127,12 +134,16 @@ impl VideoPlayer {
         })
     }
 
+    fn mpv(&self) -> &Mpv {
+        self.mpv.as_deref().expect("mpv is taken only in drop")
+    }
+
     fn alive(&self) -> bool {
         self.alive.load(Ordering::Acquire)
     }
 
     fn osd(&self, text: &str) -> libmpv2::Result<()> {
-        self.mpv.command("show-text", &[text])
+        self.mpv().command("show-text", &[text])
     }
 
     fn log<T>(what: &str, r: libmpv2::Result<T>) {
@@ -156,17 +167,17 @@ impl MpvPort for VideoPlayer {
             });
             return;
         };
-        Self::log("pause", self.mpv.set_property("pause", !play));
+        Self::log("pause", self.mpv().set_property("pause", !play));
         // A set `start` makes mpv queue a start seek, even "0.000"; "none" avoids it.
         let start = if start == Duration::ZERO {
             "none".to_string()
         } else {
             mpv_secs(start)
         };
-        Self::log("start", self.mpv.set_property("start", start.as_str()));
+        Self::log("start", self.mpv().set_property("start", start.as_str()));
         // Lock across the command so the slot always names mpv's newest accepted load.
         let mut last_load = self.last_load.lock().unwrap();
-        match self.mpv.command("loadfile", &[p, "replace"]) {
+        match self.mpv().command("loadfile", &[p, "replace"]) {
             Ok(()) => *last_load = Some(path.to_path_buf()),
             Err(e) => {
                 tracing::debug!("mpv loadfile: {}", error_text(&e));
@@ -180,19 +191,19 @@ impl MpvPort for VideoPlayer {
 
     fn play(&self) {
         if self.alive() {
-            Self::log("play", self.mpv.set_property("pause", false));
+            Self::log("play", self.mpv().set_property("pause", false));
         }
     }
 
     fn pause(&self) {
         if self.alive() {
-            Self::log("pause", self.mpv.set_property("pause", true));
+            Self::log("pause", self.mpv().set_property("pause", true));
         }
     }
 
     fn stop(&self) {
         if self.alive() {
-            Self::log("stop", self.mpv.command("stop", &[]));
+            Self::log("stop", self.mpv().command("stop", &[]));
         }
     }
 
@@ -200,7 +211,7 @@ impl MpvPort for VideoPlayer {
         if self.alive() {
             Self::log(
                 "seek",
-                self.mpv.command("seek", &[&mpv_secs(to), "absolute"]),
+                self.mpv().command("seek", &[&mpv_secs(to), "absolute"]),
             );
         }
     }
@@ -209,7 +220,7 @@ impl MpvPort for VideoPlayer {
         if self.alive() {
             let s = format!("{:.3}", ms as f64 / 1000.0);
             // mpv seeks to keyframes for relative seeks by default.
-            Self::log("seek", self.mpv.command("seek", &[&s, "relative+exact"]));
+            Self::log("seek", self.mpv().command("seek", &[&s, "relative+exact"]));
         }
     }
 
@@ -218,7 +229,7 @@ impl MpvPort for VideoPlayer {
             let volume = mpv_sleep_volume(v, sleep_gain);
             let mut levels = self.levels.lock().unwrap();
             levels.volume = Some(volume);
-            Self::log("volume", self.mpv.set_property("volume", volume));
+            Self::log("volume", self.mpv().set_property("volume", volume));
         }
     }
 
@@ -227,11 +238,11 @@ impl MpvPort for VideoPlayer {
             let speed = f64::from(speed);
             let mut levels = self.levels.lock().unwrap();
             levels.speed = Some(speed);
-            Self::log("speed", self.mpv.set_property("speed", speed));
+            Self::log("speed", self.mpv().set_property("speed", speed));
             drop(levels);
             Self::log(
                 "audio-pitch-correction",
-                self.mpv
+                self.mpv()
                     .set_property("audio-pitch-correction", pitch_correction),
             );
         }
@@ -241,7 +252,7 @@ impl MpvPort for VideoPlayer {
         if self.alive() {
             Self::log(
                 "audio-device",
-                self.mpv
+                self.mpv()
                     .set_property("audio-device", mpv_audio_device(dev).as_str()),
             );
         }
@@ -261,8 +272,8 @@ impl MpvPort for VideoPlayer {
             hypr::spawn_focus(sock);
             return;
         }
-        Self::log("ontop", self.mpv.set_property("ontop", true));
-        Self::log("ontop", self.mpv.set_property("ontop", false));
+        Self::log("ontop", self.mpv().set_property("ontop", true));
+        Self::log("ontop", self.mpv().set_property("ontop", false));
     }
 
     fn show_text(&self, text: &str) {
@@ -281,14 +292,25 @@ impl MpvPort for VideoPlayer {
 }
 
 impl Drop for VideoPlayer {
+    /// A core stuck in an open answers commands but cannot be destroyed until the open returns,
+    /// so all that can wait runs under `closer`.
     fn drop(&mut self) {
         self.closing.store(true, Ordering::Release);
-        if self.alive() {
-            Self::log("quit", self.mpv.command("quit", &[]));
-        }
-        if let Some(t) = self.thread.take() {
-            let _ = t.join();
-        }
+        let (mpv, thread) = (self.mpv.take(), self.thread.take());
+        let alive = self.alive.clone();
+        self.closer.close(move || {
+            let Some(mpv) = mpv else { return };
+            if alive.load(Ordering::Acquire) {
+                // Closes the window even while an open is stuck.
+                VideoPlayer::log("vo", mpv.set_property("vo", "null"));
+                VideoPlayer::log("quit", mpv.command("quit", &[]));
+            }
+            if let Some(t) = thread {
+                let _ = t.join();
+            }
+            // Last: dropping the only `Arc` left is `mpv_destroy`.
+            drop(mpv);
+        });
     }
 }
 
@@ -462,6 +484,7 @@ mod tests {
     use crate::audio::decoder::fixtures::ffmpeg_fixture;
     use crate::shortcuts::Action;
     use crate::video::MpvPort;
+    use std::ffi::{c_char, c_int, c_void};
     use std::time::Instant;
 
     const NULL_OUT: &[(&str, &str)] = &[("vo", "null"), ("ao", "null"), ("force-window", "no")];
@@ -477,7 +500,8 @@ mod tests {
     }
 
     fn player() -> VideoPlayer {
-        VideoPlayer::with_options(egui::Context::default(), NULL_OUT).expect("libmpv new")
+        VideoPlayer::with_options(egui::Context::default(), Closer::default(), NULL_OUT)
+            .expect("libmpv new")
     }
 
     fn fixture(name: &str) -> Option<PathBuf> {
@@ -665,12 +689,66 @@ mod tests {
             return;
         };
         let vp = player();
+        let closer = vp.closer.clone();
         vp.load(&p, true, Duration::ZERO);
         drop(vp);
+        assert_eq!(closer.stuck(), 0);
+    }
+
+    unsafe extern "C" {
+        /// From the linked libmpv (`stream_cb.h`).
+        fn mpv_stream_cb_add_ro(
+            ctx: *mut c_void,
+            protocol: *const c_char,
+            user_data: *mut c_void,
+            open_fn: unsafe extern "C" fn(*mut c_void, *mut c_char, *mut c_void) -> c_int,
+        ) -> c_int;
+    }
+
+    static RELEASE_OPEN: AtomicBool = AtomicBool::new(false);
+
+    /// An open that does not return until `RELEASE_OPEN`, then fails. It gives up after 10 s, so
+    /// that a caller held by it fails the test instead of hanging it.
+    unsafe extern "C" fn open_stuck(_: *mut c_void, _: *mut c_char, _: *mut c_void) -> c_int {
+        let start = Instant::now();
+        while !RELEASE_OPEN.load(Ordering::Acquire) && start.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        mpv_error::LoadingFailed
+    }
+
+    #[test]
+    fn closing_a_stuck_core_returns() {
+        let vp = player();
+        let closer = vp.closer.clone();
+        // SAFETY: the handle is live, the name is NUL-terminated and `open_stuck` uses none of
+        // its arguments.
+        let added = unsafe {
+            mpv_stream_cb_add_ro(
+                vp.mpv().ctx.as_ptr().cast(),
+                c"hang".as_ptr(),
+                std::ptr::null_mut(),
+                open_stuck,
+            )
+        };
+        assert_eq!(added, 0);
+        vp.load(Path::new("hang://x"), true, Duration::ZERO);
+        std::thread::sleep(Duration::from_millis(300));
+        let start = Instant::now();
+        drop(vp);
+        let (took, stuck) = (start.elapsed(), closer.stuck());
+        RELEASE_OPEN.store(true, Ordering::Release);
+        assert!(took < Duration::from_secs(2), "drop took {took:?}");
+        assert_eq!(stuck, 1);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while closer.stuck() != 0 {
+            assert!(Instant::now() < deadline, "the close did not return");
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 
     fn press(vp: &VideoPlayer, command: &str, key: &str) {
-        vp.mpv.command(command, &[key]).expect(command);
+        vp.mpv().command(command, &[key]).expect(command);
     }
 
     fn wait_for_key(vp: &VideoPlayer, seen: &mut Vec<VideoEvent>, key: &str, a: Action) {
@@ -733,7 +811,7 @@ mod tests {
     #[test]
     fn every_default_level_key_is_bound() {
         let vp = player();
-        let json = vp.mpv.get_property::<String>("input-bindings").unwrap();
+        let json = vp.mpv().get_property::<String>("input-bindings").unwrap();
         let bindings: Vec<(String, String)> = json
             .split("},{")
             .filter_map(|o| Some((json_string(o, "key")?, json_string(o, "cmd")?)))
@@ -770,14 +848,14 @@ mod tests {
             ("add", &["volume", "20"]),
             ("cycle", &["mute"]),
         ] {
-            vp.mpv.command(command, args).expect(command);
+            vp.mpv().command(command, args).expect(command);
         }
         let want = mpv_sleep_volume(0.5, 1.0);
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
-            let speed = vp.mpv.get_property::<f64>("speed").unwrap();
-            let volume = vp.mpv.get_property::<f64>("volume").unwrap();
-            let mute = vp.mpv.get_property::<bool>("mute").unwrap();
+            let speed = vp.mpv().get_property::<f64>("speed").unwrap();
+            let volume = vp.mpv().get_property::<f64>("volume").unwrap();
+            let mute = vp.mpv().get_property::<bool>("mute").unwrap();
             if speed == 1.25 && (volume - want).abs() < 0.01 && !mute {
                 break;
             }
@@ -790,7 +868,7 @@ mod tests {
         // The player's own change stays.
         vp.set_speed(0.75, true);
         std::thread::sleep(Duration::from_millis(300));
-        assert_eq!(vp.mpv.get_property::<f64>("speed"), Ok(0.75));
+        assert_eq!(vp.mpv().get_property::<f64>("speed"), Ok(0.75));
     }
 
     /// mpv keeps the speed and the pitch flag across a load; later changes apply live.
@@ -806,15 +884,15 @@ mod tests {
         wait_for(&vp, &mut seen, "Started", |e| {
             matches!(e, VideoEvent::Started(_)).then_some(())
         });
-        assert_eq!(vp.mpv.get_property::<f64>("speed"), Ok(1.5));
+        assert_eq!(vp.mpv().get_property::<f64>("speed"), Ok(1.5));
         assert_eq!(
-            vp.mpv.get_property::<bool>("audio-pitch-correction"),
+            vp.mpv().get_property::<bool>("audio-pitch-correction"),
             Ok(false)
         );
         vp.set_speed(0.75, true);
-        assert_eq!(vp.mpv.get_property::<f64>("speed"), Ok(0.75));
+        assert_eq!(vp.mpv().get_property::<f64>("speed"), Ok(0.75));
         assert_eq!(
-            vp.mpv.get_property::<bool>("audio-pitch-correction"),
+            vp.mpv().get_property::<bool>("audio-pitch-correction"),
             Ok(true)
         );
     }

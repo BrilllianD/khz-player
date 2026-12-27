@@ -21,7 +21,7 @@ use crate::shortcuts::{self, Action};
 use crate::theme::Theme;
 use crate::theme_watch::{self, ThemeWatcher};
 use crate::ui;
-use crate::video::{MpvPort, VideoEvent, VideoPlayer};
+use crate::video::{Closer, MpvPort, VideoEvent, VideoPlayer};
 use crate::{fonts, m3u};
 
 mod downloads;
@@ -115,6 +115,10 @@ pub struct App {
     video: Option<Box<dyn MpvPort>>,
     /// Creates `video`; tests give a fake.
     open_video: OpenVideo,
+    /// Closes the players of `open_video` and counts the stuck ones.
+    // Read by the limit on stuck players (yman 234).
+    #[expect(dead_code)]
+    closer: Closer,
     /// Which backend owns the current track.
     backend: transport::Backend,
     video_cur: Option<transport::VideoCur>,
@@ -292,6 +296,7 @@ struct Parts {
     cover_req: Option<crossbeam_channel::Sender<events::CoverRequest>>,
     sink_watch: SinkWatch,
     open_video: OpenVideo,
+    closer: Closer,
 }
 
 /// The ports a test owns instead of a device: sent commands, MPRIS updates, engine clock.
@@ -321,6 +326,7 @@ impl App {
             cover_req,
             sink_watch,
             open_video,
+            closer,
         } = p;
         let Session {
             library,
@@ -350,6 +356,7 @@ impl App {
             audio,
             video: None,
             open_video,
+            closer,
             backend: transport::Backend::Engine,
             video_cur: None,
             tokens: transport::LoadTokens::new(),
@@ -443,6 +450,7 @@ impl App {
             cover_req: None,
             sink_watch: SinkWatch::inert(),
             open_video: Box::new(move |_| Ok(Box::new(fake.port()) as Box<dyn MpvPort>)),
+            closer: Closer::default(),
         });
         let ports = TestPorts {
             commands,
@@ -497,6 +505,13 @@ impl App {
         let (cover_tx, cover_rx) = crossbeam_channel::unbounded();
         let cover_req = events::start_cover_worker(cover_tx.clone(), ctx.clone());
         let sink_watch = SinkWatch::spawn(ctx.clone());
+        let closer = Closer::default();
+        let open_video: OpenVideo = {
+            let closer = closer.clone();
+            Box::new(move |ctx| {
+                Ok(Box::new(VideoPlayer::new(ctx, closer.clone())?) as Box<dyn MpvPort>)
+            })
+        };
         let mut app = Self::build(Parts {
             ctx,
             cfg,
@@ -512,7 +527,8 @@ impl App {
             cover_rx,
             cover_req,
             sink_watch,
-            open_video: Box::new(|ctx| Ok(Box::new(VideoPlayer::new(ctx)?) as Box<dyn MpvPort>)),
+            open_video,
+            closer,
         });
         app.push_eq();
         app.publish_replay_gain();

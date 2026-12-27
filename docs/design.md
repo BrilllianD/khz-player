@@ -109,6 +109,7 @@ src/
 | `cover-decode` | decodes the cover image | result channel + repaint |
 | `file-dialog` | portal file and folder pickers (`rfd`) | `Picked` |
 | `mpv-events` | long-lived, not a job; mpv event loop | `VideoEvent` over crossbeam + repaint |
+| `mpv-close` | closes an mpv core, bounded wait; left waiting while mpv is stuck | none |
 | `hypr-raise` | short-lived Hyprland focus request | none |
 | `mpris` | `zbus::block_on(zip(player.run(), update_loop))` | sends `MprisAction`; receives `async_channel::Receiver<MprisUpdate>` |
 | `theme-watch` | notify callback, debounce | `crossbeam_channel::bounded::<()>(1)` + repaint |

@@ -5,9 +5,12 @@ use std::path::Path;
 use std::time::Duration;
 
 #[cfg_attr(not(feature = "video"), allow(dead_code))]
+mod close;
+#[cfg_attr(not(feature = "video"), allow(dead_code))]
 mod events;
 #[cfg_attr(not(feature = "video"), allow(dead_code))]
 mod hypr;
+pub use close::Closer;
 pub use events::VideoEvent;
 
 /// The mpv calls the app makes; `VideoPlayer` and the test fake implement it.
@@ -46,7 +49,7 @@ mod stub {
     use std::path::Path;
     use std::time::Duration;
 
-    use super::{MpvPort, VideoEvent};
+    use super::{Closer, MpvPort, VideoEvent};
 
     /// Placeholder in builds without the `video` feature; it cannot be constructed.
     pub struct VideoPlayer {
@@ -54,7 +57,7 @@ mod stub {
     }
 
     impl VideoPlayer {
-        pub fn new(_repaint: egui::Context) -> anyhow::Result<Self> {
+        pub fn new(_repaint: egui::Context, _closer: Closer) -> anyhow::Result<Self> {
             Err(anyhow::anyhow!("built without the video feature"))
         }
     }
@@ -107,7 +110,7 @@ mod stub {
 
         #[test]
         fn new_fails_without_video() {
-            assert!(VideoPlayer::new(egui::Context::default()).is_err());
+            assert!(VideoPlayer::new(egui::Context::default(), Closer::default()).is_err());
         }
     }
 }
