@@ -1,4 +1,4 @@
-status: todo
+status: done
 tags:
 - user-checks
 - user-manual
@@ -10,3 +10,4 @@ links: []
 related:
 - '193'
 type: feature
+closed: 2026-12-27T01:07:49Z
