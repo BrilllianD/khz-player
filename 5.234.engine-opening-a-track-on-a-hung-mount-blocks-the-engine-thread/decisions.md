@@ -86,3 +86,11 @@ why: The user chose a limit as for music on 2026-12-27; the app probe comes befo
 evidence: guess: 10 s was not measured for mpv
 result: open
 
+## 2026-12-27T18:40:58Z — Bronnikov Aleksandr
+
+phase: -
+decision: No separate limit for links in mpv
+why: No link reaches mpv, links are only downloaded
+evidence: inferred: ytdl is no in src/video/player.rs; m3u, MPRIS and the adder drop anything that is not a local file
+result: open
+
