@@ -125,7 +125,8 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::audio::Command;
+    use crate::audio::{AudioHandle, Command};
+    use crate::ui::main_panel::marquee_text;
     use crate::video::{MpvCall, VideoEvent};
 
     fn path(name: &str) -> PathBuf {
@@ -342,6 +343,227 @@ mod tests {
             assert_eq!(shown(&app), Some(path("0.flac")));
             engine(&mut app, [Event::StateChanged(reported)]);
             assert_eq!(opening(&app), None);
+        }
+    }
+
+    /// The token of the one engine load of `name` sent since the last call.
+    fn load_token(ports: &crate::app::TestPorts, name: &str) -> u64 {
+        let got = sent(ports);
+        let tokens: Vec<u64> = got
+            .iter()
+            .filter_map(|c| match c {
+                Command::Load { path: p, token, .. } if *p == path(name) => Some(*token),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(tokens.len(), 1, "{got:?}");
+        tokens[0]
+    }
+
+    fn video_error(name: &str) -> VideoEvent {
+        VideoEvent::Ended {
+            path: path(name),
+            error: Some("bad".into()),
+        }
+    }
+
+    #[test]
+    fn every_ending_clears_the_opening() {
+        #[derive(Debug, Clone, Copy, PartialEq)]
+        enum Ending {
+            Loaded,
+            Failed,
+            FailedAndSkipped,
+            Stop,
+            VideoStarted,
+            VideoError,
+            WindowClosed,
+            DeadEngine,
+            PlayingAfterStop,
+        }
+        use Ending::*;
+
+        for ending in [
+            Loaded,
+            Failed,
+            FailedAndSkipped,
+            Stop,
+            VideoStarted,
+            VideoError,
+            WindowClosed,
+            DeadEngine,
+            PlayingAfterStop,
+        ] {
+            for late in [false, true] {
+                let row = format!("{ending:?}, after the delay: {late}");
+                let video = matches!(ending, VideoStarted | VideoError | WindowClosed);
+                let names: &[&str] = match ending {
+                    FailedAndSkipped => &["0.flac", "1.flac"],
+                    _ if video => &["0.mkv"],
+                    _ => &["0.flac"],
+                };
+                let (mut app, ports) = app_with(names, video);
+                if video {
+                    app.video_probe.insert(path(names[0]), true);
+                }
+                app.play_index(0, 0);
+                let token = (!video).then(|| load_token(&ports, names[0]));
+                if ending == PlayingAfterStop {
+                    app.on_track_started(info(names[0]), false);
+                    engine(&mut app, [Event::StateChanged(PlayerState::Playing)]);
+                    app.t_stop();
+                    engine(&mut app, [Event::StateChanged(PlayerState::Stopped)]);
+                    app.play();
+                }
+                assert_eq!(opening(&app), Some(path(names[0])), "{row}");
+                if late {
+                    show(&mut app);
+                    assert!(marquee_text(&app).starts_with("Opening: "), "{row}");
+                }
+
+                let failed = |play| Event::LoadFailed {
+                    path: path(names[0]),
+                    msg: "bad".into(),
+                    play,
+                    token: token.unwrap(),
+                };
+                match ending {
+                    Loaded => engine(
+                        &mut app,
+                        [Event::Loaded {
+                            info: info(names[0]),
+                            token: token.unwrap(),
+                        }],
+                    ),
+                    Failed => engine(&mut app, [failed(false)]),
+                    FailedAndSkipped => engine(&mut app, [failed(true)]),
+                    Stop => app.t_stop(),
+                    VideoStarted => {
+                        app.apply_video_events(vec![VideoEvent::Started(path(names[0]))])
+                    }
+                    VideoError => app.apply_video_events(vec![video_error(names[0])]),
+                    WindowClosed => app.apply_video_events(vec![VideoEvent::WindowClosed]),
+                    DeadEngine => {
+                        app.audio = AudioHandle::without_output(egui::Context::default());
+                        app.audio.send(Command::Shutdown);
+                        let start = Instant::now();
+                        while !app.audio.engine_stopped() {
+                            assert!(start.elapsed() < Duration::from_secs(5));
+                            std::thread::sleep(Duration::from_millis(1));
+                        }
+                        app.check_engine();
+                        assert_eq!(opening(&app), None, "{row}");
+                        // A pick made after the engine was reported dead never opens either.
+                        app.play_index(0, 0);
+                        app.check_engine();
+                    }
+                    PlayingAfterStop => {
+                        engine(&mut app, [Event::StateChanged(PlayerState::Playing)])
+                    }
+                }
+
+                app.tick_opening(Instant::now() + Duration::from_secs(1));
+                let text = marquee_text(&app);
+                if ending == FailedAndSkipped {
+                    assert_eq!(shown(&app), Some(path("1.flac")), "{row}");
+                    assert_eq!(text, "Opening: 2. 1", "{row}");
+                } else {
+                    assert_eq!(shown(&app), None, "{row}");
+                    assert!(!text.contains("Opening"), "{row}: {text}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_older_pick_never_touches_the_opening() {
+        #[derive(Debug, Clone, Copy)]
+        enum Stale {
+            Loaded,
+            LoadFailed,
+            Playing,
+            VideoStarted,
+            VideoError,
+            VideoEnded,
+        }
+        use Stale::*;
+
+        for stale in [
+            Loaded,
+            LoadFailed,
+            Playing,
+            VideoStarted,
+            VideoError,
+            VideoEnded,
+        ] {
+            for late in [false, true] {
+                let row = format!("{stale:?}, after the delay: {late}");
+                // mpv's events reach the app only while the newer pick waits for its probe.
+                let video = matches!(stale, VideoStarted | VideoError | VideoEnded);
+                let (a, b) = if video {
+                    ("a.mkv", "b.mkv")
+                } else {
+                    ("a.flac", "b.flac")
+                };
+                let (mut app, ports) = app_with(&[a, b], video);
+                if video {
+                    app.video_probe.insert(path(a), true);
+                }
+                app.play_index(0, 0);
+                let old = (!video).then(|| load_token(&ports, a));
+                app.play_index(0, 1);
+                let new = (!video).then(|| load_token(&ports, b));
+                assert_eq!(app.pick_parked(), video, "{row}");
+                if late {
+                    show(&mut app);
+                }
+
+                match stale {
+                    Loaded => engine(
+                        &mut app,
+                        [Event::Loaded {
+                            info: info(a),
+                            token: old.unwrap(),
+                        }],
+                    ),
+                    LoadFailed => engine(
+                        &mut app,
+                        [Event::LoadFailed {
+                            path: path(a),
+                            msg: "bad".into(),
+                            play: true,
+                            token: old.unwrap(),
+                        }],
+                    ),
+                    Playing => engine(&mut app, [Event::StateChanged(PlayerState::Playing)]),
+                    VideoStarted => app.apply_video_events(vec![VideoEvent::Started(path(a))]),
+                    VideoError => app.apply_video_events(vec![video_error(a)]),
+                    VideoEnded => app.apply_video_events(vec![VideoEvent::Ended {
+                        path: path(a),
+                        error: None,
+                    }]),
+                }
+
+                assert_eq!(opening(&app), Some(path(b)), "{row}");
+                app.tick_opening(Instant::now() + Duration::from_secs(1));
+                assert_eq!(shown(&app), Some(path(b)), "{row}");
+                assert_eq!(marquee_text(&app), "Opening: 2. b", "{row}");
+
+                if let Some(token) = new {
+                    engine(
+                        &mut app,
+                        [Event::Loaded {
+                            info: info(b),
+                            token,
+                        }],
+                    );
+                } else {
+                    app.on_probed(path(b), true);
+                    app.apply_video_events(vec![VideoEvent::Started(path(b))]);
+                }
+                assert_eq!(opening(&app), None, "{row}");
+                assert!(!marquee_text(&app).contains("Opening"), "{row}");
+            }
         }
     }
 }

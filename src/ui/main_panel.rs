@@ -503,7 +503,7 @@ fn draw_cover(ui: &Ui, r: Rect, tex: Option<&egui::TextureHandle>, theme: &crate
     }
 }
 
-fn marquee_text(app: &App) -> String {
+pub(crate) fn marquee_text(app: &App) -> String {
     let list = app.playlists.get(app.playing_list);
     let number = |i: usize| format!("{}. ", i + 1);
     if let Some(t) = app.opening_track() {
