@@ -2135,6 +2135,246 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    #[test]
+    fn the_last_pick_always_wins() {
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Before {
+            Idle,
+            Opening,
+            Prefetched,
+            Joining,
+            Reported,
+        }
+        /// When the answer for a still unanswered A arrives, next to C's.
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Late {
+            BeforeC,
+            AfterC,
+            Never,
+        }
+        #[derive(Clone, Copy, Debug)]
+        enum End {
+            Pick(Late),
+            Stop,
+            Report,
+        }
+        use Before::*;
+        use End::Pick;
+        let dir = crate::config::test_dir("engine-last-always");
+        let [a, b, c] = ["a.wav", "b.wav", "c.wav"].map(|n| dir.join(n));
+        for p in [&a, &b, &c] {
+            crate::library::scanner::tests::write_wav(p, 800);
+        }
+        let report = |e: &mut Engine| {
+            let since = e.opening.as_ref().expect("opening").since;
+            e.check_open(since + OPEN_DEADLINE);
+        };
+        let mut rows = vec![
+            (Idle, Pick(Late::Never)),
+            (Prefetched, Pick(Late::Never)),
+            (Joining, Pick(Late::Never)),
+        ];
+        for before in [Opening, Reported] {
+            for late in [Late::BeforeC, Late::AfterC, Late::Never] {
+                rows.push((before, Pick(late)));
+            }
+        }
+        rows.push((Opening, End::Stop));
+        rows.push((Opening, End::Report));
+
+        for (before, end) in rows {
+            let case = format!("{before:?} {end:?}");
+            let (mut e, events, mut ring) = test_engine();
+            match before {
+                Idle => {}
+                Opening | Reported => pick(&mut e, &a, 1),
+                Prefetched | Joining => {
+                    e.load(a.clone(), true, ReplayGain::default(), 1);
+                    consume(&e, &mut ring, 0);
+                    prefetch_now(&mut e, b.clone());
+                    if before == Joining {
+                        e.fill();
+                        assert_eq!(e.transitions.len(), 1, "{case}");
+                    }
+                }
+            }
+            if before == Reported {
+                report(&mut e);
+                assert!(e.opening.is_none(), "{case}");
+            }
+            events.try_iter().for_each(drop);
+
+            let Pick(late) = end else {
+                // No newer pick: silence, also with a successor open.
+                e.prefetch(Some((b.clone(), ReplayGain::default(), 2)));
+                let r = recv_prefetch(&e);
+                e.prefetched(r);
+                let pushed = e.pushed_total;
+                if matches!(end, End::Stop) {
+                    e.handle(Command::Stop);
+                } else {
+                    report(&mut e);
+                }
+                let answer = recv_opened(&e);
+                e.opened(answer);
+                for _ in 0..20 {
+                    e.fill();
+                    e.check_progress();
+                    consume(&e, &mut ring, 777);
+                }
+                let evs: Vec<Event> = events.try_iter().collect();
+                assert!(
+                    !evs.iter().any(|ev| matches!(
+                        ev,
+                        Event::Loaded { .. } | Event::Advanced { .. } | Event::TrackEnded { .. }
+                    )),
+                    "{case}: {evs:?}"
+                );
+                assert_eq!(e.pushed_total, pushed, "{case}");
+                assert!(e.cur.is_none(), "{case}");
+                continue;
+            };
+
+            pick(&mut e, &c, 3);
+            let pending = if matches!(before, Opening | Reported) {
+                2
+            } else {
+                1
+            };
+            let mut answers: Vec<Opened> = (0..pending).map(|_| recv_opened(&e)).collect();
+            answers.sort_by_key(|r| r.0);
+            let of_c = answers.pop().expect("answer of C");
+            let of_a = answers.pop();
+            match (of_a, late) {
+                (Some(of_a), Late::BeforeC) => {
+                    e.opened(of_a);
+                    e.opened(of_c);
+                }
+                (Some(of_a), Late::AfterC) => {
+                    e.opened(of_c);
+                    e.opened(of_a);
+                }
+                _ => e.opened(of_c),
+            }
+            let evs = run_to_end(&mut e, &events, &mut ring);
+            let loaded: Vec<(&Path, LoadToken)> = evs
+                .iter()
+                .filter_map(|ev| match ev {
+                    Event::Loaded { info, token } => Some((info.path.as_path(), *token)),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(loaded, [(c.as_path(), 3)], "{case}");
+            assert!(
+                !evs.iter().any(|ev| matches!(ev, Event::Advanced { .. })),
+                "{case}: {evs:?}"
+            );
+            let ended: Vec<LoadToken> = evs
+                .iter()
+                .filter_map(|ev| match ev {
+                    Event::TrackEnded { token } => Some(*token),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(ended, [3], "{case}");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_successor_that_opens_before_its_pick_joins_without_a_gap() {
+        let dir = crate::config::test_dir("engine-successor-first");
+        let [a, b] = ["a.wav", "b.wav"].map(|n| dir.join(n));
+        // At the output rate, so file frames are output frames.
+        write_tone_wav(&a, 48000, 0, 4800, 440.0);
+        write_tone_wav(&b, 48000, 0, 2400, 440.0);
+        for revoked in [false, true] {
+            let (mut e, events, mut ring) = test_engine();
+            pick(&mut e, &a, 1);
+            let start = e.pushed_total;
+            e.handle(Command::PrefetchNext(Some((
+                b.clone(),
+                ReplayGain::default(),
+                2,
+            ))));
+            let successor = recv_prefetch(&e);
+            e.prefetched(successor);
+            if revoked {
+                e.handle(Command::PrefetchNext(None));
+            }
+            settle_load(&mut e);
+            let seen: Vec<(&str, LoadToken)> = run_to_end(&mut e, &events, &mut ring)
+                .iter()
+                .filter_map(|ev| match ev {
+                    Event::Loaded { token, .. } => Some(("loaded", *token)),
+                    Event::Advanced { token, .. } => Some(("advanced", *token)),
+                    Event::TrackEnded { token } => Some(("ended", *token)),
+                    _ => None,
+                })
+                .collect();
+            let (want, frames): (&[_], i64) = if revoked {
+                (&[("loaded", 1), ("ended", 1)], 4800)
+            } else {
+                (&[("loaded", 1), ("advanced", 2), ("ended", 2)], 4800 + 2400)
+            };
+            assert_eq!(seen, want, "revoked: {revoked}");
+            assert_eq!(e.pushed_total - start, frames, "revoked: {revoked}");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A pick held back by `MAX_OPENS` starts only from the `check_open` of the
+    /// run loop, so this covers that call without waiting for the deadline.
+    #[cfg(unix)]
+    #[test]
+    fn the_run_loop_starts_a_held_back_pick() {
+        let dir = crate::config::test_dir("engine-held-back");
+        let pipe = dir.join("pipe.wav");
+        let made = std::process::Command::new("mkfifo")
+            .arg(&pipe)
+            .status()
+            .is_ok_and(|s| s.success());
+        if !made {
+            return;
+        }
+        let path = dir.join("t.wav");
+        crate::library::scanner::tests::write_wav(&path, 8000);
+        let load = |path: &Path, token| Command::Load {
+            path: path.to_path_buf(),
+            play: true,
+            gain: ReplayGain::default(),
+            token,
+        };
+        let loaded = |e: &Event| matches!(e, Event::Loaded { token: 0, .. });
+
+        let t = spawn_engine();
+        for token in 1..=MAX_OPENS as LoadToken {
+            t.tx.send(load(&pipe, token)).unwrap();
+        }
+        t.tx.send(load(&path, 0)).unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(!t.events.try_iter().any(|e| loaded(&e)), "not held back");
+
+        // Frees the open threads. Again and again: one may not have reached its
+        // `open` yet. Read and write, so that this open never blocks.
+        wait_until(
+            || {
+                drop(
+                    std::fs::OpenOptions::new()
+                        .read(true)
+                        .write(true)
+                        .open(&pipe)
+                        .unwrap(),
+                );
+                std::thread::sleep(Duration::from_millis(10));
+                t.events.try_iter().any(|e| loaded(&e))
+            },
+            5,
+        );
+        t.finish(true);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     fn ms(t0: Instant, n: u64) -> Instant {
         t0 + Duration::from_millis(n)
     }
