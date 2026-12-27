@@ -14,3 +14,7 @@ User, 2026-12-27: no third footer row; when even the second row is too short, th
 
 Starting slice 7 (plan ~/.claude/plans/khz-0.7/slice-7.md), then 7b.
 
+## 2026-12-27T20:25:31Z — Bronnikov Aleksandr
+
+Slice 7 is done and reviewed (d4af0e4, 19c72e9, 600c2f6, c708221): text size setting with Reset, rows, tabs, footer and empty hint follow it. Slice 7b (menus, tooltips, prompts, second footer row) is running.
+
