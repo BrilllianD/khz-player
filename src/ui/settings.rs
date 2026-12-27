@@ -713,8 +713,8 @@ fn interface_scale_row(app: &mut App, ui: &mut egui::Ui) {
     });
 }
 
-/// The size applies while dragging: the window only grows or shrinks at the bottom, so the
-/// slider stays under the pointer.
+/// The size applies while dragging. A height change also moves the centred dialog, by half of
+/// it, but not sideways, so the drag goes on working.
 fn playlist_text_row(app: &mut App, ui: &mut egui::Ui) {
     row(ui, "Playlist text", |ui| {
         let mut s = app.cfg.playlist_text_size;
@@ -959,13 +959,22 @@ mod tests {
 
     #[test]
     fn playlist_text_applies_live_and_resets() {
-        let (mut app, _ports) = App::for_test(crate::config::Config::default(), None);
+        // Saved low, so a large text needs a higher window.
+        let mut cfg = crate::config::Config::default();
+        cfg.window.h = Some(crate::ui::MAIN_H + 200.0);
+        let (mut app, _ports) = App::for_test(cfg, None);
         let ctx = ctx();
         appearance_settings(&mut app, &ctx, SCREEN);
         let frame = |app: &mut App, events| settings_frame(app, &ctx, SCREEN, events);
         let reset = |app: &mut App| {
             let found = frame(app, Vec::new());
             on_row(&found, "Playlist text", "Reset").center()
+        };
+        // Ends the wait for a window, so the next one shows a resize request.
+        let end_settling = |app: &mut App| {
+            let later = std::time::Instant::now() + std::time::Duration::from_secs(3);
+            app.sync_zoom(&ctx, later);
+            assert!(!app.window_settling());
         };
         // Disabled at the default.
         let at = reset(&mut app);
@@ -977,6 +986,7 @@ mod tests {
         let spacing = ctx.global_style().spacing.clone();
         let rail_right = value.left() - spacing.button_padding.x - spacing.item_spacing.x;
         let from = Pos2::new(rail_right - spacing.slider_width * 0.5, value.center().y);
+        end_settling(&mut app);
         frame(&mut app, vec![Event::PointerMoved(from)]);
         frame(&mut app, vec![press(from, true)]);
         for dx in [15.0, 30.0] {
@@ -987,11 +997,21 @@ mod tests {
         }
         // Applied before the release.
         let dragged = app.cfg.playlist_text_size;
-        assert!(dragged > 12.0 && dragged <= 24.0, "{dragged}");
+        // Above 15 the least playlist height passes the saved one.
+        assert!(dragged > 15.0 && dragged <= 24.0, "{dragged}");
+        assert!(app.window_settling(), "the slider asked for no resize");
         assert_eq!(dragged.fract(), 0.0);
         assert!(app.cfg_unsaved());
         frame(&mut app, vec![press(from + egui::vec2(30.0, 0.0), false)]);
         assert_eq!(app.cfg.playlist_text_size, dragged);
+
+        // Reset goes the same way to the window as the slider.
+        app.update_cfg(|c| c.playlist_text_size = 24.0);
+        end_settling(&mut app);
+        let at = reset(&mut app);
+        click(&mut app, &ctx, at);
+        assert_eq!(app.cfg.playlist_text_size, 12.0);
+        assert!(app.window_settling(), "Reset asked for no resize");
 
         // Reset from 24 leaves the interface scale alone, and the scale's Reset leaves the size.
         app.update_cfg(|c| (c.ui_scale, c.playlist_text_size) = (1.5, 24.0));

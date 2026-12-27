@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- In a very low window the playlist rows no longer run over the buttons under the list.
 - Settings, Appearance has a "Playlist text" slider from 9 to 24 for the size of the playlist:
   rows, tabs, footer and the empty hint (`playlist_text_size` in `config.toml`, default 12), with
   its own Reset. At large sizes a low window grows so that five rows still show.

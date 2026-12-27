@@ -245,28 +245,55 @@ fn rows(app: &mut App, ui: &mut Ui) {
 
     let mut area = egui::ScrollArea::vertical()
         .id_salt(list.with("rows"))
-        .auto_shrink([false, false]);
+        .auto_shrink([false, false])
+        // egui's default of 64 points would run the rows over the footer of a low window.
+        .min_scrolled_height(0.0);
     // Scroll offset, height and row height of the list as last shown.
     let view_id = list.with("view");
     let shown = ui.ctx().data(|d| d.get_temp::<(f32, f32, f32)>(view_id));
     let mut view = shown.map(|(top, height, _)| (top, height));
     let mut offset = None;
-    if let Some((top, height, old)) = shown
-        && old != m.height
-    {
-        let pl = &app.playlists[active];
-        let anchor = [pl.cursor, pl.current].into_iter().flatten().find(|&r| {
-            r < n && scroll_target(r, (top, height), old, ScrollMode::Nearest).is_none()
-        });
+    // After a text size change the window may take its new height frames later (X11). Until
+    // it has, keep `(row, pass)`: the row to show again when the list height changes.
+    let keep_id = list.with("keep");
+    let pass = ui.ctx().cumulative_pass_nr();
+    let mut keep = ui
+        .ctx()
+        .data(|d| d.get_temp::<(usize, u64)>(keep_id))
+        .filter(|&(row, last)| row < n && last + 1 == pass)
+        .map(|(row, _)| row);
+    let mut rescaled = false;
+    if let Some((top, shown_height, old)) = shown {
         let height = ui.available_height();
-        let y = rescaled_offset((top, height), old, m.height, anchor, n);
-        view = Some((y, height));
-        offset = Some(y);
+        let y = if old != m.height {
+            rescaled = true;
+            let pl = &app.playlists[active];
+            keep = keep.or_else(|| {
+                [pl.cursor, pl.current].into_iter().flatten().find(|&r| {
+                    let seen = (top, shown_height);
+                    r < n && scroll_target(r, seen, old, ScrollMode::Nearest).is_none()
+                })
+            });
+            Some(rescaled_offset((top, height), old, m.height, keep, n))
+        } else {
+            keep.filter(|_| (height - shown_height).abs() > 0.5)
+                .and_then(|row| scroll_target(row, (top, height), m.height, ScrollMode::Nearest))
+        };
+        if let Some(y) = y {
+            view = Some((y, height));
+            offset = Some(y);
+        }
     }
     if let Some((row, mode)) = scroll {
         let view = view.unwrap_or((f32::NAN, ui.available_height()));
         offset = scroll_target(row, view, m.height, mode).or(offset);
+        // A newer request takes the place of the kept row.
+        if rescaled || keep.is_some() {
+            keep = Some(row);
+        }
     }
+    // The offset the list starts this frame with: any other one at its end is the user's.
+    let start = offset.or(shown.map(|(top, ..)| top));
     if let Some(y) = offset {
         area = area.vertical_scroll_offset(y);
     }
@@ -416,6 +443,13 @@ fn rows(app: &mut App, ui: &mut Ui) {
     });
     let view = (out.state.offset.y, out.inner_rect.height(), m.height);
     ui.ctx().data_mut(|d| d.insert_temp(view_id, view));
+    let unmoved = start.is_some_and(|y| (view.0 - y).abs() <= 0.5);
+    match keep {
+        Some(row) if unmoved && app.window_settling() => {
+            ui.ctx().data_mut(|d| d.insert_temp(keep_id, (row, pass)));
+        }
+        _ => ui.ctx().data_mut(|d| d.remove::<(usize, u64)>(keep_id)),
+    }
 
     if let Some(i) = drag_start {
         let pl = &mut app.playlists[active];
@@ -1336,6 +1370,10 @@ mod tests {
         time: f64,
         /// Glyph rects of the texts of the last frame.
         ink: Vec<(String, Rect)>,
+        /// Height of the panel.
+        panel: f32,
+        /// Shapes of the last frame.
+        shapes: Vec<egui::epaint::ClippedShape>,
     }
 
     impl Rig {
@@ -1353,6 +1391,8 @@ mod tests {
                 ctx,
                 time: 0.0,
                 ink: Vec::new(),
+                panel: 400.0,
+                shapes: Vec::new(),
             };
             rig.settle();
             rig
@@ -1361,7 +1401,10 @@ mod tests {
         fn frame(&mut self, events: Vec<egui::Event>) -> Vec<(String, Rect)> {
             self.time += 1.0 / 60.0;
             let input = egui::RawInput {
-                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(560.0, 400.0))),
+                screen_rect: Some(Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    vec2(560.0, self.panel),
+                )),
                 time: Some(self.time),
                 events,
                 ..Default::default()
@@ -1370,6 +1413,7 @@ mod tests {
             let out = self.ctx.run_ui(input, |ui| show(app, ui));
             let texts = line_boxes(&out);
             self.ink = crate::ui::painted_texts(&out);
+            self.shapes = out.shapes.clone();
             out.drop_without_applying_deltas();
             texts
         }
@@ -1401,8 +1445,20 @@ mod tests {
 
         /// Top and bottom of the list.
         fn list(&self) -> (f32, f32) {
-            let bottom = 400.0 - 4.0 - 24.0 * self.size() / 12.0;
+            let bottom = self.panel - 4.0 - 24.0 * self.size() / 12.0;
             (bottom - self.view().1, bottom)
+        }
+
+        /// The painted list background: `list` is off where the footer no longer fits.
+        fn background(&self) -> Rect {
+            let fill = self.app.theme.bg_darker;
+            self.shapes
+                .iter()
+                .find_map(|c| match &c.shape {
+                    egui::Shape::Rect(r) if r.fill == fill => Some(r.rect),
+                    _ => None,
+                })
+                .expect("the list background")
         }
 
         /// Painted rows as `(row, top, bottom)`, the band taken around the name.
@@ -1496,7 +1552,12 @@ mod tests {
         /// Presses on row `from` and, with the button held, moves to `to`.
         fn drag(&mut self, from: usize, to: f32) {
             let (top, bottom) = self.inside(from);
-            let start = pos2(200.0, (top + bottom) / 2.0);
+            self.drag_from((top + bottom) / 2.0, to);
+        }
+
+        /// The same from height `y`, for a list too low for `inside`.
+        fn drag_from(&mut self, y: f32, to: f32) {
+            let start = pos2(200.0, y);
             self.time += 1.0;
             self.frame(vec![egui::Event::PointerMoved(start)]);
             self.frame(vec![button(start, true)]);
@@ -1783,6 +1844,150 @@ mod tests {
                 "zoom {zoom}: {top} in {list_top}..{list_bottom}"
             );
         }
+    }
+
+    #[test]
+    fn rows_stay_inside_a_low_list() {
+        for (panel, zoom) in [144.0, 120.0]
+            .into_iter()
+            .flat_map(|p| ZOOMS.map(|z| (p, z)))
+        {
+            let at = format!("panel {panel}, zoom {zoom}");
+            let mut rig = Rig::new(200, 24.0, zoom);
+            rig.panel = panel;
+            rig.settle();
+            let list = rig.background();
+            // Painted: nothing of a row shows below the list.
+            let mut rows = 0;
+            for c in &rig.shapes {
+                if let egui::Shape::Text(t) = &c.shape
+                    && row_of(t.galley.text()).is_some()
+                {
+                    let shown = c
+                        .clip_rect
+                        .intersect(t.galley.rect.translate(t.pos.to_vec2()));
+                    if shown.is_positive() {
+                        rows += 1;
+                        assert!(
+                            shown.bottom() <= list.bottom() + 0.5,
+                            "{at}: {shown:?} under {list:?}"
+                        );
+                    }
+                }
+            }
+            assert!(rows > 0, "{at}: no row painted");
+            // Hit: a click near the top edge of a footer button selects no row.
+            let add = rect_of(&rig.ink, "ADD");
+            rig.app.playlists[0].cursor = None;
+            // The button is 36 points high at size 24, its text centred in it.
+            let edge = add.center().y - 17.0;
+            assert!(edge > list.bottom(), "{at}: {add:?}, {list:?}");
+            rig.click_at(edge);
+            assert_eq!(rig.app.playlists[0].cursor, None, "{at}");
+        }
+    }
+
+    #[test]
+    fn edge_zones_meet_in_a_list_lower_than_two_rows() {
+        for zoom in ZOOMS {
+            let mut rig = Rig::new(200, 24.0, zoom);
+            rig.panel = 120.0;
+            rig.settle();
+            let (top, bottom) = (rig.background().top(), rig.background().bottom());
+            assert!(bottom - top < 2.0 * band(24.0), "{top}..{bottom}");
+            // Held 10 points inside either edge: the list scrolls towards that edge.
+            for (y, down) in [(bottom - 10.0, true), (top + 10.0, false)] {
+                rig.scroll(100, ScrollMode::Nearest);
+                // Row 100 ends at the list bottom.
+                rig.drag_from(bottom - 17.0, y);
+                let before = rig.offset();
+                for _ in 0..5 {
+                    rig.frame(Vec::new());
+                }
+                let after = rig.offset();
+                assert!(
+                    if down { after > before } else { after < before },
+                    "zoom {zoom}, at {y} in {top}..{bottom}: {before} to {after}"
+                );
+                rig.release(y);
+                rig.app.playlists[0].tracks = numbered(200);
+                rig.app.playlists[0].select_none();
+            }
+        }
+    }
+
+    /// The end of the wait for the window, as `sync_zoom` finds it before a frame.
+    fn end_settling(rig: &mut Rig) {
+        let ctx = rig.ctx.clone();
+        let later = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        rig.app.sync_zoom(&ctx, later);
+        assert!(!rig.app.window_settling());
+    }
+
+    /// A playlist saved 200 points high, grown to 312 by size 24, with the cursor on the sixth
+    /// row in view and the size just reset: the window has not taken the smaller height yet.
+    fn reset_in_a_grown_window() -> (Rig, usize) {
+        let mut rig = Rig::new(200, 24.0, 1.0);
+        rig.app
+            .update_cfg(|c| c.window.h = Some(crate::ui::MAIN_H + 200.0));
+        rig.panel = 312.0;
+        rig.settle();
+        end_settling(&mut rig);
+        rig.wheel(40.0 * band(24.0));
+        let row = rig.full_range().0 + 5;
+        let (t, b) = rig.inside(row);
+        rig.click_selects((t + b) / 2.0, row);
+        rig.resize_text(12.0);
+        assert!(rig.app.window_settling(), "no resize was asked for");
+        rig.inside(row);
+        (rig, row)
+    }
+
+    #[test]
+    fn a_late_window_shrink_keeps_the_row() {
+        // The frame that brings the new height also ends the wait.
+        let (mut rig, row) = reset_in_a_grown_window();
+        rig.panel = 200.0;
+        end_settling(&mut rig);
+        rig.settle();
+        rig.inside(row);
+
+        // The window shrinks in two steps while the wait goes on.
+        let (mut rig, row) = reset_in_a_grown_window();
+        for panel in [250.0, 200.0] {
+            rig.panel = panel;
+            rig.settle();
+            rig.inside(row);
+        }
+
+        // After the wait a resize by the user moves nothing.
+        let (mut rig, _) = reset_in_a_grown_window();
+        end_settling(&mut rig);
+        rig.settle();
+        let offset = rig.offset();
+        rig.panel = 140.0;
+        rig.settle();
+        assert_eq!(rig.offset(), offset);
+    }
+
+    #[test]
+    fn scrolling_wins_over_the_kept_row() {
+        // A scroll by the user while the window settles: the shrink leaves it alone.
+        let (mut rig, row) = reset_in_a_grown_window();
+        rig.wheel(340.0);
+        let offset = rig.offset();
+        assert!(offset > (row + 1) as f32 * band(12.0), "{offset}");
+        rig.panel = 200.0;
+        rig.settle();
+        assert_eq!(rig.offset(), offset);
+
+        // A scroll request while the window settles: its row is the one kept in view.
+        let (mut rig, _) = reset_in_a_grown_window();
+        rig.scroll(100, ScrollMode::Nearest);
+        rig.inside(100);
+        rig.panel = 200.0;
+        rig.settle();
+        rig.inside(100);
     }
 
     #[test]
