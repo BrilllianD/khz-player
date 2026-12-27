@@ -46,3 +46,11 @@ why: footer_fit already drops the downloads label and the selection, then shorte
 evidence: inferred: glyph widths of the bundled fonts give about 380 of 550 points to the five buttons
 result: open
 
+## 2026-12-27T18:30:23Z — Bronnikov Aleksandr
+
+phase: -
+decision: Minimum playlist height is 200 up to size 17, then room for five rows, 270 at size 24; a window saved lower grows through resize_window and the saved height is kept
+why: A few rows must stay visible at size 24; 270 is below the default 330, so default windows do not change
+evidence: inferred: 10 + 45*size/12 + 5 row heights, from the panel layout code
+result: open
+
