@@ -562,12 +562,12 @@ impl App {
         {
             *play = true;
         }
-        let (backend, state) = (self.backend, self.state);
-        // The backend still holds the previous track, stopped or paused: Play must not
-        // revive it. The parked pick starts by itself after its probe.
-        if state != PlayerState::Playing && self.pick_parked() {
+        // The backend still holds the previous track: Play must not revive or restart it.
+        // The parked pick starts by itself after its probe.
+        if self.pick_parked() {
             return;
         }
+        let (backend, state) = (self.backend, self.state);
         if state == PlayerState::Stopped {
             // The engine may reopen its stopped track, which can take as long as a load.
             if backend == Backend::Engine

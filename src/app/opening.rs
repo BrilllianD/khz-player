@@ -769,6 +769,23 @@ mod tests {
     }
 
     #[test]
+    fn play_does_not_restart_the_old_track_while_a_pick_is_parked() {
+        let (mut app, ports) = app_with(&["0.flac", "1.flac"], true);
+        app.video_probe.insert(path("0.flac"), false);
+        app.play_index(0, 0);
+        app.on_track_started(info("0.flac"), false);
+        app.set_state(PlayerState::Playing);
+        app.play_index(0, 1);
+        assert!(app.pick_parked());
+        sent(&ports);
+
+        app.play();
+        let got = sent(&ports);
+        assert!(got.is_empty(), "{got:?}");
+        assert_eq!(opening(&app), Some(path("1.flac")));
+    }
+
+    #[test]
     fn play_leaves_a_paused_track_paused_while_a_pick_is_parked() {
         for action in [None, Some(Action::Resume), Some(Action::TogglePlay)] {
             let (mut app, ports) = app_with(&["0.flac", "1.flac"], true);
