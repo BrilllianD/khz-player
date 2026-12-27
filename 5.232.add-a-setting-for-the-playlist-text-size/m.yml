@@ -1,4 +1,4 @@
-status: doing
+status: done
 tags:
 - user-request
 - needs-agent
@@ -6,8 +6,9 @@ tags:
 - ui
 assignee: claude
 created: 2026-12-26T01:31:42Z
-updated: 2026-12-27T20:25:31Z
+updated: 2026-12-27T20:46:54Z
 attachments: []
 links: []
 related: []
 type: feature
+closed: 2026-12-27T20:46:54Z

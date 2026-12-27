@@ -18,3 +18,7 @@ Starting slice 7 (plan ~/.claude/plans/khz-0.7/slice-7.md), then 7b.
 
 Slice 7 is done and reviewed (d4af0e4, 19c72e9, 600c2f6, c708221): text size setting with Reset, rows, tabs, footer and empty hint follow it. Slice 7b (menus, tooltips, prompts, second footer row) is running.
 
+## 2026-12-27T20:46:54Z — claude
+
+Done in slices 7 and 7b (d4af0e4..26149e3): text size 9 to 24 with Reset for rows, tabs, footer, menus, tooltips and prompts of the playlist; the totals take a second footer row when needed. Reviewed; seen live at scales 0.75, 1 and 2. Tooltips and menu scrolling are covered by tests only.
+
