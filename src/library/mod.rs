@@ -1,6 +1,7 @@
 pub mod adder;
 pub mod art;
 pub mod db;
+mod matroska;
 pub mod scanner;
 pub mod tags;
 pub mod views;

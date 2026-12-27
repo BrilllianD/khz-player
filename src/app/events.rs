@@ -1011,6 +1011,46 @@ mod routing_tests {
     }
 
     #[test]
+    fn matroska_title_reaches_display_and_mpris() {
+        let args = [
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=1",
+            "-c:a",
+            "aac",
+            "-metadata",
+            "title=Clip",
+        ];
+        let Some(path) = crate::audio::decoder::fixtures::ffmpeg_fixture(&args, "events-clip.mkv")
+        else {
+            return;
+        };
+        let (mut app, ports) = App::for_test(Config::default(), None);
+        // A playlist row after a restart: the path only.
+        let mut list = Playlist::new("A");
+        list.add([Track::from_path(path.clone())]);
+        list.set_current(0);
+        app.playlists = vec![list];
+        app.playing_list = 0;
+        let player = Recorder::default();
+
+        app.on_track_started(info(path.to_str().unwrap()), false);
+        fold(&ports, &player);
+        assert_eq!(player.metadata.borrow().title(), Some("events-clip"));
+
+        app.fill_metadata(vec![app.track_for(&path)]);
+        let _ = std::fs::remove_file(&path);
+        fold(&ports, &player);
+        let row = app.playlists[0].tracks[0].title.as_deref();
+        assert_eq!(row, Some("Clip"));
+        let now = app.now_track.as_ref().and_then(|t| t.title.as_deref());
+        assert_eq!(now, Some("Clip"));
+        assert_eq!(titles(&app).last().unwrap(), "Clip - khz-player");
+        assert_eq!(player.metadata.borrow().title(), Some("Clip"));
+    }
+
+    #[test]
     fn video_length_fills_rows_and_mpris() {
         let (mut app, ports) = App::for_test(Config::default(), None);
         let row = |p: &str| Track::from_path(PathBuf::from(p));

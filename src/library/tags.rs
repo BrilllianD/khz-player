@@ -188,7 +188,7 @@ pub fn read(path: &Path) -> Track {
         Ok(f) => f,
         Err(e) => {
             tracing::debug!("tags {}: {e}", path.display());
-            // lofty cannot parse Matroska; the container still gives the length.
+            // lofty cannot parse Matroska; the container still gives the length and the title.
             let matroska = path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
                 ["mkv", "webm", "mka"]
                     .iter()
@@ -196,6 +196,10 @@ pub fn read(path: &Path) -> Track {
             });
             if matroska {
                 t.duration_ms = matroska_ms(path);
+                t.title = clean(
+                    super::matroska::title(path).map(std::borrow::Cow::Owned),
+                    false,
+                );
             }
             return t;
         }
@@ -511,7 +515,7 @@ mod tests {
     }
 
     #[test]
-    fn matroska_length_is_read() {
+    fn matroska_length_and_title_are_read() {
         use crate::audio::decoder::fixtures::ffmpeg_fixture;
         let inputs = [
             "-f",
@@ -524,6 +528,7 @@ mod tests {
             "sine=frequency=440:sample_rate=48000:duration=2",
         ];
         let mkv = ["-c:v", "mpeg4", "-c:a", "aac"];
+        let titled = ["-metadata", "title=Привет"];
         for (name, codec) in [
             ("len.mkv", &mkv[..]),
             (
@@ -534,6 +539,7 @@ mod tests {
         ] {
             let mut args = inputs.to_vec();
             args.extend(codec);
+            args.extend(titled);
             let Some(p) = ffmpeg_fixture(&args, name) else {
                 return;
             };
@@ -541,24 +547,44 @@ mod tests {
             let _ = std::fs::remove_file(&p);
             let ms = t.duration_ms.unwrap_or_else(|| panic!("{name}: no length"));
             assert!((1900..=2150).contains(&ms), "{name}: {ms}");
+            assert_eq!(t.title.as_deref(), Some("Привет"), "{name}");
         }
 
         // A live recording declares no length.
         let mut args = inputs.to_vec();
         args.extend(mkv);
         args.extend(["-live", "1"]);
+        args.extend(titled);
         let Some(p) = ffmpeg_fixture(&args, "len-live.mkv") else {
             return;
         };
         let t = super::read(&p);
         let _ = std::fs::remove_file(&p);
         assert_eq!(t.duration_ms, None);
+        assert_eq!(t.title.as_deref(), Some("Привет"));
+
+        // No title, and one lost to a lossy codepage: the file name shows.
+        for (name, title) in [("untitled.mkv", None), ("lost.mkv", Some("title=????"))] {
+            let mut args = inputs.to_vec();
+            args.extend(mkv);
+            if let Some(title) = title {
+                args.extend(["-metadata", title]);
+            }
+            let Some(p) = ffmpeg_fixture(&args, name) else {
+                return;
+            };
+            let t = super::read(&p);
+            let _ = std::fs::remove_file(&p);
+            assert_eq!(t.title, None, "{name}");
+            assert_eq!(t.display_title(), name.strip_suffix(".mkv").unwrap());
+        }
 
         let dir = crate::config::test_dir("tags-matroska");
         let text = dir.join("x.mkv");
         std::fs::write(&text, b"not a video").unwrap();
         let t = super::read(&text);
         assert_eq!(t.duration_ms, None);
+        assert_eq!(t.title, None);
         assert!(matches!(t.meta, Meta::Read { .. }), "{:?}", t.meta);
         std::fs::remove_dir_all(dir).unwrap();
     }

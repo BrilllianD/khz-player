@@ -31,6 +31,9 @@
 - The bitrate of an mp4 video now counts only its sound, with the video window on or off;
   before, it also counted the picture. For files already in the library, use Settings >
   Library > Re-read all tags once.
+- `.mkv` and `.webm` files with a title in their tags now show it instead of the file name, in
+  the playlist, on the track display and in desktop media controls. For `.webm` files already in
+  the library, use Settings > Library > Re-read all tags once.
 
 ## 0.6.1 — 2026-12-24
 
