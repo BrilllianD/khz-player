@@ -736,10 +736,11 @@ fn average_kbps(bytes: u64, span: Duration) -> Option<u32> {
 /// Average kbps of the first audio track of a plain mp4, as `Decoder` reports it. Blocking
 /// file I/O.
 pub(crate) fn mp4_audio_kbps(path: &Path) -> Option<u32> {
-    let mut file = File::open(path).ok()?;
-    if !is_regular_file(&file) {
+    // Checked before the open, which would wait for a writer on a FIFO.
+    if !std::fs::metadata(path).ok()?.is_file() {
         return None;
     }
+    let mut file = File::open(path).ok()?;
     let len = file.metadata().ok()?.len();
     // The first trak only: a later one would give another track's rate.
     let trak = super::mp4::audio_traks(&mut file, len).into_iter().next()?;
@@ -1175,6 +1176,20 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let f = File::open(file!()).unwrap();
         assert!(is_regular_file(&f));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mp4_bitrate_does_not_open_a_named_pipe() {
+        let dir = crate::config::test_dir("mp4-kbps-fifo");
+        let fifo = dir.join("pipe.mp4");
+        let made = std::process::Command::new("mkfifo").arg(&fifo).status();
+        assert!(made.is_ok_and(|s| s.success()));
+        // On its own thread: an open with no writer never returns and would hang the suite.
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || tx.send(mp4_audio_kbps(&fifo)));
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok(None));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
