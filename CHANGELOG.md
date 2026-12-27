@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- `Ctrl+Z` brings back the tracks last removed from a playlist: Del, crop, missing files,
+  duplicates and Clear, up to 20 removals, until the player is closed. A deleted playlist and a
+  playlist replaced from the library do not come back.
 - The current track stands out in the playlist: a bar in the accent colour at the left edge and,
   in place of its number, a triangle while playing, two bars while paused or a square while
   stopped. A current track whose file is missing or failed is greyed.

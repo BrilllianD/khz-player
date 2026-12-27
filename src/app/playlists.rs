@@ -41,6 +41,15 @@ pub(super) struct DeadCheck {
     target: AddTarget,
 }
 
+/// Removals kept for undo; the oldest goes first.
+pub(super) const UNDO_DEPTH: usize = 20;
+
+/// One removal that can be undone, and the list it came from.
+pub(super) struct Removal {
+    target: AddTarget,
+    removed: Removed,
+}
+
 pub(super) const QUEUE_REFUSED: &str = "Queue works on the playing playlist only";
 
 /// The empty "Default" list App starts with and falls back to after a delete;
@@ -160,9 +169,12 @@ impl App {
         for (target, dead) in results {
             if let AddTarget::List(i) = target
                 && let Some(pl) = self.playlists.get_mut(i)
-                && pl.remove_paths(&dead) > 0
             {
-                self.after_playlist_edit();
+                let removed = pl.remove_paths(&dead);
+                if !removed.is_empty() {
+                    self.record_removal(i, removed);
+                    self.after_playlist_edit();
+                }
             }
         }
         for _ in 0..lost {
@@ -383,6 +395,10 @@ impl App {
             }
             keep
         });
+        self.removals.retain_mut(|r| {
+            r.target = retarget(r.target, idx);
+            r.target != AddTarget::Dropped
+        });
         self.dl.queue.retarget(idx);
         let (active, playing_list, was_playing) =
             lists_after_delete(self.active, self.playing_list, idx, self.playlists.len());
@@ -421,6 +437,48 @@ impl App {
         self.after_playlist_edit();
     }
 
+    /// `edit_playlist` for an `f` that removes rows: what it took out can be undone.
+    pub fn remove_rows(&mut self, i: usize, f: impl FnOnce(&mut Playlist) -> Removed) {
+        let Some(p) = self.playlists.get_mut(i) else {
+            return;
+        };
+        let removed = f(p);
+        self.record_removal(i, removed);
+        self.after_playlist_edit();
+    }
+
+    fn record_removal(&mut self, i: usize, removed: Removed) {
+        if removed.is_empty() {
+            return;
+        }
+        self.removals.push_back(Removal {
+            target: AddTarget::List(i),
+            removed,
+        });
+        if self.removals.len() > UNDO_DEPTH {
+            self.removals.pop_front();
+        }
+    }
+
+    /// Puts the rows of the last removal back and shows their list. Playback does not change.
+    pub fn undo_removal(&mut self) {
+        let Some(Removal { target, removed }) = self.removals.pop_back() else {
+            return;
+        };
+        let AddTarget::List(i) = target else {
+            return;
+        };
+        let Some(p) = self.playlists.get_mut(i) else {
+            return;
+        };
+        p.restore(removed);
+        self.active = i;
+        if let Some(&row) = p.selected.first() {
+            self.ui.scroll_to = Some((row, ScrollMode::Nearest));
+        }
+        self.after_playlist_edit();
+    }
+
     /// Asks first when the playlist has tracks; an empty one is handled at once.
     pub fn request_confirm(&mut self, c: Confirm) {
         let (Confirm::DeletePlaylist(i) | Confirm::ClearPlaylist(i)) = c;
@@ -440,14 +498,13 @@ impl App {
     }
 
     pub fn clear_playlist(&mut self, i: usize) {
-        self.edit_playlist(i, Playlist::clear);
+        self.remove_rows(i, Playlist::clear);
     }
 
     pub fn remove_selected(&mut self) {
         // Removing the playing row keeps it playing; the playlist then continues
         // from the row that followed it, which after_playlist_edit prefetches.
-        self.playlists[self.active].remove_selected();
-        self.after_playlist_edit();
+        self.remove_rows(self.active, Playlist::remove_selected);
     }
 
     /// Whether the active list's queue may change. Queueing is refused with a
@@ -530,6 +587,7 @@ impl App {
         }
         let list = self.active;
         if replace_and_play {
+            // A replace is not undoable: no removal is recorded.
             self.playlists[list].clear();
         }
         let start = self.playlists[list].len();
@@ -1226,7 +1284,7 @@ mod tests {
         app.playlists[0].selected = [1, 2, 5].into();
         let (current, _, queued) = snapshot(&app.playlists[0]);
         let before = app.playlist_edits;
-        app.edit_playlist(0, Playlist::crop_selected);
+        app.remove_rows(0, Playlist::crop_selected);
         assert_eq!(app.playlist_edits, before + 1, "crop");
         // The cursor lands on the lowest removed row.
         assert_eq!(app.playlists[0].cursor, Some(0), "crop");
@@ -1236,13 +1294,13 @@ mod tests {
 
         let kept = snapshot(&app.playlists[0]);
         let before = app.playlist_edits;
-        app.edit_playlist(0, Playlist::remove_duplicates);
+        app.remove_rows(0, Playlist::remove_duplicates);
         assert_eq!(app.playlist_edits, before + 1, "no-op remove duplicates");
         assert_eq!(app.playlists[0].len(), 3);
         assert_eq!(snapshot(&app.playlists[0]), kept);
 
         // A copy of the first row right after it, so dropping it shifts every later row.
-        type Dedup = (&'static str, fn(&mut Playlist), &'static str);
+        type Dedup = (&'static str, fn(&mut Playlist) -> Removed, &'static str);
         let dedups: [Dedup; 2] = [
             ("remove duplicates", Playlist::remove_duplicates, "/m/3"),
             (
@@ -1265,7 +1323,7 @@ mod tests {
             left.remove(1);
             let queue_len = p.queue_len();
             let before = app.playlist_edits;
-            app.edit_playlist(0, op);
+            app.remove_rows(0, op);
             let p = &app.playlists[0];
             assert_eq!(app.playlist_edits, before + 1, "{name}");
             // No stale entry past the end: the queue keeps its exact length.
@@ -1318,5 +1376,223 @@ mod tests {
 
         assert_eq!(app.playlists.len(), 1);
         assert_eq!(app.ui.modals.confirm, None);
+    }
+
+    /// List `i` of `app` gets the files `rows` under `/m/`.
+    fn fill(app: &mut App, i: usize, rows: &[&str]) {
+        let tracks = rows
+            .iter()
+            .map(|n| Track::from_path(PathBuf::from(format!("/m/{n}"))));
+        app.playlists[i].add(tracks);
+    }
+
+    #[test]
+    fn each_removal_is_one_undo_entry() {
+        type Run = fn(&mut App);
+        type Case = (&'static str, Run, Run);
+        // Name, a selection that leaves the action something to remove, the action.
+        let cases: [Case; 5] = [
+            (
+                "Del",
+                |a| a.playlists[0].selected = [0, 1, 3].into(),
+                App::remove_selected,
+            ),
+            (
+                "crop",
+                |a| a.playlists[0].selected = [1].into(),
+                |a| a.remove_rows(0, Playlist::crop_selected),
+            ),
+            (
+                "duplicates",
+                |_| {},
+                |a| a.remove_rows(0, Playlist::remove_duplicates),
+            ),
+            (
+                "duplicate songs",
+                |a| {
+                    for t in &mut a.playlists[0].tracks {
+                        t.artist = Some("a".into());
+                        t.title = Some("t".into());
+                    }
+                },
+                |a| a.remove_rows(0, Playlist::remove_duplicate_songs),
+            ),
+            (
+                "clear",
+                |_| {},
+                |a| a.run_confirm(Confirm::ClearPlaylist(0)),
+            ),
+        ];
+        for (name, prepare, run) in cases {
+            let mut app = two_lists();
+            fill(&mut app, 0, &["0", "1", "0", "3"]);
+            prepare(&mut app);
+            let before = app.playlists[0].len();
+            run(&mut app);
+            assert!(app.playlists[0].len() < before, "{name}");
+            assert_eq!(app.removals.len(), 1, "{name}");
+
+            // Nothing to remove: no selection for Del, all rows selected for crop, no two
+            // alike for the duplicate actions, an empty list for Clear.
+            let mut app = two_lists();
+            if name != "clear" {
+                fill(&mut app, 0, &["0", "1"]);
+            }
+            if name == "crop" {
+                app.playlists[0].select_all();
+            }
+            let before = app.playlists[0].len();
+            run(&mut app);
+            assert_eq!(app.playlists[0].len(), before, "{name}");
+            assert_eq!(app.removals.len(), 0, "{name}: nothing removed");
+        }
+    }
+
+    #[test]
+    fn missing_files_make_an_entry_when_removed() {
+        let dir = crate::config::test_dir("app-remove-dead-undo");
+        std::fs::write(dir.join("live.mp3"), b"").unwrap();
+        let track = |name: &str| Track::from_path(dir.join(name));
+        let (mut app, _ports) = App::for_test(Config::default(), None);
+        app.playlists[0].add([track("dead0.mp3"), track("live.mp3"), track("dead2.mp3")]);
+
+        app.remove_missing_files(0);
+        assert_eq!(app.removals.len(), 0);
+        wait_dead(&mut app);
+        assert_eq!(app.removals.len(), 1);
+        assert_eq!(names(&app, 0), ["live.mp3"]);
+
+        // Every file left exists: no entry.
+        app.remove_missing_files(0);
+        wait_dead(&mut app);
+        assert_eq!(app.removals.len(), 1);
+
+        app.undo_removal();
+        assert_eq!(names(&app, 0), ["dead0.mp3", "live.mp3", "dead2.mp3"]);
+    }
+
+    #[test]
+    fn undo_shows_its_list_and_keeps_playback() {
+        let mut cfg = Config::default();
+        cfg.video.enabled = false;
+        let (mut app, ports) = App::for_test(cfg, None);
+        app.playlists = vec![Playlist::new("A"), Playlist::new("B")];
+        fill(&mut app, 0, &["0", "1", "2"]);
+        fill(&mut app, 1, &["3", "4", "5"]);
+        app.playlists[0].set_current(1);
+        app.playing_list = 0;
+        app.now = Some(crate::audio::decoder::TrackInfo {
+            path: "/m/1".into(),
+            sample_rate: 48_000,
+            channels: 2,
+            duration: None,
+            kbps: None,
+            codec: String::new(),
+        });
+        app.state = PlayerState::Playing;
+        app.playlists[0].selected = [1].into();
+        app.remove_selected();
+        app.active = 1;
+        app.playlists[1].selected = [2].into();
+        app.remove_selected();
+        app.active = 0;
+        app.ui.scroll_to = None;
+        ports.commands.try_iter().for_each(drop);
+
+        app.undo_removal();
+        assert_eq!(names(&app, 1), ["3", "4", "5"]);
+        assert_eq!(names(&app, 0), ["0", "2"]);
+        assert_eq!(app.active, 1);
+        assert_eq!(app.ui.scroll_to, Some((2, ScrollMode::Nearest)));
+
+        app.undo_removal();
+        assert_eq!(names(&app, 0), ["0", "1", "2"]);
+        assert_eq!(app.active, 0);
+        assert_eq!(app.ui.scroll_to, Some((1, ScrollMode::Nearest)));
+        assert_eq!(app.playlists[0].current, Some(1));
+        assert_eq!(app.playing_list, 0);
+        assert_eq!(app.state, PlayerState::Playing);
+        let got: Vec<_> = ports.commands.try_iter().collect();
+        assert!(
+            !got.is_empty()
+                && got
+                    .iter()
+                    .all(|c| matches!(c, crate::audio::Command::PrefetchNext(_))),
+            "{got:?}"
+        );
+
+        let edits = app.playlist_edits;
+        app.ui.scroll_to = None;
+        app.undo_removal();
+        assert_eq!(app.playlist_edits, edits);
+        assert_eq!(app.ui.scroll_to, None);
+        assert_eq!(app.active, 0);
+        assert_eq!(names(&app, 0), ["0", "1", "2"]);
+        assert_eq!(names(&app, 1), ["3", "4", "5"]);
+    }
+
+    #[test]
+    fn undo_keeps_the_last_twenty() {
+        let rows: Vec<String> = (0..22).map(|i| format!("{i:02}")).collect();
+        let mut app = two_lists();
+        fill(
+            &mut app,
+            0,
+            &rows.iter().map(String::as_str).collect::<Vec<_>>(),
+        );
+        for _ in 0..21 {
+            app.playlists[0].selected = [0].into();
+            app.remove_selected();
+        }
+        assert_eq!(names(&app, 0), ["21"]);
+        for _ in 0..21 {
+            app.undo_removal();
+        }
+        assert_eq!(names(&app, 0), rows[1..]);
+    }
+
+    #[test]
+    fn undo_follows_list_delete() {
+        // Lists A, B, C, each with its second row removed, in that order.
+        let abc = || {
+            let mut app = two_lists();
+            app.playlists.push(Playlist::new("C"));
+            for i in 0..3 {
+                fill(&mut app, i, &["0", "1"]);
+                app.active = i;
+                app.playlists[i].selected = [1].into();
+                app.remove_selected();
+            }
+            app
+        };
+        let lens = |app: &App| -> Vec<(String, usize)> {
+            let lists = app.playlists.iter();
+            lists.map(|p| (p.name.clone(), p.len())).collect()
+        };
+        let want = |v: [(&str, usize); 2]| v.map(|(n, l)| (n.to_string(), l)).to_vec();
+
+        let mut app = abc();
+        app.delete_playlist(0);
+        app.undo_removal();
+        assert_eq!(lens(&app), want([("B", 1), ("C", 2)]));
+        app.undo_removal();
+        assert_eq!(lens(&app), want([("B", 2), ("C", 2)]));
+
+        let mut app = abc();
+        app.delete_playlist(1);
+        app.undo_removal();
+        assert_eq!(lens(&app), want([("A", 1), ("C", 2)]));
+        app.undo_removal();
+        assert_eq!(lens(&app), want([("A", 2), ("C", 2)]));
+
+        let mut app = two_lists();
+        app.playlists.truncate(1);
+        fill(&mut app, 0, &["0"]);
+        app.playlists[0].selected = [0].into();
+        app.remove_selected();
+        app.delete_playlist(0);
+        app.undo_removal();
+        assert_eq!(app.playlists[0].name, "Default");
+        assert!(app.playlists[0].is_empty());
     }
 }

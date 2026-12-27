@@ -1,4 +1,5 @@
-//! Confirm modal for deleting a playlist and clearing a non-empty one (no undo).
+//! Confirm modal for deleting a playlist (no undo) and clearing a non-empty one (Ctrl+Z
+//! reverts it).
 
 use egui::{Id, Modal};
 

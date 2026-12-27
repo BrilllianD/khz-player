@@ -879,7 +879,7 @@ fn footer(app: &mut App, ui: &mut Ui, rows: usize) {
                     ui.close();
                 }
                 if ui.button("Crop (keep selected)").clicked() {
-                    app.edit_playlist(app.active, Playlist::crop_selected);
+                    app.remove_rows(app.active, Playlist::crop_selected);
                     ui.close();
                 }
                 if ui.button("Remove missing files").clicked() {
@@ -887,13 +887,13 @@ fn footer(app: &mut App, ui: &mut Ui, rows: usize) {
                     ui.close();
                 }
                 if ui.button("Remove duplicates").clicked() {
-                    app.edit_playlist(app.active, Playlist::remove_duplicates);
+                    app.remove_rows(app.active, Playlist::remove_duplicates);
                     ui.close();
                 }
                 let songs = ui.button("Remove duplicate songs (tags)");
                 let hint = "Same artist and title, length within 2 s; keeps the first";
                 if scaled_hover(songs, k, hint).clicked() {
-                    app.edit_playlist(app.active, Playlist::remove_duplicate_songs);
+                    app.remove_rows(app.active, Playlist::remove_duplicate_songs);
                     ui.close();
                 }
                 ui.separator();

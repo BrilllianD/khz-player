@@ -97,6 +97,13 @@ pub struct Removed {
     resume: Option<usize>,
 }
 
+impl Removed {
+    /// No rows were taken out.
+    pub fn is_empty(&self) -> bool {
+        self.rows.is_empty()
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Playlist {
     /// Database row id; `None` until first saved.
@@ -201,7 +208,12 @@ impl Playlist {
         self.dirty = true;
     }
 
-    pub fn clear(&mut self) {
+    /// Empties the list and returns what went, for `restore`.
+    pub fn clear(&mut self) -> Removed {
+        // Kept from before `remove`, which drops a resume point past the end.
+        let resume = self.resume_at;
+        let mut removed = self.remove(&(0..self.tracks.len()).collect());
+        removed.resume = resume;
         self.tracks.clear();
         self.current = None;
         self.resume_at = None;
@@ -211,6 +223,7 @@ impl Playlist {
         self.queue.clear();
         self.invalidate_shuffle();
         self.dirty = true;
+        removed
     }
 
     /// Removes the given indices, keeping `current` pointing at the same track.
@@ -339,21 +352,21 @@ impl Playlist {
         self.dirty = true;
     }
 
-    pub fn remove_selected(&mut self) {
+    pub fn remove_selected(&mut self) -> Removed {
         let sel = std::mem::take(&mut self.selected);
-        self.remove(&sel);
+        self.remove(&sel)
     }
 
     /// Keeps only selected tracks.
-    pub fn crop_selected(&mut self) {
+    pub fn crop_selected(&mut self) -> Removed {
         let inverse: BTreeSet<usize> = (0..self.tracks.len())
             .filter(|i| !self.selected.contains(i))
             .collect();
-        self.remove(&inverse);
+        self.remove(&inverse)
     }
 
-    /// Removes every entry whose path is in `paths`; returns how many rows went.
-    pub fn remove_paths(&mut self, paths: &HashSet<PathBuf>) -> usize {
+    /// Removes every entry whose path is in `paths`.
+    pub fn remove_paths(&mut self, paths: &HashSet<PathBuf>) -> Removed {
         let rows: BTreeSet<usize> = self
             .tracks
             .iter()
@@ -361,11 +374,10 @@ impl Playlist {
             .filter(|(_, t)| paths.contains(&t.path))
             .map(|(i, _)| i)
             .collect();
-        self.remove(&rows);
-        rows.len()
+        self.remove(&rows)
     }
 
-    pub fn remove_duplicates(&mut self) {
+    pub fn remove_duplicates(&mut self) -> Removed {
         let mut seen = std::collections::HashSet::new();
         let dups: BTreeSet<usize> = self
             .tracks
@@ -374,13 +386,13 @@ impl Playlist {
             .filter(|(_, t)| !seen.insert(t.path.clone()))
             .map(|(i, _)| i)
             .collect();
-        self.remove(&dups);
+        self.remove(&dups)
     }
 
     /// Removes later copies of the same song in other files: same artist and
     /// title (case-insensitive) and durations within 2 s. Tracks without both
     /// tags are kept.
-    pub fn remove_duplicate_songs(&mut self) {
+    pub fn remove_duplicate_songs(&mut self) -> Removed {
         let mut kept: Vec<(String, String, Option<u64>)> = Vec::new();
         let mut dups = BTreeSet::new();
         for (i, t) in self.tracks.iter().enumerate() {
@@ -402,7 +414,7 @@ impl Playlist {
                 kept.push((key.0, key.1, t.duration_ms));
             }
         }
-        self.remove(&dups);
+        self.remove(&dups)
     }
 
     /// Reorders tracks with `cmp`, keeping current, cursor and queue on their rows.
@@ -1669,6 +1681,33 @@ mod tests {
     }
 
     #[test]
+    fn clear_can_be_restored() {
+        let mut p = pl(4);
+        p.set_current(2);
+        p.enqueue(3);
+        p.enqueue(1);
+        let all = names(&p);
+        let removed = p.clear();
+        assert!(p.tracks.is_empty());
+        p.restore(removed);
+        assert_eq!(names(&p), all);
+        assert_eq!((p.current, p.resume_at), (Some(2), None));
+        assert_eq!(p.queue, VecDeque::from([3, 1]));
+
+        // The current row went first: from the middle, then from the end, where the
+        // resume point is past the last row.
+        for row in [2, 3] {
+            let mut p = pl(4);
+            p.set_current(row);
+            p.remove(&[row].into());
+            assert_eq!(p.resume_at, Some(row));
+            let removed = p.clear();
+            p.restore(removed);
+            assert_eq!((p.len(), p.current, p.resume_at), (3, None, Some(row)));
+        }
+    }
+
+    #[test]
     fn clear_empties_queue() {
         let mut p = pl(3);
         p.enqueue(1);
@@ -1764,7 +1803,7 @@ mod tests {
         ]);
         shuffled_at(&mut p, 1);
         let dead = [dir.join("dead0.mp3"), dir.join("dead2.mp3")].into();
-        assert_eq!(p.remove_paths(&dead), 2);
+        assert_eq!(p.remove_paths(&dead).rows.len(), 2);
         assert_eq!(p.tracks.len(), 1);
         assert_eq!(p.current, Some(0));
         assert_eq!(p.tracks[0].path, live);

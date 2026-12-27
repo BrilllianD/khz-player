@@ -27,6 +27,8 @@ pub enum Action {
     DownloadUrl,
     Jump,
     RemoveSelected,
+    /// Ctrl+Z: bring back the rows last removed from a playlist.
+    UndoRemove,
     /// Q: queue or unqueue the selection.
     EnqueueSelected,
     /// Ctrl+V: stop when the current track ends (toggle).
@@ -113,6 +115,7 @@ const BINDINGS: &[(Modifiers, Key, Action)] = &[
     (Modifiers::CTRL, Key::F, Action::FocusLibrarySearch),
     (Modifiers::CTRL, Key::PageDown, Action::NextPlaylist),
     (Modifiers::CTRL, Key::PageUp, Action::PrevPlaylist),
+    (Modifiers::CTRL, Key::Z, Action::UndoRemove),
     (Modifiers::NONE, Key::CloseBracket, Action::SpeedDelta(1)),
     (Modifiers::NONE, Key::OpenBracket, Action::SpeedDelta(-1)),
     (Modifiers::NONE, Key::Backspace, Action::SpeedReset),
@@ -1119,6 +1122,21 @@ mod tests {
     }
 
     #[test]
+    fn ctrl_z_undoes_and_never_goes_back() {
+        for focus in [false, true] {
+            assert_eq!(press(focus, Modifiers::CTRL, Key::Z), [Action::UndoRemove]);
+        }
+        assert_eq!(press(false, Modifiers::NONE, Key::Z), [Action::Prev]);
+        for m in [
+            Modifiers::CTRL | Modifiers::SHIFT,
+            Modifiers::CTRL | Modifiers::ALT,
+        ] {
+            assert!(press(false, m, Key::Z).is_empty(), "{m:?}");
+            assert!(press(true, m, Key::Z).is_empty(), "{m:?}");
+        }
+    }
+
+    #[test]
     fn alt_3_opens_file_info() {
         assert_eq!(press(false, Modifiers::ALT, Key::Num3), [Action::FileInfo]);
         assert_eq!(press(true, Modifiers::ALT, Key::Num3), [Action::FileInfo]);
@@ -1277,6 +1295,7 @@ mod tests {
         };
         let (n, c) = (Modifiers::NONE, Modifiers::CTRL);
         assert!(rep(false, c, Key::D).is_empty());
+        assert!(rep(false, c, Key::Z).is_empty());
         assert!(rep(true, n, Key::Delete).is_empty());
         assert_eq!(rep(false, n, Key::ArrowUp), [Action::VolumeDelta(0.02)]);
         assert_eq!(
@@ -1299,6 +1318,9 @@ mod tests {
             key_event(Key::F, true, false, c),
             key_event(Key::PageDown, true, false, c),
             key_event(Key::PageUp, true, false, c),
+            key_event(Key::Z, true, false, c),
+            // Released, or egui marks the plain Z below as a repeat.
+            key_event(Key::Z, false, false, c),
             egui::Event::ModifiersChanged(n),
             key_event(Key::Space, true, false, n),
             key_event(Key::Z, true, false, n),
@@ -1335,6 +1357,7 @@ mod tests {
                 Action::FocusLibrarySearch,
                 Action::NextPlaylist,
                 Action::PrevPlaylist,
+                Action::UndoRemove,
                 Action::SpeedDelta(1),
                 Action::SpeedDelta(-1),
                 Action::SpeedReset,

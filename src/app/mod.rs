@@ -16,7 +16,7 @@ use crate::library::adder::{self, AddEvent};
 use crate::library::scanner::{self, ScanEvent};
 use crate::library::{Meta, Track, db, tags};
 use crate::mpris::{self, Caps, Mpris, MprisAction, MprisUpdate};
-use crate::playlist::Playlist;
+use crate::playlist::{Playlist, Removed};
 use crate::shortcuts::{self, Action};
 use crate::theme::Theme;
 use crate::theme_watch::{self, ThemeWatcher};
@@ -38,7 +38,7 @@ mod ui_state;
 pub use downloads::{DownloadRow, DownloadState};
 pub(crate) use persist::TOO_SMALL;
 use persist::should_save;
-use playlists::{AddJob, AddRequest, AddTarget, DeadCheck};
+use playlists::{AddJob, AddRequest, AddTarget, DeadCheck, Removal};
 // Nothing names `Modals` through `app` yet; yman 208 puts it next to `UiState` for the UI.
 #[expect(unused_imports)]
 pub use ui_state::Modals;
@@ -194,6 +194,8 @@ pub struct App {
     add_queue: std::collections::VecDeque<AddRequest>,
     add_job: Option<AddJob>,
     dead_checks: Vec<DeadCheck>,
+    /// Removals that Ctrl+Z reverts, oldest first; in memory only.
+    removals: std::collections::VecDeque<Removal>,
     dl: downloads::Downloads,
 
     mpris: Mpris,
@@ -401,6 +403,7 @@ impl App {
             add_queue: Default::default(),
             add_job: None,
             dead_checks: Vec::new(),
+            removals: Default::default(),
             dl: Default::default(),
             mpris,
             last_mpris_pos: Instant::now(),
@@ -734,6 +737,7 @@ impl App {
             Action::AddFiles => self.open_dialog(Purpose::AddFiles),
             Action::Jump => self.open_jump(),
             Action::RemoveSelected => self.remove_selected(),
+            Action::UndoRemove => self.undo_removal(),
             Action::EnqueueSelected => self.enqueue_selected(),
             Action::StopAfterCurrent => self.toggle_stop_after(),
             Action::SleepTimer => self.toggle_sleep(),
@@ -1672,6 +1676,33 @@ mod tests {
             }
         }
         assert!(leaks.is_empty(), "{leaks:#?}");
+    }
+
+    #[test]
+    fn ctrl_z_waits_for_an_open_dialog() {
+        let ctrl_z = || {
+            vec![
+                egui::Event::ModifiersChanged(Modifiers::CTRL),
+                egui::Event::Key {
+                    key: Key::Z,
+                    physical_key: Some(Key::Z),
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::CTRL,
+                },
+            ]
+        };
+        let (mut app, _ports) = App::for_test(Config::default(), None);
+        app.open_prompt(PromptKind::NewPlaylist, "");
+        let ctx = egui::Context::default();
+        assert_eq!(keys_one_frame(&mut app, &ctx, ctrl_z()), []);
+        app.ui.modals.prompt = None;
+        // A fresh context: the key is still down in the old one, so it would be a repeat.
+        let ctx = egui::Context::default();
+        assert_eq!(
+            keys_one_frame(&mut app, &ctx, ctrl_z()),
+            [Action::UndoRemove]
+        );
     }
 
     #[test]

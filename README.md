@@ -144,6 +144,7 @@ only the Arch package, with no Docker, from a dirty or untagged tree.
 | `Ctrl+P` | Open the settings |
 | `Ctrl+F` | Focus the library search (shows the library when hidden) |
 | `Ctrl+PgDn` `Ctrl+PgUp` | Next / previous playlist (wraps around) |
+| `Ctrl+Z` | Bring back the tracks last removed from a playlist (up to 20 removals, until the player is closed) |
 | `]` `[` | Speed up / down by 0.05 (0.5x to 2x); the pitch follows with `speed_mode` `varispeed` (default) and stays with `tempo` |
 | `Backspace` | Normal speed (1x) |
 | `Tab` `Shift+Tab` | Move keyboard focus through the buttons, EQ sliders and presets; `↑` `↓` move a focused slider, `Space` `Enter` press a focused button; `Esc` or a click returns the keys to the player |
@@ -206,6 +207,8 @@ tooltip. Its menus hold the rest: ADD, REM (remove missing files,
 duplicates by path or by tags), SEL, MISC (sort, reverse, randomize) and LIST
 (new, rename, delete, import and export M3U).
 Deleting a playlist (LIST or the tab's right-click menu) or clearing a non-empty one asks first.
+`Ctrl+Z` undoes every REM action, Clear included, but not deleting a playlist or replacing it from
+the library.
 
 ## Download
 
