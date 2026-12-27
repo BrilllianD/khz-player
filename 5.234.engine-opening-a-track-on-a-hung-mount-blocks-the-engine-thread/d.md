@@ -18,3 +18,7 @@ Slice 6b started (engine side); the display follows in 6c.
 
 User, 2026-12-27: during the video probe (up to 5 s) the old track keeps sounding. A video that mpv does not open in time also gets a deadline: it is reported and playback stops, as for music. The second point differs from the plan's assumption; slice 6c goes back to the designer.
 
+## 2026-12-27T18:44:34Z — Bronnikov Aleksandr
+
+User, 2026-12-27: limit the number of stuck mpv cores. Past the limit a new video is refused with a message until the mount answers or the player restarts; music still plays. Slice 6c goes back to the designer for this.
+
