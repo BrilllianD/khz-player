@@ -1092,4 +1092,171 @@ mod tests {
             drop(gate);
         }
     }
+
+    #[test]
+    fn a_stuck_video_leaves_music_playing() {
+        type Enter = fn(&mut App, &dyn Fn());
+        type Ignored = fn(&VideoEvent) -> bool;
+        /// The two videos and the music file of the playing list.
+        const A: usize = 0;
+        const B: usize = 1;
+        const MUSIC: usize = 2;
+
+        let opening: Enter = |app, _| {
+            app.play_index(0, A);
+            let from = since(app);
+            tick(app, from, 9_900);
+        };
+        let given_up: Enter = |app, _| {
+            app.play_index(0, A);
+            let from = since(app);
+            tick(app, from, 10_000);
+        };
+        let stopped: Enter = |app, _| {
+            app.play_index(0, A);
+            app.t_stop();
+        };
+        let behind: Enter = |app, _| {
+            app.play_index(0, A);
+            app.play_index(0, B);
+            assert!(app.video_cur.as_ref().is_some_and(|c| c.behind));
+        };
+        // Four stuck cores are the limit.
+        let refused: Enter = |app, stick| {
+            (0..4).for_each(|_| stick());
+            app.play_index(0, A);
+            assert!(app.video.is_none());
+        };
+
+        let late = || {
+            [
+                VideoEvent::Started(video_file("a.mkv")),
+                VideoEvent::Ended {
+                    path: video_file("a.mkv"),
+                    error: Some("late".into()),
+                },
+                VideoEvent::Ended {
+                    path: video_file("a.mkv"),
+                    error: None,
+                },
+                VideoEvent::Started(video_file("b.mkv")),
+                VideoEvent::Ended {
+                    path: video_file("b.mkv"),
+                    error: Some("late".into()),
+                },
+                VideoEvent::Ended {
+                    path: video_file("b.mkv"),
+                    error: None,
+                },
+            ]
+        };
+        // Which late answers must do nothing while the app is still in the state: none while
+        // mpv still opens the video, and after Stop only `Started`, as mpv reports no end for
+        // a file it was told to stop.
+        let rows: [(&str, Enter, usize, Ignored); 5] = [
+            ("opening", opening, 0, |_| false),
+            ("given up", given_up, 1, |_| true),
+            ("stopped", stopped, 0, |ev| {
+                matches!(ev, VideoEvent::Started(_))
+            }),
+            ("behind", behind, 0, |_| false),
+            ("refused", refused, 1, |_| true),
+        ];
+
+        for (row, enter, messages, ignored_in_state) in rows {
+            for pick_music in [true, false] {
+                let row = format!("{row}, music picked: {pick_music}");
+                let (mut app, ports) = open_app(&["a.mkv", "b.mkv", "c.mp3"]);
+                app.cfg.repeat = crate::playlist::Repeat::Off;
+                app.video_probe.insert(video_file("c.mp3"), false);
+                app.closer.wait = Duration::from_millis(50);
+                let (tx, rx) = crossbeam_channel::unbounded();
+                app.audio.events = rx;
+                // Every core is stuck, as with a dead mount: a close returns when `gate` is
+                // dropped. The limit of its own lets a `close` without one fail the test.
+                let (gate, wait) = crossbeam_channel::bounded::<()>(0);
+                let closer = app.closer.clone();
+                let stick = move || {
+                    let wait = wait.clone();
+                    closer.close(move || {
+                        let _ = wait.recv_timeout(Duration::from_secs(10));
+                    });
+                };
+                let on_drop = stick.clone();
+                ports.video.observe(move |call| {
+                    if call.is_none() {
+                        on_drop();
+                    }
+                });
+
+                enter(&mut app, &stick);
+                assert_eq!(toasts(&app).len(), messages, "{row}");
+
+                // Nothing may follow a late answer: no load, message, state or command.
+                let answer_late = |app: &mut App, wanted: &dyn Fn(&VideoEvent) -> bool| {
+                    ports.video.take_calls();
+                    sent(&ports);
+                    let (state, messages) = (app.state, toasts(app).len());
+                    for ev in late().into_iter().filter(|ev| wanted(ev)) {
+                        let row = format!("{row}, late {ev:?}");
+                        ports.video.emit(ev);
+                        app.handle_video_events();
+                        app.tick_video_open(Instant::now() + Duration::from_secs(20));
+                        assert_eq!(loads(&ports), [], "{row}");
+                        assert_eq!(toasts(app).len(), messages, "{row}");
+                        assert_eq!(app.state, state, "{row}");
+                        let got = sent(&ports);
+                        assert!(got.is_empty(), "{row}: {got:?}");
+                    }
+                };
+
+                if pick_music {
+                    sent(&ports);
+                    let started = Instant::now();
+                    app.play_index(0, MUSIC);
+                    let took = started.elapsed();
+                    drop(gate);
+                    let got = sent(&ports);
+                    let token = got.iter().find_map(|c| match c {
+                        Command::Load {
+                            path,
+                            play: true,
+                            token,
+                            ..
+                        } if *path == video_file("c.mp3") => Some(*token),
+                        _ => None,
+                    });
+                    assert!(took < Duration::from_secs(1), "{row}: pick took {took:?}");
+                    let token = token.unwrap_or_else(|| panic!("{row}: {got:?}"));
+
+                    let info = crate::audio::decoder::TrackInfo {
+                        path: video_file("c.mp3"),
+                        sample_rate: 48_000,
+                        channels: 2,
+                        duration: None,
+                        kbps: None,
+                        codec: String::new(),
+                    };
+                    tx.send(Event::Loaded { info, token }).unwrap();
+                    for state in [PlayerState::Playing, PlayerState::Paused] {
+                        tx.send(Event::StateChanged(state)).unwrap();
+                        app.handle_audio_events();
+                        assert_eq!(app.state, state, "{row}");
+                    }
+                    let now = app.now.as_ref().map(|n| n.path.clone());
+                    assert_eq!(now, Some(video_file("c.mp3")), "{row}");
+                    assert_eq!(toasts(&app).len(), messages, "{row}");
+
+                    answer_late(&mut app, &|_| true);
+                } else {
+                    answer_late(&mut app, &ignored_in_state);
+                    let started = Instant::now();
+                    drop(app);
+                    let took = started.elapsed();
+                    drop(gate);
+                    assert!(took < Duration::from_secs(3), "{row}: quit took {took:?}");
+                }
+            }
+        }
+    }
 }
