@@ -1,9 +1,18 @@
 //! The two players behind one interface. An adapter borrows what it drives and is built per
 //! call by `App::player`.
 
+use super::transport::Backend;
 use super::*;
 use crate::audio::{Command, LoadToken, SpeedMode};
 use crate::library::ReplayGain;
+
+/// How long mpv has to open a video before playback stops.
+const VIDEO_OPEN_DEADLINE: Duration = Duration::from_secs(10);
+
+/// How long a video waits behind an unanswered one before it gets a new mpv.
+const VIDEO_RESTART: Duration = Duration::from_secs(1);
+
+const VIDEO_NO_ANSWER: &str = "no answer, its disk or network mount may be down";
 
 /// What the engine keeps internally for a track, kept here for one played by mpv.
 pub(super) struct VideoCur {
@@ -18,6 +27,14 @@ pub(super) struct VideoCur {
     pub(super) initial: PlayerState,
     /// Length in ms that `fill_length` gave to rows during this load.
     pub(super) filled_ms: Option<u64>,
+    /// When the file was given to mpv.
+    pub(super) since: Instant,
+    /// The position it was asked to start at.
+    pub(super) at: Duration,
+    /// mpv sent `Started` or `Ended`, or its window closed.
+    pub(super) answered: bool,
+    /// This load replaced one that was not answered, so mpv may never get to it.
+    pub(super) behind: bool,
 }
 
 /// What is left for the app to do after `Player::play`.
@@ -141,7 +158,7 @@ pub(super) struct MpvPlayer<'a> {
 }
 
 impl MpvPlayer<'_> {
-    fn open(
+    pub(super) fn open(
         &mut self,
         path: PathBuf,
         play: bool,
@@ -153,6 +170,7 @@ impl MpvPlayer<'_> {
             v.set_speed(self.speed, self.tempo);
             v.load(&path, play, at);
         }
+        let behind = self.cur.as_ref().is_some_and(|c| !c.answered);
         *self.cur = Some(VideoCur {
             path,
             gain,
@@ -160,7 +178,26 @@ impl MpvPlayer<'_> {
             play,
             initial,
             filled_ms: None,
+            since: Instant::now(),
+            at,
+            answered: false,
+            behind,
         });
+    }
+
+    /// Keeps what Play or Pause asks for while mpv has not opened the file: for its start
+    /// and for a restart. `false` once there is nothing to open.
+    fn set_opening(&mut self, play: bool) -> bool {
+        let Some(c) = self.cur.as_mut().filter(|c| c.loaded && !c.answered) else {
+            return false;
+        };
+        c.play = play;
+        c.initial = if play {
+            PlayerState::Playing
+        } else {
+            PlayerState::Paused
+        };
+        true
     }
 
     fn loaded_port(&self) -> Option<&dyn MpvPort> {
@@ -196,6 +233,13 @@ impl Player for MpvPlayer<'_> {
     }
 
     fn play(&mut self, state: PlayerState) -> Play {
+        // `state` may still be the previous track's, so mpv is told whatever it is.
+        if self.set_opening(true) {
+            if let Some(v) = self.port {
+                v.play();
+            }
+            return Play::Done;
+        }
         let Some(cur) = self.cur.as_ref() else {
             return Play::Done;
         };
@@ -221,7 +265,7 @@ impl Player for MpvPlayer<'_> {
     }
 
     fn pause(&mut self, state: PlayerState) {
-        if state == PlayerState::Playing
+        if (self.set_opening(false) || state == PlayerState::Playing)
             && let Some(v) = self.port
         {
             v.pause();
@@ -270,11 +314,71 @@ impl Player for MpvPlayer<'_> {
     }
 }
 
+impl App {
+    /// Gives up on a video that mpv has not opened in time, and gives one that waits behind
+    /// an unanswered load a new mpv.
+    pub(super) fn tick_video_open(&mut self, now: Instant) {
+        // A parked pick is newer than the video that is opening.
+        if self.backend != Backend::Video || self.pick_parked() {
+            return;
+        }
+        let Some(cur) = self.video_cur.as_mut().filter(|c| c.loaded && !c.answered) else {
+            return;
+        };
+        let age = now.saturating_duration_since(cur.since);
+        if age >= VIDEO_OPEN_DEADLINE {
+            self.give_up_video();
+        } else if cur.behind && age >= VIDEO_RESTART {
+            self.restart_video();
+        } else {
+            let limit = if cur.behind {
+                VIDEO_RESTART
+            } else {
+                VIDEO_OPEN_DEADLINE
+            };
+            self.ctx.request_repaint_after(limit - age);
+        }
+    }
+
+    /// Loads the video again into a new mpv: the old one is stuck on an earlier file.
+    fn restart_video(&mut self) {
+        // Bounded: `VideoPlayer` closes its core through `Closer`.
+        self.video = None;
+        if !self.ensure_video() {
+            self.give_up_video();
+            return;
+        }
+        let Some(cur) = &mut self.video_cur else {
+            return;
+        };
+        // So that the new record is not `behind`.
+        cur.answered = true;
+        let (path, play, at) = (cur.path.clone(), cur.play, cur.at);
+        let (gain, initial) = (cur.gain, cur.initial);
+        self.mpv_player().open(path, play, at, gain, initial);
+        self.ctx.request_repaint_after(VIDEO_OPEN_DEADLINE);
+    }
+
+    /// Stops at the video mpv did not open: no skip, picking it again retries.
+    fn give_up_video(&mut self) {
+        let Some(cur) = &mut self.video_cur else {
+            return;
+        };
+        cur.answered = true;
+        cur.loaded = false;
+        let path = cur.path.clone();
+        self.video = None;
+        self.set_state(PlayerState::Stopped);
+        self.on_load_failed(&path, VIDEO_NO_ANSWER.into(), false);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::transport::Backend;
     use super::*;
     use crate::video::MpvCall;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
 
     fn sent(ports: &crate::app::TestPorts) -> Vec<Command> {
@@ -724,5 +828,222 @@ mod tests {
             }
             assert_eq!(app.backend, backend);
         }
+    }
+
+    fn video_file(name: &str) -> PathBuf {
+        PathBuf::from("/nonexistent/khz-open").join(name)
+    }
+
+    /// An app whose playing list holds the probed videos `names`, with repeat all.
+    fn open_app(names: &[&str]) -> (App, crate::app::TestPorts) {
+        let cfg = Config {
+            repeat: crate::playlist::Repeat::All,
+            ..Config::default()
+        };
+        let (mut app, ports) = App::for_test(cfg, None);
+        let mut list = Playlist::new("A");
+        list.add(names.iter().map(|n| Track::from_path(video_file(n))));
+        for n in names {
+            app.video_probe.insert(video_file(n), true);
+        }
+        app.playlists = vec![list];
+        app.active = 0;
+        app.playing_list = 0;
+        (app, ports)
+    }
+
+    fn since(app: &App) -> Instant {
+        app.video_cur.as_ref().expect("a video").since
+    }
+
+    fn tick(app: &mut App, from: Instant, ms: u64) {
+        app.tick_video_open(from + Duration::from_millis(ms));
+    }
+
+    fn loads(ports: &crate::app::TestPorts) -> Vec<MpvCall> {
+        let mut calls = ports.video.take_calls();
+        calls.retain(|c| matches!(c, MpvCall::Load { .. }));
+        calls
+    }
+
+    fn toasts(app: &App) -> Vec<&str> {
+        app.ui.toasts.iter().map(|t| t.0.as_str()).collect()
+    }
+
+    /// How many of the app's ports were dropped.
+    fn closed_ports(ports: &crate::app::TestPorts) -> Arc<AtomicUsize> {
+        let closed = Arc::new(AtomicUsize::new(0));
+        let count = closed.clone();
+        ports.video.observe(move |call| {
+            if call.is_none() {
+                count.fetch_add(1, Ordering::Relaxed);
+            }
+        });
+        closed
+    }
+
+    #[test]
+    fn a_video_that_does_not_open_stops() {
+        const MSG: &str = "0.mkv: no answer, its disk or network mount may be down";
+        let pick: fn(&mut App) = |app| app.play_index(0, 0);
+        let resume: fn(&mut App) = |app| {
+            app.playlists[0].set_current(0);
+            let at = Duration::from_secs(7);
+            app.t_resume(video_file("0.mkv"), at, ReplayGain::default());
+        };
+        for (row, start) in [("pick", pick), ("resume", resume)] {
+            let (mut app, ports) = open_app(&["0.mkv", "1.mkv", "2.mkv"]);
+            let closed = closed_ports(&ports);
+            start(&mut app);
+            assert_eq!(loads(&ports).len(), 1, "{row}");
+            sent(&ports);
+            let from = since(&app);
+            app.tick_opening(from + Duration::from_secs(1));
+            assert!(app.opening_track().is_some(), "{row}");
+
+            tick(&mut app, from, 9_900);
+            assert!(toasts(&app).is_empty(), "{row}: {:?}", toasts(&app));
+            assert_eq!(closed.load(Ordering::Relaxed), 0, "{row}");
+
+            tick(&mut app, from, 10_000);
+            assert_eq!(toasts(&app), [MSG], "{row}");
+            assert_eq!(app.state, PlayerState::Stopped, "{row}");
+            assert_eq!(closed.load(Ordering::Relaxed), 1, "{row}");
+            assert!(app.failed.contains(&video_file("0.mkv")), "{row}");
+            assert!(app.opening_track().is_none(), "{row}");
+            assert_eq!(loads(&ports), [], "{row}");
+            let got = sent(&ports);
+            assert!(got.is_empty(), "{row}: {got:?}");
+
+            ports.video.emit(VideoEvent::Started(video_file("0.mkv")));
+            app.handle_video_events();
+            app.apply_video_events(vec![VideoEvent::Started(video_file("0.mkv"))]);
+            assert_eq!(app.state, PlayerState::Stopped, "{row}");
+            assert!(app.now.is_none(), "{row}");
+
+            app.play_index(0, 0);
+            assert_eq!(loads(&ports).len(), 1, "{row}");
+            assert!(app.video.is_some(), "{row}");
+        }
+
+        let started: fn(&mut App, &crate::app::TestPorts) = |app, ports| {
+            ports.video.emit(VideoEvent::Started(video_file("0.mkv")));
+            app.handle_video_events();
+        };
+        let ended: fn(&mut App, &crate::app::TestPorts) = |app, ports| {
+            ports.video.emit(VideoEvent::Ended {
+                path: video_file("0.mkv"),
+                error: Some("bad".into()),
+            });
+            app.handle_video_events();
+        };
+        let closed: fn(&mut App, &crate::app::TestPorts) = |app, ports| {
+            ports.video.emit(VideoEvent::WindowClosed);
+            app.handle_video_events();
+        };
+        let stop: fn(&mut App, &crate::app::TestPorts) = |app, _| app.t_stop();
+        for (row, answer) in [
+            ("started", started),
+            ("ended", ended),
+            ("closed", closed),
+            ("stop", stop),
+        ] {
+            let (mut app, ports) = open_app(&["0.mkv"]);
+            // Paused, so that an error does not skip on to a new load.
+            resume(&mut app);
+            let from = since(&app);
+            tick(&mut app, from, 9_000);
+            answer(&mut app, &ports);
+            tick(&mut app, from, 20_000);
+            assert!(!toasts(&app).contains(&MSG), "{row}");
+            if row == "stop" {
+                started(&mut app, &ports);
+                assert_eq!(app.state, PlayerState::Stopped);
+                assert!(app.now.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn a_video_behind_a_stuck_one_gets_a_new_player() {
+        let load = |play| MpvCall::Load {
+            path: video_file("b.mkv"),
+            play,
+            start: Duration::ZERO,
+        };
+        for (row, press, play) in [
+            ("as picked", None, true),
+            ("paused", Some(App::t_pause as fn(&mut App)), false),
+            ("paused, played", None, true),
+        ] {
+            let (mut app, ports) = open_app(&["a.mkv", "b.mkv"]);
+            let closed = closed_ports(&ports);
+            app.play_index(0, 0);
+            app.play_index(0, 1);
+            ports.video.take_calls();
+            let from = since(&app);
+            app.tick_opening(from + Duration::from_millis(300));
+            if let Some(press) = press {
+                press(&mut app);
+                assert_eq!(ports.video.take_calls(), [MpvCall::Pause], "{row}");
+            }
+            if row == "paused, played" {
+                app.t_pause();
+                app.t_play();
+                assert_eq!(
+                    ports.video.take_calls(),
+                    [MpvCall::Pause, MpvCall::Play],
+                    "{row}"
+                );
+            }
+            tick(&mut app, from, 900);
+            assert_eq!(closed.load(Ordering::Relaxed), 0, "{row}");
+            assert_eq!(loads(&ports), [], "{row}");
+
+            tick(&mut app, from, 1_000);
+            assert_eq!(closed.load(Ordering::Relaxed), 1, "{row}");
+            assert_eq!(loads(&ports), [load(play)], "{row}");
+            let opening = app.opening_track().map(|t| t.path.clone());
+            assert_eq!(opening, Some(video_file("b.mkv")), "{row}");
+
+            let again = since(&app);
+            tick(&mut app, again, 2_000);
+            assert_eq!(closed.load(Ordering::Relaxed), 1, "{row}");
+            assert_eq!(loads(&ports), [], "{row}");
+
+            ports.video.emit(VideoEvent::Started(video_file("b.mkv")));
+            app.handle_video_events();
+            let want = if play {
+                PlayerState::Playing
+            } else {
+                PlayerState::Paused
+            };
+            assert_eq!(app.state, want, "{row}");
+        }
+
+        // The first video was open: nothing to get past.
+        let (mut app, ports) = open_app(&["a.mkv", "b.mkv"]);
+        let closed = closed_ports(&ports);
+        app.play_index(0, 0);
+        ports.video.emit(VideoEvent::Started(video_file("a.mkv")));
+        app.handle_video_events();
+        app.play_index(0, 1);
+        let from = since(&app);
+        tick(&mut app, from, 1_000);
+        assert_eq!(closed.load(Ordering::Relaxed), 0);
+
+        // A pick that waits for its probe: the old video is neither restarted nor reported.
+        let (mut app, ports) = open_app(&["a.mkv", "b.mkv"]);
+        let closed = closed_ports(&ports);
+        app.play_index(0, 0);
+        app.play_index(0, 1);
+        app.video_probe.remove(&video_file("a.mkv"));
+        app.play_index(0, 0);
+        assert!(app.pick_parked());
+        let from = since(&app);
+        tick(&mut app, from, 1_000);
+        tick(&mut app, from, 10_000);
+        assert_eq!(closed.load(Ordering::Relaxed), 0);
+        assert!(toasts(&app).is_empty(), "{:?}", toasts(&app));
     }
 }

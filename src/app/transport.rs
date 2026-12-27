@@ -449,7 +449,7 @@ impl App {
         })
     }
 
-    fn ensure_video(&mut self) -> bool {
+    pub(super) fn ensure_video(&mut self) -> bool {
         if self.video.is_some() {
             return true;
         }
@@ -484,12 +484,16 @@ impl App {
     fn player(&mut self, b: Backend) -> Box<dyn Player + '_> {
         match b {
             Backend::Engine => Box::new(EnginePlayer(&self.audio)),
-            Backend::Video => Box::new(MpvPlayer {
-                port: self.video.as_deref(),
-                cur: &mut self.video_cur,
-                speed: self.cfg.speed,
-                tempo: self.cfg.speed_mode == SpeedMode::Tempo,
-            }),
+            Backend::Video => Box::new(self.mpv_player()),
+        }
+    }
+
+    pub(super) fn mpv_player(&mut self) -> MpvPlayer<'_> {
+        MpvPlayer {
+            port: self.video.as_deref(),
+            cur: &mut self.video_cur,
+            speed: self.cfg.speed,
+            tempo: self.cfg.speed_mode == SpeedMode::Tempo,
         }
     }
 
@@ -1273,6 +1277,10 @@ mod tests {
             play: true,
             initial: PlayerState::Playing,
             filled_ms: None,
+            since: Instant::now(),
+            at: Duration::ZERO,
+            answered: true,
+            behind: false,
         });
         app.t_play();
         let new = probe_path("new.mkv");
@@ -1303,6 +1311,10 @@ mod tests {
                     play: true,
                     initial: PlayerState::Playing,
                     filled_ms: None,
+                    since: Instant::now(),
+                    at: Duration::ZERO,
+                    answered: true,
+                    behind: false,
                 });
             }
             sent(&ports);

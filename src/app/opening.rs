@@ -681,6 +681,10 @@ mod tests {
             play: true,
             initial: PlayerState::Playing,
             filled_ms: None,
+            since: Instant::now(),
+            at: Duration::ZERO,
+            answered: true,
+            behind: false,
         });
         app.apply_video_events(vec![VideoEvent::Seeked(Duration::from_secs(9))]);
         assert!(

@@ -916,6 +916,7 @@ impl eframe::App for App {
         self.check_engine();
         self.handle_video_events();
         self.handle_probe_events();
+        self.tick_video_open(now);
         self.tick_opening(now);
         self.handle_cover_events();
         // The old cover does not go with the name of the opening file.
