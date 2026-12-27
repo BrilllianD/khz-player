@@ -30,3 +30,11 @@ why: Two 34 point zones overlap in a very low list; at size 12 nothing changes
 evidence: inferred: the list is never lower than 40 points
 result: open
 
+## 2026-12-27T18:30:23Z — Bronnikov Aleksandr
+
+phase: -
+decision: Tabs, footer and the empty-list hint scale by size/12 through a style local to the playlist panel; menus, tooltips and the Rename dialog keep their normal size
+why: The user wants the whole playlist scaled. Menus and dialogs float over the window and share their look with all others; egui builds them from the global style. Replaces the earlier plan where only rows scaled
+evidence: inferred: egui 0.36.2 Area::content_ui creates its Ui from the context, not from the parent Ui
+result: open
+
