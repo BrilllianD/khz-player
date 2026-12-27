@@ -4,8 +4,8 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 
 use egui::{
-    Align2, FontId, Rect, Response, RichText, Sense, TextStyle, TextWrapMode, Ui, Vec2, WidgetText,
-    pos2, vec2,
+    Align2, Color32, FontId, Rect, Response, RichText, Sense, TextStyle, TextWrapMode, Ui, Vec2,
+    WidgetText, pos2, vec2,
 };
 
 use super::widgets;
@@ -38,6 +38,40 @@ impl RowMetrics {
     /// Width of the number column of a list of `n` rows.
     fn num_width(&self, n: usize) -> f32 {
         format!("{n}").len() as f32 * self.num_char + self.font
+    }
+
+    /// Width of the bar at the left edge of the current row.
+    fn bar_width(&self) -> f32 {
+        self.font * 0.25
+    }
+
+    /// Side of the square the current row's play mark fills.
+    fn mark_side(&self) -> f32 {
+        self.font * 0.55
+    }
+}
+
+/// The mark of the current row in `rect`: a triangle playing, two bars paused, a square stopped.
+/// Painted shapes, not glyphs, whose width would depend on the font.
+fn play_mark(p: &egui::Painter, rect: Rect, state: PlayerState, color: Color32) {
+    match state {
+        PlayerState::Playing => {
+            let points = vec![rect.left_top(), rect.right_center(), rect.left_bottom()];
+            p.add(egui::Shape::convex_polygon(
+                points,
+                color,
+                egui::Stroke::NONE,
+            ));
+        }
+        PlayerState::Paused => {
+            let bar = vec2(rect.width() / 3.0, rect.height());
+            p.rect_filled(Rect::from_min_size(rect.min, bar), 0.0, color);
+            let right = pos2(rect.right() - bar.x, rect.top());
+            p.rect_filled(Rect::from_min_size(right, bar), 0.0, color);
+        }
+        PlayerState::Stopped => {
+            p.rect_filled(rect, 0.0, color);
+        }
     }
 }
 
@@ -413,6 +447,11 @@ fn rows(app: &mut App, ui: &mut Ui) {
             };
             let ground = widgets::row_ground(p, rect, theme.bg_darker, &theme, state);
             let mark = |color| Theme::readable(color, ground, Theme::MARK_CONTRAST);
+            if current {
+                let bar = vec2(m.bar_width(), m.height);
+                let bar = Rect::from_min_size(rect.min, bar);
+                p.rect_filled(bar, 0.0, mark(theme.accent));
+            }
             if pl.cursor == Some(i) {
                 p.rect_stroke(
                     rect,
@@ -421,26 +460,32 @@ fn rows(app: &mut App, ui: &mut Ui) {
                     egui::StrokeKind::Inside,
                 );
             }
-            let (color, floor) = if current {
-                (theme.text_bright, Theme::TEXT_CONTRAST)
-            } else if row_muted(t, &app.failed) {
+            // A missing or failed file is greyed even when it is the current one.
+            let (color, floor) = if row_muted(t, &app.failed) {
                 (theme.muted, Theme::MARK_CONTRAST)
+            } else if current {
+                (theme.text_bright, Theme::TEXT_CONTRAST)
             } else {
                 (theme.text, Theme::TEXT_CONTRAST)
             };
             let color = Theme::readable(color, ground, floor);
             let painter = p.with_clip_rect(rect);
-            painter.text(
-                pos2(rect.left() + num_w - m.font / 2.0, rect.center().y),
-                Align2::RIGHT_CENTER,
-                format!("{}.", i + 1),
-                font.clone(),
-                mark(if current {
-                    theme.accent
-                } else {
-                    theme.text_dim
-                }),
-            );
+            // Where the number ends; the current row has its mark there instead.
+            let num_end = pos2(rect.left() + num_w - m.font / 2.0, rect.center().y);
+            if current {
+                let side = m.mark_side();
+                let center = num_end - vec2(side / 2.0, 0.0);
+                let square = Rect::from_center_size(center, Vec2::splat(side));
+                play_mark(&painter, square, app.state, mark(theme.accent));
+            } else {
+                painter.text(
+                    num_end,
+                    Align2::RIGHT_CENTER,
+                    format!("{}.", i + 1),
+                    font.clone(),
+                    mark(theme.text_dim),
+                );
+            }
             let dur = t.duration().map(format_duration).unwrap_or_default();
             let dur_rect = painter.text(
                 pos2(rect.right() - 6.0, rect.center().y),
@@ -1870,6 +1915,219 @@ mod tests {
             _ => false,
         });
         assert_eq!(fills.count(), 0);
+    }
+
+    /// Makes row `row` of the first list the current track of the playing list.
+    fn now_playing(rig: &mut Rig, row: usize, state: PlayerState) {
+        let track = rig.app.playlists[0].tracks[row].clone();
+        rig.app.playlists[0].current = Some(row);
+        rig.app.playing_list = 0;
+        rig.app.now = Some(crate::audio::TrackInfo {
+            path: track.path.clone(),
+            sample_rate: 44_000,
+            channels: 2,
+            duration: track.duration(),
+            kbps: None,
+            codec: String::new(),
+        });
+        rig.app.now_track = Some(track);
+        rig.app.state = state;
+    }
+
+    /// The filled shapes narrower than the list whose centre is on the band around `y`, as
+    /// `(index in the frame, bounds, colour)`: the bar and the parts of the play mark.
+    fn marks(rig: &Rig, y: f32) -> Vec<(usize, Rect, egui::Color32)> {
+        let list = rig.background();
+        let half = band(rig.size()) / 2.0;
+        rig.shapes
+            .iter()
+            .enumerate()
+            .filter_map(|(at, c)| {
+                let (bounds, fill) = match &c.shape {
+                    egui::Shape::Rect(r) => (r.rect, r.fill),
+                    egui::Shape::Path(p) => (Rect::from_points(&p.points), p.fill),
+                    _ => return None,
+                };
+                (fill != egui::Color32::TRANSPARENT
+                    && bounds.width() < 0.5 * list.width()
+                    && list.contains(bounds.center())
+                    && (bounds.center().y - y).abs() < half)
+                    .then_some((at, bounds, fill))
+            })
+            .collect()
+    }
+
+    /// Checks the bar and the mark of `state` on row 2, and returns where the bar is in the frame.
+    #[track_caller]
+    fn assert_marked(rig: &mut Rig, state: PlayerState) -> usize {
+        let (top, bottom) = rig.inside(2);
+        let y = (top + bottom) / 2.0;
+        let found = marks(rig, y);
+        let left = rig.background().left();
+        let size = rig.size();
+        assert!(!found.is_empty(), "{state:?}: no bar or mark");
+        let (_, bar, color) = found[0];
+        assert!(near(bar.left(), left), "{state:?}: {bar:?}");
+        assert_eq!(bar.width(), size * 0.25, "{state:?}");
+        assert_eq!(bar.height(), band(size), "{state:?}");
+        let mark = &found[1..];
+        assert!(mark.iter().all(|m| m.2 == color), "{state:?}: {mark:?}");
+        let side = size * 0.55;
+        let paths = rig.shapes.iter().filter_map(|c| match &c.shape {
+            egui::Shape::Path(p) if p.fill == color => Some(p.points.clone()),
+            _ => None,
+        });
+        let paths: Vec<_> = paths.collect();
+        match state {
+            PlayerState::Playing => {
+                assert_eq!(mark.len(), 1, "{mark:?}");
+                let r = mark[0].1;
+                let triangle = vec![r.left_top(), r.right_center(), r.left_bottom()];
+                assert_eq!(paths, vec![triangle]);
+            }
+            PlayerState::Paused => {
+                assert_eq!(mark.len(), 2, "{mark:?}");
+                assert!(paths.is_empty());
+                for m in mark {
+                    assert!((m.1.width() - side / 3.0).abs() < 0.01, "{mark:?}");
+                    assert!((m.1.height() - side).abs() < 0.01, "{mark:?}");
+                }
+                let span = mark[1].1.right() - mark[0].1.left();
+                assert!((span - side).abs() < 0.01, "{mark:?}");
+            }
+            PlayerState::Stopped => {
+                assert_eq!(mark.len(), 1, "{mark:?}");
+                assert!(paths.is_empty());
+                assert!((mark[0].1.width() - side).abs() < 0.01, "{mark:?}");
+                assert!((mark[0].1.height() - side).abs() < 0.01, "{mark:?}");
+            }
+        }
+        let texts = rig.frame(Vec::new());
+        assert!(texts.iter().all(|t| t.0 != "3."), "{state:?}: number shown");
+        found[0].0
+    }
+
+    #[test]
+    fn current_row_is_marked_in_every_state() {
+        const STATES: [PlayerState; 3] = [
+            PlayerState::Playing,
+            PlayerState::Paused,
+            PlayerState::Stopped,
+        ];
+        let mut rig = Rig::new(5, 12.0, 1.0);
+        // The same file twice: only the current row is marked.
+        rig.app.playlists[0].tracks[4].path = rig.app.playlists[0].tracks[2].path.clone();
+        now_playing(&mut rig, 2, PlayerState::Stopped);
+        rig.settle();
+        let (top, bottom) = rig.inside(2);
+        let y = (top + bottom) / 2.0;
+
+        for state in STATES {
+            rig.app.state = state;
+            rig.frame(Vec::new());
+            assert_marked(&mut rig, state);
+            assert_eq!(row_fills(&rig, y), vec![rig.app.theme.row_current]);
+            for row in [0, 1, 3, 4] {
+                let (top, bottom) = rig.inside(row);
+                assert_eq!(marks(&rig, (top + bottom) / 2.0), [], "row {row}");
+            }
+
+            rig.app.playlists[0].selected.insert(2);
+            rig.frame(Vec::new());
+            assert_marked(&mut rig, state);
+            assert_eq!(row_fills(&rig, y), vec![rig.app.theme.selection]);
+            rig.app.playlists[0].selected.clear();
+
+            hover(&mut rig, y);
+            assert_marked(&mut rig, state);
+            assert_eq!(row_fills(&rig, y), vec![rig.app.theme.row_hover]);
+            rig.frame(vec![egui::Event::PointerGone]);
+
+            rig.app.playlists[0].cursor = Some(2);
+            rig.frame(Vec::new());
+            // The outline is over the bar, which shares its left edge.
+            let bar = assert_marked(&mut rig, state);
+            let outline = rig.shapes.iter().position(|c| match &c.shape {
+                egui::Shape::Rect(r) => r.stroke.width > 0.0 && (r.rect.center().y - y).abs() < 1.0,
+                _ => false,
+            });
+            assert!(outline.expect("the cursor outline") > bar);
+            rig.app.playlists[0].cursor = None;
+        }
+
+        // A missing file and a failed one are greyed and stay marked.
+        for missing in [true, false] {
+            let path = rig.app.playlists[0].tracks[2].path.clone();
+            if missing {
+                rig.app.playlists[0].tracks[2].meta = Meta::Missing;
+            } else {
+                rig.app.playlists[0].tracks[2].meta = Meta::Unread;
+                rig.app.failed.insert(path);
+            }
+            rig.frame(Vec::new());
+            assert_marked(&mut rig, PlayerState::Stopped);
+            let theme = &rig.app.theme;
+            let ground = theme.bg_darker.blend(theme.row_current);
+            let greyed = Theme::readable(theme.muted, ground, Theme::MARK_CONTRAST);
+            assert_eq!(text_color(&rig, "t00002", y), greyed, "missing: {missing}");
+        }
+        rig.app.failed.clear();
+
+        // Another list is shown than the playing one.
+        let mut other = Playlist::new("Other");
+        other.tracks = numbered(5);
+        other.current = Some(2);
+        rig.app.playlists.push(other);
+        rig.app.active = 1;
+        rig.settle();
+        for (row, top, bottom) in rig.whole() {
+            let y = (top + bottom) / 2.0;
+            assert_eq!(marks(&rig, y), [], "other list, row {row}");
+            assert!(!row_fills(&rig, y).contains(&rig.app.theme.row_current));
+        }
+
+        // Nothing loaded.
+        rig.app.active = 0;
+        rig.app.now = None;
+        rig.settle();
+        let (top, bottom) = rig.inside(2);
+        let y = (top + bottom) / 2.0;
+        assert_eq!(marks(&rig, y), []);
+        assert_eq!(row_fills(&rig, y), []);
+        assert!(rig.frame(Vec::new()).iter().any(|t| t.0 == "3."));
+    }
+
+    #[test]
+    fn mark_fits_the_number_column() {
+        for (size, bar_width) in [(9.0, 2.25), (12.0, 3.0), (24.0, 6.0)] {
+            for n in [1, 200, 12345] {
+                let mut rig = Rig::new(n, size, 1.0);
+                now_playing(&mut rig, n - 1, PlayerState::Playing);
+                rig.scroll(n - 1, ScrollMode::Nearest);
+                for state in [
+                    PlayerState::Playing,
+                    PlayerState::Paused,
+                    PlayerState::Stopped,
+                ] {
+                    rig.app.state = state;
+                    let texts = rig.frame(Vec::new());
+                    let (top, bottom) = rig.inside(n - 1);
+                    let case = format!("size {size}, {n} tracks, {state:?}");
+                    let name = format!("t{:05}", n - 1);
+                    let name = texts.iter().find(|t| t.0 == name).expect("the name").1;
+                    let found = marks(&rig, (top + bottom) / 2.0);
+                    assert!(found.len() > 1, "{case}: {found:?}");
+                    let bar = found[0].1;
+                    let mark = found[1..]
+                        .iter()
+                        .fold(Rect::NOTHING, |all, m| all.union(m.1));
+                    assert_eq!(bar.width(), bar_width, "{case}");
+                    assert!(bar.right() < mark.left(), "{case}: {bar:?} {mark:?}");
+                    assert!(mark.right() < name.left(), "{case}: {mark:?} {name:?}");
+                    assert!(mark.top() >= top && mark.bottom() <= bottom, "{case}");
+                }
+            }
+        }
     }
 
     fn button(pos: egui::Pos2, pressed: bool) -> egui::Event {

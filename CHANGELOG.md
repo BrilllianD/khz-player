@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- The current track stands out in the playlist: a bar in the accent colour at the left edge and,
+  in place of its number, a triangle while playing, two bars while paused or a square while
+  stopped. A current track whose file is missing or failed is greyed.
 - Every other row of the playlist and the library is faintly striped, and the row under the
   pointer is visibly marked in every theme. Row texts too weak to read on their row are
   lightened or darkened.
