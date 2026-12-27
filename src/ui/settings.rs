@@ -8,7 +8,10 @@ use egui::{Id, Modal, RichText};
 use super::widgets;
 use crate::app::{App, TOO_SMALL, zoom};
 use crate::audio::{SPEED_MAX, SPEED_MIN, SPEED_STEP, SpeedMode};
-use crate::config::{UI_SCALE_MAX, UI_SCALE_MIN, UI_SCALE_STEP, Visualization};
+use crate::config::{
+    PLAYLIST_TEXT_DEFAULT, PLAYLIST_TEXT_MAX, PLAYLIST_TEXT_MIN, PLAYLIST_TEXT_STEP, UI_SCALE_MAX,
+    UI_SCALE_MIN, UI_SCALE_STEP, Visualization,
+};
 use crate::dialog::Purpose;
 use crate::shortcuts::Action;
 
@@ -618,6 +621,7 @@ fn appearance(app: &mut App, ui: &mut egui::Ui) {
         }) {
             app.update_cfg(|c| c.double_size = double);
         }
+        playlist_text_row(app, ui);
         row(ui, "Frame rate", |ui| {
             let mut fps = app.cfg.animation_fps;
             if ui.add(egui::Slider::new(&mut fps, 10..=60)).changed() {
@@ -705,6 +709,27 @@ fn interface_scale_row(app: &mut App, ui: &mut egui::Ui) {
             .clicked()
         {
             app.reset_scale();
+        }
+    });
+}
+
+/// The size applies while dragging: only the playlist changes, so nothing moves under the pointer.
+fn playlist_text_row(app: &mut App, ui: &mut egui::Ui) {
+    row(ui, "Playlist text", |ui| {
+        let mut s = app.cfg.playlist_text_size;
+        let slider = egui::Slider::new(&mut s, PLAYLIST_TEXT_MIN..=PLAYLIST_TEXT_MAX)
+            .step_by(f64::from(PLAYLIST_TEXT_STEP))
+            .fixed_decimals(0)
+            .update_while_editing(false);
+        if ui.add(slider).changed() {
+            app.update_cfg(|c| c.playlist_text_size = s);
+        }
+        let changed = app.cfg.playlist_text_size != PLAYLIST_TEXT_DEFAULT;
+        if ui
+            .add_enabled(changed, egui::Button::new("Reset"))
+            .clicked()
+        {
+            app.update_cfg(|c| c.playlist_text_size = PLAYLIST_TEXT_DEFAULT);
         }
     });
 }
@@ -908,6 +933,88 @@ mod tests {
         step(&mut app, vec![key(egui::Key::Enter, egui::Modifiers::NONE)]);
         step(&mut app, Vec::new());
         assert_eq!(app.cfg.ui_scale, 1.5);
+    }
+
+    fn click(app: &mut App, ctx: &egui::Context, at: Pos2) {
+        for events in [
+            vec![Event::PointerMoved(at)],
+            vec![press(at, true)],
+            vec![press(at, false)],
+            Vec::new(),
+        ] {
+            settings_frame(app, ctx, SCREEN, events);
+        }
+    }
+
+    /// The text `text` on the line of the row labelled `label`.
+    fn on_row(found: &[(String, Rect)], label: &str, text: &str) -> Rect {
+        let y = find(found, label).expect("the row label").center().y;
+        found
+            .iter()
+            .find(|(t, r)| t == text && (r.center().y - y).abs() < 6.0)
+            .unwrap_or_else(|| panic!("no {text} beside {label}: {found:?}"))
+            .1
+    }
+
+    #[test]
+    fn playlist_text_applies_live_and_resets() {
+        let (mut app, _ports) = App::for_test(crate::config::Config::default(), None);
+        let ctx = ctx();
+        appearance_settings(&mut app, &ctx, SCREEN);
+        let frame = |app: &mut App, events| settings_frame(app, &ctx, SCREEN, events);
+        let reset = |app: &mut App| {
+            let found = frame(app, Vec::new());
+            on_row(&found, "Playlist text", "Reset").center()
+        };
+        // Disabled at the default.
+        let at = reset(&mut app);
+        click(&mut app, &ctx, at);
+        assert!(!app.cfg_unsaved(), "Reset at 12 did something");
+
+        let found = frame(&mut app, Vec::new());
+        let value = on_row(&found, "Playlist text", "12");
+        let spacing = ctx.global_style().spacing.clone();
+        let rail_right = value.left() - spacing.button_padding.x - spacing.item_spacing.x;
+        let from = Pos2::new(rail_right - spacing.slider_width * 0.5, value.center().y);
+        frame(&mut app, vec![Event::PointerMoved(from)]);
+        frame(&mut app, vec![press(from, true)]);
+        for dx in [15.0, 30.0] {
+            frame(
+                &mut app,
+                vec![Event::PointerMoved(from + egui::vec2(dx, 0.0))],
+            );
+        }
+        // Applied before the release.
+        let dragged = app.cfg.playlist_text_size;
+        assert!(dragged > 12.0 && dragged <= 24.0, "{dragged}");
+        assert_eq!(dragged.fract(), 0.0);
+        assert!(app.cfg_unsaved());
+        frame(&mut app, vec![press(from + egui::vec2(30.0, 0.0), false)]);
+        assert_eq!(app.cfg.playlist_text_size, dragged);
+
+        // Reset from 24 leaves the interface scale alone, and the scale's Reset leaves the size.
+        app.update_cfg(|c| (c.ui_scale, c.playlist_text_size) = (1.5, 24.0));
+        let at = reset(&mut app);
+        click(&mut app, &ctx, at);
+        assert_eq!((app.cfg.playlist_text_size, app.cfg.ui_scale), (12.0, 1.5));
+        app.update_cfg(|c| c.playlist_text_size = 20.0);
+        let found = frame(&mut app, Vec::new());
+        let at = on_row(&found, "Interface scale", "Reset").center();
+        click(&mut app, &ctx, at);
+        assert_eq!((app.cfg.playlist_text_size, app.cfg.ui_scale), (20.0, 1.0));
+
+        // A typed value applies on Enter only.
+        let found = frame(&mut app, Vec::new());
+        let at = on_row(&found, "Playlist text", "20").center();
+        click(&mut app, &ctx, at);
+        frame(&mut app, vec![key(egui::Key::A, egui::Modifiers::COMMAND)]);
+        for c in ["1", "6"] {
+            frame(&mut app, vec![Event::Text(c.to_owned())]);
+            assert_eq!(app.cfg.playlist_text_size, 20.0, "applied while typing {c}");
+        }
+        frame(&mut app, vec![key(egui::Key::Enter, egui::Modifiers::NONE)]);
+        frame(&mut app, Vec::new());
+        assert_eq!(app.cfg.playlist_text_size, 16.0);
     }
 
     #[test]

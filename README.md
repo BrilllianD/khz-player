@@ -263,6 +263,8 @@ Useful keys in `config.toml`:
   uses the Winamp colours.
 - `ui_scale`: interface scale, `0.75` to `2.0` (default `1.0`); also in Settings >
   Appearance. Double size doubles it, and `Ctrl+0` returns to `1.0` with double size off.
+- `playlist_text_size`: text size of the playlist rows in points, `9` to `24` (default `12`);
+  also in Settings > Appearance, where `Reset` returns to `12`. The interface scale multiplies it.
 - `speed`: playback speed, `0.5` to `2.0` in steps of `0.05` (default `1.0`); kept
   across tracks and restarts.
 - `speed_mode`: `"varispeed"` (default) resamples, so the pitch follows the speed;

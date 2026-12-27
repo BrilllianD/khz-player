@@ -14,7 +14,29 @@ use crate::dialog::Purpose;
 use crate::library::{Meta, Track, format_duration};
 use crate::playlist::{ClickMods, Playlist, SortKey};
 
-const ROW_H: f32 = 17.0;
+/// Sizes of a playlist row at one text size, all in points.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct RowMetrics {
+    pub font: f32,
+    pub height: f32,
+    /// Width of one digit of the number column.
+    pub num_char: f32,
+}
+
+impl RowMetrics {
+    pub(crate) fn new(size: f32) -> Self {
+        Self {
+            font: size,
+            height: (size * 17.0 / 12.0).round(),
+            num_char: size * 7.5 / 12.0,
+        }
+    }
+
+    /// Width of the number column of a list of `n` rows.
+    fn num_width(&self, n: usize) -> f32 {
+        format!("{n}").len() as f32 * self.num_char + self.font
+    }
+}
 
 /// A row is greyed when its file failed to play or the tag read found it gone.
 /// No file system access: this runs for every visible row each frame.
@@ -135,7 +157,8 @@ fn take_scroll(slot: &mut Option<(usize, ScrollMode)>, n: usize) -> Option<(usiz
 
 fn rows(app: &mut App, ui: &mut Ui) {
     let theme = app.theme.clone();
-    app.ui.playlist_page_rows = ((ui.available_height() / ROW_H).floor() as usize).max(1);
+    let m = RowMetrics::new(app.cfg.playlist_text_size);
+    app.ui.playlist_page_rows = ((ui.available_height() / m.height).floor() as usize).max(1);
     let active = app.active;
     let is_playing_list = active == app.playing_list && app.now.is_some();
     let n = app.playlists[active].len();
@@ -151,8 +174,8 @@ fn rows(app: &mut App, ui: &mut Ui) {
         );
         return;
     }
-    let num_w = format!("{n}").len() as f32 * 7.5 + 12.0;
-    let font = FontId::monospace(12.0);
+    let num_w = m.num_width(n);
+    let font = FontId::monospace(m.font);
     let mut clicked: Option<(usize, egui::Modifiers)> = None;
     let mut play: Option<usize> = None;
     let mut remove_ctx = false;
@@ -182,23 +205,38 @@ fn rows(app: &mut App, ui: &mut Ui) {
     let mut area = egui::ScrollArea::vertical()
         .id_salt(list.with("rows"))
         .auto_shrink([false, false]);
-    // Scroll offset and height of the list as last shown.
+    // Scroll offset, height and row height of the list as last shown.
     let view_id = list.with("view");
+    let shown = ui.ctx().data(|d| d.get_temp::<(f32, f32, f32)>(view_id));
+    let mut view = shown.map(|(top, height, _)| (top, height));
+    let mut offset = None;
+    if let Some((top, height, old)) = shown
+        && old != m.height
+    {
+        let pl = &app.playlists[active];
+        let anchor = [pl.cursor, pl.current].into_iter().flatten().find(|&r| {
+            r < n && scroll_target(r, (top, height), old, ScrollMode::Nearest).is_none()
+        });
+        let height = ui.available_height();
+        let y = rescaled_offset((top, height), old, m.height, anchor, n);
+        view = Some((y, height));
+        offset = Some(y);
+    }
     if let Some((row, mode)) = scroll {
-        let view = ui.ctx().data(|d| d.get_temp::<(f32, f32)>(view_id));
         let view = view.unwrap_or((f32::NAN, ui.available_height()));
-        if let Some(y) = scroll_target(row, view, mode) {
-            area = area.vertical_scroll_offset(y);
-        }
+        offset = scroll_target(row, view, m.height, mode).or(offset);
+    }
+    if let Some(y) = offset {
+        area = area.vertical_scroll_offset(y);
     }
     // show_rows takes its row stride from this ui's spacing, so zero it here,
     // not inside the closure, or rows drift from where egui puts them.
     ui.spacing_mut().item_spacing.y = 0.0;
-    let out = area.show_rows(ui, ROW_H, n, |ui, range| {
+    let out = area.show_rows(ui, m.height, n, |ui, range| {
         let pl = &app.playlists[active];
         for i in range {
             let t = &pl.tracks[i];
-            let (_, rect) = ui.allocate_space(vec2(ui.available_width(), ROW_H));
+            let (_, rect) = ui.allocate_space(vec2(ui.available_width(), m.height));
             let resp = ui.interact(rect, row_id(list, i), Sense::click_and_drag());
             let selected = pl.selected.contains(&i);
             let current = is_playing_list && pl.current == Some(i);
@@ -225,7 +263,7 @@ fn rows(app: &mut App, ui: &mut Ui) {
             };
             let painter = p.with_clip_rect(rect);
             painter.text(
-                pos2(rect.left() + num_w - 6.0, rect.center().y),
+                pos2(rect.left() + num_w - m.font / 2.0, rect.center().y),
                 Align2::RIGHT_CENTER,
                 format!("{}.", i + 1),
                 font.clone(),
@@ -327,14 +365,15 @@ fn rows(app: &mut App, ui: &mut Ui) {
         // Scroll while dragging near the top or bottom edge.
         if dragging && let Some(pos) = pointer {
             let clip = ui.clip_rect();
-            if pos.y < clip.top() + ROW_H {
+            let edge = m.height.min(clip.height() / 2.0);
+            if pos.y < clip.top() + edge {
                 ui.scroll_with_delta(vec2(0.0, 6.0));
-            } else if pos.y > clip.bottom() - ROW_H {
+            } else if pos.y > clip.bottom() - edge {
                 ui.scroll_with_delta(vec2(0.0, -6.0));
             }
         }
     });
-    let view = (out.state.offset.y, out.inner_rect.height());
+    let view = (out.state.offset.y, out.inner_rect.height(), m.height);
     ui.ctx().data_mut(|d| d.insert_temp(view_id, view));
 
     if let Some(i) = drag_start {
@@ -409,16 +448,44 @@ fn drop_gap_at(pos: egui::Pos2, i: usize, n: usize, row: Rect, clip: Rect) -> Op
 /// Scroll offset that brings `row` into a list view of `(offset, height)`:
 /// `Third` puts the row a third of the way down, `Nearest` at the nearest
 /// edge. `None` when the row is already fully in view.
-fn scroll_target(row: usize, (top, height): (f32, f32), mode: ScrollMode) -> Option<f32> {
-    let y = row as f32 * ROW_H;
-    if y >= top && y + ROW_H <= top + height {
+fn scroll_target(
+    row: usize,
+    (top, height): (f32, f32),
+    row_h: f32,
+    mode: ScrollMode,
+) -> Option<f32> {
+    let y = row as f32 * row_h;
+    if y >= top && y + row_h <= top + height {
         return None;
     }
     match mode {
         ScrollMode::Third => Some((y - height / 3.0).max(0.0)),
         ScrollMode::Nearest if y < top => Some(y),
-        ScrollMode::Nearest => Some((y + ROW_H - height).max(0.0)),
+        ScrollMode::Nearest => Some((y + row_h - height).max(0.0)),
     }
+}
+
+/// Scroll offset after the row height changed from `from` to `to`, for a view of
+/// `(offset, height)` over `n` rows. The centre of row `anchor` stays where it was, moved only
+/// to show the whole row; without an anchor the top row stays on top.
+fn rescaled_offset(
+    (top, height): (f32, f32),
+    from: f32,
+    to: f32,
+    anchor: Option<usize>,
+    n: usize,
+) -> f32 {
+    let y = match anchor {
+        Some(r) => {
+            let r = r as f32;
+            (top + (r + 0.5) * (to - from))
+                .max((r + 1.0) * to - height)
+                .min(r * to)
+        }
+        None => top / from * to,
+    };
+    // Not `clamp`: it panics when the list is shorter than the view.
+    y.min(n as f32 * to - height).max(0.0)
 }
 
 /// What the footer shows when `avail` points are free.
@@ -828,42 +895,75 @@ mod tests {
 
     #[test]
     fn scroll_target_only_when_out_of_view() {
-        // View shows rows 10..20 (170..340 px).
-        let view = (170.0, 170.0);
-        assert_eq!(scroll_target(10, view, ScrollMode::Third), None);
-        assert_eq!(scroll_target(19, view, ScrollMode::Third), None);
-        // Below or above the view: row lands a third of the way down.
-        assert_eq!(
-            scroll_target(20, view, ScrollMode::Third),
-            Some(20.0 * ROW_H - 170.0 / 3.0)
-        );
-        assert_eq!(
-            scroll_target(9, view, ScrollMode::Third),
-            Some(9.0 * ROW_H - 170.0 / 3.0)
-        );
-        // Partly hidden counts as out of view.
-        assert!(scroll_target(10, (171.0, 170.0), ScrollMode::Third).is_some());
-        // Near the top the offset clamps to 0.
-        assert_eq!(
-            scroll_target(1, (500.0, 170.0), ScrollMode::Third),
-            Some(0.0)
-        );
-        // No view stored yet (NaN offset): always scroll.
-        assert!(scroll_target(0, (f32::NAN, 170.0), ScrollMode::Third).is_some());
+        for h in [17.0, 34.0] {
+            // View shows rows 10..20.
+            let view = (10.0 * h, 10.0 * h);
+            let third = |row, view| scroll_target(row, view, h, ScrollMode::Third);
+            assert_eq!(third(10, view), None);
+            assert_eq!(third(19, view), None);
+            // Below or above the view: row lands a third of the way down.
+            assert_eq!(third(20, view), Some(20.0 * h - 10.0 * h / 3.0));
+            assert_eq!(third(9, view), Some(9.0 * h - 10.0 * h / 3.0));
+            // Partly hidden counts as out of view, at either edge.
+            assert!(third(10, (10.0 * h + 1.0, 10.0 * h)).is_some());
+            assert!(third(19, (10.0 * h, 10.0 * h - 1.0)).is_some());
+            // Near the top the offset clamps to 0.
+            assert_eq!(third(1, (500.0, 10.0 * h)), Some(0.0));
+            // No view stored yet (NaN offset): always scroll.
+            assert!(third(0, (f32::NAN, 10.0 * h)).is_some());
+        }
     }
 
     #[test]
     fn scroll_target_nearest_aligns_edge() {
-        let view = (170.0, 170.0);
-        let n = ScrollMode::Nearest;
-        assert_eq!(scroll_target(10, view, n), None);
-        assert_eq!(scroll_target(19, view, n), None);
-        assert_eq!(
-            scroll_target(20, view, n),
-            Some(20.0 * ROW_H + ROW_H - 170.0)
-        );
-        assert_eq!(scroll_target(9, view, n), Some(9.0 * ROW_H));
-        assert_eq!(scroll_target(0, (f32::NAN, 170.0), n), Some(0.0));
+        for h in [17.0, 34.0] {
+            let view = (10.0 * h, 10.0 * h);
+            let nearest = |row, view| scroll_target(row, view, h, ScrollMode::Nearest);
+            assert_eq!(nearest(10, view), None);
+            assert_eq!(nearest(19, view), None);
+            assert_eq!(nearest(20, view), Some(20.0 * h + h - 10.0 * h));
+            assert_eq!(nearest(9, view), Some(9.0 * h));
+            assert_eq!(nearest(0, (f32::NAN, 10.0 * h)), Some(0.0));
+        }
+    }
+
+    #[test]
+    fn row_metrics_follow_the_text_size() {
+        for (size, height) in [(9.0, 13.0), (12.0, 17.0), (24.0, 34.0)] {
+            assert_eq!(RowMetrics::new(size).height, height, "{size}");
+        }
+        assert_eq!(RowMetrics::new(12.0).num_width(999), 34.5);
+        assert_eq!(RowMetrics::new(12.0).num_width(1000), 42.0);
+        assert_eq!(RowMetrics::new(24.0).num_width(1000), 84.0);
+    }
+
+    #[test]
+    fn rescaled_offset_keeps_the_row() {
+        let at = |top, from, to, anchor| rescaled_offset((top, 170.0), from, to, anchor, 100);
+        // 17 to 34: rows 10..20 are in view; first, middle, last.
+        assert_eq!(at(170.0, 17.0, 34.0, Some(10)), 340.0);
+        assert_eq!(at(170.0, 17.0, 34.0, Some(15)), 433.5);
+        assert_eq!(at(170.0, 17.0, 34.0, Some(19)), 510.0);
+        // 34 to 13: rows 10..15.
+        assert_eq!(at(340.0, 34.0, 13.0, Some(10)), 119.5);
+        assert_eq!(at(340.0, 34.0, 13.0, Some(12)), 77.5);
+        assert_eq!(at(340.0, 34.0, 13.0, Some(14)), 35.5);
+        // 17 to 13: rows 10..20.
+        assert_eq!(at(170.0, 17.0, 13.0, Some(10)), 128.0);
+        assert_eq!(at(170.0, 17.0, 13.0, Some(15)), 108.0);
+        assert_eq!(at(170.0, 17.0, 13.0, Some(19)), 92.0);
+        // There and back with a middle anchor.
+        let there = at(170.0, 17.0, 34.0, Some(15));
+        assert_eq!(at(there, 34.0, 17.0, Some(15)), 170.0);
+        // No anchor: the top row stays on top.
+        assert_eq!(at(170.0, 17.0, 34.0, None), 340.0);
+        assert_eq!(at(340.0, 34.0, 13.0, None), 130.0);
+        // At the end of the list no empty space is left below the last row.
+        assert_eq!(at(1530.0, 17.0, 13.0, None), 1130.0);
+        assert_eq!(at(1530.0, 17.0, 13.0, Some(99)), 1130.0);
+        // 20 rows of 13 overflow the view by 90; 10 rows fit it.
+        assert_eq!(rescaled_offset((170.0, 170.0), 17.0, 13.0, None, 20), 90.0);
+        assert_eq!(rescaled_offset((170.0, 170.0), 17.0, 13.0, None, 10), 0.0);
     }
 
     #[test]

@@ -55,6 +55,12 @@ impl App {
         self.cfg_first_change = None;
     }
 
+    /// A change waits for the debounced save.
+    #[cfg(test)]
+    pub(crate) fn cfg_unsaved(&self) -> bool {
+        self.cfg_changed.is_some()
+    }
+
     /// Applies the configured zoom to the window, then saves a size the user chose. The only
     /// place a zoom change is applied; sizes are sent in points.
     pub(crate) fn sync_zoom(&mut self, ctx: &egui::Context, now: Instant) {

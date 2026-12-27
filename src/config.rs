@@ -184,6 +184,11 @@ impl Default for VideoConfig {
 pub const UI_SCALE_MIN: f32 = 0.75;
 pub const UI_SCALE_MAX: f32 = 2.0;
 pub const UI_SCALE_STEP: f32 = 0.05;
+/// Range, slider step and default of `Config::playlist_text_size`.
+pub const PLAYLIST_TEXT_MIN: f32 = 9.0;
+pub const PLAYLIST_TEXT_MAX: f32 = 24.0;
+pub const PLAYLIST_TEXT_STEP: f32 = 1.0;
+pub const PLAYLIST_TEXT_DEFAULT: f32 = 12.0;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -228,6 +233,8 @@ pub struct Config {
     pub library_sort_desc: bool,
     /// Interface scale, `UI_SCALE_MIN` to `UI_SCALE_MAX`; window sizes stay saved at 1x.
     pub ui_scale: f32,
+    /// Playlist text size in points, before the interface scale.
+    pub playlist_text_size: f32,
     /// The interface at twice `ui_scale` (Ctrl+D).
     pub double_size: bool,
     /// Output device as a cpal `DeviceId` string (`pulseaudio:<sink>`); None = system default.
@@ -274,6 +281,7 @@ impl Default for Config {
             library_sort: TrackSort::Artist,
             library_sort_desc: false,
             ui_scale: 1.0,
+            playlist_text_size: PLAYLIST_TEXT_DEFAULT,
             double_size: false,
             output_device: None,
             eq: EqConfig::default(),
@@ -469,6 +477,12 @@ impl Config {
         self.speed = crate::audio::snap_speed(self.speed);
         self.animation_fps = self.animation_fps.clamp(10, 60);
         self.ui_scale = in_range(self.ui_scale, UI_SCALE_MIN, UI_SCALE_MAX, 1.0);
+        self.playlist_text_size = in_range(
+            self.playlist_text_size,
+            PLAYLIST_TEXT_MIN,
+            PLAYLIST_TEXT_MAX,
+            PLAYLIST_TEXT_DEFAULT,
+        );
         self.sleep_minutes = self.sleep_minutes.clamp(1, 480);
         self.output_device = self.output_device.take().filter(|s| !s.trim().is_empty());
         let max = crate::eq_presets::MAX_DB;
@@ -505,6 +519,10 @@ impl Config {
         note("speed", !same(before.speed, self.speed));
         note("animation_fps", before.animation_fps != self.animation_fps);
         note("ui_scale", !same(before.ui_scale, self.ui_scale));
+        note(
+            "playlist_text_size",
+            !same(before.playlist_text_size, self.playlist_text_size),
+        );
         note("sleep_minutes", before.sleep_minutes != self.sleep_minutes);
         note("eq.preamp", !same(before.eq.preamp, self.eq.preamp));
         note(
@@ -1033,6 +1051,7 @@ mod tests {
             "library_view",
             "notify_track_change",
             "output_device",
+            "playlist_text_size",
             "repeat",
             "replaygain.mode",
             "replaygain.preamp_db",
@@ -1106,6 +1125,7 @@ mod tests {
             library_sort: TrackSort::Added,
             library_sort_desc: true,
             ui_scale: 1.15,
+            playlist_text_size: 15.0,
             double_size: true,
             output_device: Some("pulseaudio:x".into()),
             eq: EqConfig {
@@ -1280,6 +1300,7 @@ mod tests {
         assert_eq!(c.visualization, Visualization::Bars);
         assert!(!c.double_size);
         assert_eq!(c.ui_scale, 1.0);
+        assert_eq!(c.playlist_text_size, 12.0);
         assert_eq!(c.output_device, None);
         assert_eq!(c.replaygain, ReplayGainConfig::default());
     }
@@ -1581,6 +1602,34 @@ mod tests {
         assert_eq!((c.ui_scale, c.volume), (1.0, 0.5));
         let msg = msg.unwrap();
         assert!(msg.contains("invalid value for ui_scale"), "{msg}");
+    }
+
+    #[test]
+    fn playlist_text_size_is_clamped_or_dropped_alone() {
+        for (text, want) in [("5.0", 9.0), ("99.0", 24.0), ("nan", 12.0)] {
+            let dir = test_dir("config-playlist-text");
+            let path = dir.join("config.toml");
+            std::fs::write(&path, format!("playlist_text_size = {text}\n")).unwrap();
+            let (c, msg) = Config::load_from(&path);
+            assert_eq!(c.playlist_text_size, want, "{text}");
+            assert_eq!(
+                msg.as_deref(),
+                Some("config.toml: out-of-range value(s) pulled into range: playlist_text_size"),
+                "{text}"
+            );
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+        let dir = test_dir("config-playlist-text");
+        let path = dir.join("config.toml");
+        std::fs::write(&path, "playlist_text_size = \"big\"\nvolume = 0.5\n").unwrap();
+        let (c, msg) = Config::load_from(&path);
+        assert_eq!((c.playlist_text_size, c.volume), (12.0, 0.5));
+        let msg = msg.unwrap();
+        assert!(
+            msg.contains("invalid value for playlist_text_size"),
+            "{msg}"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
