@@ -563,12 +563,13 @@ impl App {
             *play = true;
         }
         let (backend, state) = (self.backend, self.state);
+        // The backend still holds the previous track, stopped or paused: Play must not
+        // revive it. The parked pick starts by itself after its probe.
+        if state != PlayerState::Playing && self.pick_parked() {
+            return;
+        }
         if state == PlayerState::Stopped {
-            // The backend still holds the previous track: Play must not revive it.
-            if self.pick_parked() {
-                return;
-            }
-            // The engine reopens its stopped track without a `Loaded`.
+            // The engine may reopen its stopped track, which can take as long as a load.
             if backend == Backend::Engine
                 && self.opening.is_none()
                 && let Some(path) = self.now_track.as_ref().map(|t| t.path.clone())
@@ -577,10 +578,8 @@ impl App {
             }
         }
         let done = self.player(backend).play(state);
-        // A reload here would replace the newer track that waits for its probe.
-        if let Play::Reload { path, gain } = done
-            && !self.pick_parked()
-        {
+        // Only from `Stopped`, so never over a pick that waits for its probe.
+        if let Play::Reload { path, gain } = done {
             self.t_load(path, true, gain);
         }
     }

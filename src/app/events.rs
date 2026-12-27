@@ -33,7 +33,7 @@ impl App {
                     }
                 }
                 Event::TrackEnded { .. } => self.on_track_end(),
-                Event::Seeked { pos, .. } => self.mpris.send(MprisUpdate::Seeked(pos)),
+                Event::Seeked { pos, .. } => self.mpris_seeked(pos),
                 Event::LoadFailed {
                     path, msg, play, ..
                 } => self.on_load_failed(&path, msg, play),
@@ -76,12 +76,12 @@ impl App {
         }
         self.state = s;
         self.mpris.send(MprisUpdate::Status(s));
-        let at_start = s == PlayerState::Stopped || self.opening_track().is_some();
-        self.mpris.send(MprisUpdate::Position(if at_start {
-            Duration::ZERO
-        } else {
-            self.position()
-        }));
+        self.mpris
+            .send(MprisUpdate::Position(if s == PlayerState::Stopped {
+                Duration::ZERO
+            } else {
+                self.mpris_position()
+            }));
     }
 
     /// The current track ended: stop as asked, or play the next one.
@@ -161,14 +161,18 @@ impl App {
                         length_changed = true;
                     }
                 }
-                VideoEvent::Seeked(pos) => self.mpris.send(MprisUpdate::Seeked(pos)),
-                VideoEvent::Ended { error: None, .. } => {
+                VideoEvent::Seeked(pos) => self.mpris_seeked(pos),
+                VideoEvent::Ended { path, error: None } => {
                     if let Some(c) = &mut self.video_cur {
                         c.loaded = false;
                     }
                     self.set_state(PlayerState::Stopped);
                     // A parked pick is newer than the video that ended.
                     if !self.pick_parked() {
+                        // A file may end without `Started`: with no next row nothing
+                        // else ends its wait.
+                        self.end_opening(&path);
+                        self.sync_title();
                         self.on_track_end();
                     }
                 }
@@ -457,6 +461,9 @@ impl App {
             match a {
                 MprisAction::Raise => ctx.send_viewport_cmd(egui::ViewportCommand::Focus),
                 MprisAction::Quit => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+                // It would act on the old track, or skip past the pick.
+                MprisAction::Seek(_) | MprisAction::SetPosition(_)
+                    if self.opening_track().is_some() => {}
                 MprisAction::OpenUri(uri) => match mpris::path_from_file_url(&uri) {
                     Some(p) => {
                         let play =

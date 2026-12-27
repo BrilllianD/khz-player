@@ -376,7 +376,8 @@ impl App {
         // The engine re-anchor emits no Seeked, so clients get a fresh anchor with the
         // new rate. Send it before `Rate`: a client that reads Position in reaction
         // to the rate change must not see the old anchor.
-        self.mpris.send(MprisUpdate::Position(self.position()));
+        self.mpris
+            .send(MprisUpdate::Position(self.mpris_position()));
         self.mpris.send(MprisUpdate::Rate(mpris::rate_of(v)));
         // Give the engine a fresh window to publish the new speed.
         self.ui.speed_wait_since = Some(Instant::now());
@@ -393,7 +394,8 @@ impl App {
         let s = self.cfg.speed;
         self.for_each_player(|p| p.set_speed_mode(s, m));
         // Like a speed change, the engine re-anchors without emitting Seeked.
-        self.mpris.send(MprisUpdate::Position(self.position()));
+        self.mpris
+            .send(MprisUpdate::Position(self.mpris_position()));
     }
 
     pub fn set_shuffle(&mut self, on: bool) {

@@ -25,8 +25,9 @@ impl App {
             self.toast(m);
         }
         // Remember the list that is playing, so the next start resumes it.
+        // A pick stopped while it opened has `now_track` only, and is still the one to resume.
         let (list, playing) = resume_source(
-            self.now.is_some(),
+            self.now.is_some() || self.now_track.is_some(),
             self.state,
             self.playing_list,
             self.active,

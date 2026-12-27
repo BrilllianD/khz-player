@@ -17,6 +17,8 @@ const TILT_DB_PER_OCT: f32 = 3.0;
 const BAR_FALL: f32 = 2.4;
 const PEAK_FALL: f32 = 0.6;
 const PEAK_HOLD: f32 = 0.5;
+/// Seconds without samples after which the source counts as silent.
+const STALL: f32 = 0.15;
 
 pub struct Spectrum {
     fft: Arc<dyn RealToComplex<f32>>,
@@ -34,6 +36,8 @@ pub struct Spectrum {
     pub peaks: [f32; BARS],
     hold: [f32; BARS],
     fresh: bool,
+    /// Seconds of `update` since samples last came.
+    quiet: f32,
 }
 
 /// Level correction for bar `k`, taken at the band's geometric center.
@@ -68,6 +72,7 @@ impl Spectrum {
             peaks: [0.0; BARS],
             hold: [0.0; BARS],
             fresh: false,
+            quiet: 0.0,
         };
         s.compute_edges();
         s
@@ -100,6 +105,7 @@ impl Spectrum {
             }
             chunk.commit_all();
             self.fresh = true;
+            self.quiet = 0.0;
         }
     }
 
@@ -116,8 +122,13 @@ impl Spectrum {
     }
 
     /// Advances the animation by `dt` seconds. `active` is false when nothing plays,
-    /// in which case bars just decay.
+    /// in which case bars just decay. So do they, and `recent` goes flat, once no samples
+    /// have come for `STALL`, as while a file opens.
     pub fn update(&mut self, dt: f32, active: bool) {
+        self.quiet += dt;
+        if self.quiet >= STALL {
+            self.clear_samples();
+        }
         let mut target = [0.0f32; BARS];
         if active && self.fresh {
             self.fresh = false;
@@ -143,7 +154,7 @@ impl Spectrum {
                     *t = ((db - DB_FLOOR) / -DB_FLOOR).clamp(0.0, 1.0);
                 }
             }
-        } else if active {
+        } else if active && self.quiet < STALL {
             // No new samples this frame: keep the bars where they are.
             target = self.bars;
         }
@@ -279,6 +290,42 @@ mod tests {
         let s = with_sine(60.0, 0.5, 48000);
         let top = s.bars.iter().copied().fold(0.0f32, f32::max);
         assert!(top > 0.5 && top < 0.8, "{top}");
+    }
+
+    #[test]
+    fn a_long_gap_lets_the_bars_fall_and_the_scope_go_flat() {
+        let mut s = with_sine(1000.0, 0.25, 48000);
+        let lit = s.bars;
+        // A short gap holds both.
+        for _ in 0..3 {
+            s.update(0.033, true);
+        }
+        assert_eq!(s.bars, lit);
+        assert!(s.recent(N).any(|v| v != 0.0));
+        for _ in 0..100 {
+            s.update(0.033, true);
+        }
+        assert!(s.is_idle(), "{:?}", s.bars);
+        assert!(s.recent(N).all(|v| v == 0.0));
+
+        // Samples that come back light them again.
+        let (mut tx, mut rx) = rtrb::RingBuffer::new(4096);
+        for i in 0..N {
+            tx.push((i as f32 * 0.13).sin() * 0.25).unwrap();
+        }
+        s.feed(&mut rx);
+        s.update(0.033, true);
+        assert!(!s.is_idle());
+    }
+
+    /// The scope does not run the FFT, so its samples go flat without `active`.
+    #[test]
+    fn a_long_gap_flattens_the_scope() {
+        let mut s = with_sine(1000.0, 0.25, 48000);
+        for _ in 0..10 {
+            s.update(0.033, false);
+        }
+        assert!(s.recent(N).all(|v| v == 0.0));
     }
 
     #[test]

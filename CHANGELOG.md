@@ -17,6 +17,8 @@
 - A track that takes long to open, for example from a network mount, is named in the window title
   and in media controls while it opens. The main panel shows `Opening:` and the name of the new
   track when opening takes longer than a moment.
+- The spectrum bars and the scope come to rest when no sound arrives, for example while a slow
+  file opens, instead of standing still.
 
 ## 0.6.2 — 2026-12-27
 

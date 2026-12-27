@@ -12,7 +12,8 @@ pub struct Opening {
     since: Instant,
     /// The panel, the window title and MPRIS name `track`.
     shown: bool,
-    /// The engine reopens its stopped track: `Playing` ends the wait, no `Loaded` comes.
+    /// Play on a stopped engine track: `Playing` or `Paused` ends the wait too, as a track
+    /// that is still loaded sends no `Loaded`.
     by_play: bool,
 }
 
@@ -65,8 +66,14 @@ impl App {
         if o.by_play {
             self.restore_mpris(o.shown);
         } else {
+            // A shown pick is already published.
+            if !o.shown {
+                self.publish_opening(o.track.clone());
+            }
             self.now = None;
             self.now_track = Some(o.track);
+            // The cover is the previous track's.
+            self.cover = None;
         }
         self.sync_title();
     }
@@ -81,10 +88,28 @@ impl App {
         self.sync_title();
     }
 
-    /// A shown reopen published the track without its length, and no `Loaded` follows.
+    /// A shown reopen published the track without its length and cover, and it may end
+    /// without a `Loaded`.
     fn restore_mpris(&self, shown: bool) {
         if shown && let (Some(t), Some(info)) = (&self.now_track, &self.now) {
             self.mpris.send(self.mpris_track(t, info));
+            self.mpris.send(MprisUpdate::Art(self.cover.clone()));
+        }
+    }
+
+    /// The position MPRIS is told: a shown opening is at its start, whatever still sounds.
+    pub(super) fn mpris_position(&self) -> Duration {
+        if self.opening_track().is_some() {
+            Duration::ZERO
+        } else {
+            self.position()
+        }
+    }
+
+    /// A seek while an opening is shown is the old track's and is not published.
+    pub(super) fn mpris_seeked(&self, pos: Duration) {
+        if self.opening_track().is_none() {
+            self.mpris.send(MprisUpdate::Seeked(pos));
         }
     }
 
@@ -108,6 +133,12 @@ impl App {
         o.shown = true;
         let t = o.track.clone();
         self.ui.marquee_start = Instant::now();
+        self.publish_opening(t);
+        self.sync_title();
+    }
+
+    /// Names `t` in MPRIS under a new id, with no length and at position 0.
+    fn publish_opening(&mut self, t: Track) {
         self.track_counter += 1;
         self.mpris.send(MprisUpdate::Track {
             id: self.track_counter,
@@ -118,14 +149,14 @@ impl App {
             path: t.path,
         });
         self.mpris.send(MprisUpdate::Position(Duration::ZERO));
-        self.sync_title();
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::audio::{AudioHandle, Command};
+    use crate::app::transport::Backend;
+    use crate::audio::{AudioHandle, Command, SpeedMode};
     use crate::ui::main_panel::marquee_text;
     use crate::video::{MpvCall, VideoEvent};
 
@@ -564,6 +595,207 @@ mod tests {
                 assert_eq!(opening(&app), None, "{row}");
                 assert!(!marquee_text(&app).contains("Opening"), "{row}");
             }
+        }
+    }
+
+    fn updates(ports: &crate::app::TestPorts) -> Vec<MprisUpdate> {
+        std::iter::from_fn(|| ports.mpris.try_recv().ok()).collect()
+    }
+
+    #[test]
+    fn an_end_without_a_start_clears_the_opening() {
+        let (mut app, _ports) = app_with(&["a.mkv"], true);
+        app.video_probe.insert(path("a.mkv"), true);
+        app.play_index(0, 0);
+        show(&mut app);
+        app.apply_video_events(vec![VideoEvent::Ended {
+            path: path("a.mkv"),
+            error: None,
+        }]);
+        assert_eq!(opening(&app), None);
+        assert!(!marquee_text(&app).contains("Opening"));
+    }
+
+    #[test]
+    fn stop_during_a_shown_reopen_keeps_the_cover_in_mpris() {
+        for stop in [false, true] {
+            let (mut app, ports) = app_with(&["0.flac"], false);
+            app.play_index(0, 0);
+            app.on_track_started(info("0.flac"), false);
+            let art = Some(PathBuf::from("/c/0.jpg"));
+            app.on_cover_ready(&path("0.flac"), art.clone());
+            app.set_state(PlayerState::Stopped);
+            app.t_play();
+            show(&mut app);
+            updates(&ports);
+            if stop {
+                app.t_stop();
+            } else {
+                app.end_reopening();
+            }
+            let got = updates(&ports);
+            assert!(
+                matches!(
+                    &got[..],
+                    [MprisUpdate::Track { .. }, MprisUpdate::Art(a), ..] if *a == art
+                ),
+                "{stop}: {} updates",
+                got.len()
+            );
+        }
+    }
+
+    #[test]
+    fn nothing_publishes_the_old_position_while_opening() {
+        let (mut app, ports) = app_with(&["0.flac", "1.flac", "2.flac"], false);
+        app.play_index(0, 0);
+        app.on_track_started(info("0.flac"), false);
+        app.set_state(PlayerState::Playing);
+        ports
+            .shared
+            .consumed
+            .store(3600 * 48_000, std::sync::atomic::Ordering::Release);
+        app.play_index(0, 1);
+        show(&mut app);
+        updates(&ports);
+        sent(&ports);
+
+        app.speed_action(Action::SetSpeed(1.5));
+        app.set_speed_mode(SpeedMode::Tempo);
+        let got = updates(&ports);
+        let positions: Vec<Duration> = got
+            .iter()
+            .filter_map(|u| match u {
+                MprisUpdate::Position(p) => Some(*p),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(positions, [Duration::ZERO; 2]);
+
+        // The old video's seek does not reach MPRIS.
+        app.backend = Backend::Video;
+        app.video_cur = Some(crate::app::transport::VideoCur {
+            path: path("0.flac"),
+            gain: Default::default(),
+            loaded: true,
+            play: true,
+            initial: PlayerState::Playing,
+            filled_ms: None,
+        });
+        app.apply_video_events(vec![VideoEvent::Seeked(Duration::from_secs(9))]);
+        assert!(
+            !updates(&ports)
+                .iter()
+                .any(|u| matches!(u, MprisUpdate::Seeked(_)))
+        );
+        app.backend = Backend::Engine;
+        app.video_cur = None;
+
+        // A client cannot seek: not past the old length into `next`, not within the old track.
+        sent(&ports);
+        let (tx, rx) = crossbeam_channel::unbounded();
+        app.mpris.actions = rx;
+        for a in [
+            MprisAction::Seek(7_200_000_000),
+            MprisAction::Seek(1_000_000),
+            MprisAction::SetPosition(1_000_000),
+        ] {
+            tx.send(a).unwrap();
+        }
+        app.handle_mpris(&egui::Context::default());
+        let got = sent(&ports);
+        assert!(got.is_empty(), "{got:?}");
+        assert_eq!(opening(&app), Some(path("1.flac")));
+    }
+
+    #[test]
+    fn stop_drops_the_previous_cover() {
+        let (mut app, _ports) = app_with(&["0.flac", "1.flac"], false);
+        app.play_index(0, 0);
+        app.on_track_started(info("0.flac"), false);
+        app.on_cover_ready(&path("0.flac"), Some("/c/0.jpg".into()));
+        app.play_index(0, 1);
+        app.t_stop();
+        assert_eq!(app.cover, None);
+    }
+
+    #[test]
+    fn stop_before_the_delay_names_the_pick_in_mpris() {
+        let (mut app, ports) = app_with(&["0.flac", "1.flac"], false);
+        app.play_index(0, 0);
+        app.on_track_started(info("0.flac"), false);
+        let old_id = app.track_counter;
+        updates(&ports);
+        app.play_index(0, 1);
+        app.t_stop();
+        let got = updates(&ports);
+        assert!(
+            matches!(
+                &got[..],
+                [
+                    MprisUpdate::Track { id, length: None, path: p, .. },
+                    MprisUpdate::Position(Duration::ZERO),
+                ] if *id != old_id && *p == path("1.flac")
+            ),
+            "{} updates",
+            got.len()
+        );
+    }
+
+    #[test]
+    fn a_stopped_pick_is_saved_with_its_list() {
+        let mut cfg = Config::default();
+        cfg.video.enabled = false;
+        let (mut app, _ports) =
+            App::for_test(cfg, Some(crate::library::db::open_memory().unwrap()));
+        let list = |name: &str, files: [&str; 2]| {
+            let mut l = Playlist::new(name);
+            l.add(files.map(|n| Track::from_path(path(n))));
+            l
+        };
+        app.playlists = vec![
+            list("A", ["0.flac", "1.flac"]),
+            list("B", ["2.flac", "3.flac"]),
+        ];
+        app.active = 0;
+        app.play_index(0, 1);
+        app.active = 1;
+        app.t_stop();
+        app.set_state(PlayerState::Stopped);
+        app.save_now();
+        assert_eq!(app.cfg.last_playlist.as_deref(), Some("A"));
+        assert_eq!(app.cfg.last_track_index, Some(1));
+        assert_eq!(app.cfg.last_position_ms, None);
+    }
+
+    #[test]
+    fn play_leaves_a_paused_track_paused_while_a_pick_is_parked() {
+        for action in [None, Some(Action::Resume), Some(Action::TogglePlay)] {
+            let (mut app, ports) = app_with(&["0.flac", "1.flac"], true);
+            app.video_probe.insert(path("0.flac"), false);
+            app.play_index(0, 0);
+            app.on_track_started(info("0.flac"), false);
+            app.set_state(PlayerState::Paused);
+            app.play_index(0, 1);
+            assert!(app.pick_parked());
+            sent(&ports);
+            match action {
+                None => app.play(),
+                Some(a) => app.dispatch(&egui::Context::default(), a),
+            }
+            let got = sent(&ports);
+            assert!(got.is_empty(), "{action:?}: {got:?}");
+            assert_eq!(opening(&app), Some(path("1.flac")), "{action:?}");
+
+            app.on_probed(path("1.flac"), false);
+            let got = sent(&ports);
+            assert!(
+                matches!(
+                    &got[..],
+                    [Command::Load { path: p, play: true, .. }, ..] if *p == path("1.flac")
+                ),
+                "{action:?}: {got:?}"
+            );
         }
     }
 }
