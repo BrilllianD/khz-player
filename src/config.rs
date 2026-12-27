@@ -150,7 +150,7 @@ pub struct DownloadConfig {
     pub folder: Option<PathBuf>,
     /// Keep the video stream (prompt checkbox default); false = audio only.
     pub keep_video: bool,
-    /// Highest video height yt-dlp may pick, in pixels.
+    /// Preferred highest resolution of a video, counted on the smaller side, in pixels.
     pub max_height: u32,
     /// Download a whole playlist from a playlist URL; false = the single item only.
     pub playlist: bool,

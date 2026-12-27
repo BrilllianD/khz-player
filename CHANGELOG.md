@@ -34,6 +34,10 @@
 - `.mkv` and `.webm` files with a title in their tags now show it instead of the file name, in
   the playlist, on the track display and in desktop media controls. For `.webm` files already in
   the library, use Settings > Library > Re-read all tags once.
+- Downloaded YouTube videos no longer come as 360p: they now have the best resolution up to the
+  limit. The limit counts the smaller side of the picture, so a portrait video may be 1080x1920,
+  and a video that exists only above the limit is downloaded at its smallest size. Above 1080, and
+  for very wide videos, the file may be VP9 or AV1 instead of H.264.
 
 ## 0.6.1 — 2026-12-24
 

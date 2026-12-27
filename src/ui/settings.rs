@@ -693,7 +693,7 @@ fn downloads(app: &mut App, ui: &mut egui::Ui) {
         }) {
             app.update_cfg(|c| c.download.keep_video = keep_video);
         }
-        row(ui, "Highest video height", |ui| {
+        row(ui, "Highest resolution", |ui| {
             let mut h = app.cfg.download.max_height;
             if ui
                 .add(egui::DragValue::new(&mut h).range(144..=4320).suffix("p"))
@@ -1140,7 +1140,7 @@ mod tests {
                         ui.add(egui::DragValue::new(&mut 5).suffix(" min"));
                         let _ = ui.button("Start");
                     });
-                    edge(ui, "slider", "Highest video height", &|ui| {
+                    edge(ui, "slider", "Highest resolution", &|ui| {
                         ui.add(egui::Slider::new(&mut 1.0_f64, 0.0..=2.0));
                     });
                 });

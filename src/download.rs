@@ -448,9 +448,9 @@ pub fn build_args(req: &Request, job_temp: &Path) -> Vec<OsString> {
         let h = req.max_height;
         tail.extend([
             "-f".into(),
-            format!("bv*[height<=?{h}]+ba/b[height<=?{h}]"),
+            "bv*+ba/b".into(),
             "-S".into(),
-            "vcodec:h264,acodec:aac".into(),
+            format!("res:{h},vcodec:h264,acodec:aac"),
             "--merge-output-format".into(),
             "mp4".into(),
         ]);
@@ -1166,11 +1166,11 @@ mod tests {
         r.playlist = true;
         r.max_height = 720;
         let a = strs(&build_args(&r, Path::new("/t/j")));
+        assert!(a.windows(2).any(|w| w == ["-f", "bv*+ba/b"]));
         assert!(
             a.windows(2)
-                .any(|w| w == ["-f", "bv*[height<=?720]+ba/b[height<=?720]"])
+                .any(|w| w == ["-S", "res:720,vcodec:h264,acodec:aac"])
         );
-        assert!(a.windows(2).any(|w| w == ["-S", "vcodec:h264,acodec:aac"]));
         assert!(a.windows(2).any(|w| w == ["--merge-output-format", "mp4"]));
         assert!(a.iter().any(|x| x == "--yes-playlist"));
         assert!(a.iter().any(|x| x == "--embed-thumbnail"));

@@ -204,7 +204,8 @@ Deleting a playlist (LIST or the tab's right-click menu) or clearing a non-empty
 ## Download
 
 `Ctrl+L`, or ADD > "Download URL… (Ctrl+L)", opens the URL prompt. Its checkbox "Keep video
-(mp4, up to …p)" keeps the video (H.264 + AAC preferred, height capped by `max_height`);
+(mp4, up to …p)" keeps the video (the best resolution up to `max_height`, H.264 + AAC preferred
+at that resolution; above 1080, and for very wide videos, YouTube may offer only VP9 or AV1);
 unchecked, only the audio is downloaded, in the site's own codec (no transcode).
 
 - One download runs at a time, the rest wait. The footer shows `DL 42%` when there is room; click
@@ -261,14 +262,16 @@ Useful keys in `config.toml`:
   applies to video played through mpv as well.
 - `[download]`: `folder` (default: `<first library folder>/Downloads`), `keep_video` (default
   `false`, the prompt checkbox default), `max_height` (default `1080`, 144 to 4320) and
-  `playlist` (default `false`: a playlist URL downloads only the linked item).
+  `playlist` (default `false`: a playlist URL downloads only the linked item). `max_height`
+  limits the smaller side of the picture ("1080p"), so a portrait video may be 1080x1920; when
+  everything is bigger, the smallest is taken.
 - `[video]`: `enabled` (default `true`; `false` plays video files as audio through the
   player's own engine).
 
 `Ctrl+P` (or the gear in the title bar) opens the settings window. It has five
 sections: Library (library folders, rescan, re-read all tags, clear cover cache), Playback (speed, speed mode, gapless, sleep timer, "Play video in a separate window", "Notify on track change"), Audio (ReplayGain, output device), Appearance (theme,
 animation frame rate, remaining-time display, show cover, visualization, double size, font file)
-and Downloads (folder, keep video default, highest video height, whole playlists, tool versions).
+and Downloads (folder, keep video default, highest resolution, whole playlists, tool versions).
 
 A rescan reads only files whose size or modification time (whole seconds) changed. After a tag
 editor that keeps the file time, use Settings > Library > Re-read all tags.
