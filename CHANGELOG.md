@@ -7,6 +7,8 @@
   off, and Settings now fits a small window.
 - Double size, a restart and showing or hiding the equalizer, playlist or library no longer
   replace the saved window size when the window is tiled or does not fit the screen.
+- The titles of Settings and the other dialogs are readable: they were almost as dark as the
+  dialog itself.
 
 ## 0.6.2 — 2026-12-27
 

@@ -8,6 +8,13 @@ use egui::{
 use crate::audio::spectrum::BARS;
 use crate::theme::Theme;
 
+/// A dialog title in the theme's bright text colour. `RichText::strong` takes the stroke of a
+/// pressed widget, which this app's themes make as dark as the dialog.
+pub fn title(ui: &mut Ui, text: impl Into<String>) -> Response {
+    let bright = ui.visuals().widgets.hovered.fg_stroke.color;
+    ui.label(egui::RichText::new(text).color(bright))
+}
+
 /// A selectable label with the same size at rest, hovered and pressed. Use it instead of
 /// `Ui::selectable_label`.
 pub fn steady_selectable<'a>(ui: &mut Ui, selected: bool, text: impl IntoAtoms<'a>) -> Response {
@@ -481,6 +488,22 @@ mod tests {
         })
         .drop_without_applying_deltas();
         out.unwrap()
+    }
+
+    #[test]
+    fn title_uses_the_bright_text_colour() {
+        let theme = Theme::winamp();
+        let ctx = egui::Context::default();
+        theme.apply(&ctx);
+        let out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            title(ui, "Settings");
+        });
+        let colour = out.shapes.iter().find_map(|c| match &c.shape {
+            egui::Shape::Text(t) => Some(t.galley.job.sections[0].format.color),
+            _ => None,
+        });
+        out.drop_without_applying_deltas();
+        assert_eq!(colour, Some(theme.text_bright));
     }
 
     #[test]

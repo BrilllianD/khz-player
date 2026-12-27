@@ -94,7 +94,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     let mut chosen = if enter { highlighted } else { None };
     let resp = Modal::new(Id::new("jump")).show(ctx, |ui| {
         ui.set_width(480.0);
-        ui.label(RichText::new("Jump to file").strong());
+        super::widgets::title(ui, "Jump to file");
         let te = ui.add(
             egui::TextEdit::singleline(&mut jump.query)
                 .hint_text("type to filter…")

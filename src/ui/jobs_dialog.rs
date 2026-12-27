@@ -25,7 +25,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     let mut action: Option<(u64, RowButton)> = None;
     let resp = Modal::new(Id::new("jobs")).show(ctx, |ui| {
         ui.set_width(520.0);
-        ui.label(RichText::new("Downloads").strong());
+        super::widgets::title(ui, "Downloads");
         tools_ui(ui, tools, &theme);
         ui.separator();
         if rows.is_empty() {

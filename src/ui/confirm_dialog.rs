@@ -1,6 +1,6 @@
 //! Confirm modal for deleting a playlist and clearing a non-empty one (no undo).
 
-use egui::{Id, Modal, RichText};
+use egui::{Id, Modal};
 
 use crate::app::{App, Confirm};
 
@@ -46,7 +46,7 @@ fn answer(ctx: &egui::Context, title: &str, line: &str, verb: &str) -> Option<bo
     let mut no = false;
     let resp = Modal::new(Id::new("confirm")).show(ctx, |ui| {
         ui.set_width(380.0);
-        ui.label(RichText::new(title).strong());
+        super::widgets::title(ui, title);
         ui.label(line);
         ui.horizontal(|ui| {
             yes = ui.button(verb).clicked();

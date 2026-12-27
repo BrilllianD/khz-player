@@ -194,11 +194,12 @@ fn row_enabled<R>(
     r
 }
 
-/// A dim, wrapped hint in the control column.
+/// A dim, wrapped hint in the control column. Laid out top down: `row` centres its controls, so
+/// a hint of several lines would run over the rows above and below.
 fn hint(ui: &mut egui::Ui, text: impl Into<String>, color: egui::Color32) {
-    row(ui, "", |ui| {
-        ui.add(egui::Label::new(RichText::new(text.into()).color(color)).wrap())
-    });
+    ui.label("");
+    ui.vertical(|ui| ui.add(egui::Label::new(RichText::new(text.into()).color(color)).wrap()));
+    ui.end_row();
 }
 
 /// The size of the framed selectable `text`, stroke included on both sides and both axes, with
@@ -251,7 +252,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
 
     let resp = Modal::new(Id::new("settings")).show(ctx, |ui| {
         ui.set_width(560f32.min(ui.ctx().content_rect().width() - 32.0));
-        ui.label(RichText::new("Settings").strong());
+        super::widgets::title(ui, "Settings");
         ui.separator();
 
         section_split(ui, &mut section, |ui, s| match s {
@@ -760,7 +761,7 @@ fn downloads(app: &mut App, ui: &mut egui::Ui) {
     });
     ui.ctx().data_mut(|d| d.insert_temp(dl_folder_id(), folder));
     ui.separator();
-    ui.label(RichText::new("Tools").strong());
+    super::widgets::title(ui, "Tools");
     let tools = app.tool_status().map(super::jobs_dialog::tool_lines);
     let theme = app.theme.clone();
     super::jobs_dialog::tools_ui(ui, tools, &theme);
@@ -983,6 +984,31 @@ mod tests {
                 .any(|(t, _)| t.starts_with("The window is too small"));
             assert_eq!(shown, want, "scale {scale}, {size:?}");
         }
+    }
+
+    #[test]
+    fn wrapped_hint_stays_clear_of_the_next_row() {
+        let cfg = crate::config::Config {
+            ui_scale: 2.0,
+            ..Default::default()
+        };
+        let (mut app, _ports) = App::for_test(cfg, None);
+        let ctx = tall_ctx();
+        let size = egui::vec2(480.0, 1048.0);
+        appearance_settings(&mut app, &ctx, size);
+        let found = settings_frame(&mut app, &ctx, size, Vec::new());
+        let (_, hint) = found
+            .iter()
+            .find(|(t, _)| t.starts_with("The window is too small"))
+            .expect("the hint");
+        let above = find(&found, "Interface scale").expect("the scale row");
+        let below = find(&found, "Ctrl+D").expect("the double size row");
+        assert!(
+            hint.height() > 2.0 * below.height(),
+            "not wrapped: {hint:?}"
+        );
+        assert!(hint.top() >= above.bottom(), "{hint:?} over {above:?}");
+        assert!(hint.bottom() <= below.top(), "{hint:?} over {below:?}");
     }
 
     /// Index and width of the widest `SECTIONS` label: only hovering it can widen the list.

@@ -30,7 +30,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     let mut close = false;
     let resp = Modal::new(Id::new("info")).show(ctx, |ui| {
         ui.set_width(460.0);
-        ui.label(RichText::new("File info").strong());
+        super::widgets::title(ui, "File info");
         if let Some((id, s)) = tex {
             let k = (160.0 / s.x).min(160.0 / s.y);
             ui.image((id, s * k));

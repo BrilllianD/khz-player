@@ -1,6 +1,6 @@
 //! The text prompt modal: one dialog for every `PromptKind`.
 
-use egui::{Id, Modal, RichText};
+use egui::{Id, Modal};
 
 use crate::app::{App, Prompt, PromptKind};
 
@@ -26,7 +26,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     let mut cancel = false;
     let resp = Modal::new(Id::new("prompt")).show(ctx, |ui| {
         ui.set_width(420.0);
-        ui.label(RichText::new(title).strong());
+        super::widgets::title(ui, title);
         let te = ui.add(
             egui::TextEdit::singleline(&mut prompt.text)
                 .desired_width(f32::INFINITY)
