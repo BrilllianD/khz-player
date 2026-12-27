@@ -17,7 +17,7 @@ pub(super) const TITLE_H: f32 = 20.0;
 /// How long the seek popup stays after a keyboard seek.
 const SEEK_POPUP: Duration = Duration::from_secs(1);
 /// The version as the title strip shows it.
-const VERSION: &str = concat!("v", env!("CARGO_PKG_VERSION"));
+pub(super) const VERSION: &str = concat!("v", env!("CARGO_PKG_VERSION"));
 /// Between the labels of the title strip, and between them and the gear.
 const TITLE_GAP: f32 = 8.0;
 

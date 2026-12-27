@@ -851,6 +851,205 @@ mod tests {
         }
     }
 
+    /// The window sizes of the title strip checks, each with whether the library is shown.
+    /// Every one is run at every zoom, without and with a download.
+    const STRIP_SIZES: [(f32, f32, bool); 4] = [
+        (MAIN_W, MAIN_H, false),
+        (280.0, MAIN_H, false),
+        (MAIN_W, 736.0, true),
+        (170.0, MAIN_H, false),
+    ];
+
+    fn strip_cases() -> impl Iterator<Item = (Vec2, bool, f32, bool)> {
+        STRIP_SIZES.into_iter().flat_map(|(w, h, library)| {
+            [0.75, 1.0, 1.25, 2.0].into_iter().flat_map(move |zoom| {
+                [false, true].map(|download| (vec2(w, h), library, zoom, download))
+            })
+        })
+    }
+
+    fn strip_app(library: bool, download: bool, dir: &str) -> (App, impl Sized + use<>) {
+        let mut cfg = Config {
+            show_library: library,
+            ..Config::default()
+        };
+        cfg.window.library_w = Some(LIBRARY_W);
+        cfg.download.folder = Some(crate::config::test_dir(dir));
+        let (mut app, ports) = App::for_test(cfg, None);
+        if download {
+            app.start_download("https://e/x", false);
+            assert_eq!(app.download_label().as_deref(), Some("DL 1"));
+        }
+        (app, ports)
+    }
+
+    /// What the title strip paints, left to right: each text with its box. The box of a window
+    /// button is the button's, around the glyph; the glyph of `_` sits low in it.
+    fn strip(found: &[(String, Rect)]) -> Vec<(String, Rect)> {
+        let y = main_panel::TITLE_H / 2.0;
+        let gear = icons(false).settings;
+        let button = |t: &str| t == gear || t == "_" || t == "x";
+        let level = |t: &str, r: &Rect| {
+            let slack = if t == "_" { y } else { 3.0 };
+            (r.center().y - y).abs() <= slack
+        };
+        // The library may paint at the same height, right of the strip.
+        let end = found
+            .iter()
+            .filter(|(t, r)| t == "x" && level(t, r))
+            .map(|(_, r)| r.left())
+            .min_by(f32::total_cmp)
+            .expect("x is painted");
+        let mut strip: Vec<_> = found
+            .iter()
+            .filter(|(t, r)| level(t, r) && r.left() <= end)
+            .map(|(t, r)| {
+                let r = if button(t) {
+                    Rect::from_center_size(Pos2::new(r.center().x, y), vec2(18.0, 14.0))
+                } else {
+                    *r
+                };
+                (t.clone(), r)
+            })
+            .collect();
+        strip.sort_by(|a, b| a.1.left().total_cmp(&b.1.left()));
+        strip
+    }
+
+    #[test]
+    fn title_strip_never_overlaps() {
+        let gear = icons(false).settings;
+        for (size, library, zoom, download) in strip_cases() {
+            let (mut app, _ports) = strip_app(library, download, "window-title-fit-dl");
+            let ctx = themed(&mut app, size, zoom);
+            let strip = strip(&settle(&mut app, &ctx, size, Vec::new(), 3));
+            let state =
+                format!("{size:?}, library {library}, zoom {zoom}, download {download}: {strip:?}");
+
+            let at = |name: &str| {
+                let found: Vec<_> = strip.iter().filter(|(t, _)| t == name).collect();
+                assert!(found.len() <= 1, "{name} twice at {state}");
+                found.first().map(|(_, r)| *r)
+            };
+            for name in [gear, "_", "x"] {
+                assert!(at(name).is_some(), "no {name} at {state}");
+            }
+            assert!(
+                strip.first().is_some_and(|(t, _)| t.ends_with("kHz")),
+                "no name at {state}"
+            );
+            let end = at("x").map(|r| r.center().x + 14.0).unwrap_or_default();
+            assert_eq!(
+                library,
+                end < size.x - 100.0,
+                "panel ends at {end}, {state}"
+            );
+            for (t, r) in &strip {
+                assert!(
+                    r.left() >= 0.0 && r.right() <= end,
+                    "{t:?} leaves 0..{end} at {state}"
+                );
+            }
+            for pair in strip.windows(2) {
+                assert!(
+                    pair[0].1.right() <= pair[1].1.left(),
+                    "{:?} overlaps {:?} at {state}",
+                    pair[0].0,
+                    pair[1].0
+                );
+            }
+
+            let order: Vec<&str> = strip.iter().skip(1).map(|(t, _)| t.as_str()).collect();
+            if size.x == MAIN_W && !library {
+                let want: &[&str] = if download {
+                    &["DL 1", main_panel::VERSION, gear, "_", "x"]
+                } else {
+                    &[main_panel::VERSION, gear, "_", "x"]
+                };
+                assert_eq!(order, want, "{state}");
+            }
+            if download && at(main_panel::VERSION).is_some() {
+                assert!(at("DL 1").is_some(), "version without the label at {state}");
+            }
+        }
+    }
+
+    /// Presses at `from`, moves to `to` and releases there; the viewport commands of all frames.
+    fn press_and_release(
+        app: &mut App,
+        ctx: &egui::Context,
+        size: Vec2,
+        from: Pos2,
+        to: Pos2,
+    ) -> Vec<egui::ViewportCommand> {
+        let button = |pos, pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let frames = [
+            vec![Event::PointerMoved(from)],
+            vec![button(from, true)],
+            vec![Event::PointerMoved(to)],
+            vec![button(to, false)],
+            Vec::new(),
+        ];
+        let mut commands = Vec::new();
+        for events in frames {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+                events,
+                ..Default::default()
+            };
+            let out = ctx.run_ui(input, |ui| show(app, ui));
+            commands.extend_from_slice(&out.viewport_output[&egui::ViewportId::ROOT].commands);
+            out.drop_without_applying_deltas();
+        }
+        commands
+    }
+
+    #[test]
+    fn title_strip_buttons_work_at_every_width() {
+        use egui::ViewportCommand::{Close, Minimized, StartDrag};
+
+        let gear = icons(false).settings;
+        for (size, library, zoom, download) in strip_cases() {
+            for target in [gear, "_", "x", "DL 1", main_panel::VERSION] {
+                let (mut app, _ports) = strip_app(library, download, "window-title-click-dl");
+                let ctx = themed(&mut app, size, zoom);
+                let strip = strip(&settle(&mut app, &ctx, size, Vec::new(), 3));
+                let state = format!(
+                    "{target:?} at {size:?}, library {library}, zoom {zoom}, download {download}"
+                );
+                let Some(from) = strip
+                    .iter()
+                    .find(|(t, _)| t == target)
+                    .map(|(_, r)| r.center())
+                else {
+                    // A label may be left out; `title_strip_never_overlaps` says when.
+                    assert!(target == "DL 1" || target == main_panel::VERSION, "{state}");
+                    continue;
+                };
+                // The version is plain strip: a drag that starts on it moves the window.
+                let drag = target == main_panel::VERSION;
+                let to = if drag { from + vec2(0.0, 20.0) } else { from };
+                let commands = press_and_release(&mut app, &ctx, size, from, to);
+                let sent = |c: egui::ViewportCommand| commands.contains(&c);
+
+                assert_eq!(sent(StartDrag), drag, "{state}: {commands:?}");
+                assert_eq!(app.ui.modals.settings_open, target == gear, "{state}");
+                assert_eq!(
+                    sent(Minimized(true)),
+                    target == "_",
+                    "{state}: {commands:?}"
+                );
+                assert_eq!(sent(Close), target == "x", "{state}: {commands:?}");
+                assert_eq!(app.ui.modals.jobs_open, target == "DL 1", "{state}");
+            }
+        }
+    }
+
     /// The frame of the toast that reads `text`: the smallest stroked rect around it, cut to its
     /// clip rect, and its stroke colour.
     fn frame_of(out: &egui::FullOutput, text: &str) -> Option<(Rect, egui::Color32)> {
