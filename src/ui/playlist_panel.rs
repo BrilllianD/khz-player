@@ -812,6 +812,8 @@ fn footer(app: &mut App, ui: &mut Ui) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::playlist::Move;
+    use crate::shortcuts::Action;
 
     #[test]
     fn row_muted_from_cached_state_only() {
@@ -1276,6 +1278,530 @@ mod tests {
                 }
                 assert!(row.iter().any(|(t, _)| t.contains("tracks")), "{row:?}");
             }
+        }
+    }
+
+    const SIZES: [f32; 3] = [9.0, 12.0, 24.0];
+    const ZOOMS: [f32; 2] = [1.0, 1.25];
+
+    /// Height of a row at a text size, written out: not taken from `RowMetrics`.
+    fn band(size: f32) -> f32 {
+        match size as u32 {
+            9 => 13.0,
+            12 => 17.0,
+            24 => 34.0,
+            _ => panic!("no literal row height for {size}"),
+        }
+    }
+
+    /// `n` tracks with unique titles and no artist.
+    fn numbered(n: usize) -> Vec<Track> {
+        (0..n)
+            .map(|i| Track {
+                path: format!("/nonexistent/khz/{i}.mp3").into(),
+                title: Some(format!("t{i:05}")),
+                ..Default::default()
+            })
+            .collect()
+    }
+
+    /// The row a painted name of `numbered` belongs to.
+    fn row_of(text: &str) -> Option<usize> {
+        text.strip_prefix('t')
+            .filter(|d| d.len() == 5)
+            .and_then(|d| d.parse().ok())
+    }
+
+    /// Every text of `out` that shows inside its clip rect, with the box of its line: unlike the
+    /// glyph rects of `painted_texts`, its centre is where the text was anchored.
+    fn line_boxes(out: &egui::FullOutput) -> Vec<(String, Rect)> {
+        out.shapes
+            .iter()
+            .filter_map(|c| match &c.shape {
+                egui::Shape::Text(t) => {
+                    let line = t.galley.rect.translate(t.pos.to_vec2());
+                    c.clip_rect
+                        .intersects(line)
+                        .then(|| (t.galley.text().to_owned(), line))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// One playlist panel of 560 x 400 points, kept over frames and driven by events.
+    struct Rig {
+        app: App,
+        ctx: egui::Context,
+        time: f64,
+        /// Glyph rects of the texts of the last frame.
+        ink: Vec<(String, Rect)>,
+    }
+
+    impl Rig {
+        fn new(rows: usize, size: f32, zoom: f32) -> Self {
+            let (mut app, _ports) = App::for_test(crate::config::Config::default(), None);
+            app.playlists = vec![Playlist::new("Default")];
+            app.active = 0;
+            app.playlists[0].tracks = numbered(rows);
+            app.update_cfg(|c| c.playlist_text_size = size);
+            let ctx = egui::Context::default();
+            app.theme.apply(&ctx);
+            ctx.set_zoom_factor(zoom);
+            let mut rig = Self {
+                app,
+                ctx,
+                time: 0.0,
+                ink: Vec::new(),
+            };
+            rig.settle();
+            rig
+        }
+
+        fn frame(&mut self, events: Vec<egui::Event>) -> Vec<(String, Rect)> {
+            self.time += 1.0 / 60.0;
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(560.0, 400.0))),
+                time: Some(self.time),
+                events,
+                ..Default::default()
+            };
+            let app = &mut self.app;
+            let out = self.ctx.run_ui(input, |ui| show(app, ui));
+            let texts = line_boxes(&out);
+            self.ink = crate::ui::painted_texts(&out);
+            out.drop_without_applying_deltas();
+            texts
+        }
+
+        /// Frames until scrolling has come to rest; the last one's texts.
+        fn settle(&mut self) -> Vec<(String, Rect)> {
+            for _ in 0..59 {
+                self.frame(Vec::new());
+            }
+            self.frame(Vec::new())
+        }
+
+        fn size(&self) -> f32 {
+            self.app.cfg.playlist_text_size
+        }
+
+        /// Stored `(offset, height, row height)` of the active list.
+        fn view(&self) -> (f32, f32, f32) {
+            let i = self.app.active;
+            let id = list_id(self.app.playlists[i].id, i).with("view");
+            self.ctx
+                .data(|d| d.get_temp(id))
+                .expect("the list was shown")
+        }
+
+        fn offset(&self) -> f32 {
+            self.view().0
+        }
+
+        /// Top and bottom of the list.
+        fn list(&self) -> (f32, f32) {
+            let bottom = 400.0 - 4.0 - 24.0 * self.size() / 12.0;
+            (bottom - self.view().1, bottom)
+        }
+
+        /// Painted rows as `(row, top, bottom)`, the band taken around the name.
+        fn bands(&mut self) -> Vec<(usize, f32, f32)> {
+            let half = band(self.size()) / 2.0;
+            self.frame(Vec::new())
+                .iter()
+                .filter_map(|(t, r)| {
+                    row_of(t).map(|i| (i, r.center().y - half, r.center().y + half))
+                })
+                .collect()
+        }
+
+        /// The painted rows that lie wholly inside the list.
+        fn whole(&mut self) -> Vec<(usize, f32, f32)> {
+            let (top, bottom) = self.list();
+            let mut rows = self.bands();
+            rows.retain(|&(_, t, b)| t >= top - 1.0 && b <= bottom + 1.0);
+            rows
+        }
+
+        /// First and last row the app counts as fully in view: a row hidden by a fraction of a
+        /// point is not, though `whole` lets it pass.
+        fn full_range(&self) -> (usize, usize) {
+            let (offset, height, _) = self.view();
+            let h = band(self.size());
+            let first = (offset / h).ceil() as usize;
+            (first, ((offset + height) / h).floor() as usize - 1)
+        }
+
+        /// Top and bottom of row `row`, which has to lie inside the list.
+        #[track_caller]
+        fn inside(&mut self, row: usize) -> (f32, f32) {
+            let list = self.list();
+            let rows = self.whole();
+            let found = rows.iter().find(|r| r.0 == row);
+            let &(_, top, bottom) = found.unwrap_or_else(|| {
+                panic!(
+                    "size {}: row {row} is not inside {list:?}: {rows:?}",
+                    self.size()
+                )
+            });
+            (top, bottom)
+        }
+
+        fn click_at(&mut self, y: f32) {
+            // Or two clicks read as a double click.
+            self.time += 1.0;
+            let pos = pos2(200.0, y);
+            self.frame(vec![egui::Event::PointerMoved(pos)]);
+            self.frame(vec![button(pos, true)]);
+            self.frame(vec![button(pos, false)]);
+        }
+
+        #[track_caller]
+        fn click_selects(&mut self, y: f32, row: usize) {
+            self.app.playlists[self.app.active].cursor = None;
+            self.click_at(y);
+            assert_eq!(
+                self.app.playlists[self.app.active].cursor,
+                Some(row),
+                "size {}: click at {y}",
+                self.size()
+            );
+        }
+
+        /// Turns the wheel over the list until the offset has grown by about `by`.
+        fn wheel(&mut self, by: f32) {
+            let pos = pos2(200.0, self.list().1 - 40.0);
+            self.frame(vec![egui::Event::PointerMoved(pos)]);
+            self.frame(vec![egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: vec2(0.0, -by),
+                phase: egui::TouchPhase::Move,
+                modifiers: egui::Modifiers::NONE,
+            }]);
+            self.settle();
+        }
+
+        fn scroll(&mut self, row: usize, mode: ScrollMode) {
+            self.app.ui.scroll_to = Some((row, mode));
+            self.settle();
+        }
+
+        fn resize_text(&mut self, size: f32) {
+            let ctx = self.ctx.clone();
+            self.app.set_playlist_text_size(&ctx, size);
+            self.settle();
+        }
+
+        /// Presses on row `from` and, with the button held, moves to `to`.
+        fn drag(&mut self, from: usize, to: f32) {
+            let (top, bottom) = self.inside(from);
+            let start = pos2(200.0, (top + bottom) / 2.0);
+            self.time += 1.0;
+            self.frame(vec![egui::Event::PointerMoved(start)]);
+            self.frame(vec![button(start, true)]);
+            self.frame(vec![egui::Event::PointerMoved(start + vec2(12.0, 0.0))]);
+            self.frame(vec![egui::Event::PointerMoved(pos2(212.0, to))]);
+            self.frame(Vec::new());
+        }
+
+        fn release(&mut self, y: f32) {
+            self.frame(vec![button(pos2(212.0, y), false)]);
+            self.settle();
+        }
+
+        fn order(&self) -> Vec<usize> {
+            let tracks = &self.app.playlists[self.app.active].tracks;
+            tracks
+                .iter()
+                .map(|t| row_of(t.title.as_deref().unwrap()).unwrap())
+                .collect()
+        }
+    }
+
+    fn button(pos: egui::Pos2, pressed: bool) -> egui::Event {
+        egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    fn near(a: f32, b: f32) -> bool {
+        (a - b).abs() <= 1.0
+    }
+
+    #[test]
+    fn harness_finds_the_list_top() {
+        let mut rig = Rig::new(200, 12.0, 1.0);
+        let top = rig.list().0;
+        let first = rig.bands()[0];
+        assert_eq!(first.0, 0);
+        assert!(near(first.1, top), "{first:?}, list top {top}");
+    }
+
+    #[test]
+    fn rows_and_clicks_agree() {
+        for (size, zoom) in SIZES.into_iter().flat_map(|s| ZOOMS.map(|z| (s, z))) {
+            let h = band(size);
+            let mut rig = Rig::new(200, size, zoom);
+            for scrolled in [false, true] {
+                if scrolled {
+                    rig.wheel(10.4 * h);
+                    let part = (rig.offset() / h).fract();
+                    assert!(part > 0.1 && part < 0.9, "offset {}", rig.offset());
+                }
+                let (top, offset) = (rig.list().0, rig.offset());
+                let painted = rig.bands();
+                assert!(painted.len() > 5, "{painted:?}");
+                for &(i, t, _) in &painted {
+                    assert!(
+                        near(t, top + i as f32 * h - offset),
+                        "size {size}, zoom {zoom}: row {i} at {t}, list top {top}, offset {offset}"
+                    );
+                }
+                let whole = rig.whole();
+                for (row, t, b) in [whole[0], whole[whole.len() / 2], whole[whole.len() - 1]] {
+                    rig.click_selects(t + 2.0, row);
+                    rig.click_selects(b - 2.0, row);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn scroll_and_page_show_the_row() {
+        for (size, zoom) in SIZES.into_iter().flat_map(|s| ZOOMS.map(|z| (s, z))) {
+            let h = band(size);
+            let mut rig = Rig::new(200, size, zoom);
+            for mode in [ScrollMode::Nearest, ScrollMode::Third] {
+                for row in [150, 3, 199, 0] {
+                    rig.scroll(row, mode);
+                    rig.inside(row);
+                }
+            }
+            assert_eq!(rig.offset(), 0.0);
+            let (top, bottom) = rig.inside(0);
+            rig.click_selects((top + bottom) / 2.0, 0);
+            let whole = rig.whole().len();
+            let (top, bottom) = rig.list();
+            assert_eq!(whole, ((bottom - top) / h).floor() as usize);
+            assert_eq!(rig.app.ui.playlist_page_rows, whole, "size {size}");
+            let ctx = rig.ctx.clone();
+            rig.app.dispatch(&ctx, Action::Cursor(Move::Page(1), false));
+            // A page step keeps one row of the old page in view.
+            assert_eq!(rig.app.playlists[0].cursor, Some(whole - 1), "size {size}");
+            rig.settle();
+            rig.inside(whole - 1);
+        }
+    }
+
+    #[test]
+    fn drops_land_in_the_gap_under_the_pointer() {
+        for (size, zoom) in SIZES.into_iter().flat_map(|s| ZOOMS.map(|z| (s, z))) {
+            let h = band(size);
+            let mut rig = Rig::new(8, size, zoom);
+            // Source, target, share of the target's height, order after the drop.
+            for (from, to, part, want) in [
+                (1, 3, 0.25, [0, 2, 1, 3, 4, 5, 6, 7]),
+                (1, 3, 0.75, [0, 2, 3, 1, 4, 5, 6, 7]),
+                (4, 2, 0.25, [0, 1, 4, 2, 3, 5, 6, 7]),
+                (4, 2, 0.75, [0, 1, 2, 4, 3, 5, 6, 7]),
+            ] {
+                rig.app.playlists[0].tracks = numbered(8);
+                rig.app.playlists[0].select_none();
+                rig.settle();
+                let y = rig.inside(to).0 + part * h;
+                rig.drag(from, y);
+                rig.release(y);
+                assert_eq!(rig.order(), want, "size {size}, zoom {zoom}");
+            }
+            // Below the last row of a short list.
+            rig.app.playlists[0].tracks = numbered(3);
+            rig.app.playlists[0].select_none();
+            rig.settle();
+            let y = rig.list().1 - h - 4.0;
+            assert!(y > rig.inside(2).1, "not below the last row");
+            rig.drag(0, y);
+            rig.release(y);
+            assert_eq!(rig.order(), [1, 2, 0], "size {size}, zoom {zoom}");
+
+            // A drop in a list scrolled by a fraction of a row.
+            rig.app.playlists[0].tracks = numbered(200);
+            rig.app.playlists[0].select_none();
+            rig.settle();
+            rig.wheel(10.4 * h);
+            let whole = rig.whole();
+            let (from, to) = (whole[1].0, whole[3]);
+            let y = to.1 + 0.75 * h;
+            rig.drag(from, y);
+            rig.release(y);
+            assert_eq!(
+                rig.order()[from..=to.0],
+                [from + 1, to.0, from],
+                "size {size}, zoom {zoom}"
+            );
+
+            // Held near the bottom, the list scrolls only within one row of the edge.
+            for (above, scrolls) in [(h - 3.0, true), (h + 3.0, false)] {
+                let mut rig = Rig::new(200, size, zoom);
+                let y = rig.list().1 - above;
+                rig.drag(1, y);
+                let before = rig.offset();
+                for _ in 0..10 {
+                    rig.frame(Vec::new());
+                }
+                assert_eq!(
+                    rig.offset() > before,
+                    scrolls,
+                    "size {size}, zoom {zoom}, {above} above the bottom: {before} to {}",
+                    rig.offset()
+                );
+                rig.release(y);
+            }
+        }
+    }
+
+    #[test]
+    fn size_change_keeps_the_row() {
+        const CHANGES: [(f32, f32); 3] = [(12.0, 24.0), (24.0, 9.0), (9.0, 12.0)];
+        for ((from, to), zoom) in CHANGES.into_iter().flat_map(|c| ZOOMS.map(|z| (c, z))) {
+            let at = format!("{from} to {to}, zoom {zoom}");
+            // A rig scrolled into the middle of the list.
+            let scrolled = || {
+                let mut rig = Rig::new(200, from, zoom);
+                rig.wheel(40.4 * band(from));
+                rig
+            };
+            // Cursor on the first, middle and last whole row.
+            for which in 0..3 {
+                let mut rig = scrolled();
+                let (first, last) = rig.full_range();
+                let row = [first, (first + last) / 2, last][which];
+                let (t, b) = rig.inside(row);
+                rig.click_selects((t + b) / 2.0, row);
+                let from_top = (t + b) / 2.0 - rig.list().0;
+                rig.resize_text(to);
+                let (t, b) = rig.inside(row);
+                if which == 1 {
+                    // The row stays where it was.
+                    let now = (t + b) / 2.0 - rig.list().0;
+                    assert!(near(now, from_top), "{at}: {from_top} became {now}");
+                }
+                let whole = rig.whole();
+                let other = whole.iter().find(|r| r.0 != row).unwrap();
+                rig.click_selects((other.1 + other.2) / 2.0, other.0);
+            }
+
+            // Cursor and current track out of view: the top row stays on top.
+            let mut rig = scrolled();
+            rig.app.playlists[0].cursor = Some(150);
+            rig.app.playlists[0].current = Some(160);
+            let top_row = rig.offset() / band(from);
+            rig.resize_text(to);
+            let now = rig.offset() / band(to);
+            assert!((now - top_row).abs() < 0.1, "{at}: {top_row} became {now}");
+
+            // Cursor out of view: the current track keeps its row in view.
+            let mut rig = scrolled();
+            let last = rig.full_range().1;
+            rig.app.playlists[0].cursor = Some(150);
+            rig.app.playlists[0].current = Some(last);
+            rig.resize_text(to);
+            rig.inside(last);
+
+            // The same change while another list is shown.
+            let mut rig = scrolled();
+            let row = rig.full_range().1;
+            let (t, b) = rig.inside(row);
+            rig.click_selects((t + b) / 2.0, row);
+            let mut second = Playlist::new("Second");
+            second.tracks = numbered(200);
+            rig.app.playlists.push(second);
+            rig.app.active = 1;
+            rig.settle();
+            rig.resize_text(to);
+            rig.app.active = 0;
+            rig.settle();
+            rig.inside(row);
+        }
+
+        for zoom in ZOOMS {
+            // At the end of the list no space is left below the last row.
+            for from in [12.0, 24.0] {
+                let mut rig = Rig::new(200, from, zoom);
+                rig.scroll(199, ScrollMode::Nearest);
+                rig.resize_text(9.0);
+                let bottom = rig.inside(199).1;
+                assert!(near(bottom, rig.list().1), "{from}, zoom {zoom}: {bottom}");
+            }
+        }
+    }
+
+    #[test]
+    fn scroll_request_wins_over_a_size_change() {
+        for zoom in ZOOMS {
+            // Cursor in the middle of the view, then 12 to 24 with a request in the same frame.
+            let run = |request: Option<(isize, ScrollMode)>| {
+                let mut rig = Rig::new(200, 12.0, zoom);
+                rig.wheel(40.4 * band(12.0));
+                let whole = rig.whole();
+                let (cursor, t, b) = whole[whole.len() / 2];
+                rig.click_selects((t + b) / 2.0, cursor);
+                let row = request.map(|(d, mode)| {
+                    let row = cursor.saturating_add_signed(d);
+                    rig.app.ui.scroll_to = Some((row, mode));
+                    row
+                });
+                rig.resize_text(24.0);
+                (rig, row)
+            };
+            let kept = run(None).0.offset();
+
+            // In view under the converted offset: nothing moves. Judged against the old
+            // offset, the row would look far below the view.
+            let (rig, _) = run(Some((1, ScrollMode::Nearest)));
+            assert_eq!(rig.offset(), kept, "zoom {zoom}");
+
+            // Below the view: its row ends at the list bottom.
+            let (mut rig, row) = run(Some((30, ScrollMode::Nearest)));
+            let bottom = rig.inside(row.unwrap()).1;
+            assert!(near(bottom, rig.list().1), "zoom {zoom}: {bottom}");
+
+            // Above the view: its row starts at the list top.
+            let (mut rig, row) = run(Some((-30, ScrollMode::Nearest)));
+            let top = rig.inside(row.unwrap()).0;
+            assert!(near(top, rig.list().0), "zoom {zoom}: {top}");
+
+            // A third of the way down.
+            let (mut rig, row) = run(Some((30, ScrollMode::Third)));
+            let (list_top, list_bottom) = rig.list();
+            let top = rig.inside(row.unwrap()).0;
+            assert!(
+                near(top, list_top + (list_bottom - list_top) / 3.0),
+                "zoom {zoom}: {top} in {list_top}..{list_bottom}"
+            );
+        }
+    }
+
+    #[test]
+    fn long_numbers_at_24() {
+        for (n, zoom) in [1000, 12345]
+            .into_iter()
+            .flat_map(|n| ZOOMS.map(|z| (n, z)))
+        {
+            let mut rig = Rig::new(n, 24.0, zoom);
+            rig.scroll(n - 1, ScrollMode::Nearest);
+            rig.inside(n - 1);
+            let number = rect_of(&rig.ink, &format!("{n}."));
+            let name = rect_of(&rig.ink, &format!("t{:05}", n - 1));
+            // The list starts 4 points into the panel.
+            assert!(number.left() >= 3.5, "{n}, zoom {zoom}: {number:?}");
+            assert!(
+                number.right() < name.left(),
+                "{n}, zoom {zoom}: {number:?} over {name:?}"
+            );
         }
     }
 }
