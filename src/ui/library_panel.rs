@@ -1809,6 +1809,212 @@ mod tests {
         }
     }
 
+    /// What one line shows, read from the painted shapes.
+    struct LineLook {
+        /// The list background blended with the fill on the line.
+        ground: egui::Color32,
+        texts: Vec<(String, egui::Color32)>,
+        arrow: Option<egui::Color32>,
+        outline: Option<egui::Color32>,
+    }
+
+    /// The line on the band around `y`.
+    fn read_line(shapes: &[egui::epaint::ClippedShape], y: f32) -> LineLook {
+        use egui::{Color32, Shape};
+
+        // The background is the filled rect higher than a row.
+        let base = shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                Shape::Rect(r)
+                    if r.fill != Color32::TRANSPARENT && r.rect.height() > 2.0 * ROW_H =>
+                {
+                    Some(r.fill)
+                }
+                _ => None,
+            })
+            .expect("the list background");
+        let on_line = |center: egui::Pos2| (center.y - y).abs() < ROW_H / 2.0;
+        let mut look = LineLook {
+            ground: base,
+            texts: Vec::new(),
+            arrow: None,
+            outline: None,
+        };
+        let mut fills = 0;
+        for s in shapes {
+            match &s.shape {
+                Shape::Rect(r)
+                    if (r.rect.height() - ROW_H).abs() < 1.0 && on_line(r.rect.center()) =>
+                {
+                    if r.fill != Color32::TRANSPARENT {
+                        fills += 1;
+                        look.ground = base.blend(r.fill);
+                    }
+                    if r.stroke.width > 0.0 {
+                        look.outline = Some(r.stroke.color);
+                    }
+                }
+                Shape::Text(t) if on_line(t.galley.rect.translate(t.pos.to_vec2()).center()) => {
+                    let color = t.galley.job.sections[0].format.color;
+                    let color = if color == Color32::PLACEHOLDER {
+                        t.fallback_color
+                    } else {
+                        color
+                    };
+                    look.texts.push((t.galley.text().to_owned(), color));
+                }
+                Shape::Path(p) if on_line(Rect::from_points(&p.points).center()) => {
+                    look.arrow = Some(p.fill);
+                }
+                _ => {}
+            }
+        }
+        assert!(fills <= 1, "one fill per line, {fills} at {y}");
+        look
+    }
+
+    /// Euclidean distance of two opaque colours in 8-bit sRGB.
+    fn distance(a: egui::Color32, b: egui::Color32) -> f32 {
+        [(a.r(), b.r()), (a.g(), b.g()), (a.b(), b.b())]
+            .into_iter()
+            .map(|(x, y)| (f32::from(x) - f32::from(y)).powi(2))
+            .sum::<f32>()
+            .sqrt()
+    }
+
+    #[test]
+    fn every_library_row_state_is_readable_and_distinct() {
+        use crate::theme::contrast;
+        use egui::{Event, Pos2};
+
+        #[derive(Debug, Clone, Copy, PartialEq)]
+        enum Mark {
+            None,
+            Cursor,
+            Selected,
+        }
+
+        let lib: Vec<Track> = (1..=4)
+            .map(|no| Track {
+                duration_ms: Some(180_000),
+                ..track("a", "A1", no, "song")
+            })
+            .collect();
+        let mut c = Cache::default();
+        refresh(&mut c, &lib, 1, "", &aa());
+        let artist = top_row(&c, "a  (4)");
+        c.toggle(Row::Group(artist), false);
+        let album = c.lines(false)[1].row;
+        c.toggle(album, false);
+        // Artist header, album header, then tracks: a group and a track on an even and on
+        // an odd line.
+        let keys = c.line_keys(false);
+        assert_eq!(keys.len(), 6);
+        let ctx = egui::Context::default();
+        let middle = |pos: usize| pos as f32 * ROW_H + ROW_H / 2.0;
+
+        // One panel for all palettes: the theme is switched while it runs.
+        for theme in Theme::test_palettes() {
+            theme.apply(&ctx);
+            let run = |c: &mut Cache, events: Vec<Event>| {
+                let input = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(300.0, 200.0))),
+                    events,
+                    ..Default::default()
+                };
+                let out = ctx.run_ui(input, |ui| {
+                    // `tree` paints no background; `section_frame` does it in the app.
+                    egui::Frame::NONE.fill(theme.bg).show(ui, |ui| {
+                        tree(ui, c, &lib, false, &theme);
+                    });
+                });
+                let shapes = out.shapes.clone();
+                out.drop_without_applying_deltas();
+                shapes
+            };
+            run(&mut c, Vec::new());
+            let mut grounds = std::collections::HashMap::new();
+            for (pos, kind) in [(0, "group"), (1, "group"), (2, "track"), (3, "track")] {
+                for hovered in [false, true] {
+                    for marked in [Mark::None, Mark::Cursor, Mark::Selected] {
+                        let odd = pos % 2 == 1;
+                        let case = format!(
+                            "{}, {kind}, line {pos}, hovered {hovered}, {marked:?}",
+                            theme.name
+                        );
+                        c.sel.clear();
+                        match marked {
+                            Mark::None => {}
+                            // Two Ctrl+clicks leave the cursor and no selection.
+                            Mark::Cursor => {
+                                let ctrl = ClickMods {
+                                    ctrl: true,
+                                    shift: false,
+                                };
+                                c.sel.click(&keys, pos, ctrl);
+                                c.sel.click(&keys, pos, ctrl);
+                            }
+                            Mark::Selected => c.sel.click(&keys, pos, ClickMods::default()),
+                        }
+                        let pointer = if hovered {
+                            Event::PointerMoved(pos2(40.0, middle(pos)))
+                        } else {
+                            Event::PointerGone
+                        };
+                        run(&mut c, vec![pointer]);
+                        let shapes = run(&mut c, Vec::new());
+                        let look = read_line(&shapes, middle(pos));
+                        let reads = |color: egui::Color32, floor: f32, what: &str| {
+                            let ratio = contrast(look.ground.blend(color), look.ground);
+                            assert!(ratio >= floor, "{case}: {what} {ratio} < {floor}");
+                        };
+                        if kind == "group" {
+                            assert_eq!(look.texts.len(), 1, "{case}: {:?}", look.texts);
+                            reads(look.texts[0].1, Theme::TEXT_CONTRAST, "label");
+                            let arrow = look.arrow.expect("the arrow");
+                            reads(arrow, Theme::MARK_CONTRAST, "arrow");
+                        } else {
+                            assert_eq!(look.texts.len(), 2, "{case}: {:?}", look.texts);
+                            for (text, color) in &look.texts {
+                                let floor = if text == "3:00" {
+                                    Theme::MARK_CONTRAST
+                                } else {
+                                    Theme::TEXT_CONTRAST
+                                };
+                                reads(*color, floor, text);
+                            }
+                        }
+                        assert_eq!(look.outline.is_some(), marked != Mark::None, "{case}");
+                        if let Some(outline) = look.outline {
+                            reads(outline, Theme::MARK_CONTRAST, "outline");
+                        }
+                        let fill = match (marked == Mark::Selected, hovered, odd) {
+                            (true, ..) => "selected",
+                            (false, true, _) => "hovered",
+                            (false, false, true) => "odd",
+                            (false, false, false) => "plain",
+                        };
+                        // Every row of one state, group or track, has one ground.
+                        let first = *grounds.entry(fill).or_insert(look.ground);
+                        assert_eq!(look.ground, first, "{case}");
+                    }
+                }
+            }
+            for (a, b, min) in [
+                ("odd", "plain", 10.0),
+                ("hovered", "plain", 24.0),
+                ("hovered", "odd", 14.0),
+                ("selected", "plain", 18.0),
+                ("selected", "odd", 18.0),
+                ("selected", "hovered", 18.0),
+            ] {
+                let d = distance(grounds[a], grounds[b]);
+                assert!(d >= min, "{}: {a}/{b} {d} < {min}", theme.name);
+            }
+        }
+    }
+
     #[test]
     fn double_click_on_the_only_visible_selected_track_plays_it() {
         use egui::{Event, Modifiers, PointerButton, Pos2};

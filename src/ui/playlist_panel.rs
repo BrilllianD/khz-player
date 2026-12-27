@@ -1815,16 +1815,220 @@ mod tests {
                         && (t.galley.rect.translate(t.pos.to_vec2()).center().y - y).abs()
                             < 2.0 =>
                 {
-                    let color = t.galley.job.sections[0].format.color;
-                    Some(if color == egui::Color32::PLACEHOLDER {
-                        t.fallback_color
-                    } else {
-                        color
-                    })
+                    Some(painted_color(t))
                 }
                 _ => None,
             })
             .unwrap_or_else(|| panic!("no text {text} at {y}"))
+    }
+
+    fn painted_color(t: &egui::epaint::TextShape) -> egui::Color32 {
+        let color = t.galley.job.sections[0].format.color;
+        if color == egui::Color32::PLACEHOLDER {
+            t.fallback_color
+        } else {
+            color
+        }
+    }
+
+    /// What one row shows, read from the painted shapes.
+    struct RowLook {
+        /// The list background blended with the fill on the row.
+        ground: egui::Color32,
+        texts: Vec<(String, egui::Color32)>,
+        /// Colours of the bar and of the parts of the play mark.
+        marks: Vec<egui::Color32>,
+        outline: Option<egui::Color32>,
+    }
+
+    impl RowLook {
+        #[track_caller]
+        fn color(&self, text: &str) -> egui::Color32 {
+            let found = self.texts.iter().find(|t| t.0 == text);
+            found
+                .unwrap_or_else(|| panic!("no text {text}: {:?}", self.texts))
+                .1
+        }
+    }
+
+    /// The row on the band around `y`.
+    fn read_row(rig: &Rig, y: f32) -> RowLook {
+        let list = rig.background();
+        let base = rig
+            .shapes
+            .iter()
+            .find_map(|c| match &c.shape {
+                egui::Shape::Rect(r) if r.rect == list => Some(r.fill),
+                _ => None,
+            })
+            .expect("the list background");
+        let fills = row_fills(rig, y);
+        assert!(fills.len() <= 1, "one fill per row: {fills:?}");
+        let on_row = |center: egui::Pos2| list.contains(center) && (center.y - y).abs() < 2.0;
+        let texts = rig.shapes.iter().filter_map(|c| match &c.shape {
+            egui::Shape::Text(t) => on_row(t.galley.rect.translate(t.pos.to_vec2()).center())
+                .then(|| (t.galley.text().to_owned(), painted_color(t))),
+            _ => None,
+        });
+        let outline = rig.shapes.iter().find_map(|c| match &c.shape {
+            egui::Shape::Rect(r) if r.stroke.width > 0.0 && on_row(r.rect.center()) => {
+                Some(r.stroke.color)
+            }
+            _ => None,
+        });
+        RowLook {
+            ground: fills.iter().fold(base, |ground, &fill| ground.blend(fill)),
+            texts: texts.collect(),
+            marks: marks(rig, y).into_iter().map(|m| m.2).collect(),
+            outline,
+        }
+    }
+
+    /// Euclidean distance of two opaque colours in 8-bit sRGB.
+    fn distance(a: egui::Color32, b: egui::Color32) -> f32 {
+        [(a.r(), b.r()), (a.g(), b.g()), (a.b(), b.b())]
+            .into_iter()
+            .map(|(x, y)| (f32::from(x) - f32::from(y)).powi(2))
+            .sum::<f32>()
+            .sqrt()
+    }
+
+    #[test]
+    fn every_row_state_is_readable_and_distinct() {
+        use crate::theme::contrast;
+        // Name, row, hovered, selected, failed. Row 2 is the current track.
+        const STATES: [(&str, usize, bool, bool, bool); 12] = [
+            ("plain", 0, false, false, false),
+            ("odd", 1, false, false, false),
+            ("hovered", 0, true, false, false),
+            ("hovered odd", 1, true, false, false),
+            ("current", 2, false, false, false),
+            ("current hovered", 2, true, false, false),
+            ("selected", 0, false, true, false),
+            ("selected hovered", 0, true, true, false),
+            ("selected current", 2, false, true, false),
+            ("failed", 0, false, false, true),
+            ("failed selected", 0, false, true, true),
+            ("failed current", 2, false, false, true),
+        ];
+        for size in [12.0, 24.0] {
+            let mut rig = Rig::new(3, size, 1.0);
+            for track in &mut rig.app.playlists[0].tracks {
+                track.duration_ms = Some(180_000);
+            }
+            for row in 0..3 {
+                rig.app.playlists[0].enqueue(row);
+            }
+            now_playing(&mut rig, 2, PlayerState::Playing);
+            // One panel for all palettes: the theme is switched while it runs.
+            for theme in Theme::test_palettes() {
+                rig.app.theme = theme;
+                rig.app.theme.apply(&rig.ctx);
+                rig.settle();
+                let mut looks = std::collections::HashMap::new();
+                for (state, row, hovered, selected, failed) in STATES {
+                    for cursor in [false, true] {
+                        let case = format!(
+                            "{}, size {size}, {state}, cursor {cursor}",
+                            rig.app.theme.name
+                        );
+                        let path = rig.app.playlists[0].tracks[row].path.clone();
+                        let pl = &mut rig.app.playlists[0];
+                        pl.selected.clear();
+                        if selected {
+                            pl.selected.insert(row);
+                        }
+                        pl.cursor = cursor.then_some(row);
+                        rig.app.failed.clear();
+                        if failed {
+                            rig.app.failed.insert(path);
+                        }
+                        rig.frame(vec![egui::Event::PointerGone]);
+                        let (top, bottom) = rig.inside(row);
+                        let y = (top + bottom) / 2.0;
+                        if hovered {
+                            hover(&mut rig, y);
+                        }
+                        rig.frame(Vec::new());
+                        let look = read_row(&rig, y);
+                        let reads = |color: egui::Color32, floor: f32, what: &str| {
+                            let ratio = contrast(look.ground.blend(color), look.ground);
+                            assert!(ratio >= floor, "{case}: {what} {ratio} < {floor}");
+                        };
+                        let current = row == 2;
+                        let name = format!("t{row:05}");
+                        let number = format!("{}.", row + 1);
+                        let queued = format!("[{}]", row + 1);
+                        let floor = if failed {
+                            Theme::MARK_CONTRAST
+                        } else {
+                            Theme::TEXT_CONTRAST
+                        };
+                        reads(look.color(&name), floor, "name");
+                        reads(look.color("3:00"), Theme::MARK_CONTRAST, "duration");
+                        reads(look.color(&queued), Theme::MARK_CONTRAST, "queue tag");
+                        if current {
+                            assert_eq!(look.texts.len(), 3, "{case}: {:?}", look.texts);
+                            assert!(look.marks.len() > 1, "{case}: no bar or mark");
+                        } else {
+                            reads(look.color(&number), Theme::MARK_CONTRAST, "number");
+                            assert_eq!(look.texts.len(), 4, "{case}: {:?}", look.texts);
+                            assert!(look.marks.is_empty(), "{case}: marked");
+                        }
+                        for &mark in &look.marks {
+                            reads(mark, Theme::MARK_CONTRAST, "bar or mark");
+                        }
+                        assert_eq!(look.outline.is_some(), cursor, "{case}: outline");
+                        if let Some(outline) = look.outline {
+                            reads(outline, Theme::MARK_CONTRAST, "outline");
+                        }
+                        looks.insert(state, look);
+                    }
+                }
+
+                let palette = format!("{}, size {size}", rig.app.theme.name);
+                for (a, b, min) in [
+                    ("odd", "plain", 10.0),
+                    ("hovered", "plain", 24.0),
+                    ("current", "plain", 36.0),
+                    ("hovered", "odd", 14.0),
+                    ("hovered", "current", 14.0),
+                    ("selected", "plain", 18.0),
+                    ("selected", "odd", 18.0),
+                    ("selected", "hovered", 18.0),
+                    ("selected", "current", 18.0),
+                ] {
+                    let d = distance(looks[a].ground, looks[b].ground);
+                    assert!(d >= min, "{palette}: {a}/{b} {d} < {min}");
+                }
+                // The states that share a fill; the marks and the name tell them apart.
+                for (a, b) in [
+                    ("hovered odd", "hovered"),
+                    ("current hovered", "hovered"),
+                    ("selected hovered", "selected"),
+                    ("selected current", "selected"),
+                    ("failed", "plain"),
+                    ("failed selected", "selected"),
+                    ("failed current", "current"),
+                ] {
+                    assert_eq!(looks[a].ground, looks[b].ground, "{palette}: {a}/{b}");
+                }
+                for (greyed, normal, row) in [
+                    ("failed", "plain", "t00000"),
+                    ("failed selected", "selected", "t00000"),
+                    ("failed current", "current", "t00002"),
+                ] {
+                    let ratio = contrast(looks[greyed].color(row), looks[normal].color(row));
+                    assert!(ratio >= 1.25, "{palette}: {greyed}/{normal} name {ratio}");
+                }
+                if rig.app.theme.is_builtin() {
+                    let (plain, theme) = (&looks["plain"], &rig.app.theme);
+                    assert_eq!(plain.color("t00000"), theme.text);
+                    assert_eq!(plain.color("1."), theme.text_dim);
+                    assert_eq!(plain.color("3:00"), theme.text);
+                }
+            }
+        }
     }
 
     /// Fills of the whole rows in view, checked against the stripe of each row's index.
