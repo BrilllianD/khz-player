@@ -1,11 +1,6 @@
 # In progress
-0.7.0 through the orchestrate pipeline. Release plan: ~/.claude/plans/snuggly-seeking-nest-of-a3391b33-e4f9-4ae6-b49e-5147243d9895.md; slices: ~/.claude/plans/khz-0.7/outline.md.
-- Slices 6 (233), 6b, 6c, 6d (234), 7 and 7b (232) are done, reviewed and pushed (HEAD 26149e3).
-- Slice 8 (227, 228, 229): map slice-8-map.md is ready, the designer is writing slice-8.md.
-
+0.7.0, slice 8 row look (227 228 229): all 4 tasks on main (6ad91f1), live check done. The review left one finding (text on the selection colour, rose-pine); its fix wave is running, then one scoped re-review, then close the three tasks.
 # Next
-8, 9, 11 (plan ready, lands after 9), 12. Slices 9 and 12 still need a scout map and a designer.
-Then the 0.7.0 gate with the user's hand checks: slice 6 on real Hyprland (tiled, scale 2, restart, scale 1, float), a real dead network mount (hand checks of slices 6b, 6c and 6d), text size.
-
+Slice 9 undo (223), slice 11 main panel (187 192), slice 12 speed key and F1 (185 219): plans ready in ~/.claude/plans/khz-0.7/. Slice 12 waits for two user answers: About by a click on the version, and Shift+Backspace in the video window. Then the 0.7.0 release gate with the user's hand checks.
 # Blockers
-189 waits for a stalling link from the user.
+None.
