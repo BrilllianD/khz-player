@@ -14,3 +14,7 @@ User, 2026-12-27: a file that gives no answer for 10 s is reported and playback 
 
 Slice 6b started (engine side); the display follows in 6c.
 
+## 2026-12-27T18:36:43Z — Bronnikov Aleksandr
+
+User, 2026-12-27: during the video probe (up to 5 s) the old track keeps sounding. A video that mpv does not open in time also gets a deadline: it is reported and playback stops, as for music. The second point differs from the plan's assumption; slice 6c goes back to the designer.
+
