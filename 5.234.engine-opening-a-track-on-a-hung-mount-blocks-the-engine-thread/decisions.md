@@ -78,3 +78,11 @@ why: The advance would replace the track the user just picked
 evidence: inferred: VideoEvent::Ended calls on_track_end without looking at deferred
 result: open
 
+## 2026-12-27T18:40:58Z — Bronnikov Aleksandr
+
+phase: -
+decision: A video that mpv has not opened (no file-loaded) 10 s after the load is reported and playback stops: no skip, row muted, a new pick retries; paused loads count too
+why: The user chose a limit as for music on 2026-12-27; the app probe comes before it, so about 15 s in all
+evidence: guess: 10 s was not measured for mpv
+result: open
+
