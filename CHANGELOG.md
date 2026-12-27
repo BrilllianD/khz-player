@@ -12,6 +12,8 @@
 - Opening a track on a network mount that does not answer no longer freezes the player: another
   track can be played meanwhile. A file that gives no answer for 10 seconds is reported and
   playback stops there; pick it again to retry.
+- With several files on a hung network mount, a video could play once as sound only, and a
+  video that ended could replace the track just picked; both are fixed.
 
 ## 0.6.2 — 2026-12-27
 

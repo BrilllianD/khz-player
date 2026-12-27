@@ -219,10 +219,7 @@ impl App {
         }
         // The engine still plays the old track: a successor of the parked pick would let it
         // advance past that pick. Its `Loaded` event refreshes again.
-        if matches!(
-            self.deferred,
-            Some(transport::Deferred::Load { .. } | transport::Deferred::Resume { .. })
-        ) {
+        if self.pick_parked() {
             self.t_prefetch(None);
             return;
         }

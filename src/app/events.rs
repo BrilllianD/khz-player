@@ -156,7 +156,10 @@ impl App {
                         c.loaded = false;
                     }
                     self.set_state(PlayerState::Stopped);
-                    self.on_track_end();
+                    // A parked pick is newer than the video that ended.
+                    if !self.pick_parked() {
+                        self.on_track_end();
+                    }
                 }
                 VideoEvent::Ended {
                     path,
@@ -1011,6 +1014,65 @@ mod routing_tests {
         sent();
         app.on_load_failed(&paths[0], "bad".into(), true);
         assert_eq!(sent().first(), Some(&paths[1]));
+    }
+
+    #[test]
+    fn a_video_that_ends_keeps_the_parked_pick() {
+        // A video on row 0 of three, with `pick` run while it plays; then it ends.
+        let ended = |armed: bool, pick: &dyn Fn(&mut App)| -> App {
+            let (mut app, _ports) = App::for_test(Config::default(), None);
+            let mut list = Playlist::new("A");
+            list.add(
+                ["/m/0.mkv", "/m/1.mkv", "/m/2.mkv"].map(|p| Track::from_path(PathBuf::from(p))),
+            );
+            list.set_current(0);
+            app.playlists = vec![list];
+            app.playing_list = 0;
+            app.backend = Backend::Video;
+            app.video_cur = Some(transport::VideoCur {
+                path: "/m/0.mkv".into(),
+                gain: Default::default(),
+                loaded: true,
+                play: true,
+                initial: PlayerState::Playing,
+                filled_ms: None,
+            });
+            app.stop_after = armed;
+            pick(&mut app);
+            app.apply_video_events(vec![VideoEvent::Ended {
+                path: "/m/0.mkv".into(),
+                error: None,
+            }]);
+            app
+        };
+        let parked = |app: &App| match &app.deferred {
+            Some(
+                transport::Deferred::Load { path, .. } | transport::Deferred::Resume { path, .. },
+            ) => Some(path.clone()),
+            _ => None,
+        };
+        let row1 = Some(PathBuf::from("/m/1.mkv"));
+
+        for (resume, armed) in [(false, false), (false, true), (true, false), (true, true)] {
+            let app = ended(armed, &|app| {
+                app.play_index(0, 1);
+                if resume {
+                    app.t_resume(
+                        "/m/1.mkv".into(),
+                        Duration::from_secs(7),
+                        Default::default(),
+                    );
+                }
+            });
+            assert_eq!(parked(&app), row1, "{resume} {armed}");
+            assert_eq!(app.playlists[0].current, Some(1), "{resume} {armed}");
+            assert_eq!(app.stop_after, armed, "{resume} {armed}");
+        }
+
+        // Control: with nothing parked the next row starts.
+        let app = ended(false, &|_| {});
+        assert_eq!(parked(&app), row1);
+        assert_eq!(app.playlists[0].current, Some(1));
     }
 
     #[test]

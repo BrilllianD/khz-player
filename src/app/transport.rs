@@ -356,6 +356,8 @@ impl App {
             .retain_mut(|(path, job)| poll_probe(path, job, &mut late));
         let late_video = late.iter().any(|&(_, has_video)| has_video);
         answers.append(&mut late);
+        // All cached first: one answer can choose a successor whose answer is next.
+        self.video_probe.extend(answers.iter().cloned());
         let answered = !answers.is_empty();
         for (path, has_video) in answers {
             self.on_probed(path, has_video);
@@ -541,6 +543,14 @@ impl App {
         }
     }
 
+    /// Whether a picked track waits for its probe.
+    pub(super) fn pick_parked(&self) -> bool {
+        matches!(
+            self.deferred,
+            Some(Deferred::Load { .. } | Deferred::Resume { .. })
+        )
+    }
+
     /// Resume playback of the loaded track.
     pub fn t_play(&mut self) {
         if let Some(Deferred::Load { play, .. } | Deferred::Resume { play, .. }) =
@@ -552,10 +562,7 @@ impl App {
         let done = self.player(backend).play(state);
         // A reload here would replace the newer track that waits for its probe.
         if let Play::Reload { path, gain } = done
-            && !matches!(
-                self.deferred,
-                Some(Deferred::Load { .. } | Deferred::Resume { .. })
-            )
+            && !self.pick_parked()
         {
             self.t_load(path, true, gain);
         }
@@ -987,6 +994,31 @@ mod tests {
             matches!(got, [Command::PrefetchNext(Some((p, _, _)))] if *p == want),
             "{got:?}"
         );
+    }
+
+    #[test]
+    fn answers_of_one_frame_are_known_together() {
+        for successor_first in [true, false] {
+            let (mut app, ports) = prefetch_app("v.mkv");
+            let _hung: Vec<_> = (0..MAX_HUNG)
+                .map(|i| {
+                    let (tx, job) = crate::job::fake::<Probed>();
+                    app.hung.push((probe_path(&format!("h{i}.mkv")), job));
+                    tx
+                })
+                .collect();
+            let mut slots = [(Purpose::Prefetch, "x.flac"), (Purpose::Current, "v.mkv")];
+            if !successor_first {
+                slots.reverse();
+            }
+            for (purpose, name) in slots {
+                let tx = hang(&mut app, purpose, name);
+                tx.send(Probed(name == "v.mkv")).unwrap();
+            }
+            app.prefetch_wait = Some(probe_path("x.flac"));
+            app.handle_probe_events();
+            assert_no_successor(&sent(&ports));
+        }
     }
 
     /// The engine refuses a revoke once the successor is audible and sends
