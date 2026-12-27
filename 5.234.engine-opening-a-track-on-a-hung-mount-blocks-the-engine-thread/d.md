@@ -2,3 +2,7 @@
 
 Also take the leftover from the 221 review (minor, by reading, no test): at 4 hung probes, with a stale prefetch_wait and two answers in one handle_probe_events call, one video can play once as audio. Smallest fix: before the answers loop in handle_probe_events add self.video_probe.extend(answers.iter().cloned()).
 
+## 2026-12-27T14:44:54Z — Bronnikov Aleksandr
+
+Plan: ~/.claude/plans/khz-0.7/slice-6b.md, 4 tasks. Waits for the user on two points before Task 1: skip a silent file after 10 s, and no display while a file opens.
+
