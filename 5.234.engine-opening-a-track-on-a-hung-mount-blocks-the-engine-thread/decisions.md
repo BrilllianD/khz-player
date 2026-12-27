@@ -38,3 +38,11 @@ why: Moving decoding off the engine thread is a much larger change than opening 
 evidence: inferred: fill calls next_frames, seek_heard calls reopen on the engine thread
 result: open
 
+## 2026-12-27T18:32:30Z — Bronnikov Aleksandr
+
+phase: -
+decision: A file with no answer for 10 s is reported and playback stops: LoadFailed with play false; the row is muted and picking it again retries. Replaces the earlier decision to skip on
+why: The user chose to stop on 2026-12-27; play false already means report and stay, so no new event is needed
+evidence: inferred: on_load_failed in src/app/events.rs calls skip_failed only when play is set
+result: open
+
