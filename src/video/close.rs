@@ -37,7 +37,6 @@ impl Drop for Pending {
 impl Closer {
     /// The closes that have not returned within their wait. Only the UI thread calls this and
     /// `close`, so it never sees a close that is still within its wait.
-    #[cfg_attr(not(test), expect(dead_code))]
     pub fn stuck(&self) -> usize {
         self.pending.load(Ordering::Acquire)
     }

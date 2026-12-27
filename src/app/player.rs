@@ -344,17 +344,22 @@ impl App {
     fn restart_video(&mut self) {
         // Bounded: `VideoPlayer` closes its core through `Closer`.
         self.video = None;
+        let Some(cur) = &mut self.video_cur else {
+            return;
+        };
+        // The dropped mpv owes no answer, so that the next load is not `behind`.
+        cur.answered = true;
+        let (path, play, at) = (cur.path.clone(), cur.play, cur.at);
+        let (gain, initial) = (cur.gain, cur.initial);
+        // After the drop: the core just closed may be the one that fills the limit.
+        if self.video_is_full() {
+            self.refuse_video(&path);
+            return;
+        }
         if !self.ensure_video() {
             self.give_up_video();
             return;
         }
-        let Some(cur) = &mut self.video_cur else {
-            return;
-        };
-        // So that the new record is not `behind`.
-        cur.answered = true;
-        let (path, play, at) = (cur.path.clone(), cur.play, cur.at);
-        let (gain, initial) = (cur.gain, cur.initial);
         self.mpv_player().open(path, play, at, gain, initial);
         self.ctx.request_repaint_after(VIDEO_OPEN_DEADLINE);
     }
@@ -1045,5 +1050,46 @@ mod tests {
         tick(&mut app, from, 10_000);
         assert_eq!(closed.load(Ordering::Relaxed), 0);
         assert!(toasts(&app).is_empty(), "{:?}", toasts(&app));
+    }
+
+    #[test]
+    fn a_restart_counts_the_core_it_drops() {
+        const MSG: &str = "b.mkv: not opened, 4 videos still wait for a disk or network mount \
+                           that does not answer";
+        for stuck in [2, 3] {
+            let (mut app, ports) = open_app(&["a.mkv", "b.mkv"]);
+            app.closer.wait = Duration::from_millis(20);
+            // Every close waits until `gate` is dropped.
+            let (gate, wait) = crossbeam_channel::bounded::<()>(0);
+            let closer = app.closer.clone();
+            let stick = move || {
+                let wait = wait.clone();
+                closer.close(move || {
+                    let _ = wait.recv();
+                });
+            };
+            (0..stuck).for_each(|_| stick());
+            ports.video.observe(move |call| {
+                if call.is_none() {
+                    stick();
+                }
+            });
+            app.play_index(0, 0);
+            app.play_index(0, 1);
+            ports.video.take_calls();
+            let from = since(&app);
+            tick(&mut app, from, 1_000);
+            if stuck == 2 {
+                assert_eq!(loads(&ports).len(), 1, "{stuck} stuck");
+                assert!(toasts(&app).is_empty(), "{:?}", toasts(&app));
+            } else {
+                assert_eq!(loads(&ports), [], "{stuck} stuck");
+                assert_eq!(toasts(&app), [MSG]);
+                assert_eq!(app.state, PlayerState::Stopped);
+                assert!(app.video.is_none());
+                assert!(app.video_cur.as_ref().is_some_and(|c| c.answered));
+            }
+            drop(gate);
+        }
     }
 }

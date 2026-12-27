@@ -28,6 +28,17 @@ pub(super) const PROBE_DEADLINE: Duration = Duration::from_secs(5);
 /// How many unanswered probes are kept before unknown files are no longer probed.
 pub(super) const MAX_HUNG: usize = 4;
 
+/// How many stuck mpv cores are kept before no new one is created.
+const MAX_STUCK_VIDEOS: usize = 4;
+
+/// Why a video that needs a new mpv is not opened.
+fn video_refusal() -> String {
+    format!(
+        "not opened, {MAX_STUCK_VIDEOS} videos still wait for a disk or network mount that does \
+         not answer"
+    )
+}
+
 /// Moves the answer of `job`, when there is one, into `answers`; `false` once it is finished.
 fn poll_probe(path: &Path, job: &mut Job<Probed>, answers: &mut Vec<(PathBuf, bool)>) -> bool {
     for ev in job.poll() {
@@ -272,7 +283,14 @@ impl App {
             }
             return;
         };
-        match reopen(self.state, as_video, self.position()) {
+        let how = reopen(self.state, as_video, self.position());
+        // The sound goes on: nothing new was picked.
+        if how != Reopen::Stay && self.video_is_full() {
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            self.toast(format!("{name}: {}", video_refusal()));
+            return;
+        }
+        match how {
             Reopen::Stay => {}
             Reopen::Resume { at, play } => {
                 if !self.ensure_video() {
@@ -438,6 +456,20 @@ impl App {
             self.prefetch_wait = None;
             self.refresh_prefetch();
         }
+    }
+
+    /// Whether a new mpv is needed and too many stuck ones exist to create it.
+    pub(super) fn video_is_full(&self) -> bool {
+        self.video.is_none() && self.closer.stuck() >= MAX_STUCK_VIDEOS
+    }
+
+    /// Stops at a video that gets no mpv: no skip and no sound-only playback.
+    pub(super) fn refuse_video(&mut self, path: &Path) {
+        // Drops a parked pick too.
+        self.t_stop();
+        // The engine reports its stop only later, and Play would revive its track until then.
+        self.set_state(PlayerState::Stopped);
+        self.on_load_failed(path, video_refusal(), false);
     }
 
     /// Picks the backend for `path`, creating the player when needed; `None` while probing.
@@ -626,6 +658,9 @@ impl App {
     pub fn t_load(&mut self, path: PathBuf, play: bool, gain: ReplayGain) {
         self.begin_opening(&path, false);
         let token = self.tokens.begin();
+        if self.plays_as_video(&path) == Some(true) && self.video_is_full() {
+            return self.refuse_video(&path);
+        }
         let Some(backend) = self.route(&path) else {
             self.deferred = Some(Deferred::Load { path, play, gain });
             self.start_probes();
@@ -644,6 +679,9 @@ impl App {
     fn resume(&mut self, path: PathBuf, at: Duration, gain: ReplayGain, play: bool) {
         self.begin_opening(&path, false);
         let token = self.tokens.begin();
+        if self.plays_as_video(&path) == Some(true) && self.video_is_full() {
+            return self.refuse_video(&path);
+        }
         let Some(backend) = self.route(&path) else {
             self.deferred = Some(Deferred::Resume {
                 path,
@@ -692,6 +730,176 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::video::MpvCall;
+
+    /// Leaves `n` closes of `app.closer` stuck; dropping a gate lets one return.
+    fn stick(app: &App, n: usize) -> Vec<crossbeam_channel::Sender<()>> {
+        (0..n)
+            .map(|_| {
+                let (gate, wait) = crossbeam_channel::bounded::<()>(0);
+                app.closer.close(move || {
+                    let _ = wait.recv();
+                });
+                gate
+            })
+            .collect()
+    }
+
+    fn wait_for_stuck(app: &App, want: usize) {
+        let start = Instant::now();
+        while app.closer.stuck() != want {
+            assert!(start.elapsed() < Duration::from_secs(2), "stuck {want}");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn a_new_video_is_refused_while_four_are_stuck() {
+        const MSG: &str = "v.mkv: not opened, 4 videos still wait for a disk or network mount \
+                           that does not answer";
+        let file = |n: &str| PathBuf::from("/nonexistent/khz-full").join(n);
+        let setup = |stuck: usize| {
+            let (mut app, ports) = App::for_test(Config::default(), None);
+            app.closer.wait = Duration::from_millis(20);
+            let gates = stick(&app, stuck);
+            let mut list = crate::playlist::Playlist::new("t");
+            for (name, video) in [
+                ("a.mp3", false),
+                ("v.mkv", true),
+                ("b.mp3", false),
+                ("w.mkv", true),
+            ] {
+                list.add([crate::library::Track::from_path(file(name))]);
+                app.video_probe.insert(file(name), video);
+            }
+            app.playlists = vec![list];
+            app.active = 0;
+            app.playing_list = 0;
+            (app, ports, gates)
+        };
+        let engine_loads = |ports: &crate::app::TestPorts| -> Vec<Command> {
+            let mut got: Vec<_> = ports.commands.try_iter().collect();
+            got.retain(|c| {
+                matches!(
+                    c,
+                    Command::Load { .. } | Command::Resume { .. } | Command::Play
+                )
+            });
+            got
+        };
+        let mpv_loads = |ports: &crate::app::TestPorts| -> Vec<PathBuf> {
+            let calls = ports.video.take_calls().into_iter();
+            calls
+                .filter_map(|c| match c {
+                    MpvCall::Load { path, .. } => Some(path),
+                    _ => None,
+                })
+                .collect()
+        };
+        let toasts =
+            |app: &App| -> Vec<String> { app.ui.toasts.iter().map(|t| t.0.clone()).collect() };
+
+        for entry in ["pick", "resume", "parked", "track end"] {
+            for stuck in [3, 4] {
+                let row = format!("{entry}, {stuck} stuck");
+                let (mut app, ports, mut gates) = setup(stuck);
+                let (tx, rx) = crossbeam_channel::unbounded();
+                app.audio.events = rx;
+                // Music plays first.
+                app.play_index(0, 0);
+                let token = match &engine_loads(&ports)[..] {
+                    [Command::Load { token, .. }] => *token,
+                    got => panic!("{row}: {got:?}"),
+                };
+                let mut info = loaded_info();
+                info.path = file("a.mp3");
+                tx.send(Event::Loaded { info, token }).unwrap();
+                tx.send(Event::StateChanged(PlayerState::Playing)).unwrap();
+                app.handle_audio_events();
+                engine_loads(&ports);
+
+                match entry {
+                    "pick" => app.play_index(0, 1),
+                    "resume" => {
+                        app.playlists[0].set_current(1);
+                        let at = Duration::from_secs(7);
+                        app.t_resume(file("v.mkv"), at, ReplayGain::default());
+                    }
+                    "parked" => {
+                        app.video_probe.remove(&file("v.mkv"));
+                        app.play_index(0, 1);
+                        assert!(app.pick_parked(), "{row}");
+                        app.on_probed(file("v.mkv"), true);
+                    }
+                    _ => {
+                        tx.send(Event::TrackEnded { token }).unwrap();
+                        app.handle_audio_events();
+                    }
+                }
+
+                if stuck == 3 {
+                    assert_eq!(mpv_loads(&ports), [file("v.mkv")], "{row}");
+                    assert!(toasts(&app).is_empty(), "{row}: {:?}", toasts(&app));
+                    continue;
+                }
+                assert_eq!(toasts(&app), [MSG], "{row}");
+                assert_eq!(app.state, PlayerState::Stopped, "{row}");
+                assert_eq!(ports.video.take_calls(), [], "{row}");
+                let got = engine_loads(&ports);
+                assert!(got.is_empty(), "{row}: {got:?}");
+                assert_eq!(app.playlists[0].current, Some(1), "{row}");
+                assert!(app.video_error.is_none(), "{row}");
+                assert!(app.failed.contains(&file("v.mkv")), "{row}");
+                assert!(app.opening_track().is_none() && !app.pick_parked(), "{row}");
+
+                app.playlists[0].cursor = Some(2);
+                app.play();
+                let got = engine_loads(&ports);
+                assert!(
+                    matches!(&got[..], [Command::Load { path, .. }] if *path == file("b.mp3")),
+                    "{row}: {got:?}"
+                );
+
+                gates.pop();
+                wait_for_stuck(&app, 3);
+                app.play_index(0, 1);
+                assert_eq!(mpv_loads(&ports), [file("v.mkv")], "{row}");
+                ports.video.emit(VideoEvent::Started(file("v.mkv")));
+                app.handle_video_events();
+                assert!(!app.failed.contains(&file("v.mkv")), "{row}");
+            }
+        }
+
+        // An open mpv takes new videos: no new core is needed.
+        let (mut app, ports, _gates) = setup(3);
+        app.play_index(0, 1);
+        let _more = stick(&app, 1);
+        ports.video.take_calls();
+        app.play_index(0, 3);
+        assert_eq!(mpv_loads(&ports), [file("w.mkv")]);
+        assert!(toasts(&app).is_empty(), "{:?}", toasts(&app));
+
+        // "Video on" while the video plays as sound, or is stopped.
+        for state in [PlayerState::Playing, PlayerState::Stopped] {
+            for stuck in [3, 4] {
+                let row = format!("video on, {state:?}, {stuck} stuck");
+                let (mut app, ports, _gates) = setup(stuck);
+                app.cfg.video.enabled = false;
+                app.now_track = Some(crate::library::Track::from_path(file("v.mkv")));
+                app.state = state;
+                app.set_video_enabled(true);
+                if stuck == 3 {
+                    assert_eq!(mpv_loads(&ports), [file("v.mkv")], "{row}");
+                    continue;
+                }
+                assert_eq!(toasts(&app), [MSG], "{row}");
+                assert_eq!(app.state, state, "{row}");
+                assert_eq!(ports.video.take_calls(), [], "{row}");
+                let got: Vec<_> = ports.commands.try_iter().collect();
+                assert!(got.is_empty(), "{row}: {got:?}");
+            }
+        }
+    }
 
     #[test]
     fn handover_rules() {

@@ -116,8 +116,6 @@ pub struct App {
     /// Creates `video`; tests give a fake.
     open_video: OpenVideo,
     /// Closes the players of `open_video` and counts the stuck ones.
-    // Read by the limit on stuck players (yman 234).
-    #[expect(dead_code)]
     closer: Closer,
     /// Which backend owns the current track.
     backend: transport::Backend,

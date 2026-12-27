@@ -22,6 +22,8 @@
 - A stuck video no longer freezes the window when another file is picked or the player is closed.
 - A video that does not open within 10 seconds is reported and playback stops; pick it again to
   retry.
+- While four videos wait for a disk or network mount that does not answer, further videos are
+  refused with a message; music still plays.
 
 ## 0.6.2 — 2026-12-27
 
