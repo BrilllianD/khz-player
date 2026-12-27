@@ -22,3 +22,11 @@ why: A flat limit would refuse healthy files after a dead share was skipped thro
 evidence: inferred: skip_failed walks the whole list, one open per track, after each failure
 result: open
 
+## 2026-12-27T14:42:38Z — Bronnikov Aleksandr
+
+phase: design
+decision: Loads get their own result channel and ids; the prefetch path and its generation stay
+why: Gapless joins must not change, and a load result can never be taken for a successor
+evidence: inferred: one shared generation would let a late load result land in next
+result: open
+
