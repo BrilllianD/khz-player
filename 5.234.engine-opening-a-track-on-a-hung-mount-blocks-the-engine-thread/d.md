@@ -6,3 +6,7 @@ Also take the leftover from the 221 review (minor, by reading, no test): at 4 hu
 
 Plan: ~/.claude/plans/khz-0.7/slice-6b.md, 4 tasks. Waits for the user on two points before Task 1: skip a silent file after 10 s, and no display while a file opens.
 
+## 2026-12-27T18:24:49Z — Bronnikov Aleksandr
+
+User, 2026-12-27: a file that gives no answer for 10 s is reported and playback STOPS (no skip to the next track). The main panel must show that a file is being opened. Both differ from the plan's assumptions; the plan goes back to the designer.
+
