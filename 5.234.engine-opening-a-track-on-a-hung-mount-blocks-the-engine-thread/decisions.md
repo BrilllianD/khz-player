@@ -102,3 +102,11 @@ why: A core with a stuck open never gets to the next file
 evidence: measured: libmpv 0.42 with an open callback that never returns; stop and loadfile answer at once, the queued file does not start, a second core plays
 result: open
 
+## 2026-12-27T18:40:58Z — Bronnikov Aleksandr
+
+phase: -
+decision: VideoPlayer is closed on its own thread; the UI waits at most 500 ms
+why: mpv_destroy does not return while an open is stuck, so today picking music or quitting would freeze the window
+evidence: measured: mpv_destroy blocked for more than 6 s in the same experiment; the freeze of the window itself is inferred from Drop in src/video/player.rs
+result: open
+
