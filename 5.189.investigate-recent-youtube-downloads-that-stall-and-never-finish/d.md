@@ -10,3 +10,7 @@ Live runs 2026-12-26, yt-dlp 2026.12.12, node as JS runtime (/etc/yt-dlp.conf: -
 
 Player side done and reviewed: d70dea9, 0992666, ffe7c76. A download without real progress for 300 s ends with the last retry or error reason and the queue goes on; media retries are visible (--no-quiet, checked live on YouTube with yt-dlp 2026.12.12); slow growth, announced pauses and silent disk work are kept. Why the user's videos stalled is still unknown: waiting for a failing URL or the user's confirmation. Known small gap: an ERROR line followed by silence can lose its reason text if a disk scan finds older growth within 30 s.
 
+## 2026-12-27T00:43:50Z — Bronnikov Aleksandr
+
+Hand checks of 2026-12-27 on main 5f77b23, yt-dlp 2026.12.12: with the network off for a minute the row shows `retrying: ...` and the download finishes; with two jobs the first fails after 3 min 45 s with a reason and the second finishes (local HTTP server). YouTube: audio of `jNQXAC9IVRw` in under 10 s, an hour-long 1080p video joined to the end (with the format sort of 243 corrected by a wrapper). The link that used to stall is not known (user, 2026-12-27), so this stays open and does not hold 0.6.2.
+
