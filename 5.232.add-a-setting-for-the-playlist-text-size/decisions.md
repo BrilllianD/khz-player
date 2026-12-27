@@ -14,3 +14,11 @@ why: The padding also holds the dot after the number; a fixed 12.0 cuts the firs
 evidence: inferred: 1000. at 24 pt needs about 72 points and would get 66
 result: open
 
+## 2026-12-27T14:59:13Z — Bronnikov Aleksandr
+
+phase: -
+decision: The playlist text slider applies live, not on release
+why: Unlike the interface scale nothing moves under the pointer, and the result shows while dragging
+evidence: inferred: only playlist rows read the value
+result: open
+
