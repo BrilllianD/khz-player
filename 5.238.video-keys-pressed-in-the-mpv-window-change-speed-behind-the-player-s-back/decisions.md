@@ -14,3 +14,11 @@ why: script-message does not repeat while held by default; on-screen feedback ne
 evidence: measured: key held 1 s gave 34 messages with the prefix, 1 without
 result: open
 
+## 2026-12-27T01:31:13Z — Bronnikov Aleksandr
+
+phase: -
+decision: The video shows the player's value after a window key through a new MpvPort::show_text; supersedes 'no on-screen text'
+why: User decision; only the window-key arm calls it, so fades and file starts stay silent
+evidence: measured: show-text 'Volume: 52%' prints as given
+result: open
+
