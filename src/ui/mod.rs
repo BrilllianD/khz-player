@@ -803,4 +803,178 @@ mod tests {
         click(&mut app, &ctx, size, pos);
         assert_ne!(app.cfg.visualization, before);
     }
+
+    /// The colour the text `text` of `out` is painted in and the ground under it: the fills
+    /// painted before it around its centre. The last such text, so a popup wins over what it
+    /// covers.
+    #[track_caller]
+    fn painted(out: &egui::FullOutput, text: &str) -> (egui::Color32, egui::Color32, Rect) {
+        fn leaves<'a>(s: &'a egui::Shape, clip: Rect, out: &mut Vec<(&'a egui::Shape, Rect)>) {
+            match s {
+                egui::Shape::Vec(v) => v.iter().for_each(|s| leaves(s, clip, out)),
+                _ => out.push((s, clip)),
+            }
+        }
+        let mut shapes = Vec::new();
+        for c in &out.shapes {
+            leaves(&c.shape, c.clip_rect, &mut shapes);
+        }
+        let (at, t) = shapes
+            .iter()
+            .enumerate()
+            .filter_map(|(at, (s, _))| match s {
+                egui::Shape::Text(t) if t.galley.text() == text => Some((at, t)),
+                _ => None,
+            })
+            .next_back()
+            .unwrap_or_else(|| panic!("no text {text}"));
+        let color =
+            t.override_text_color
+                .unwrap_or_else(|| match t.galley.job.sections[0].format.color {
+                    egui::Color32::PLACEHOLDER => t.fallback_color,
+                    color => color,
+                });
+        let rect = t.visual_bounding_rect();
+        let centre = rect.center();
+        let ground = shapes[..at]
+            .iter()
+            .filter_map(|(s, clip)| match s {
+                egui::Shape::Rect(r) if r.rect.contains(centre) && clip.contains(centre) => {
+                    Some(r.fill)
+                }
+                _ => None,
+            })
+            .fold(egui::Color32::BLACK, |ground, fill| ground.blend(fill));
+        (color, ground, rect)
+    }
+
+    #[test]
+    fn text_on_the_selection_colour_is_readable() {
+        use crate::app::PromptKind;
+        use crate::theme::{Theme, contrast};
+        use egui::Color32;
+        const SIZE: Vec2 = Vec2::new(900.0, 700.0);
+        // Frames with the pointer on `at`; the last one's output.
+        fn hover(app: &mut App, ctx: &egui::Context, at: Pos2) -> egui::FullOutput {
+            texts(app, ctx, SIZE, vec![Event::PointerMoved(at)]);
+            // Past the fade-in of a menu or a dialog.
+            settle(app, ctx, SIZE, vec![], 20);
+            output(app, ctx, SIZE)
+        }
+        #[track_caller]
+        fn reads(theme: &Theme, what: &str, (color, ground, _): (Color32, Color32, Rect)) {
+            let ratio = contrast(color, ground);
+            assert!(
+                ratio >= Theme::TEXT_CONTRAST,
+                "{}: {what}: {color:?} on {ground:?} is {ratio}",
+                theme.name
+            );
+        }
+        for theme in Theme::test_palettes() {
+            let (mut app, _ports) = App::for_test(Config::default(), None);
+            app.update_cfg(|c| c.show_playlist = true);
+            app.playlists = vec![Playlist::new("Default")];
+            app.active = 0;
+            app.playlists[0].add((0..3).map(|i| Track {
+                path: format!("/m/{i}.mp3").into(),
+                title: Some(format!("t{i}")),
+                ..Default::default()
+            }));
+            app.theme = theme.clone();
+            let ctx = egui::Context::default();
+            theme.apply(&ctx);
+            texts(&mut app, &ctx, SIZE, vec![]);
+            texts(&mut app, &ctx, SIZE, vec![]);
+            let out = output(&mut app, &ctx, SIZE);
+            reads(&theme, "active tab", painted(&out, "Default"));
+            assert_eq!(painted(&out, "ADD").0, theme.text, "{}", theme.name);
+            assert_eq!(painted(&out, "+").0, theme.accent, "{}", theme.name);
+
+            // A hovered button of each kind: the transport one, a stock one, the "+" tab.
+            for text in [icons(app.nerd_font).stop, "ADD", "+", "Default"] {
+                let at = painted(&out, text).2.center();
+                let shown = hover(&mut app, &ctx, at);
+                let found = painted(&shown, text);
+                assert_eq!(found.1, theme.bg.blend(theme.selection), "{text} hovered");
+                reads(&theme, text, found);
+                shown.drop_without_applying_deltas();
+            }
+
+            // A menu entry, hovered in the open menu.
+            let at = painted(&out, "SEL").2.center();
+            out.drop_without_applying_deltas();
+            click(&mut app, &ctx, SIZE, at);
+            texts(&mut app, &ctx, SIZE, vec![]);
+            let menu = output(&mut app, &ctx, SIZE);
+            let at = painted(&menu, "Select none").2.center();
+            menu.drop_without_applying_deltas();
+            let shown = hover(&mut app, &ctx, at);
+            let found = painted(&shown, "Select none");
+            assert_eq!(
+                found.1,
+                theme.bg.blend(theme.selection),
+                "menu entry hovered"
+            );
+            reads(&theme, "menu entry", found);
+            shown.drop_without_applying_deltas();
+            click(&mut app, &ctx, SIZE, at);
+
+            // The Jump dialog: its cursor row, then another row under the pointer.
+            app.ui.modals.jump = Some(Default::default());
+            settle(&mut app, &ctx, SIZE, vec![Event::PointerGone], 20);
+            let out = output(&mut app, &ctx, SIZE);
+            reads(&theme, "jump cursor row", painted(&out, "1. t0"));
+            assert_eq!(painted(&out, "2. t1").0, theme.text, "{}", theme.name);
+            let at = painted(&out, "2. t1").2.center();
+            out.drop_without_applying_deltas();
+            let shown = hover(&mut app, &ctx, at);
+            reads(&theme, "jump hovered row", painted(&shown, "2. t1"));
+            shown.drop_without_applying_deltas();
+            app.ui.modals.jump = None;
+
+            // An ordinary label, with no colour of its own.
+            app.ui.modals.settings_open = true;
+            settle(&mut app, &ctx, SIZE, vec![Event::PointerGone], 20);
+            let out = output(&mut app, &ctx, SIZE);
+            assert_eq!(painted(&out, "Folders").0, theme.text, "{}", theme.name);
+            out.drop_without_applying_deltas();
+            app.ui.modals.settings_open = false;
+
+            // A checkbox label has no selection ground under it: it stays `text`.
+            app.open_prompt(PromptKind::Download, "");
+            settle(&mut app, &ctx, SIZE, vec![Event::PointerGone], 20);
+            let out = output(&mut app, &ctx, SIZE);
+            let label = format!("Keep video (mp4, up to {}p)", app.cfg.download.max_height);
+            assert_eq!(painted(&out, &label).0, theme.text, "{}", theme.name);
+            let at = painted(&out, &label).2.center();
+            out.drop_without_applying_deltas();
+            let shown = hover(&mut app, &ctx, at);
+            assert_eq!(
+                painted(&shown, &label).0,
+                theme.text,
+                "{} hovered",
+                theme.name
+            );
+            shown.drop_without_applying_deltas();
+            texts(
+                &mut app,
+                &ctx,
+                SIZE,
+                vec![Event::PointerButton {
+                    pos: at,
+                    button: PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Default::default(),
+                }],
+            );
+            let held = output(&mut app, &ctx, SIZE);
+            assert_eq!(
+                painted(&held, &label).0,
+                theme.text,
+                "{} pressed",
+                theme.name
+            );
+            held.drop_without_applying_deltas();
+        }
+    }
 }

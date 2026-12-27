@@ -18,6 +18,8 @@ pub struct Theme {
     pub digits: Color32,
     pub accent: Color32,
     pub selection: Color32,
+    /// Text painted on `selection`: `text_bright`, pushed only as far as contrast needs.
+    pub selection_text: Color32,
     pub muted: Color32,
     pub spectrum_lo: Color32,
     pub spectrum_hi: Color32,
@@ -70,6 +72,7 @@ impl Theme {
             digits: hex(0x00ff00),
             accent: hex(0x00ff00),
             selection: hex(0x0000c6),
+            selection_text: Color32::TRANSPARENT,
             muted: hex(0x5a6a8a),
             spectrum_lo: hex(0x00ff00),
             spectrum_hi: hex(0xffff00),
@@ -131,7 +134,7 @@ impl Theme {
     }
 
     /// Computes the row tints from the palette, then moves a `selection` that is too close to
-    /// another row ground toward `text`.
+    /// another row ground toward `text`, and picks the text colour for it.
     fn finish_rows(&mut self) {
         let bgs = [self.bg, self.bg_darker];
         // Just opaque enough to move the closer background by `target`, at most half opaque.
@@ -168,6 +171,11 @@ impl Theme {
         {
             self.selection = c;
         }
+        self.selection_text = Self::readable(
+            self.text_bright,
+            self.bg.blend(self.selection),
+            Self::TEXT_CONTRAST,
+        );
     }
 
     /// The one fill of a list row, painted over the list background.
@@ -253,7 +261,7 @@ impl Theme {
             Visuals::light()
         };
         let r = CornerRadius::ZERO;
-        v.override_text_color = Some(self.text);
+        // No `override_text_color`: it would beat `hovered.fg_stroke` on button labels.
         v.panel_fill = self.bg;
         v.window_fill = self.bg_dark;
         v.window_stroke = Stroke::new(1.0, self.frame);
@@ -266,7 +274,7 @@ impl Theme {
         v.warn_fg_color = self.warn;
         v.error_fg_color = self.warn;
         v.selection.bg_fill = self.selection;
-        v.selection.stroke = Stroke::new(1.0, self.text_bright);
+        v.selection.stroke = Stroke::new(1.0, self.selection_text);
         v.striped = false;
 
         let w = &mut v.widgets;
@@ -281,7 +289,7 @@ impl Theme {
         w.hovered.bg_fill = self.selection;
         w.hovered.weak_bg_fill = self.selection;
         w.hovered.bg_stroke = Stroke::new(1.0, self.accent);
-        w.hovered.fg_stroke = Stroke::new(1.0, self.text_bright);
+        w.hovered.fg_stroke = Stroke::new(1.0, self.selection_text);
         w.active.bg_fill = self.accent;
         w.active.weak_bg_fill = self.accent;
         w.active.bg_stroke = Stroke::new(1.0, self.text_bright);

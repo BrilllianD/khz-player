@@ -265,7 +265,9 @@ fn tabs(app: &mut App, ui: &mut Ui) {
                         });
                     });
                 }
-                let new = ui.button(RichText::new("+").monospace().color(theme.accent));
+                // Not `RichText::color`, which would also paint the hovered "+" in the accent.
+                ui.visuals_mut().widgets.inactive.fg_stroke.color = theme.accent;
+                let new = ui.button(RichText::new("+").monospace());
                 if scaled_hover(new, k, "New playlist").clicked() {
                     action = Some(PromptKind::NewPlaylist);
                 }

@@ -54,7 +54,10 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
             submit = true;
         }
         if matches!(prompt.kind, PromptKind::Download) {
-            ui.checkbox(&mut app.ui.prompt_keep_video, keep_label.as_str());
+            // Its own colour: a focused or pressed checkbox would take the text colour made
+            // for the accent fill, and nothing is filled under the label.
+            let label = egui::RichText::new(&keep_label).color(app.theme.text);
+            ui.checkbox(&mut app.ui.prompt_keep_video, label);
         }
         ui.horizontal(|ui| {
             if ui.button("OK").clicked() {

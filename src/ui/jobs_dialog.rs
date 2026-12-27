@@ -237,7 +237,8 @@ fn row_ui(ui: &mut egui::Ui, r: &DownloadRow, theme: &crate::theme::Theme) -> Op
         });
     }
 
-    egui::CollapsingHeader::new("Details")
+    // Its own colour: nothing is filled under a header, whatever its state.
+    egui::CollapsingHeader::new(RichText::new("Details").color(theme.text))
         .id_salt(("dl-details", r.id))
         .show(ui, |ui| details_ui(ui, r, theme));
     action

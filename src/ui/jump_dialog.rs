@@ -122,8 +122,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                         ui,
                         sel,
                         RichText::new(format!("{}. {}{}", i + 1, t.display_name(), tag))
-                            .monospace()
-                            .color(if sel { theme.text_bright } else { theme.text }),
+                            .monospace(),
                     );
                     if sel && moved {
                         r.scroll_to_me(None);

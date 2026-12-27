@@ -11,7 +11,7 @@ use crate::theme::{RowState, Theme};
 /// A dialog title in the theme's bright text colour. `RichText::strong` takes the stroke of a
 /// pressed widget, which this app's themes make as dark as the dialog.
 pub fn title(ui: &mut Ui, text: impl Into<String>) -> Response {
-    let bright = ui.visuals().widgets.hovered.fg_stroke.color;
+    let bright = ui.visuals().widgets.open.fg_stroke.color;
     ui.label(egui::RichText::new(text).color(bright))
 }
 
@@ -399,7 +399,7 @@ fn paint_button(
     let (bg, fg) = if resp.is_pointer_button_down_on() {
         (theme.accent, theme.bg_darker)
     } else if resp.hovered() {
-        (theme.selection, theme.text_bright)
+        (theme.selection, theme.selection_text)
     } else if active {
         (theme.panel, theme.accent)
     } else {

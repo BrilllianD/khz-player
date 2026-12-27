@@ -9,7 +9,9 @@
   pointer is visibly marked in every theme. Row texts too weak to read on their row are
   lightened or darkened.
 - Selected items are visible in themes whose selection colour is almost the background, such as
-  rose-pine: the colour is moved toward the text colour.
+  rose-pine: the colour is moved toward the text colour. Text on that colour (hovered buttons
+  and menu entries, the active playlist tab, the cursor row of Jump to file) is lightened or
+  darkened where it would be too weak to read.
 - The playlist's menus and tooltips, and its prompts (new, rename, type a path, import, export,
   download), follow the playlist text size; a menu higher than the window scrolls.
 - At playlist text sizes above 12 the footer puts the track totals and the selection on a second
