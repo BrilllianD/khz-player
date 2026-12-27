@@ -4060,14 +4060,16 @@ mod tests {
     fn revoke_before_at_and_after_the_mark() {
         let dir = crate::config::test_dir("engine-revoke-positions");
         let [a, b] = ["a.wav", "b.wav"].map(|n| dir.join(n));
-        write_tone_wav(&a, 48000, 0, 48000, 440.0);
-        write_tone_wav(&b, 48000, 0, 48000, 440.0);
-        for tempo in [false, true] {
+        for (name, tempo, rate) in [
+            ("varispeed", false, 48000),
+            ("varispeed resampled", false, 44100),
+            ("Tempo 1.5", true, 48000),
+        ] {
+            for p in [&a, &b] {
+                write_tone_wav(p, rate, 0, rate, 440.0);
+            }
             for offset in [-1i64, 0, 1] {
-                let case = format!(
-                    "{}, revoke at mark{offset:+}",
-                    if tempo { "Tempo 1.5" } else { "varispeed" }
-                );
+                let case = format!("{name}, revoke at mark{offset:+}");
                 let (mut e, events, ring) = if tempo {
                     tempo_engine(1.5)
                 } else {
@@ -4170,6 +4172,164 @@ mod tests {
                     }
                 }
             }
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn resampled_joins_keep_marks_clock_and_length() {
+        let dir = crate::config::test_dir("engine-resampled-joins");
+        // Non-empty tracks outlast the ring, so each successor is prefetched in time.
+        let lens = [30011u32, 44107, 22051, 30013, 0];
+        let files: Vec<PathBuf> = (0..lens.len())
+            .map(|i| dir.join(format!("{i}.wav")))
+            .collect();
+        for (path, len) in files.iter().zip(lens) {
+            write_tone_wav(path, 44100, 0, len, 440.0);
+        }
+        for speed in [1.0f32, 1.25] {
+            let at = |tracks: usize| {
+                let frames: u32 = lens[..tracks].iter().sum();
+                (frames as f64 * 48000.0 / (44100.0 * speed as f64)).round() as i64
+            };
+            let (mut e, events, mut ring) = test_engine();
+            e.handle(Command::SetSpeed(speed));
+            e.load(files[0].clone(), true, ReplayGain::default(), 0);
+            consume(&e, &mut ring, 0);
+            events.try_iter().for_each(drop);
+            let (mut prefetched, mut advanced, mut ended) = (1, 0, Vec::new());
+            for _ in 0..2000 {
+                if prefetched < lens.len()
+                    && e.cur
+                        .as_ref()
+                        .is_some_and(|c| c.decoder.info.path == files[prefetched - 1])
+                {
+                    let next = files[prefetched].clone();
+                    e.prefetch(Some((next, ReplayGain::default(), prefetched as LoadToken)));
+                    let r = recv_prefetch(&e);
+                    e.prefetched(r);
+                    prefetched += 1;
+                }
+                e.fill();
+                assert!(e.cur.as_ref().is_none_or(|c| !c.chain.held()), "{speed}");
+                for &(mark, _, _, token) in &e.transitions {
+                    assert_eq!(mark, at(token as usize), "{speed}: mark {token}");
+                }
+                e.check_progress();
+                for ev in events.try_iter() {
+                    match ev {
+                        Event::Advanced { token, .. } => {
+                            advanced += 1;
+                            assert_eq!(token, advanced as LoadToken, "{speed}");
+                            assert!(e.consumed() >= at(advanced), "{speed}: early {token}");
+                            let start = e.shared.track_start.load(Ordering::Acquire);
+                            assert_eq!(start, at(advanced), "{speed}: start {token}");
+                        }
+                        Event::TrackEnded { token } => ended.push(token),
+                        Event::Error { msg, .. } => panic!("{speed}: {msg}"),
+                        _ => {}
+                    }
+                }
+                let due = e.transitions.front().is_some_and(|t| t.0 <= e.consumed());
+                assert!(!due, "{speed}: Advanced late at {}", e.consumed());
+                consume(&e, &mut ring, 777);
+            }
+            assert_eq!(advanced, 4, "{speed}");
+            assert_eq!(ended, [4], "{speed}");
+            assert_eq!(e.consumed(), at(lens.len()), "{speed}");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn revoke_drains_the_carried_resampler_up_to_the_mark() {
+        let dir = crate::config::test_dir("engine-revoke-carried");
+        let [a, b] = ["a.wav", "b.wav"].map(|n| dir.join(n));
+        write_tone_wav(&a, 44100, 0, 44904, 440.0);
+        write_tone_wav(&b, 44100, 0, 44100, 440.0);
+        let (mut e, events, mut ring) = test_engine();
+        e.load(a, true, ReplayGain::default(), 1);
+        consume(&e, &mut ring, 0);
+        prefetch_now(&mut e, b);
+        let mut heard = Vec::new();
+        for _ in 0..2000 {
+            e.fill();
+            if !e.transitions.is_empty() {
+                break;
+            }
+            take_left(&e, &mut ring, 64, &mut heard);
+        }
+        let mark = e.transitions.front().expect("no gapless switch").0;
+        // Part of A is still inside the resampler.
+        let buffered = e.pushed_total + ((e.buf.len() - e.buf_pos) / 2) as i64;
+        assert!(buffered < mark, "buffered {buffered}, mark {mark}");
+        e.handle(Command::PrefetchNext(None));
+        heard.extend(play_all(&mut e, events, &mut ring));
+        assert_eq!(mark, 48875);
+        assert_eq!(e.consumed(), mark);
+        for (n, &got) in heard.iter().enumerate().take(48775).skip(47375) {
+            let want = 0.5 * (std::f64::consts::TAU * 440.0 * n as f64 / 48000.0).sin() as f32;
+            assert!((got - want).abs() < 2e-3, "frame {n}: {got}, want {want}");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn commands_in_a_resampled_window_leave_no_old_audio() {
+        let dir = crate::config::test_dir("engine-window-commands");
+        for (case, token, frames) in [
+            ("seek", 2, 48000),
+            ("speed", 2, 38400),
+            ("mode", 2, 48000),
+            ("output", 2, 44100),
+            ("load", 7, 96000),
+            ("seek after the join", 2, 48000),
+        ] {
+            let (mut e, events, mut ring) = test_engine();
+            let [a, _] = into_gapless_window(&mut e, &events, &mut ring, &dir);
+            match case {
+                "seek" => {
+                    e.handle(Command::Seek(Duration::from_millis(500)));
+                    let r = recv_prefetch(&e);
+                    e.prefetched(r);
+                }
+                "speed" => {
+                    e.handle(Command::SetSpeed(1.25));
+                }
+                "mode" => {
+                    e.handle(Command::SetSpeedMode(SpeedMode::Tempo));
+                }
+                "output" => {
+                    let (new_ring, rx) = rtrb::RingBuffer::new(TEST_RING);
+                    ring = rx;
+                    e.handle(Command::SetOutput {
+                        ring: new_ring,
+                        rate: 44100,
+                        generation: 0,
+                    });
+                }
+                "load" => e.load(a, true, ReplayGain::default(), 7),
+                _ => {
+                    for _ in 0..1000 {
+                        if e.transitions.is_empty() {
+                            break;
+                        }
+                        e.fill();
+                        e.check_progress();
+                        consume(&e, &mut ring, 777);
+                    }
+                    assert!(e.transitions.is_empty(), "{case}: join not reached");
+                    e.handle(Command::Seek(Duration::from_millis(250)));
+                }
+            }
+            let evs = run_to_end(&mut e, &events, &mut ring);
+            let ended = evs.iter().find_map(|ev| match ev {
+                Event::TrackEnded { token } => Some(*token),
+                _ => None,
+            });
+            assert_eq!(ended, Some(token), "{case}");
+            let played = e.consumed() - e.shared.track_start.load(Ordering::Acquire);
+            assert!((played - frames).abs() <= 1, "{case}: {played} frames");
         }
         std::fs::remove_dir_all(dir).unwrap();
     }
