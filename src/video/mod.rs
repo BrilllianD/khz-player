@@ -24,6 +24,9 @@ pub trait MpvPort {
     fn set_volume(&self, v: f32, sleep_gain: f32);
     fn set_speed(&self, speed: f32, pitch_correction: bool);
     fn set_device(&self, dev: Option<&str>);
+    /// The newest load went into an mpv that already had a file, and mpv has not begun it:
+    /// that file may keep mpv from ever getting to it.
+    fn held_up(&self) -> bool;
     fn raise(&self);
     /// Shows `text` over the video for a moment.
     fn show_text(&self, text: &str);
@@ -88,6 +91,9 @@ mod stub {
             match self.never {}
         }
         fn set_device(&self, _dev: Option<&str>) {
+            match self.never {}
+        }
+        fn held_up(&self) -> bool {
             match self.never {}
         }
         fn raise(&self) {

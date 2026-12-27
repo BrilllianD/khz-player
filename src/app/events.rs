@@ -168,9 +168,12 @@ impl App {
                 }
                 VideoEvent::Seeked(pos) => self.mpris_seeked(pos),
                 VideoEvent::Ended { path, error: None } => {
-                    if let Some(c) = &mut self.video_cur {
+                    // Stopped or given up: an end still queued moves nothing on.
+                    if !self.video_cur.as_mut().is_some_and(|c| {
                         c.answered = true;
-                        c.loaded = false;
+                        std::mem::take(&mut c.loaded)
+                    }) {
+                        continue;
                     }
                     self.set_state(PlayerState::Stopped);
                     // A parked pick is newer than the video that ended.
@@ -186,11 +189,14 @@ impl App {
                     path,
                     error: Some(msg),
                 } => {
-                    let play = self.video_cur.as_mut().is_some_and(|c| {
-                        c.answered = true;
-                        c.loaded = false;
-                        c.play
-                    });
+                    let Some(c) = &mut self.video_cur else {
+                        continue;
+                    };
+                    c.answered = true;
+                    if !std::mem::take(&mut c.loaded) {
+                        continue;
+                    }
+                    let play = c.play;
                     self.set_state(PlayerState::Stopped);
                     // Last, so the skip to the next row runs on the stopped state.
                     self.on_load_failed(&path, msg, play);
@@ -1083,7 +1089,6 @@ mod routing_tests {
                 since: Instant::now(),
                 at: Duration::ZERO,
                 answered: true,
-                behind: false,
             });
             app.stop_after = armed;
             pick(&mut app);
@@ -1139,7 +1144,6 @@ mod routing_tests {
             since: Instant::now(),
             at: Duration::ZERO,
             answered: true,
-            behind: false,
         });
         app.apply_video_events(vec![VideoEvent::Ended {
             path: path.clone(),
@@ -1429,7 +1433,6 @@ mod routing_tests {
                 since: Instant::now(),
                 at: Duration::ZERO,
                 answered: true,
-                behind: false,
             })
         };
         let lengths = |app: &App| -> Vec<Vec<Option<u64>>> {

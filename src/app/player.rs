@@ -9,7 +9,7 @@ use crate::library::ReplayGain;
 /// How long mpv has to open a video before playback stops.
 const VIDEO_OPEN_DEADLINE: Duration = Duration::from_secs(10);
 
-/// How long a video waits behind an unanswered one before it gets a new mpv.
+/// How long mpv has to begin a video before one that holds an earlier file is replaced.
 const VIDEO_RESTART: Duration = Duration::from_secs(1);
 
 const VIDEO_NO_ANSWER: &str = "no answer, its disk or network mount may be down";
@@ -33,8 +33,6 @@ pub(super) struct VideoCur {
     pub(super) at: Duration,
     /// mpv sent `Started` or `Ended`, or its window closed.
     pub(super) answered: bool,
-    /// This load replaced one that was not answered, so mpv may never get to it.
-    pub(super) behind: bool,
 }
 
 /// What is left for the app to do after `Player::play`.
@@ -170,7 +168,6 @@ impl MpvPlayer<'_> {
             v.set_speed(self.speed, self.tempo);
             v.load(&path, play, at);
         }
-        let behind = self.cur.as_ref().is_some_and(|c| !c.answered);
         *self.cur = Some(VideoCur {
             path,
             gain,
@@ -181,7 +178,6 @@ impl MpvPlayer<'_> {
             since: Instant::now(),
             at,
             answered: false,
-            behind,
         });
     }
 
@@ -315,8 +311,8 @@ impl Player for MpvPlayer<'_> {
 }
 
 impl App {
-    /// Gives up on a video that mpv has not opened in time, and gives one that waits behind
-    /// an unanswered load a new mpv.
+    /// Gives up on a video that mpv has not opened in time, and gives a new mpv to one that
+    /// mpv has not begun because of an earlier file.
     pub(super) fn tick_video_open(&mut self, now: Instant) {
         // A parked pick is newer than the video that is opening.
         if self.backend != Backend::Video || self.pick_parked() {
@@ -326,12 +322,13 @@ impl App {
             return;
         };
         let age = now.saturating_duration_since(cur.since);
+        let held_up = self.video.as_ref().is_some_and(|v| v.held_up());
         if age >= VIDEO_OPEN_DEADLINE {
             self.give_up_video();
-        } else if cur.behind && age >= VIDEO_RESTART {
+        } else if held_up && age >= VIDEO_RESTART {
             self.restart_video();
         } else {
-            let limit = if cur.behind {
+            let limit = if held_up {
                 VIDEO_RESTART
             } else {
                 VIDEO_OPEN_DEADLINE
@@ -340,14 +337,14 @@ impl App {
         }
     }
 
-    /// Loads the video again into a new mpv: the old one is stuck on an earlier file.
+    /// Loads the video again into a new mpv: an earlier file keeps the old one from it.
     fn restart_video(&mut self) {
         // Bounded: `VideoPlayer` closes its core through `Closer`.
         self.video = None;
         let Some(cur) = &mut self.video_cur else {
             return;
         };
-        // The dropped mpv owes no answer, so that the next load is not `behind`.
+        // The dropped mpv owes no answer.
         cur.answered = true;
         let (path, play, at) = (cur.path.clone(), cur.play, cur.at);
         let (gain, initial) = (cur.gain, cur.initial);
@@ -969,22 +966,55 @@ mod tests {
         }
     }
 
+    /// An end or error queued between a frame's poll and a Stop belongs to nothing: no report
+    /// and no next row.
+    #[test]
+    fn an_end_after_stop_is_ignored() {
+        for error in [None, Some("bad".to_string())] {
+            let (mut app, ports) = open_app(&["a.mkv", "b.mkv"]);
+            app.play_index(0, 0);
+            ports.video.emit(VideoEvent::Started(video_file("a.mkv")));
+            app.handle_video_events();
+            app.t_stop();
+            ports.video.take_calls();
+            ports.video.emit(VideoEvent::Ended {
+                path: video_file("a.mkv"),
+                error: error.clone(),
+            });
+            app.handle_video_events();
+            assert_eq!(loads(&ports), [], "{error:?}");
+            assert!(toasts(&app).is_empty(), "{error:?}: {:?}", toasts(&app));
+            assert_eq!(app.playlists[0].current, Some(0), "{error:?}");
+            assert_eq!(app.state, PlayerState::Stopped, "{error:?}");
+        }
+    }
+
     #[test]
     fn a_video_behind_a_stuck_one_gets_a_new_player() {
-        let load = |play| MpvCall::Load {
+        let load = |play, start| MpvCall::Load {
             path: video_file("b.mkv"),
             play,
-            start: Duration::ZERO,
+            start,
         };
+        let resumed = Duration::from_secs(7);
         for (row, press, play) in [
             ("as picked", None, true),
             ("paused", Some(App::t_pause as fn(&mut App)), false),
             ("paused, played", None, true),
+            ("resumed", None, true),
         ] {
             let (mut app, ports) = open_app(&["a.mkv", "b.mkv"]);
             let closed = closed_ports(&ports);
             app.play_index(0, 0);
-            app.play_index(0, 1);
+            let start = if row == "resumed" {
+                app.playlists[0].set_current(1);
+                app.t_resume(video_file("b.mkv"), resumed, ReplayGain::default());
+                app.t_play();
+                resumed
+            } else {
+                app.play_index(0, 1);
+                Duration::ZERO
+            };
             ports.video.take_calls();
             let from = since(&app);
             app.tick_opening(from + Duration::from_millis(300));
@@ -1007,7 +1037,7 @@ mod tests {
 
             tick(&mut app, from, 1_000);
             assert_eq!(closed.load(Ordering::Relaxed), 1, "{row}");
-            assert_eq!(loads(&ports), [load(play)], "{row}");
+            assert_eq!(loads(&ports), [load(play, start)], "{row}");
             let opening = app.opening_track().map(|t| t.path.clone());
             assert_eq!(opening, Some(video_file("b.mkv")), "{row}");
 
@@ -1026,16 +1056,41 @@ mod tests {
             assert_eq!(app.state, want, "{row}");
         }
 
-        // The first video was open: nothing to get past.
-        let (mut app, ports) = open_app(&["a.mkv", "b.mkv"]);
-        let closed = closed_ports(&ports);
-        app.play_index(0, 0);
-        ports.video.emit(VideoEvent::Started(video_file("a.mkv")));
-        app.handle_video_events();
-        app.play_index(0, 1);
-        let from = since(&app);
-        tick(&mut app, from, 1_000);
-        assert_eq!(closed.load(Ordering::Relaxed), 0);
+        // mpv still holds the first video, open or not. Until it begins the second one, the
+        // first may be what keeps it: its mount can die while it plays.
+        for (a_open, b_begun) in [(true, false), (true, true), (false, true)] {
+            let row = format!("a open: {a_open}, b begun: {b_begun}");
+            let (mut app, ports) = open_app(&["a.mkv", "b.mkv"]);
+            let closed = closed_ports(&ports);
+            app.play_index(0, 0);
+            if a_open {
+                ports.video.emit(VideoEvent::Started(video_file("a.mkv")));
+                app.handle_video_events();
+            }
+            app.play_index(0, 1);
+            if b_begun {
+                ports.video.begin();
+            }
+            ports.video.take_calls();
+            let from = since(&app);
+            tick(&mut app, from, 1_000);
+            if !b_begun {
+                assert_eq!(closed.load(Ordering::Relaxed), 1, "{row}");
+                assert_eq!(loads(&ports), [load(true, Duration::ZERO)], "{row}");
+                continue;
+            }
+            // Slow, but mpv has begun it: only the deadline applies.
+            tick(&mut app, from, 9_900);
+            assert_eq!(closed.load(Ordering::Relaxed), 0, "{row}");
+            assert_eq!(loads(&ports), [], "{row}");
+            assert!(toasts(&app).is_empty(), "{row}: {:?}", toasts(&app));
+            tick(&mut app, from, 10_000);
+            assert_eq!(
+                toasts(&app),
+                ["b.mkv: no answer, its disk or network mount may be down"],
+                "{row}"
+            );
+        }
 
         // A pick that waits for its probe: the old video is neither restarted nor reported.
         let (mut app, ports) = open_app(&["a.mkv", "b.mkv"]);
@@ -1119,7 +1174,7 @@ mod tests {
         let behind: Enter = |app, _| {
             app.play_index(0, A);
             app.play_index(0, B);
-            assert!(app.video_cur.as_ref().is_some_and(|c| c.behind));
+            assert!(app.video.as_ref().is_some_and(|v| v.held_up()));
         };
         // Four stuck cores are the limit.
         let refused: Enter = |app, stick| {
@@ -1151,14 +1206,11 @@ mod tests {
             ]
         };
         // Which late answers must do nothing while the app is still in the state: none while
-        // mpv still opens the video, and after Stop only `Started`, as mpv reports no end for
-        // a file it was told to stop.
+        // mpv still opens the video.
         let rows: [(&str, Enter, usize, Ignored); 5] = [
             ("opening", opening, 0, |_| false),
             ("given up", given_up, 1, |_| true),
-            ("stopped", stopped, 0, |ev| {
-                matches!(ev, VideoEvent::Started(_))
-            }),
+            ("stopped", stopped, 0, |_| true),
             ("behind", behind, 0, |_| false),
             ("refused", refused, 1, |_| true),
         ];

@@ -40,6 +40,10 @@ struct Inner {
     calls: Vec<MpvCall>,
     events: Vec<VideoEvent>,
     position: Duration,
+    /// Loads through the current port.
+    loads: u32,
+    /// `begin` was called since the last load.
+    begun: bool,
 }
 
 /// Clones share one log, so a test keeps one and hands `port()` to the app.
@@ -54,6 +58,7 @@ impl FakeMpv {
 
     /// The handle the app owns: dropping it means the app closed mpv.
     pub(crate) fn port(&self) -> Self {
+        self.inner().loads = 0;
         Self(Arc::clone(&self.0), true)
     }
 
@@ -90,6 +95,11 @@ impl FakeMpv {
         self.inner().events.push(ev);
     }
 
+    /// mpv begins the newest load, as its start-file event tells.
+    pub(crate) fn begin(&self) {
+        self.inner().begun = true;
+    }
+
     pub(crate) fn set_position(&self, d: Duration) {
         self.inner().position = d;
     }
@@ -106,6 +116,11 @@ impl Drop for FakeMpv {
 
 impl MpvPort for FakeMpv {
     fn load(&self, path: &Path, play: bool, start: Duration) {
+        {
+            let mut inner = self.inner();
+            inner.loads += 1;
+            inner.begun = false;
+        }
         self.call(MpvCall::Load {
             path: path.to_path_buf(),
             play,
@@ -146,6 +161,11 @@ impl MpvPort for FakeMpv {
 
     fn set_device(&self, dev: Option<&str>) {
         self.call(MpvCall::SetDevice(dev.map(str::to_owned)));
+    }
+
+    fn held_up(&self) -> bool {
+        let inner = self.inner();
+        inner.loads > 1 && !inner.begun
     }
 
     fn raise(&self) {

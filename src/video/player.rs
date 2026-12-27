@@ -1,7 +1,7 @@
 //! `VideoPlayer` over libmpv: one mpv core with its own window, one event thread.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -32,6 +32,10 @@ pub struct VideoPlayer {
     /// only path the app accepts events for. Matching by path can mislabel a fast-failing older
     /// load; see `start_path`.
     last_load: Arc<Mutex<Option<PathBuf>>>,
+    /// How many loads mpv accepted.
+    loads: AtomicU32,
+    /// mpv began the newest load. Written only under `last_load`.
+    begun: Arc<AtomicBool>,
     /// The wanted speed and volume. Held while writing them, so the event thread's guard
     /// cannot put back an older value.
     levels: Arc<Mutex<Levels>>,
@@ -104,6 +108,7 @@ impl VideoPlayer {
         let mpv = Arc::new(mpv);
         let (tx, rx) = crossbeam_channel::unbounded();
         let last_load = Arc::new(Mutex::new(None));
+        let begun = Arc::new(AtomicBool::new(false));
         let levels = Arc::new(Mutex::new(Levels::default()));
         let pos_ms = Arc::new(AtomicU64::new(0));
         let alive = Arc::new(AtomicBool::new(true));
@@ -111,12 +116,13 @@ impl VideoPlayer {
         let thread = {
             let (mpv, tx, pos_ms) = (mpv.clone(), tx.clone(), pos_ms.clone());
             let (last_load, levels) = (last_load.clone(), levels.clone());
+            let begun = begun.clone();
             let (alive, closing) = (alive.clone(), closing.clone());
             std::thread::Builder::new()
                 .name("mpv-events".into())
                 .spawn(move || {
                     event_loop(
-                        &mpv, &tx, &last_load, &levels, &pos_ms, &alive, &closing, &repaint,
+                        &mpv, &tx, &last_load, &begun, &levels, &pos_ms, &alive, &closing, &repaint,
                     )
                 })?
         };
@@ -126,6 +132,8 @@ impl VideoPlayer {
             rx,
             tx,
             last_load,
+            loads: AtomicU32::new(0),
+            begun,
             levels,
             pos_ms,
             alive,
@@ -178,7 +186,11 @@ impl MpvPort for VideoPlayer {
         // Lock across the command so the slot always names mpv's newest accepted load.
         let mut last_load = self.last_load.lock().unwrap();
         match self.mpv().command("loadfile", &[p, "replace"]) {
-            Ok(()) => *last_load = Some(path.to_path_buf()),
+            Ok(()) => {
+                *last_load = Some(path.to_path_buf());
+                self.loads.fetch_add(1, Ordering::Relaxed);
+                self.begun.store(false, Ordering::Release);
+            }
             Err(e) => {
                 tracing::debug!("mpv loadfile: {}", error_text(&e));
                 let _ = self.tx.send(VideoEvent::Ended {
@@ -258,6 +270,11 @@ impl MpvPort for VideoPlayer {
         }
     }
 
+    fn held_up(&self) -> bool {
+        // Without the lock, which the event thread can hold while mpv does not answer.
+        self.loads.load(Ordering::Relaxed) > 1 && !self.begun.load(Ordering::Acquire)
+    }
+
     /// On Hyprland focuses the window through its socket on a background thread; elsewhere
     /// toggling `ontop` raises on X11 and other Wayland compositors decide.
     fn raise(&self) {
@@ -319,6 +336,7 @@ fn event_loop(
     mpv: &Mpv,
     tx: &Sender<VideoEvent>,
     last_load: &Mutex<Option<PathBuf>>,
+    begun: &AtomicBool,
     levels: &Mutex<Levels>,
     pos_ms: &AtomicU64,
     alive: &AtomicBool,
@@ -342,7 +360,10 @@ fn event_loop(
                 false,
             ),
             Some(Ok(ev)) => match ev {
-                Event::StartFile => (Some(Raw::StartFile(start_path(mpv, last_load))), false),
+                Event::StartFile => {
+                    note_begun(mpv, last_load, begun);
+                    (Some(Raw::StartFile(start_path(mpv, last_load))), false)
+                }
                 Event::FileLoaded => (Some(Raw::FileLoaded), false),
                 Event::EndFile(r) => (
                     Some(Raw::EndFile {
@@ -386,6 +407,17 @@ fn event_loop(
             alive.store(false, Ordering::Release);
             break;
         }
+    }
+}
+
+/// Records on a start-file event that mpv began the newest load. The event does not say which
+/// load it is for, so mpv is asked whether it has taken up the only playlist entry, which
+/// `loadfile replace` made the newest load: the event of an older load, read late, does not
+/// count. The lock keeps a new load out between the question and the answer.
+fn note_begun(mpv: &Mpv, last_load: &Mutex<Option<PathBuf>>, begun: &AtomicBool) {
+    let _no_load = last_load.lock().unwrap();
+    if mpv.get_property::<bool>("playlist/0/playing") == Ok(true) {
+        begun.store(true, Ordering::Release);
     }
 }
 
@@ -705,39 +737,82 @@ mod tests {
         ) -> c_int;
     }
 
-    static RELEASE_OPEN: AtomicBool = AtomicBool::new(false);
-
-    /// An open that does not return until `RELEASE_OPEN`, then fails. It gives up after 10 s, so
-    /// that a caller held by it fails the test instead of hanging it.
-    unsafe extern "C" fn open_stuck(_: *mut c_void, _: *mut c_char, _: *mut c_void) -> c_int {
+    /// An open that does not return until the flag given to `add_hang` is set, then fails. It
+    /// gives up after 10 s, so that a caller held by it fails the test instead of hanging it.
+    unsafe extern "C" fn open_stuck(release: *mut c_void, _: *mut c_char, _: *mut c_void) -> c_int {
+        // SAFETY: `add_hang` passes a `&'static AtomicBool`.
+        let release = unsafe { &*release.cast::<AtomicBool>() };
         let start = Instant::now();
-        while !RELEASE_OPEN.load(Ordering::Acquire) && start.elapsed() < Duration::from_secs(10) {
+        while !release.load(Ordering::Acquire) && start.elapsed() < Duration::from_secs(10) {
             std::thread::sleep(Duration::from_millis(10));
         }
         mpv_error::LoadingFailed
     }
 
-    #[test]
-    fn closing_a_stuck_core_returns() {
-        let vp = player();
-        let closer = vp.closer.clone();
-        // SAFETY: the handle is live, the name is NUL-terminated and `open_stuck` uses none of
-        // its arguments.
+    /// Makes `hang://` files open only once `release` is set.
+    fn add_hang(vp: &VideoPlayer, release: &'static AtomicBool) {
+        // SAFETY: the handle is live, the name is NUL-terminated and `open_stuck` only reads
+        // the flag, which lives as long as the process.
         let added = unsafe {
             mpv_stream_cb_add_ro(
                 vp.mpv().ctx.as_ptr().cast(),
                 c"hang".as_ptr(),
-                std::ptr::null_mut(),
+                std::ptr::from_ref(release).cast_mut().cast(),
                 open_stuck,
             )
         };
         assert_eq!(added, 0);
+    }
+
+    /// The order the app relies on: mpv's start-file event comes when mpv takes up a load,
+    /// also one whose open then never returns, and not while an earlier open keeps mpv from it.
+    #[test]
+    fn held_up_until_mpv_begins_the_load() {
+        static RELEASE: AtomicBool = AtomicBool::new(false);
+        let Some(p) = fixture("video-mpv-held.mp4") else {
+            return;
+        };
+        let vp = player();
+        add_hang(&vp, &RELEASE);
+        vp.load(&p, true, Duration::ZERO);
+        assert!(!vp.held_up(), "a new mpv holds no earlier file");
+        let mut seen = Vec::new();
+        wait_for(&vp, &mut seen, "Started", |e| {
+            (e == &VideoEvent::Started(p.clone())).then_some(())
+        });
+
+        vp.load(Path::new("hang://x"), true, Duration::ZERO);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while vp.held_up() {
+            assert!(Instant::now() < deadline, "no start-file for a stuck open");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        vp.load(&p, true, Duration::ZERO);
+        std::thread::sleep(Duration::from_millis(500));
+        // As when the start-file event of an older load is read only now.
+        note_begun(vp.mpv(), &vp.last_load, &vp.begun);
+        let held = vp.held_up();
+        RELEASE.store(true, Ordering::Release);
+        assert!(held, "the earlier open keeps mpv from this load");
+        wait_for(&vp, &mut seen, "Started behind the released open", |e| {
+            (e == &VideoEvent::Started(p.clone())).then_some(())
+        });
+        assert!(!vp.held_up());
+    }
+
+    #[test]
+    fn closing_a_stuck_core_returns() {
+        static RELEASE: AtomicBool = AtomicBool::new(false);
+        let vp = player();
+        let closer = vp.closer.clone();
+        add_hang(&vp, &RELEASE);
         vp.load(Path::new("hang://x"), true, Duration::ZERO);
         std::thread::sleep(Duration::from_millis(300));
         let start = Instant::now();
         drop(vp);
         let (took, stuck) = (start.elapsed(), closer.stuck());
-        RELEASE_OPEN.store(true, Ordering::Release);
+        RELEASE.store(true, Ordering::Release);
         assert!(took < Duration::from_secs(2), "drop took {took:?}");
         assert_eq!(stuck, 1);
         let deadline = Instant::now() + Duration::from_secs(5);

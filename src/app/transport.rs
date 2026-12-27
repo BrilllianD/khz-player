@@ -469,6 +469,10 @@ impl App {
         self.t_stop();
         // The engine reports its stop only later, and Play would revive its track until then.
         self.set_state(PlayerState::Stopped);
+        // The record of an older video, given up before: turning video off would load it.
+        if self.video_cur.as_ref().is_some_and(|c| c.path != path) {
+            self.video_cur = None;
+        }
         self.on_load_failed(path, video_refusal(), false);
     }
 
@@ -751,6 +755,31 @@ mod tests {
             assert!(start.elapsed() < Duration::from_secs(2), "stuck {want}");
             std::thread::sleep(Duration::from_millis(1));
         }
+    }
+
+    /// The record of the given-up video must not outlive the refusal of another one: turning
+    /// video off would load the dead file into the engine.
+    #[test]
+    fn a_refused_video_drops_the_record_of_the_older_one() {
+        let (mut app, ports) = App::for_test(Config::default(), None);
+        app.closer.wait = Duration::from_millis(20);
+        let file = |n: &str| PathBuf::from("/nonexistent/khz-full").join(n);
+        for name in ["a.mkv", "b.mkv"] {
+            app.video_probe.insert(file(name), true);
+        }
+        app.t_load(file("a.mkv"), true, ReplayGain::default());
+        // As after its deadline: mpv is gone and its record stays.
+        app.video = None;
+        app.set_state(PlayerState::Stopped);
+        let _gates = stick(&app, MAX_STUCK_VIDEOS);
+        app.t_load(file("b.mkv"), true, ReplayGain::default());
+        sent(&ports);
+        app.set_video_enabled(false);
+        let got: Vec<Command> = sent(&ports)
+            .into_iter()
+            .filter(|c| matches!(c, Command::Load { .. } | Command::Resume { .. }))
+            .collect();
+        assert!(got.is_empty(), "{got:?}");
     }
 
     #[test]
@@ -1488,7 +1517,6 @@ mod tests {
             since: Instant::now(),
             at: Duration::ZERO,
             answered: true,
-            behind: false,
         });
         app.t_play();
         let new = probe_path("new.mkv");
@@ -1522,7 +1550,6 @@ mod tests {
                     since: Instant::now(),
                     at: Duration::ZERO,
                     answered: true,
-                    behind: false,
                 });
             }
             sent(&ports);
