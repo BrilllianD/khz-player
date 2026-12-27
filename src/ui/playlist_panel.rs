@@ -15,6 +15,7 @@ use crate::config::PLAYLIST_TEXT_DEFAULT;
 use crate::dialog::Purpose;
 use crate::library::{Meta, Track, format_duration};
 use crate::playlist::{ClickMods, Playlist, SortKey};
+use crate::theme::{RowState, Theme};
 
 /// Sizes of a playlist row at one text size, all in points.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -404,37 +405,41 @@ fn rows(app: &mut App, ui: &mut Ui) {
             let selected = pl.selected.contains(&i);
             let current = is_playing_list && pl.current == Some(i);
             let p = ui.painter();
-            if selected {
-                p.rect_filled(rect, 0.0, theme.selection);
-            } else if resp.hovered() {
-                p.rect_filled(rect, 0.0, theme.bg_dark);
-            }
+            let state = RowState {
+                selected,
+                hovered: resp.hovered(),
+                current,
+                odd: i % 2 == 1,
+            };
+            let ground = widgets::row_ground(p, rect, theme.bg_darker, &theme, state);
+            let mark = |color| Theme::readable(color, ground, Theme::MARK_CONTRAST);
             if pl.cursor == Some(i) {
                 p.rect_stroke(
                     rect,
                     0.0,
-                    egui::Stroke::new(1.0, theme.text_dim),
+                    egui::Stroke::new(1.0, mark(theme.text_dim)),
                     egui::StrokeKind::Inside,
                 );
             }
-            let color = if current {
-                theme.text_bright
+            let (color, floor) = if current {
+                (theme.text_bright, Theme::TEXT_CONTRAST)
             } else if row_muted(t, &app.failed) {
-                theme.muted
+                (theme.muted, Theme::MARK_CONTRAST)
             } else {
-                theme.text
+                (theme.text, Theme::TEXT_CONTRAST)
             };
+            let color = Theme::readable(color, ground, floor);
             let painter = p.with_clip_rect(rect);
             painter.text(
                 pos2(rect.left() + num_w - m.font / 2.0, rect.center().y),
                 Align2::RIGHT_CENTER,
                 format!("{}.", i + 1),
                 font.clone(),
-                if current {
+                mark(if current {
                     theme.accent
                 } else {
                     theme.text_dim
-                },
+                }),
             );
             let dur = t.duration().map(format_duration).unwrap_or_default();
             let dur_rect = painter.text(
@@ -451,7 +456,7 @@ fn rows(app: &mut App, ui: &mut Ui) {
                     Align2::RIGHT_CENTER,
                     format!("[{}]", k + 1),
                     font.clone(),
-                    theme.accent,
+                    mark(theme.accent),
                 );
                 name_right = q_rect.left();
             }
@@ -1732,6 +1737,139 @@ mod tests {
                 .map(|t| row_of(t.title.as_deref().unwrap()).unwrap())
                 .collect()
         }
+    }
+
+    /// The row-wide fills lying on the band around `y`, the list background left out.
+    fn row_fills(rig: &Rig, y: f32) -> Vec<egui::Color32> {
+        let list = rig.background();
+        rig.shapes
+            .iter()
+            .filter_map(|c| match &c.shape {
+                egui::Shape::Rect(r)
+                    if r.fill != egui::Color32::TRANSPARENT
+                        && r.rect != list
+                        && r.rect.width() > 0.8 * list.width()
+                        && (r.rect.center().y - y).abs() < 1.0
+                        && (r.rect.height() - band(rig.size())).abs() < 1.0 =>
+                {
+                    Some(r.fill)
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The colour of the text `text` on the band around `y`.
+    #[track_caller]
+    fn text_color(rig: &Rig, text: &str, y: f32) -> egui::Color32 {
+        rig.shapes
+            .iter()
+            .find_map(|c| match &c.shape {
+                egui::Shape::Text(t)
+                    if t.galley.text() == text
+                        && (t.galley.rect.translate(t.pos.to_vec2()).center().y - y).abs()
+                            < 2.0 =>
+                {
+                    let color = t.galley.job.sections[0].format.color;
+                    Some(if color == egui::Color32::PLACEHOLDER {
+                        t.fallback_color
+                    } else {
+                        color
+                    })
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("no text {text} at {y}"))
+    }
+
+    /// Fills of the whole rows in view, checked against the stripe of each row's index.
+    #[track_caller]
+    fn assert_striped(rig: &mut Rig) {
+        let rows = rig.whole();
+        assert!(rows.len() > 3, "{rows:?}");
+        for (i, top, bottom) in rows {
+            let expected: Vec<_> = (i % 2 == 1)
+                .then_some(rig.app.theme.row_alt)
+                .into_iter()
+                .collect();
+            let found = row_fills(rig, (top + bottom) / 2.0);
+            assert_eq!(found, expected, "size {}: row {i}", rig.size());
+        }
+    }
+
+    fn hover(rig: &mut Rig, y: f32) {
+        rig.frame(vec![egui::Event::PointerMoved(pos2(200.0, y))]);
+        rig.frame(Vec::new());
+    }
+
+    #[test]
+    fn stripes_and_hover_follow_the_row() {
+        for size in [9.0, 12.0, 24.0] {
+            let mut rig = Rig::new(200, size, 1.0);
+            assert_striped(&mut rig);
+
+            rig.wheel(band(size) + 1.0);
+            rig.frame(vec![egui::Event::PointerGone]);
+            assert!(rig.offset() >= band(size), "size {size}: {}", rig.offset());
+            assert_striped(&mut rig);
+
+            for row in [2, 3] {
+                let (top, bottom) = rig.inside(row);
+                hover(&mut rig, (top + bottom) / 2.0);
+                for (i, top, bottom) in rig.whole() {
+                    let theme = &rig.app.theme;
+                    let expected = if i == row {
+                        vec![theme.row_hover]
+                    } else {
+                        (i % 2 == 1).then_some(theme.row_alt).into_iter().collect()
+                    };
+                    let found = row_fills(&rig, (top + bottom) / 2.0);
+                    assert_eq!(found, expected, "size {size}: hover {row}, row {i}");
+                }
+            }
+            rig.frame(vec![egui::Event::PointerGone]);
+            assert_striped(&mut rig);
+        }
+    }
+
+    #[test]
+    fn row_texts_are_readable_on_the_stripe_and_the_hover() {
+        use crate::theme::contrast;
+        let mut rig = Rig::new(200, 12.0, 1.0);
+        let [_, _, rose_pine] = Theme::test_palettes();
+        rig.app.theme = rose_pine;
+        rig.app.theme.apply(&rig.ctx);
+        rig.settle();
+        let (top, bottom) = rig.inside(2);
+        hover(&mut rig, (top + bottom) / 2.0);
+        // Plain, striped, hovered.
+        for row in [0, 1, 2] {
+            let (top, bottom) = rig.inside(row);
+            let y = (top + bottom) / 2.0;
+            let base = rig.app.theme.bg_darker;
+            let ground = row_fills(&rig, y)
+                .iter()
+                .fold(base, |ground, &fill| ground.blend(fill));
+            let number = text_color(&rig, &format!("{}.", row + 1), y);
+            let name = text_color(&rig, &format!("t{row:05}"), y);
+            let (number, name) = (contrast(number, ground), contrast(name, ground));
+            assert!(number >= Theme::MARK_CONTRAST, "row {row}: {number}");
+            assert!(name >= Theme::TEXT_CONTRAST, "row {row}: {name}");
+        }
+    }
+
+    #[test]
+    fn empty_list_has_no_stripe() {
+        let mut rig = Rig::new(0, 12.0, 1.0);
+        let list = rig.background();
+        hover(&mut rig, list.top() + 25.0);
+        let fills = rig.shapes.iter().filter(|c| match &c.shape {
+            egui::Shape::Rect(r) => {
+                r.fill != egui::Color32::TRANSPARENT && r.rect != list && list.contains_rect(r.rect)
+            }
+            _ => false,
+        });
+        assert_eq!(fills.count(), 0);
     }
 
     fn button(pos: egui::Pos2, pressed: bool) -> egui::Event {

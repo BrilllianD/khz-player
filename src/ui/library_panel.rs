@@ -11,7 +11,7 @@ use crate::config::{Config, LibraryView, TrackSort};
 use crate::library::views::{self, Node};
 use crate::library::{Track, format_duration};
 use crate::playlist::ClickMods;
-use crate::theme::Theme;
+use crate::theme::{RowState, Theme};
 use crate::ui::library_select::{Key, Selection};
 use crate::ui::search;
 
@@ -653,16 +653,20 @@ pub fn tree(
                 let p = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
                 let key = cache.key(line.row);
                 let selected = cache.sel.contains(&key);
-                if selected {
-                    p.rect_filled(rect, 0.0, theme.selection);
-                } else if resp.hovered() {
-                    p.rect_filled(rect, 0.0, theme.bg_dark);
-                }
+                let state = RowState {
+                    selected,
+                    hovered: resp.hovered(),
+                    current: false,
+                    odd: pos % 2 == 1,
+                };
+                let ground = widgets::row_ground(&p, rect, theme.bg, theme, state);
+                let name = |color| Theme::readable(color, ground, Theme::TEXT_CONTRAST);
+                let mark = |color| Theme::readable(color, ground, Theme::MARK_CONTRAST);
                 if cache.sel.cursor() == Some(&key) {
                     p.rect_stroke(
                         rect,
                         0.0,
-                        egui::Stroke::new(1.0, theme.text_dim),
+                        egui::Stroke::new(1.0, mark(theme.text_dim)),
                         egui::StrokeKind::Inside,
                     );
                 }
@@ -692,7 +696,7 @@ pub fn tree(
                             &p,
                             pos2(x, y),
                             cache.is_open(group, searching),
-                            theme.text_dim,
+                            mark(theme.text_dim),
                         );
                         let color = if line.depth == 0 {
                             theme.text_bright
@@ -704,7 +708,7 @@ pub fn tree(
                             Align2::LEFT_CENTER,
                             &group.label,
                             header_font.clone(),
-                            color,
+                            name(color),
                         );
                         if resp.clicked() && !resp.double_clicked() && !mods.ctrl && !mods.shift {
                             toggle = Some(line.row);
@@ -721,7 +725,7 @@ pub fn tree(
                             Align2::RIGHT_CENTER,
                             &dur,
                             track_font.clone(),
-                            theme.text_dim,
+                            mark(theme.text_dim),
                         );
                         let text = if line.depth == 0 {
                             let artist = t
@@ -744,7 +748,7 @@ pub fn tree(
                             Align2::LEFT_CENTER,
                             text,
                             track_font.clone(),
-                            theme.text,
+                            name(theme.text),
                         );
                         resp.context_menu(|ui| {
                             selection_menu(ui, cache, line.row, multi, &mut act);
@@ -1684,6 +1688,125 @@ mod tests {
             panic!("the double click did not append the selection");
         };
         assert_eq!(v, [0, 1]);
+    }
+
+    #[test]
+    fn library_stripes_and_hover_follow_the_line() {
+        use crate::theme::contrast;
+        use egui::{Color32, Event, Pos2, Shape};
+
+        let lib: Vec<Track> = (1..=30)
+            .map(|no| Track {
+                duration_ms: Some(180_000),
+                ..track("a", "A1", no, "song")
+            })
+            .collect();
+        let mut c = Cache::default();
+        refresh(&mut c, &lib, 1, "", &aa());
+        let artist = top_row(&c, "a  (30)");
+        c.toggle(Row::Group(artist), false);
+        let album = c.lines(false)[1].row;
+        c.toggle(album, false);
+        assert_eq!(c.lines(false).len(), 32);
+        let [_, _, theme] = Theme::test_palettes();
+        let ctx = egui::Context::default();
+        theme.apply(&ctx);
+        let run = |c: &mut Cache, events: Vec<Event>| {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(300.0, 200.0))),
+                events,
+                ..Default::default()
+            };
+            let out = ctx.run_ui(input, |ui| {
+                tree(ui, c, &lib, false, &theme);
+            });
+            let shapes = out.shapes.clone();
+            out.drop_without_applying_deltas();
+            shapes
+        };
+        // Middle of line `pos` at the stored scroll offset.
+        let middle = |c: &Cache, pos: usize| pos as f32 * ROW_H + ROW_H / 2.0 - c.view.unwrap().0;
+        let fills = |shapes: &[egui::epaint::ClippedShape], y: f32| -> Vec<Color32> {
+            shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    Shape::Rect(r)
+                        if r.fill != Color32::TRANSPARENT
+                            && r.rect.width() > 200.0
+                            && (r.rect.center().y - y).abs() < 1.0
+                            && (r.rect.height() - ROW_H).abs() < 1.0 =>
+                    {
+                        Some(r.fill)
+                    }
+                    _ => None,
+                })
+                .collect()
+        };
+        // Lines `first..first + 10` are wholly in view; `hovered` is the one under the pointer.
+        let check = |c: &Cache,
+                     shapes: &[egui::epaint::ClippedShape],
+                     first: usize,
+                     hovered: Option<usize>| {
+            for pos in first..first + 10 {
+                let expected: Vec<Color32> = if hovered == Some(pos) {
+                    vec![theme.row_hover]
+                } else {
+                    (pos % 2 == 1)
+                        .then_some(theme.row_alt)
+                        .into_iter()
+                        .collect()
+                };
+                let found = fills(shapes, middle(c, pos));
+                assert_eq!(found, expected, "line {pos}, hovered {hovered:?}");
+            }
+        };
+
+        run(&mut c, Vec::new());
+        let shapes = run(&mut c, Vec::new());
+        check(&c, &shapes, 0, None);
+        // The artist header, the album header, a track.
+        for pos in [0, 1, 4] {
+            let at = pos2(40.0, middle(&c, pos));
+            run(&mut c, vec![Event::PointerMoved(at)]);
+            let shapes = run(&mut c, Vec::new());
+            check(&c, &shapes, 0, Some(pos));
+        }
+        run(&mut c, vec![Event::PointerGone]);
+
+        c.scroll_to = Some(12);
+        run(&mut c, Vec::new());
+        let shapes = run(&mut c, Vec::new());
+        let first = (c.view.unwrap().0 / ROW_H).floor() as usize;
+        assert_eq!(first % 2, 1, "scrolled by an odd number of lines");
+        check(&c, &shapes, first + 1, None);
+        for pos in [4, 5] {
+            let at = pos2(40.0, middle(&c, pos));
+            run(&mut c, vec![Event::PointerMoved(at)]);
+            let shapes = run(&mut c, Vec::new());
+            check(&c, &shapes, first + 1, Some(pos));
+
+            let y = middle(&c, pos);
+            let dur = shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    Shape::Text(t)
+                        if t.galley.text() == "3:00"
+                            && (t.galley.rect.translate(t.pos.to_vec2()).center().y - y).abs()
+                                < 2.0 =>
+                    {
+                        let color = t.galley.job.sections[0].format.color;
+                        Some(if color == Color32::PLACEHOLDER {
+                            t.fallback_color
+                        } else {
+                            color
+                        })
+                    }
+                    _ => None,
+                })
+                .expect("a duration on the hovered line");
+            let ratio = contrast(dur, theme.bg.blend(theme.row_hover));
+            assert!(ratio >= Theme::MARK_CONTRAST, "line {pos}: {ratio}");
+        }
     }
 
     #[test]

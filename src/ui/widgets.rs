@@ -6,7 +6,7 @@ use egui::{
 };
 
 use crate::audio::spectrum::BARS;
-use crate::theme::Theme;
+use crate::theme::{RowState, Theme};
 
 /// A dialog title in the theme's bright text colour. `RichText::strong` takes the stroke of a
 /// pressed widget, which this app's themes make as dark as the dialog.
@@ -61,6 +61,24 @@ pub fn steady_value<'a, V: PartialEq>(
         r.mark_changed();
     }
     r
+}
+
+/// Paints the one fill of a list row, if its state has one, over the list background `base`,
+/// and returns the opaque ground the row's text then lies on, for `Theme::readable`.
+pub fn row_ground(
+    p: &egui::Painter,
+    rect: Rect,
+    base: Color32,
+    theme: &Theme,
+    state: RowState,
+) -> Color32 {
+    match theme.row_fill(state) {
+        Some(fill) => {
+            p.rect_filled(rect, CornerRadius::ZERO, fill);
+            base.blend(fill)
+        }
+        None => base,
+    }
 }
 
 /// Inset "LCD" background.

@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Every other row of the playlist and the library is faintly striped, and the row under the
+  pointer is visibly marked in every theme. Row texts too weak to read on their row are
+  lightened or darkened.
 - Selected items are visible in themes whose selection colour is almost the background, such as
   rose-pine: the colour is moved toward the text colour.
 - The playlist's menus and tooltips, and its prompts (new, rename, type a path, import, export,
