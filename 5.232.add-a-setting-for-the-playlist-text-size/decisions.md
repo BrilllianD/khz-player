@@ -38,3 +38,11 @@ why: The user wants the whole playlist scaled. Menus and dialogs float over the 
 evidence: inferred: egui 0.36.2 Area::content_ui creates its Ui from the context, not from the parent Ui
 result: open
 
+## 2026-12-27T18:30:23Z — Bronnikov Aleksandr
+
+phase: -
+decision: The footer stays one row at every size; at size 24 in a 560 point window the totals are shortened and the tooltip has the full text
+why: footer_fit already drops the downloads label and the selection, then shortens the totals; a second row would take height from the list
+evidence: inferred: glyph widths of the bundled fonts give about 380 of 550 points to the five buttons
+result: open
+
