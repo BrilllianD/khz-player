@@ -62,3 +62,11 @@ why: Only the app sees the probe wait; the delay keeps fast local opens from fli
 evidence: guess: 300 ms was not measured
 result: open
 
+## 2026-12-27T18:32:30Z — Bronnikov Aleksandr
+
+phase: -
+decision: Stop while a file opens keeps its name in the panel, and Play opens that file again
+why: Otherwise Play would load the previous track or the row under the cursor
+evidence: inferred: App::play and Engine last_path, read at 62aef17
+result: open
+
