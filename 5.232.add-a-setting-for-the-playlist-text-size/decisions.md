@@ -70,3 +70,11 @@ why: User's answer. Every prompt except Save EQ preset belongs to the playlist; 
 evidence: inferred: user comment of 2026-12-27; callers of open_prompt read in the code
 result: open
 
+## 2026-12-27T18:39:33Z — Bronnikov Aleksandr
+
+phase: -
+decision: A menu higher than the window scrolls inside it, only above size 12
+why: At size 24 a menu of six entries is about 250 points high and can be higher than a low window; egui cuts a popup larger than the window
+evidence: inferred: egui 0.36.2 popup and scroll area code, not run
+result: open
+
