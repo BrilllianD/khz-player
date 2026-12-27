@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- The playlist's menus and tooltips, and its prompts (new, rename, type a path, import, export,
+  download), follow the playlist text size; a menu higher than the window scrolls.
 - At playlist text sizes above 12 the footer puts the track totals and the selection on a second
   row when they do not fit beside the buttons.
 - In a very low window the playlist rows no longer run over the buttons under the list.
