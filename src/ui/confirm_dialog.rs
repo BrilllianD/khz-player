@@ -112,6 +112,31 @@ mod tests {
     }
 
     #[test]
+    fn cancelled_clear_records_nothing() {
+        let (mut app, _ports) = App::for_test(crate::config::Config::default(), None);
+        app.playlists[0].add([Track::from_path("/m/0.mp3".into())]);
+        app.request_confirm(Confirm::ClearPlaylist(0));
+        let ctx = egui::Context::default();
+
+        // The first frame only opens the modal; Escape in the second one cancels it.
+        for events in [vec![], vec![key(Key::Escape)]] {
+            let input = RawInput {
+                events,
+                ..Default::default()
+            };
+            ctx.run_ui(input, |ui| show(&mut app, ui.ctx()))
+                .drop_without_applying_deltas();
+        }
+
+        assert_eq!(app.ui.modals.confirm, None);
+        assert_eq!(app.playlists[0].len(), 1);
+        // Nothing was recorded, so Ctrl+Z has nothing to do.
+        let edits = app.playlist_edits;
+        app.undo_removal();
+        assert_eq!(app.playlist_edits, edits);
+    }
+
+    #[test]
     fn question_texts() {
         assert_eq!(
             question(Confirm::ClearPlaylist(0), "Rock", 12),

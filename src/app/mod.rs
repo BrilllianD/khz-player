@@ -1678,20 +1678,37 @@ mod tests {
         assert!(leaks.is_empty(), "{leaks:#?}");
     }
 
+    fn ctrl_z() -> Vec<egui::Event> {
+        vec![
+            egui::Event::ModifiersChanged(Modifiers::CTRL),
+            egui::Event::Key {
+                key: Key::Z,
+                physical_key: Some(Key::Z),
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::CTRL,
+            },
+        ]
+    }
+
+    #[test]
+    fn ctrl_z_undoes_with_the_tree_focused() {
+        let (mut app, _ports) = App::for_test(Config::default(), None);
+        app.playlists[app.active].add([lib_track("x")]);
+        app.playlists[app.active].selected = [0].into();
+        app.remove_selected();
+        app.ui.library_focus = true;
+        let ctx = egui::Context::default();
+
+        for a in keys_one_frame(&mut app, &ctx, ctrl_z()) {
+            app.route_key(&ctx, a);
+        }
+
+        assert_eq!(app.playlists[app.active].len(), 1);
+    }
+
     #[test]
     fn ctrl_z_waits_for_an_open_dialog() {
-        let ctrl_z = || {
-            vec![
-                egui::Event::ModifiersChanged(Modifiers::CTRL),
-                egui::Event::Key {
-                    key: Key::Z,
-                    physical_key: Some(Key::Z),
-                    pressed: true,
-                    repeat: false,
-                    modifiers: Modifiers::CTRL,
-                },
-            ]
-        };
         let (mut app, _ports) = App::for_test(Config::default(), None);
         app.open_prompt(PromptKind::NewPlaylist, "");
         let ctx = egui::Context::default();

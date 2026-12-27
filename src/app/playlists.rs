@@ -1169,6 +1169,10 @@ mod tests {
         assert_eq!(app.playlists[0].name, "B");
         assert_eq!(names(&app, 0), ["live.mp3"]);
         assert_eq!(names(&app, 1), both);
+        assert_eq!(app.removals.len(), 1);
+        app.undo_removal();
+        assert_eq!(names(&app, 0), both);
+        assert_eq!(names(&app, 1), both);
 
         // The checked list goes: the result lands nowhere.
         let mut app = abc();
@@ -1178,6 +1182,7 @@ mod tests {
         assert_eq!(app.playlists[1].name, "C");
         assert_eq!(names(&app, 0), both);
         assert_eq!(names(&app, 1), both);
+        assert_eq!(app.removals.len(), 0);
     }
 
     #[test]
@@ -1475,6 +1480,8 @@ mod tests {
     fn undo_shows_its_list_and_keeps_playback() {
         let mut cfg = Config::default();
         cfg.video.enabled = false;
+        // A hidden panel still gets its rows back, and stays hidden.
+        cfg.show_playlist = false;
         let (mut app, ports) = App::for_test(cfg, None);
         app.playlists = vec![Playlist::new("A"), Playlist::new("B")];
         fill(&mut app, 0, &["0", "1", "2"]);
@@ -1528,6 +1535,7 @@ mod tests {
         assert_eq!(app.ui.scroll_to, None);
         assert_eq!(app.active, 0);
         assert_eq!(names(&app, 0), ["0", "1", "2"]);
+        assert!(!app.cfg.show_playlist);
         assert_eq!(names(&app, 1), ["3", "4", "5"]);
     }
 
