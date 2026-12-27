@@ -70,3 +70,11 @@ why: Otherwise Play would load the previous track or the row under the cursor
 evidence: inferred: App::play and Engine last_path, read at 62aef17
 result: open
 
+## 2026-12-27T18:32:30Z — Bronnikov Aleksandr
+
+phase: -
+decision: A video that ends while a newer pick waits for its probe does not advance the list
+why: The advance would replace the track the user just picked
+evidence: inferred: VideoEvent::Ended calls on_track_end without looking at deferred
+result: open
+
