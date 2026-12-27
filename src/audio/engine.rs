@@ -27,6 +27,10 @@ const XRUN_LOG_INTERVAL: Duration = Duration::from_secs(10);
 /// How long `consumed` may stand still, with frames in the ring while
 /// playing, before the output counts as lost.
 const STALL_TIMEOUT: Duration = Duration::from_secs(1);
+/// How long a picked file may take to open before it is reported.
+const OPEN_DEADLINE: Duration = Duration::from_secs(10);
+/// Open threads that may be stuck before a folder gets no second one.
+const MAX_OPENS: usize = 8;
 
 /// Notices an output whose callback stopped without reporting an error.
 struct StallWatch {
@@ -71,6 +75,10 @@ struct Opening {
     path: PathBuf,
     then: PlayerState,
     at: Duration,
+    /// Time of the pick; `OPEN_DEADLINE` counts from here.
+    since: Instant,
+    /// Its thread runs; false while `may_open` holds it back.
+    started: bool,
 }
 
 /// Result of opening a picked file: (id of the pick, path, decoder).
@@ -121,6 +129,8 @@ struct Engine {
     /// was superseded and is dropped.
     opened_tx: Sender<Opened>,
     opened_rx: Receiver<Opened>,
+    /// Paths of the running open threads, picks and successors.
+    opens: Vec<PathBuf>,
     /// Seam for reopening `last_path` in the gapless window.
     reopen: fn(&Path) -> anyhow::Result<Decoder>,
     next: Option<(PathBuf, Decoder, ReplayGain, LoadToken)>,
@@ -219,6 +229,7 @@ pub fn run(
             e.fill();
         }
         e.check_progress();
+        e.check_open(Instant::now());
         e.check_stall(Instant::now());
     }
 }
@@ -287,6 +298,7 @@ impl Engine {
             open_id: 0,
             opened_tx,
             opened_rx,
+            opens: Vec::new(),
             reopen: Decoder::open,
             next: None,
             prefetch_tx,
@@ -553,26 +565,69 @@ impl Engine {
         self.last_gain = gain;
         self.last_token = token;
         self.open_id += 1;
-        let id = self.open_id;
         self.opening = Some(Opening {
-            id,
-            path: path.clone(),
+            id: self.open_id,
+            path,
             then,
             at,
+            since: Instant::now(),
+            started: false,
         });
+        self.check_open(Instant::now());
+    }
+
+    /// True below `MAX_OPENS`, and past it for a folder with no open running:
+    /// a dead mount must not hold back healthy folders.
+    fn may_open(&self, path: &Path) -> bool {
+        self.opens.len() < MAX_OPENS || !self.opens.iter().any(|p| p.parent() == path.parent())
+    }
+
+    /// Reports a pick that got no answer within `OPEN_DEADLINE`, and starts
+    /// one that was held back once `may_open` allows it.
+    fn check_open(&mut self, now: Instant) {
+        let Some(o) = self.opening.as_ref() else {
+            return;
+        };
+        if now.saturating_duration_since(o.since) >= OPEN_DEADLINE {
+            let path = o.path.clone();
+            self.opening = None;
+            let msg = "no answer, its disk or network mount may be down";
+            // Never skips on: the next file is likely on the same mount.
+            self.load_failed(path, msg.into(), false);
+            return;
+        }
+        if o.started || !self.may_open(&o.path) {
+            return;
+        }
+        let (id, path, then) = (o.id, o.path.clone(), o.then);
         let tx = self.opened_tx.clone();
         let spawned = self.spawn_open("track-open", path.clone(), move |p, r| {
             let _ = tx.send((id, p, r));
         });
-        if let Err(e) = spawned {
-            self.opening = None;
-            self.load_failed(path, format!("spawn: {e}"), then == PlayerState::Playing);
+        match spawned {
+            Ok(()) => {
+                if let Some(o) = self.opening.as_mut() {
+                    o.started = true;
+                }
+            }
+            Err(e) => {
+                self.opening = None;
+                self.load_failed(path, format!("spawn: {e}"), then == PlayerState::Playing);
+            }
+        }
+    }
+
+    /// Takes a finished open thread off `opens`.
+    fn open_reported(&mut self, path: &Path) {
+        if let Some(i) = self.opens.iter().position(|p| p == path) {
+            self.opens.swap_remove(i);
         }
     }
 
     /// The only place where a requested file becomes current. An answer to a
     /// superseded or stopped pick is dropped.
-    fn opened(&mut self, (id, _, result): Opened) {
+    fn opened(&mut self, (id, path, result): Opened) {
+        self.open_reported(&path);
         let Some(o) = self.opening.take_if(|o| o.id == id) else {
             return;
         };
@@ -602,6 +657,8 @@ impl Engine {
         // Nothing audible: Play must not retry the failed file while the app
         // still names the previous track.
         self.last_path = None;
+        // A successor announced for the failed pick must never play.
+        self.cancel_prefetch();
         self.set_state(PlayerState::Stopped);
         self.emit(Event::LoadFailed {
             path,
@@ -618,13 +675,15 @@ impl Engine {
         path: PathBuf,
         done: impl FnOnce(PathBuf, anyhow::Result<Decoder>) + Send + 'static,
     ) -> std::io::Result<()> {
+        let listed = path.clone();
         std::thread::Builder::new()
             .name(name.into())
             .spawn(move || {
                 let r = guard(|| Decoder::open(&path));
                 done(path, r);
-            })
-            .map(drop)
+            })?;
+        self.opens.push(listed);
+        Ok(())
     }
 
     fn stop(&mut self) {
@@ -967,6 +1026,10 @@ impl Engine {
             return;
         }
         self.cancel_prefetch();
+        if !self.may_open(&path) {
+            tracing::debug!("prefetch {}: too many opens waiting", path.display());
+            return;
+        }
         self.pending_gain = gain;
         self.pending_token = token;
         let generation = self.prefetch_gen;
@@ -981,6 +1044,7 @@ impl Engine {
     }
 
     fn prefetched(&mut self, (generation, path, result): Prefetched) {
+        self.open_reported(&path);
         if generation != self.prefetch_gen {
             return;
         }
@@ -1942,6 +2006,132 @@ mod tests {
         // 1 s of file at speed 1.5 and 44.1 kHz.
         let frames = e.pushed_total - start;
         assert!((frames - 29_400).abs() < 300, "{frames} frames");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn an_unanswered_file_is_reported_once() {
+        let dir = crate::config::test_dir("engine-unanswered");
+        let [a, b, c] = ["a.wav", "b.wav", "c.wav"].map(|n| dir.join(n));
+        for p in [&a, &b, &c] {
+            crate::library::scanner::tests::write_wav(p, 8000);
+        }
+        // (state before the pick, state the pick asks for, Pause sent meanwhile)
+        for (before, then, pause) in [
+            (PlayerState::Stopped, PlayerState::Playing, false),
+            (PlayerState::Playing, PlayerState::Playing, false),
+            (PlayerState::Playing, PlayerState::Playing, true),
+            (PlayerState::Paused, PlayerState::Playing, false),
+            (PlayerState::Stopped, PlayerState::Paused, false),
+        ] {
+            let case = format!("{before:?} {then:?} pause: {pause}");
+            let (mut e, events, mut ring) = test_engine();
+            if before != PlayerState::Stopped {
+                e.load(c.clone(), true, ReplayGain::default(), 1);
+                if before == PlayerState::Paused {
+                    e.handle(Command::Pause);
+                }
+                consume(&e, &mut ring, 0);
+            }
+            e.start_load(a.clone(), then, Duration::ZERO, ReplayGain::default(), 5);
+            if pause {
+                e.handle(Command::Pause);
+            }
+            e.prefetch(Some((b.clone(), ReplayGain::default(), 6)));
+            let r = recv_prefetch(&e);
+            e.prefetched(r);
+            assert!(e.next.is_some(), "{case}");
+            let answer = recv_opened(&e);
+            events.try_iter().for_each(drop);
+            let since = e.opening.as_ref().expect("opening").since;
+
+            e.check_open(since + OPEN_DEADLINE - Duration::from_millis(1));
+            assert!(events.is_empty(), "{case}");
+            assert!(e.needs_tick(Instant::now()), "{case}");
+
+            e.check_open(since + OPEN_DEADLINE);
+            e.check_open(since + OPEN_DEADLINE * 2);
+            let evs: Vec<Event> = events.try_iter().collect();
+            let failed: Vec<_> = evs
+                .iter()
+                .filter_map(|ev| match ev {
+                    Event::LoadFailed {
+                        path, play, token, ..
+                    } => Some((path.clone(), *play, *token)),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(failed, [(a.clone(), false, 5)], "{case}");
+            assert_eq!(e.state, PlayerState::Stopped, "{case}");
+            assert!(e.last_path.is_none() && e.next.is_none(), "{case}");
+            assert!(!e.needs_tick(Instant::now()), "{case}");
+
+            let pushed = e.pushed_total;
+            e.opened(answer);
+            e.fill();
+            e.check_progress();
+            e.handle(Command::Play);
+            let evs: Vec<Event> = events.try_iter().collect();
+            assert!(evs.is_empty(), "{case}: {evs:?}");
+            assert_eq!(e.pushed_total, pushed, "{case}");
+            assert!(e.cur.is_none() && e.opening.is_none(), "{case}");
+        }
+
+        // A newer pick gets its own time.
+        let (mut e, events, _ring) = test_engine();
+        pick(&mut e, &a, 1);
+        let first = Instant::now() - Duration::from_secs(9);
+        e.opening.as_mut().expect("opening").since = first;
+        pick(&mut e, &b, 2);
+        e.check_open(first + OPEN_DEADLINE);
+        assert!(events.is_empty());
+        assert_eq!(e.opening.as_ref().map(|o| &o.path), Some(&b));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn stuck_opens_are_bounded_per_folder() {
+        let dir = crate::config::test_dir("engine-stuck-opens");
+        std::fs::create_dir_all(dir.join("other")).unwrap();
+        let [a, b, other] = ["a.wav", "b.wav", "other/c.wav"].map(|n| dir.join(n));
+        for p in [&a, &b, &other] {
+            crate::library::scanner::tests::write_wav(p, 800);
+        }
+        let stuck = dir.join("stuck.wav");
+        let (mut e, _events, _ring) = test_engine();
+        // As one file picked `MAX_OPENS` times on a mount that does not answer.
+        e.opens = vec![stuck.clone(); MAX_OPENS];
+        let started = |e: &Engine| e.opening.as_ref().expect("opening").started;
+
+        pick(&mut e, &a, 1);
+        e.prefetch(Some((b.clone(), ReplayGain::default(), 2)));
+        assert!(!started(&e));
+        assert!(e.pending.is_none());
+        assert_eq!(e.opens.len(), MAX_OPENS);
+
+        pick(&mut e, &other, 3);
+        assert!(started(&e));
+        settle_load(&mut e);
+        assert_eq!(e.cur.as_ref().map(|c| &c.decoder.info.path), Some(&other));
+        assert_eq!(e.opens.len(), MAX_OPENS);
+
+        // A stuck thread that returns makes room, even with a superseded answer.
+        let late: [fn(&mut Engine, PathBuf); 2] = [
+            |e, p| e.opened((0, p, Err(anyhow::anyhow!("late")))),
+            |e, p| e.prefetched((u64::MAX, p, Err(anyhow::anyhow!("late")))),
+        ];
+        for answer in late {
+            e.opens = vec![stuck.clone(); MAX_OPENS];
+            pick(&mut e, &a, 4);
+            e.check_open(Instant::now());
+            assert!(!started(&e));
+            answer(&mut e, stuck.clone());
+            e.check_open(Instant::now());
+            assert!(started(&e));
+            settle_load(&mut e);
+            assert_eq!(e.cur.as_ref().map(|c| &c.decoder.info.path), Some(&a));
+            assert_eq!(e.opens.len(), MAX_OPENS - 1);
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
 

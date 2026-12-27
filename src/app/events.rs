@@ -967,6 +967,53 @@ mod routing_tests {
     }
 
     #[test]
+    fn a_silent_file_stops_and_an_error_skips() {
+        use crate::audio::Command;
+
+        let mut cfg = Config::default();
+        cfg.video.enabled = false;
+        cfg.repeat = Repeat::All;
+        let (mut app, ports) = App::for_test(cfg, None);
+        let paths = ["/m/a.opus", "/m/b.opus", "/m/c.opus"].map(PathBuf::from);
+        let mut list = Playlist::new("A");
+        list.add(paths.clone().map(Track::from_path));
+        app.playlists = vec![list];
+        // The files sent to the engine to play or to follow, since the last call.
+        let sent = || -> Vec<PathBuf> {
+            std::iter::from_fn(|| ports.commands.try_recv().ok())
+                .filter_map(|c| match c {
+                    Command::Load { path, .. } => Some(path),
+                    Command::PrefetchNext(Some((path, ..))) => Some(path),
+                    Command::Play => Some(PathBuf::new()),
+                    _ => None,
+                })
+                .collect()
+        };
+
+        app.play_index(0, 0);
+        assert_eq!(sent(), [paths[0].clone()]);
+        app.on_load_failed(&paths[0], "no answer".into(), false);
+        app.refresh_prefetch();
+        app.set_shuffle(true);
+        app.set_shuffle(false);
+        app.set_repeat(Repeat::One);
+        app.set_repeat(Repeat::All);
+        assert_eq!(sent(), Vec::<PathBuf>::new());
+        assert!(app.failed.contains(&paths[0]));
+
+        app.play_index(0, 0);
+        assert_eq!(sent(), [paths[0].clone()]);
+        app.on_track_started(info("/m/a.opus"), false);
+        assert!(!app.failed.contains(&paths[0]));
+
+        // Control: a file that answered with an error is skipped.
+        app.play_index(0, 0);
+        sent();
+        app.on_load_failed(&paths[0], "bad".into(), true);
+        assert_eq!(sent().first(), Some(&paths[1]));
+    }
+
+    #[test]
     fn video_load_error_clears_now() {
         let (mut app, _ports) = App::for_test(Config::default(), None);
         let path = PathBuf::from("/m/v.mkv");

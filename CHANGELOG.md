@@ -10,7 +10,8 @@
 - The titles of Settings and the other dialogs are readable: they were almost as dark as the
   dialog itself.
 - Opening a track on a network mount that does not answer no longer freezes the player: another
-  track can be played meanwhile.
+  track can be played meanwhile. A file that gives no answer for 10 seconds is reported and
+  playback stops there; pick it again to retry.
 
 ## 0.6.2 — 2026-12-27
 

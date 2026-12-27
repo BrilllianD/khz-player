@@ -164,9 +164,10 @@ pub enum Event {
         pos: Duration,
         token: LoadToken,
     },
-    /// `Load`/`Resume` could not open the file; `play` is whether playback
-    /// was requested, as of the answer: a `Pause` or `Play` sent while the file
-    /// was opening counts.
+    /// `Load`/`Resume` could not open the file, or got no answer in time;
+    /// `play` is whether to go on with the next track: the load asked to play
+    /// (a `Pause` or `Play` sent while the file was opening counts) and the
+    /// file answered.
     LoadFailed {
         path: PathBuf,
         msg: String,
