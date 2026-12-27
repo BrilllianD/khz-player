@@ -54,3 +54,11 @@ why: A few rows must stay visible at size 24; 270 is below the default 330, so d
 evidence: inferred: 10 + 45*size/12 + 5 row heights, from the panel layout code
 result: open
 
+## 2026-12-27T18:30:23Z — Bronnikov Aleksandr
+
+phase: -
+decision: Reset button beside the Playlist text slider, enabled when the size is not 12; no key
+why: User's choice, same as the Interface scale row
+evidence: inferred: decision by the user on 2026-12-27, in the task discussion
+result: open
+
