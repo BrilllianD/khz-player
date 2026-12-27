@@ -110,3 +110,11 @@ why: mpv_destroy does not return while an open is stuck, so today picking music 
 evidence: measured: mpv_destroy blocked for more than 6 s in the same experiment; the freeze of the window itself is inferred from Drop in src/video/player.rs
 result: open
 
+## 2026-12-27T18:40:58Z — Bronnikov Aleksandr
+
+phase: -
+decision: A video picked behind a stuck one moves to a new mpv after 1 s, not at once
+why: A new core at every pick would flash the window when skipping fast through healthy videos
+evidence: guess: 1 s was not measured
+result: open
+
