@@ -54,3 +54,11 @@ why: A flat limit would still block healthy files in other folders after a few p
 evidence: inferred: each pick can add an open of its own and one of its successor
 result: open
 
+## 2026-12-27T18:32:30Z — Bronnikov Aleksandr
+
+phase: -
+decision: The display of an opening file is its own slice 6c, kept in the app: shown after 300 ms as 'Opening: 5. Artist - Title', one wait from the pick through the video probe and the open
+why: Only the app sees the probe wait; the delay keeps fast local opens from flickering
+evidence: guess: 300 ms was not measured
+result: open
+
