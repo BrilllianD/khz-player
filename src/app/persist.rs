@@ -50,25 +50,58 @@ impl App {
         self.cfg_first_change = None;
     }
 
-    pub(super) fn remember_window(&mut self, ctx: &egui::Context) {
+    /// Applies the configured zoom to the window, then saves a size the user chose. The only
+    /// place a zoom change is applied; sizes are sent in points.
+    pub(crate) fn sync_zoom(&mut self, ctx: &egui::Context, now: Instant) {
+        let have = ctx.zoom_factor();
+        // egui-winit computed monitor_size with the zoom of the previous frame.
+        if have == self.last_zoom {
+            self.monitor = ctx
+                .input(|i| i.viewport().monitor_size)
+                .filter(|m| m.x > 0.0 && m.y > 0.0)
+                .map(|m| m * have);
+        }
+        self.last_zoom = have;
+
+        let want = zoom(&self.cfg);
+        if have != want {
+            ctx.set_zoom_factor(want);
+            self.zoom_pending = true;
+            self.held = [None; 2];
+        } else if self.zoom_pending {
+            self.zoom_pending = false;
+            ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(self.min_size()));
+            self.resize_window(ctx);
+            self.zoom_settle = Some(now + ZOOM_SETTLE);
+        }
+        self.remember_window(ctx, now);
+    }
+
+    fn remember_window(&mut self, ctx: &egui::Context, now: Instant) {
         if self.zoom_pending {
             return;
         }
+        let content = ctx.content_rect().size();
         if let Some(deadline) = self.zoom_settle {
-            if !zoom_settled(
-                ctx.content_rect().size(),
-                window_size(&self.cfg),
-                Instant::now(),
-                deadline,
-            ) {
-                return;
+            if zoom_settled(content, self.target_size(), now, deadline) {
+                self.zoom_settle = None;
+                // Tiled, clamped or rounded to whole pixels: not the user's choice.
+                self.held = [Some(content.x), Some(content.y)];
+                // The monitor may have been unknown when the minimum was set.
+                ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(self.min_size()));
             }
-            self.zoom_settle = None;
+            return;
         }
-        let h = ctx.content_rect().height().round();
+        for (held, size) in self.held.iter_mut().zip([content.x, content.y]) {
+            if held.is_some_and(|h| (size - h).abs() > 2.0) {
+                *held = None;
+            }
+        }
+        let h = content.y.round();
         // Tiled or squeezed heights would reopen a floating window with no room
         // for the playlist; window_size() clamps too, this keeps config sane.
-        if self.cfg.show_playlist
+        if self.held[1].is_none()
+            && self.cfg.show_playlist
             && self.cfg.window.h != Some(h)
             && h >= ui::MAIN_H + ui::PLAYLIST_MIN_H
         {
@@ -84,8 +117,8 @@ impl App {
         } else {
             0.0
         };
-        let main_w = ctx.content_rect().width().round() - lib_w;
-        if self.cfg.window.w != Some(main_w) && main_w >= ui::MAIN_W {
+        let main_w = content.x.round() - lib_w;
+        if self.held[0].is_none() && self.cfg.window.w != Some(main_w) && main_w >= ui::MAIN_W {
             self.cfg.window.w = Some(main_w);
             self.mark_cfg();
         }
@@ -435,6 +468,176 @@ mod tests {
         // Changes every 500 ms never go quiet, but the cap saves at 10 s.
         assert!(!should_save(Some(t0), Some(ms(9500)), ms(9900)));
         assert!(should_save(Some(t0), Some(ms(9500)), ms(10_000)));
+    }
+
+    /// The window as eframe and a compositor treat it: sizes in physical pixels.
+    struct FakeWindow {
+        px: egui::Vec2,
+        min: egui::Vec2,
+        monitor: Option<egui::Vec2>,
+        tiled: bool,
+    }
+
+    impl FakeWindow {
+        fn frame(
+            &mut self,
+            app: &mut App,
+            ctx: &egui::Context,
+            now: Instant,
+            events: Vec<egui::Event>,
+        ) {
+            let zoom = ctx.zoom_factor();
+            let mut input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, self.px / zoom)),
+                events,
+                ..Default::default()
+            };
+            input
+                .viewports
+                .entry(egui::ViewportId::ROOT)
+                .or_default()
+                .monitor_size = self.monitor.map(|m| m / zoom);
+            let out = ctx.run_ui(input, |ui| {
+                app.sync_zoom(ui.ctx(), now);
+                crate::ui::show(app, ui);
+            });
+            let zoom = ctx.zoom_factor();
+            for cmd in &out.viewport_output[&egui::ViewportId::ROOT].commands {
+                match cmd {
+                    egui::ViewportCommand::MinInnerSize(s) => self.min = (*s * zoom).round(),
+                    egui::ViewportCommand::InnerSize(s) if !self.tiled => {
+                        self.px = (*s * zoom).round();
+                    }
+                    _ => {}
+                }
+            }
+            out.drop_without_applying_deltas();
+        }
+
+        /// Enough frames for a zoom change to reach the window, all at `now`.
+        fn run(&mut self, app: &mut App, ctx: &egui::Context, now: Instant) {
+            for _ in 0..4 {
+                self.frame(app, ctx, now, Vec::new());
+            }
+        }
+
+        /// A start as `App::new` and eframe make it: the window first, the zoom after.
+        fn start(
+            app: &mut App,
+            monitor: Option<egui::Vec2>,
+            tile: Option<egui::Vec2>,
+        ) -> (FakeWindow, egui::Context) {
+            let (size, min) = crate::app::initial_viewport(&app.cfg);
+            let size = monitor.map_or(size, |m| size.min(m)).round();
+            let ctx = egui::Context::default();
+            app.theme.apply(&ctx);
+            crate::app::init_zoom(&ctx, &app.cfg);
+            let window = FakeWindow {
+                px: tile.unwrap_or(size),
+                min,
+                monitor,
+                tiled: tile.is_some(),
+            };
+            (window, ctx)
+        }
+    }
+
+    fn saved_size(app: &App) -> (Option<f32>, Option<f32>) {
+        (app.cfg.window.w, app.cfg.window.h)
+    }
+
+    /// Longer than any settle wait.
+    const LATER: Duration = Duration::from_secs(3);
+
+    #[test]
+    fn zoom_change_keeps_saved_size() {
+        let screen = Some(egui::vec2(1920.0, 1080.0));
+        let windows = [
+            ("floating, no monitor", None, None),
+            ("floating", screen, None),
+            ("tiled", screen, Some(egui::vec2(950.0, 1040.0))),
+        ];
+        for (name, monitor, tile) in windows {
+            for start_double in [false, true] {
+                let state = format!("{name}, double size at start: {start_double}");
+                let mut cfg = Config {
+                    double_size: start_double,
+                    show_library: false,
+                    ..Default::default()
+                };
+                cfg.window.w = Some(611.0);
+                cfg.window.h = Some(734.0);
+                let original = (cfg.window.w, cfg.window.h);
+                let (mut app, _ports) = App::for_test(cfg, None);
+                let (mut window, ctx) = FakeWindow::start(&mut app, monitor, tile);
+                let mut now = Instant::now();
+                let stage = |app: &mut App, window: &mut FakeWindow, now: &mut Instant, what| {
+                    window.run(app, &ctx, *now);
+                    assert_eq!(saved_size(app), original, "{state}: {what}, settling");
+                    *now += LATER;
+                    window.run(app, &ctx, *now);
+                    assert!(!app.window_settling(), "{state}: {what}");
+                    assert_eq!(saved_size(app), original, "{state}: {what}, settled");
+                };
+                stage(&mut app, &mut window, &mut now, "start");
+                app.cfg.double_size = !start_double;
+                stage(&mut app, &mut window, &mut now, "change");
+                app.cfg.double_size = start_double;
+                stage(&mut app, &mut window, &mut now, "change back");
+                // A second change while the first still settles: two frames apply the first.
+                app.cfg.double_size = !start_double;
+                window.frame(&mut app, &ctx, now, Vec::new());
+                window.frame(&mut app, &ctx, now, Vec::new());
+                assert!(app.window_settling(), "{state}");
+                app.cfg.double_size = start_double;
+                stage(
+                    &mut app,
+                    &mut window,
+                    &mut now,
+                    "second change while settling",
+                );
+                // The user resizes at zoom 1, where the window is wide enough for its width.
+                app.cfg.double_size = false;
+                stage(&mut app, &mut window, &mut now, "double size off");
+
+                window.px += egui::vec2(100.0, 100.0);
+                window.run(&mut app, &ctx, now + LATER * 10);
+                assert_eq!(
+                    saved_size(&app),
+                    (Some(window.px.x), Some(window.px.y)),
+                    "{state}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn requests_fit_the_monitor() {
+        let screen = egui::vec2(1000.0, 900.0);
+        for monitor in [Some(screen), None] {
+            let cfg = Config {
+                show_library: false,
+                ..Default::default()
+            };
+            let wanted = crate::app::window_size(&cfg);
+            let (mut app, _ports) = App::for_test(cfg, None);
+            let (mut window, ctx) = FakeWindow::start(&mut app, monitor, None);
+            let mut now = Instant::now();
+            window.run(&mut app, &ctx, now);
+            now += LATER;
+            window.run(&mut app, &ctx, now);
+            app.cfg.double_size = true;
+            window.run(&mut app, &ctx, now);
+            now += LATER;
+            window.run(&mut app, &ctx, now);
+            if monitor.is_some() {
+                for size in [window.px, window.min] {
+                    assert!(size.x <= screen.x && size.y <= screen.y, "{size:?}");
+                }
+            } else {
+                assert_eq!(window.px, wanted * 2.0);
+            }
+        }
     }
 
     #[test]

@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Double size and a restart no longer replace the saved window size when the window is tiled or
+  does not fit the screen.
+
 ## 0.6.2 — 2026-12-27
 
 - Gapless tracks no longer click at the join when the output runs at another sample rate, such as

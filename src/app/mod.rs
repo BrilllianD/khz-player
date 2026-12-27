@@ -200,6 +200,12 @@ pub struct App {
     last_frame: Instant,
     zoom_pending: bool,
     zoom_settle: Option<Instant>,
+    /// Content size when settling last ended, per axis; `None` once the user changed that axis.
+    held: [Option<f32>; 2],
+    /// Monitor size in points at zoom 1.0.
+    monitor: Option<egui::Vec2>,
+    /// Zoom factor of the previous `sync_zoom`.
+    last_zoom: f32,
     /// Calls of `after_playlist_edit`.
     #[cfg(test)]
     pub(crate) playlist_edits: usize,
@@ -233,6 +239,12 @@ pub fn zoom(cfg: &Config) -> f32 {
 pub fn initial_viewport(cfg: &Config) -> (egui::Vec2, egui::Vec2) {
     let z = zoom(cfg);
     (window_size(cfg) * z, egui::vec2(ui::MAIN_W, ui::MAIN_H) * z)
+}
+
+/// Zoom set-up of a fresh context: keyboard zoom off, the configured zoom.
+pub(crate) fn init_zoom(ctx: &egui::Context, cfg: &Config) {
+    ctx.options_mut(|o| o.zoom_with_keyboard = false);
+    ctx.set_zoom_factor(zoom(cfg));
 }
 
 type OpenVideo = Box<dyn Fn(egui::Context) -> anyhow::Result<Box<dyn MpvPort>>>;
@@ -364,7 +376,11 @@ impl App {
             ui: UiState::default(),
             last_frame: Instant::now(),
             zoom_pending: false,
-            zoom_settle: None,
+            // A start settles too: the size the window opens with is not the user's choice.
+            zoom_settle: Some(Instant::now() + ZOOM_SETTLE),
+            held: [None; 2],
+            monitor: None,
+            last_zoom: 0.0,
             #[cfg(test)]
             playlist_edits: 0,
         }
@@ -417,8 +433,7 @@ impl App {
         cfg_error: Option<String>,
     ) -> Self {
         let ctx = cc.egui_ctx.clone();
-        ctx.options_mut(|o| o.zoom_with_keyboard = false);
-        ctx.set_zoom_factor(zoom(&cfg));
+        init_zoom(&ctx, &cfg);
         let nerd_font = fonts::install(&ctx, cfg.font_path.as_deref());
         let theme = if cfg.follow_omarchy_theme {
             Theme::load()
@@ -776,9 +791,42 @@ impl App {
 
     pub fn resize_window(&mut self, ctx: &egui::Context) {
         // Remember the playlist height so it comes back the same size.
-        let size = window_size(&self.cfg);
+        let size = self.target_size();
         ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
         self.mark_cfg();
+    }
+
+    /// The window size to ask for, in points.
+    fn target_size(&self) -> egui::Vec2 {
+        self.fit_monitor(window_size(&self.cfg))
+    }
+
+    /// The minimum window size to ask for, in points.
+    fn min_size(&self) -> egui::Vec2 {
+        self.fit_monitor(egui::vec2(ui::MAIN_W, ui::MAIN_H))
+    }
+
+    /// `size`, at most the monitor at the configured zoom; as is while the monitor is unknown.
+    fn fit_monitor(&self, size: egui::Vec2) -> egui::Vec2 {
+        self.monitor.map_or(size, |m| size.min(m / zoom(&self.cfg)))
+    }
+
+    /// The delay to the next frame, or None when nothing needs one.
+    fn repaint_delay(&self, minimized: bool) -> Option<Duration> {
+        let playing = self.state == PlayerState::Playing;
+        let video = self.backend == transport::Backend::Video;
+        if animates(playing, video, self.spectrum.is_idle()) && !minimized {
+            Some(Duration::from_secs_f32(1.0 / self.cfg.animation_fps as f32))
+        } else if playing
+            || self.cfg_changed.is_some()
+            || !self.ui.toasts.is_empty()
+            // The settle deadline needs a frame, or a later resize by the user is held.
+            || self.window_settling()
+        {
+            Some(Duration::from_millis(250))
+        } else {
+            None
+        }
     }
 
     /// One key action: to the library tree when it has focus and takes the key, else dispatched.
@@ -841,20 +889,7 @@ impl eframe::App for App {
         );
 
         self.ui.toasts.retain(|(_, t, _)| t.elapsed() < TOAST_TIME);
-        let want = zoom(&self.cfg);
-        if ctx.zoom_factor() != want {
-            ctx.set_zoom_factor(want);
-            self.zoom_pending = true;
-        } else if self.zoom_pending {
-            self.zoom_pending = false;
-            ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(egui::vec2(
-                ui::MAIN_W,
-                ui::MAIN_H,
-            )));
-            self.resize_window(ctx);
-            self.zoom_settle = Some(now + ZOOM_SETTLE);
-        }
-        self.remember_window(ctx);
+        self.sync_zoom(ctx, now);
         // Without a database or after a failed playlist load, playlists are never
         // saved, so ignore their flag.
         if self.cfg_changed.is_none()
@@ -874,10 +909,8 @@ impl eframe::App for App {
         // Animation rate only when visible; a minimized window still ticks
         // slowly for MPRIS position updates and pending saves.
         let minimized = ctx.input(|i| i.viewport().minimized == Some(true));
-        if animates(playing, video, self.spectrum.is_idle()) && !minimized {
-            ctx.request_repaint_after(Duration::from_secs_f32(1.0 / self.cfg.animation_fps as f32));
-        } else if playing || self.cfg_changed.is_some() || !self.ui.toasts.is_empty() {
-            ctx.request_repaint_after(Duration::from_millis(250));
+        if let Some(delay) = self.repaint_delay(minimized) {
+            ctx.request_repaint_after(delay);
         }
     }
 
@@ -1019,6 +1052,15 @@ mod tests {
     use super::*;
     use crate::playlist::Move;
     use egui::{Key, Modifiers};
+
+    #[test]
+    fn settling_keeps_frames_coming() {
+        let (mut app, _ports) = App::for_test(Config::default(), None);
+        assert!(app.window_settling());
+        assert_eq!(app.repaint_delay(false), Some(Duration::from_millis(250)));
+        app.zoom_settle = None;
+        assert_eq!(app.repaint_delay(false), None);
+    }
 
     #[test]
     fn expand_roots_expands_each_root_in_order() {
