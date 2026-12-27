@@ -126,3 +126,11 @@ why: The user asked for a limit. 4 equals MAX_HUNG, the unanswered probes the ap
 evidence: measured: with null outputs each stuck core costs about 3 MB and 11 threads (libmpv 0.42)
 result: open
 
+## 2026-12-27T18:49:04Z — Bronnikov Aleksandr
+
+phase: -
+decision: Stuck means: a close that has not returned within its 500 ms wait. Every close is counted while it runs, and the count is only read when a new core would be created.
+why: The UI thread waits during those 500 ms, so a normal close is never seen as stuck, and a core that finishes later stops counting by itself.
+evidence: inferred: only the UI thread closes cores and reads the count
+result: open
+
