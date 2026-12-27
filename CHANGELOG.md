@@ -28,6 +28,9 @@
   red frame; confirmations such as "Saved …" have a neutral one.
 - `.mkv` and `.webm` files now show their length in the playlist, and desktop media controls get it
   too. For `.webm` files already in the library, use Settings > Library > Re-read all tags once.
+- The bitrate of an mp4 video now counts only its sound, with the video window on or off;
+  before, it also counted the picture. For files already in the library, use Settings >
+  Library > Re-read all tags once.
 
 ## 0.6.1 — 2026-12-24
 

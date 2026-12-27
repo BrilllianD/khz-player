@@ -392,16 +392,10 @@ impl Decoder {
             .map_err(|e| anyhow!("unsupported codec: {e}"))?;
         // An mp4's sample table leaves out video, cover art and the container. It counts the
         // whole media, also what an edit crops away.
-        let media = time_base
-            .zip(track.duration)
-            .and_then(|(tb, d)| tb.calc_duration(d))
-            .and_then(|t| Duration::try_from_secs_f64(t.as_secs_f64()).ok());
+        let media = trak.and_then(|t| t.media);
         let (bytes, span) =
             bitrate_source(trak.and_then(|t| t.sample_bytes), media, size, duration);
-        let kbps = span
-            .filter(|d| d.as_secs_f64() > 0.5)
-            .map(|d| (bytes as f64 * 8.0 / d.as_secs_f64() / 1000.0).round() as u32)
-            .filter(|&k| k > 0);
+        let kbps = span.and_then(|d| average_kbps(bytes, d));
         let codec = path
             .extension()
             .and_then(|e| e.to_str())
@@ -729,6 +723,27 @@ fn sanitize(s: &mut [f32]) {
             *x = 0.0;
         }
     }
+}
+
+/// Average rate of `bytes` over `span`; `None` for half a second or less and when it rounds to 0.
+fn average_kbps(bytes: u64, span: Duration) -> Option<u32> {
+    Some(span.as_secs_f64())
+        .filter(|&s| s > 0.5)
+        .map(|s| (bytes as f64 * 8.0 / s / 1000.0).round() as u32)
+        .filter(|&k| k > 0)
+}
+
+/// Average kbps of the first audio track of a plain mp4, as `Decoder` reports it. Blocking
+/// file I/O.
+pub(crate) fn mp4_audio_kbps(path: &Path) -> Option<u32> {
+    let mut file = File::open(path).ok()?;
+    if !is_regular_file(&file) {
+        return None;
+    }
+    let len = file.metadata().ok()?.len();
+    // The first trak only: a later one would give another track's rate.
+    let trak = super::mp4::audio_traks(&mut file, len).into_iter().next()?;
+    average_kbps(trak.sample_bytes?, trak.media?)
 }
 
 /// The byte count and time span that the average bitrate divides: the sample bytes over the whole
@@ -1540,6 +1555,14 @@ mod tests {
         assert_eq!(bitrate_source(Some(800), media, 900, edited), (800, media));
         assert_eq!(bitrate_source(Some(800), None, 900, edited), (900, edited));
         assert_eq!(bitrate_source(None, media, 900, edited), (900, edited));
+    }
+
+    #[test]
+    fn average_kbps_limits() {
+        let second = Duration::from_secs(1);
+        assert_eq!(average_kbps(16_000, second), Some(128));
+        assert_eq!(average_kbps(16_000, second / 2), None);
+        assert_eq!(average_kbps(1, second * 10), None);
     }
 
     /// Copy of the mp4 at `p` with the duration of its one-entry `elst` mapped by `f`.

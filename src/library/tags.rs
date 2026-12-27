@@ -216,7 +216,13 @@ pub fn read(path: &Path) -> Track {
         let ms = crate::audio::decoder::chain_duration(&links).as_millis();
         t.duration_ms = Some(u64::try_from(ms).unwrap_or(u64::MAX));
     }
-    t.bitrate = props.audio_bitrate().or(props.overall_bitrate());
+    // lofty's bitrate of an mp4 counts the picture too: ask for the audio track's own.
+    let audio = (tagged.file_type() == lofty::file::FileType::Mp4)
+        .then(|| crate::audio::decoder::mp4_audio_kbps(path))
+        .flatten();
+    t.bitrate = audio
+        .or_else(|| props.audio_bitrate())
+        .or_else(|| props.overall_bitrate());
     t.sample_rate = props.sample_rate();
     t.channels = props.channels();
     if let Some(tag) = tagged.primary_tag().or_else(|| tagged.first_tag()) {
@@ -553,6 +559,91 @@ mod tests {
         std::fs::write(&text, b"not a video").unwrap();
         let t = super::read(&text);
         assert_eq!(t.duration_ms, None);
+        assert!(matches!(t.meta, Meta::Read { .. }), "{:?}", t.meta);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn mp4_bitrate_is_the_decoders() {
+        use crate::audio::decoder::fixtures::{ffmpeg_fixture, mp4_extra_tracks};
+        use crate::audio::decoder::{Decoder, mp4_audio_kbps};
+        let same = |p: &Path| {
+            let kbps = Decoder::open(p).unwrap().info.kbps;
+            assert!(kbps.is_some(), "{}", p.display());
+            assert_eq!(read(p).bitrate, kbps, "{}", p.display());
+            kbps
+        };
+        let sine = "sine=frequency=440:sample_rate=48000:duration=4";
+        let two = [
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=size=320x240:rate=25:duration=4",
+            "-f",
+            "lavfi",
+            "-i",
+            "anoisesrc=sample_rate=48000:duration=4",
+            "-f",
+            "lavfi",
+            "-i",
+            "anoisesrc=sample_rate=48000:duration=4",
+            "-map",
+            "0:v",
+            "-map",
+            "1:a",
+            "-map",
+            "2:a",
+            "-c:v",
+            "mpeg4",
+            "-c:a",
+            "aac",
+            "-b:a:0",
+            "64k",
+            "-b:a:1",
+            "192k",
+        ];
+        let Some(video) = mp4_extra_tracks("row-kbps.mp4") else {
+            return;
+        };
+        same(&video);
+        let m4a = ["-f", "lavfi", "-i", sine, "-c:a", "aac"];
+        let Some(audio) = ffmpeg_fixture(&m4a, "row-kbps.m4a") else {
+            return;
+        };
+        same(&audio);
+        let Some(tracks) = ffmpeg_fixture(&two, "row-kbps-two.mp4") else {
+            return;
+        };
+        let first = same(&tracks);
+        assert!(first.is_some_and(|k| k < 100), "{first:?}");
+
+        let mut fragmented = two.to_vec();
+        fragmented.extend(["-movflags", "frag_keyframe+empty_moov"]);
+        let Some(fragmented) = ffmpeg_fixture(&fragmented, "row-kbps-frag.mp4") else {
+            return;
+        };
+        assert_eq!(mp4_audio_kbps(&fragmented), None);
+        read(&fragmented);
+        for p in [video, audio, tracks, fragmented] {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+
+    #[test]
+    fn cut_mp4_still_makes_a_row() {
+        use crate::audio::decoder::fixtures::mp4_extra_tracks;
+        let Some(p) = mp4_extra_tracks("row-cut.mp4") else {
+            return;
+        };
+        let data = std::fs::read(&p).unwrap();
+        let _ = std::fs::remove_file(&p);
+        let moov = data.windows(4).position(|w| w == b"moov").unwrap() - 4;
+        let size = u32::from_be_bytes(data[moov..moov + 4].try_into().unwrap()) as usize;
+        let dir = crate::config::test_dir("tags-cut-mp4");
+        let cut = dir.join("cut.mp4");
+        std::fs::write(&cut, &data[..moov + size / 2]).unwrap();
+        let t = read(&cut);
+        assert_eq!(t.path, cut);
         assert!(matches!(t.meta, Meta::Read { .. }), "{:?}", t.meta);
         std::fs::remove_dir_all(dir).unwrap();
     }

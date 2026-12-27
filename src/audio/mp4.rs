@@ -2,15 +2,44 @@
 //! each seek and fails the whole seek when a shorter track (chapters, video) has no sample at
 //! the target, so the `trak` boxes of such tracks are served as `free` boxes, which it skips.
 //! Also reads the audio traks' edit lists, which Symphonia parses but does not apply, and the
-//! total size of their samples.
+//! total size and length of their samples.
 
 use std::io::{Read, Seek, SeekFrom};
+use std::time::Duration;
 
 use symphonia::core::io::MediaSource;
 
 const FREE: &[u8; 4] = b"free";
 /// Largest read of a sample or edit table, whatever size the file claims for it.
 const BLOCK: usize = 64 * 1024;
+/// Most that one `audio_traks` scan reads, as `Budget` counts it.
+const SCAN_BUDGET: u64 = 64 * 1024 * 1024;
+/// The least a read costs: a box walk pays for the number of its reads, not for their bytes,
+/// so a file of tiny boxes must run out of budget as fast as one of large tables.
+const MIN_CHARGE: u64 = 4096;
+
+/// `inner`, whose reads fail once they have cost more than `left`.
+struct Budget<R> {
+    inner: R,
+    left: u64,
+}
+
+impl<R: Read> Read for Budget<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let cost = (buf.len() as u64).max(MIN_CHARGE);
+        self.left = self
+            .left
+            .checked_sub(cost)
+            .ok_or_else(|| std::io::Error::other("mp4 scan budget spent"))?;
+        self.inner.read(buf)
+    }
+}
+
+impl<R: Seek> Seek for Budget<R> {
+    fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+        self.inner.seek(pos)
+    }
+}
 
 struct BoxHead {
     kind: [u8; 4],
@@ -125,12 +154,19 @@ pub(crate) struct AudioTrak {
     pub edit: Option<Edit>,
     /// Sum of the `stsz` sample sizes; `None` without a readable non-empty `stsz`.
     pub sample_bytes: Option<u64>,
+    /// Length of all samples: the `stts` sum over the `mdhd` timescale; `None` when unreadable
+    /// or zero.
+    pub media: Option<Duration>,
 }
 
 /// Every `soun` trak of a non-fragmented mp4, in file order. Empty when the file is not one or
-/// its box tree is invalid.
+/// its box tree is invalid. Stops reading at `SCAN_BUDGET`.
 pub(crate) fn audio_traks<R: Read + Seek>(r: &mut R, len: u64) -> Vec<AudioTrak> {
-    scan_audio_traks(r, len).unwrap_or_default()
+    let mut r = Budget {
+        inner: r,
+        left: SCAN_BUDGET,
+    };
+    scan_audio_traks(&mut r, len).unwrap_or_default()
 }
 
 fn scan_audio_traks<R: Read + Seek>(r: &mut R, len: u64) -> Option<Vec<AudioTrak>> {
@@ -156,10 +192,12 @@ fn scan_audio_traks<R: Read + Seek>(r: &mut R, len: u64) -> Option<Vec<AudioTrak
         };
         let edit = movie_scale.and_then(|movie| edit(r, &b, movie));
         let sample_bytes = sample_bytes(r, &b);
+        let media = media_length(r, &b);
         traks.push(AudioTrak {
             id,
             edit,
             sample_bytes,
+            media,
         });
     }
     Some(traks)
@@ -221,22 +259,58 @@ fn sample_bytes<R: Read + Seek>(r: &mut R, trak: &BoxHead) -> Option<u64> {
     if size != 0 {
         return Some(u64::from(size) * u64::from(count));
     }
-    let table = u64::from(count) * 4;
-    if table > (stsz.end - stsz.start - stsz.header).checked_sub(12)? {
+    table_sum(r, &stsz, 12, count, |e: [u8; 4]| {
+        Some(u64::from(u32::from_be_bytes(e)))
+    })
+}
+
+/// Length of the trak's samples from `stts`: entries of a sample count and the duration of each
+/// of those, in `mdhd` ticks.
+fn media_length<R: Read + Seek>(r: &mut R, trak: &BoxHead) -> Option<Duration> {
+    let mdhd = descend(r, trak, &[b"mdia", b"mdhd"])?;
+    let scale = u64::from(timescale(r, &mdhd)?);
+    let stts = descend(r, trak, &[b"mdia", b"minf", b"stbl", b"stts"])?;
+    if field::<1, _>(r, &stts, 0)? != [0] {
         return None;
     }
-    r.seek(SeekFrom::Start(stsz.start + stsz.header + 12))
-        .ok()?;
+    let count = u32::from_be_bytes(field(r, &stts, 4)?);
+    let ticks = table_sum(r, &stts, 8, count, |e: [u8; 8]| {
+        let [a, b, c, d, e, f, g, h] = e;
+        let count = u64::from(u32::from_be_bytes([a, b, c, d]));
+        count.checked_mul(u64::from(u32::from_be_bytes([e, f, g, h])))
+    })?;
+    if ticks == 0 {
+        return None;
+    }
+    // Truncates as Symphonia does.
+    let nanos = (ticks % scale) * 1_000_000_000 / scale;
+    Some(Duration::new(ticks / scale, nanos as u32))
+}
+
+/// Sum of `value` over the `count` entries of `N` bytes at payload offset `at` of `b`; `None`
+/// when they do not fit in the box or the sum overflows. `N` must divide `BLOCK`.
+fn table_sum<const N: usize, R: Read + Seek>(
+    r: &mut R,
+    b: &BoxHead,
+    at: u64,
+    count: u32,
+    value: impl Fn([u8; N]) -> Option<u64>,
+) -> Option<u64> {
+    let table = u64::from(count) * N as u64;
+    if table > (b.end - b.start - b.header).checked_sub(at)? {
+        return None;
+    }
+    r.seek(SeekFrom::Start(b.start + b.header + at)).ok()?;
     let mut block = vec![0u8; BLOCK];
     let (mut left, mut sum) = (table, 0u64);
     while left > 0 {
         let n = left.min(BLOCK as u64);
         let bytes = &mut block[..n as usize];
         r.read_exact(bytes).ok()?;
-        let (entries, _) = bytes.as_chunks::<4>();
-        sum = entries.iter().try_fold(sum, |sum, &e| {
-            sum.checked_add(u64::from(u32::from_be_bytes(e)))
-        })?;
+        let (entries, _) = bytes.as_chunks::<N>();
+        sum = entries
+            .iter()
+            .try_fold(sum, |sum, &e| sum.checked_add(value(e)?))?;
         left -= n;
     }
     Some(sum)
@@ -477,6 +551,7 @@ mod tests {
             id: 2,
             edit: None,
             sample_bytes: None,
+            media: None,
         }
     }
 
@@ -514,11 +589,13 @@ mod tests {
         len: u64,
         pos: u64,
         largest: usize,
+        reads: usize,
     }
 
     impl Read for Sparse {
         fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
             self.largest = self.largest.max(buf.len());
+            self.reads += 1;
             let n = (buf.len() as u64).min(self.len.saturating_sub(self.pos)) as usize;
             for (i, b) in buf[..n].iter_mut().enumerate() {
                 *b = self.data.get(self.pos as usize + i).copied().unwrap_or(0);
@@ -550,6 +627,87 @@ mod tests {
             data: file,
             pos: 0,
             largest: 0,
+            reads: 0,
+        }
+    }
+
+    /// `stts` of `(sample_count, sample_delta)` entries.
+    fn stts(entries: &[(u32, u32)]) -> Vec<u8> {
+        let mut b = vec![0u8; 4];
+        b.extend_from_slice(&(entries.len() as u32).to_be_bytes());
+        for &(count, delta) in entries {
+            b.extend_from_slice(&count.to_be_bytes());
+            b.extend_from_slice(&delta.to_be_bytes());
+        }
+        bx(b"stts", &b)
+    }
+
+    fn media_of(stbl: &[u8]) -> Option<Duration> {
+        let list = elst(0, &[(1000, 1024, 1)]);
+        let traks = audio(&movie(0, &sampled_trak(b"soun", 0, &list, stbl)));
+        assert_eq!(traks.len(), 1);
+        traks[0].media
+    }
+
+    #[test]
+    fn media_length_is_the_stts_sum() {
+        let ticks = |n: u64| Some(Duration::from_nanos(n * 1_000_000_000 / 48000));
+        assert_eq!(media_of(&stts(&[(3, 1024), (1, 512)])), ticks(3584));
+        assert_eq!(media_of(&[]), None);
+        assert_eq!(media_of(&stts(&[])), None);
+        assert_eq!(media_of(&stts(&[(0, 1024), (5, 0)])), None);
+        let mut versioned = stts(&[(3, 1024)]);
+        versioned[8] = 1;
+        assert_eq!(media_of(&versioned), None);
+        // Two entries claimed, one held: the second would be read from the next box.
+        let mut past = stts(&[(3, 1024)]);
+        past[12..16].copy_from_slice(&2u32.to_be_bytes());
+        past.extend(bx(b"free", &[1u8; 16]));
+        assert_eq!(media_of(&past), None);
+
+        let list = elst(0, &[(1000, 1024, 1)]);
+        let entries: Vec<(u32, u32)> = (0..50_000).map(|i| (1, i % 1000 + 1)).collect();
+        let f = movie(0, &sampled_trak(b"soun", 0, &list, &stts(&entries)));
+        let mut f = sparse(f, &[], 0);
+        let len = f.len;
+        let sum = entries.iter().map(|&(_, d)| u64::from(d)).sum();
+        assert_eq!(audio_traks(&mut f, len)[0].media, ticks(sum));
+        assert!(f.largest <= 64 * 1024, "read of {} bytes", f.largest);
+    }
+
+    #[test]
+    fn scan_of_endless_boxes_stops_at_the_budget() {
+        let empty = bx(b"free", &[]);
+        let mut f = bx(b"ftyp", b"isom0000");
+        f.extend(bx(b"moov", &empty.repeat(1_000_000)));
+        let mut f = sparse(f, &[], 0);
+        let len = f.len;
+        assert_eq!(audio_traks(&mut f, len), []);
+        assert!(f.reads <= 16_384, "{} reads", f.reads);
+    }
+
+    #[test]
+    fn damaged_mp4_never_panics() {
+        let mut stbl = stsz(0, 3, &[100, 200, 300]);
+        stbl.extend(stts(&[(3, 1024), (1, 512)]));
+        let list = elst(0, &[(1000, 1024, 1)]);
+        let whole = movie(0, &sampled_trak(b"soun", 0, &list, &stbl));
+        let scan = |data: Vec<u8>, what: &str| {
+            let mut f = sparse(data, &[], 0);
+            let len = f.len;
+            audio_traks(&mut f, len);
+            assert!(f.reads <= 16_384, "{what}: {} reads", f.reads);
+            assert!(f.largest <= 64 * 1024, "{what}: read of {}", f.largest);
+        };
+        for cut in 0..=whole.len() {
+            scan(whole[..cut].to_vec(), &format!("cut at {cut}"));
+        }
+        for at in 0..whole.len() {
+            for value in [0x00, 0x7f, 0xff] {
+                let mut f = whole.clone();
+                f[at] = value;
+                scan(f, &format!("byte {at} set to {value:#x}"));
+            }
         }
     }
 
