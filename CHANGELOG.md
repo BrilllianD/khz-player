@@ -9,6 +9,8 @@
   replace the saved window size when the window is tiled or does not fit the screen.
 - The titles of Settings and the other dialogs are readable: they were almost as dark as the
   dialog itself.
+- Opening a track on a network mount that does not answer no longer freezes the player: another
+  track can be played meanwhile.
 
 ## 0.6.2 — 2026-12-27
 

@@ -64,6 +64,18 @@ impl StallWatch {
 /// Result of a background open: (generation, path, decoder).
 type Prefetched = (u64, PathBuf, anyhow::Result<Decoder>);
 
+/// A picked file that is being opened on its own thread.
+/// Gain and token are `last_gain`, `last_token`; `then` is the state to enter once open.
+struct Opening {
+    id: u64,
+    path: PathBuf,
+    then: PlayerState,
+    at: Duration,
+}
+
+/// Result of opening a picked file: (id of the pick, path, decoder).
+type Opened = (u64, PathBuf, anyhow::Result<Decoder>);
+
 struct Current {
     decoder: Decoder,
     /// Tags of this track; `Shared` turns them into a factor on every `fill`.
@@ -94,12 +106,21 @@ struct Engine {
     /// When `state` last changed.
     state_since: Instant,
     cur: Option<Current>,
-    /// Path of the audible track, so Play after Stop restarts it.
+    /// Path of the audible track, or of the pick from the moment it starts to
+    /// open, so Play after Stop restarts it.
     last_path: Option<PathBuf>,
     /// ReplayGain tags of `last_path`.
     last_gain: ReplayGain,
     /// Token of the audible track.
     last_token: LoadToken,
+    /// The pick being opened; until it is, `cur` is `None`.
+    opening: Option<Opening>,
+    /// Id of the newest pick.
+    open_id: u64,
+    /// Opens of picked files report here; an id other than that of `opening`
+    /// was superseded and is dropped.
+    opened_tx: Sender<Opened>,
+    opened_rx: Receiver<Opened>,
     /// Seam for reopening `last_path` in the gapless window.
     reopen: fn(&Path) -> anyhow::Result<Decoder>,
     next: Option<(PathBuf, Decoder, ReplayGain, LoadToken)>,
@@ -148,23 +169,26 @@ pub fn run(
     repaint: egui::Context,
 ) {
     let mut e = Engine::new(events, shared, ring, repaint);
-    // The engine keeps a sender, so this never disconnects.
+    // The engine keeps the senders, so these never disconnect.
     let prefetched = e.prefetch_rx.clone();
+    let opened = e.opened_rx.clone();
     loop {
         // Only playback (or a gapless mark still to cross, for `PAUSE_SETTLE` after a
-        // pause) needs ticks; otherwise nothing changes until a command or a finished
-        // prefetch arrives. A mark crossed after the settle window is announced by the
-        // next command's `check_progress`.
+        // pause) and a file being opened need ticks; otherwise nothing changes until a
+        // command or a finished open arrives. A mark crossed after the settle window is
+        // announced by the next command's `check_progress`.
         let wake = if e.needs_tick(Instant::now()) {
             select! {
                 recv(rx) -> c => Wake::Command(c.ok()),
                 recv(prefetched) -> r => Wake::Prefetched(r.ok()),
+                recv(opened) -> r => Wake::Opened(r.ok()),
                 default(IDLE_WAIT) => Wake::Tick,
             }
         } else {
             select! {
                 recv(rx) -> c => Wake::Command(c.ok()),
                 recv(prefetched) -> r => Wake::Prefetched(r.ok()),
+                recv(opened) -> r => Wake::Opened(r.ok()),
             }
         };
         match wake {
@@ -184,6 +208,11 @@ pub fn run(
                     e.prefetched(r);
                 }
             }
+            Wake::Opened(r) => {
+                if let Some(r) = r {
+                    e.opened(r);
+                }
+            }
             Wake::Tick => {}
         }
         if e.state == PlayerState::Playing {
@@ -198,6 +227,7 @@ enum Wake {
     /// `None` when the command channel disconnected.
     Command(Option<Command>),
     Prefetched(Option<Prefetched>),
+    Opened(Option<Opened>),
     Tick,
 }
 
@@ -209,6 +239,7 @@ impl Engine {
 
     fn needs_tick(&self, now: Instant) -> bool {
         self.state == PlayerState::Playing
+            || self.opening.is_some()
             || (!self.transitions.is_empty()
                 && now.saturating_duration_since(self.state_since) < PAUSE_SETTLE)
     }
@@ -237,6 +268,7 @@ impl Engine {
         let out_rate = shared.out_rate();
         let speed = shared.speed();
         let (prefetch_tx, prefetch_rx) = crossbeam_channel::unbounded();
+        let (opened_tx, opened_rx) = crossbeam_channel::unbounded();
         Engine {
             events,
             shared,
@@ -251,6 +283,10 @@ impl Engine {
             last_path: None,
             last_gain: ReplayGain::default(),
             last_token: 0,
+            opening: None,
+            open_id: 0,
+            opened_tx,
+            opened_rx,
             reopen: Decoder::open,
             next: None,
             prefetch_tx,
@@ -362,34 +398,70 @@ impl Engine {
 
     /// Returns false on shutdown.
     fn handle(&mut self, cmd: Command) -> bool {
+        // While a file opens, these act on that pick.
+        if let Some(o) = self.opening.as_mut() {
+            match cmd {
+                Command::Play => {
+                    // As on a playing track, Play restarts a pick that will play.
+                    if o.then == PlayerState::Playing {
+                        o.at = Duration::ZERO;
+                    }
+                    o.then = PlayerState::Playing;
+                    // So that the next key press pauses.
+                    if self.state == PlayerState::Paused {
+                        self.set_state(PlayerState::Playing);
+                    }
+                    return true;
+                }
+                Command::Pause => {
+                    if o.then == PlayerState::Playing {
+                        o.then = PlayerState::Paused;
+                        if self.state == PlayerState::Playing {
+                            self.set_state(PlayerState::Paused);
+                        }
+                    }
+                    return true;
+                }
+                Command::Seek(pos) => {
+                    o.at = pos;
+                    return true;
+                }
+                Command::SeekRelMs(ms) => {
+                    let pos = o.at.as_millis() as i64 + ms;
+                    o.at = Duration::from_millis(pos.max(0) as u64);
+                    return true;
+                }
+                _ => {}
+            }
+        }
         match cmd {
             Command::Load {
                 path,
                 play,
                 gain,
                 token,
-            } => self.load(path, play, gain, token),
+            } => {
+                let then = if play {
+                    PlayerState::Playing
+                } else {
+                    PlayerState::Stopped
+                };
+                self.start_load(path, then, Duration::ZERO, gain, token);
+            }
             Command::Resume {
                 path,
                 at,
                 gain,
                 token,
-            } => {
-                self.load(path, false, gain, token);
-                if self.cur.is_some() {
-                    if !at.is_zero() {
-                        self.seek(at);
-                    }
-                    self.set_state(PlayerState::Paused);
-                }
-            }
+            } => self.start_load(path, PlayerState::Paused, at, gain, token),
             Command::Play => match self.state {
                 PlayerState::Paused => self.set_state(PlayerState::Playing),
                 PlayerState::Stopped => {
                     if self.cur.is_some() {
                         self.set_state(PlayerState::Playing);
                     } else if let Some(p) = self.last_path.clone() {
-                        self.load(p, true, self.last_gain, self.last_token);
+                        let (gain, token) = (self.last_gain, self.last_token);
+                        self.start_load(p, PlayerState::Playing, Duration::ZERO, gain, token);
                     }
                 }
                 PlayerState::Playing => {
@@ -460,50 +532,103 @@ impl Engine {
         Ok(())
     }
 
-    fn load(&mut self, path: PathBuf, play: bool, gain: ReplayGain, token: LoadToken) {
+    /// Silences the current track and opens the pick on its own thread: a
+    /// mount that does not answer must not stall the engine. `then` is the
+    /// state to enter once the file is open, `at` the position to start at.
+    fn start_load(
+        &mut self,
+        path: PathBuf,
+        then: PlayerState,
+        at: Duration,
+        gain: ReplayGain,
+        token: LoadToken,
+    ) {
         self.flush();
         self.cur = None;
         self.cancel_prefetch();
         self.eof = false;
-        let opened = guard(|| Decoder::open(&path)).and_then(|d| {
+        // Here, not when the file opens: the app seeks to restart the pick.
+        self.rebase(self.pushed_total);
+        self.last_path = Some(path.clone());
+        self.last_gain = gain;
+        self.last_token = token;
+        self.open_id += 1;
+        let id = self.open_id;
+        self.opening = Some(Opening {
+            id,
+            path: path.clone(),
+            then,
+            at,
+        });
+        let tx = self.opened_tx.clone();
+        let spawned = self.spawn_open("track-open", path.clone(), move |p, r| {
+            let _ = tx.send((id, p, r));
+        });
+        if let Err(e) = spawned {
+            self.opening = None;
+            self.load_failed(path, format!("spawn: {e}"), then == PlayerState::Playing);
+        }
+    }
+
+    /// The only place where a requested file becomes current. An answer to a
+    /// superseded or stopped pick is dropped.
+    fn opened(&mut self, (id, _, result): Opened) {
+        let Some(o) = self.opening.take_if(|o| o.id == id) else {
+            return;
+        };
+        let opened = result.and_then(|d| {
             let info = d.info.clone();
-            self.open_current(d, gain)?;
+            self.open_current(d, self.last_gain)?;
             Ok(info)
         });
         match opened {
             Ok(info) => {
                 self.rebase(self.pushed_total);
-                self.last_path = Some(info.path.clone());
-                self.last_gain = gain;
-                self.last_token = token;
-                self.emit(Event::Loaded { info, token });
-                self.set_state(if play {
-                    PlayerState::Playing
-                } else {
-                    PlayerState::Stopped
+                self.emit(Event::Loaded {
+                    info,
+                    token: self.last_token,
                 });
+                if !o.at.is_zero() {
+                    self.seek(o.at);
+                }
+                self.set_state(o.then);
             }
-            Err(e) => {
-                tracing::warn!("cannot play {}: {e:#}", path.display());
-                // Nothing audible: Play must not retry the failed file while
-                // the app still names the previous track. The flush dropped a
-                // pending speed mark, so publish the chain speed here.
-                self.rebase(self.pushed_total);
-                self.last_path = None;
-                self.last_gain = gain;
-                self.last_token = token;
-                self.set_state(PlayerState::Stopped);
-                self.emit(Event::LoadFailed {
-                    path,
-                    msg: format!("{e:#}"),
-                    play,
-                    token,
-                });
-            }
+            Err(e) => self.load_failed(o.path, format!("{e:#}"), o.then == PlayerState::Playing),
         }
     }
 
+    fn load_failed(&mut self, path: PathBuf, msg: String, play: bool) {
+        tracing::warn!("cannot play {}: {msg}", path.display());
+        // Nothing audible: Play must not retry the failed file while the app
+        // still names the previous track.
+        self.last_path = None;
+        self.set_state(PlayerState::Stopped);
+        self.emit(Event::LoadFailed {
+            path,
+            msg,
+            play,
+            token: self.last_token,
+        });
+    }
+
+    /// Opens `path` on a short-lived thread named `name` and hands the result to `done`.
+    fn spawn_open(
+        &mut self,
+        name: &str,
+        path: PathBuf,
+        done: impl FnOnce(PathBuf, anyhow::Result<Decoder>) + Send + 'static,
+    ) -> std::io::Result<()> {
+        std::thread::Builder::new()
+            .name(name.into())
+            .spawn(move || {
+                let r = guard(|| Decoder::open(&path));
+                done(path, r);
+            })
+            .map(drop)
+    }
+
     fn stop(&mut self) {
+        self.opening = None;
         self.flush();
         self.cur = None;
         self.cancel_prefetch();
@@ -846,15 +971,11 @@ impl Engine {
         self.pending_token = token;
         let generation = self.prefetch_gen;
         let tx = self.prefetch_tx.clone();
-        let p = path.clone();
-        let spawned = std::thread::Builder::new()
-            .name("prefetch".into())
-            .spawn(move || {
-                let r = guard(|| Decoder::open(&p));
-                let _ = tx.send((generation, p, r));
-            });
+        let spawned = self.spawn_open("prefetch", path.clone(), move |p, r| {
+            let _ = tx.send((generation, p, r));
+        });
         match spawned {
-            Ok(_) => self.pending = Some(path),
+            Ok(()) => self.pending = Some(path),
             Err(e) => tracing::warn!("spawn prefetch: {e}"),
         }
     }
@@ -1276,6 +1397,7 @@ mod tests {
                 gain: ReplayGain::default(),
                 token: 1,
             });
+            settle_load(&mut e);
             consume(&e, &mut ring_a, 0);
             events.try_iter().for_each(drop);
             let shared = e.shared.clone();
@@ -1403,6 +1525,34 @@ mod tests {
         (e, ev_rx, ring_rx)
     }
 
+    /// Delivers the answers of the opens, as the run loop would, until no pick is left.
+    fn settle_load(e: &mut Engine) {
+        while e.opening.is_some() {
+            let r = recv_opened(e);
+            e.opened(r);
+        }
+    }
+
+    /// Waits for the next open of a picked file to report (any id).
+    fn recv_opened(e: &Engine) -> Opened {
+        e.opened_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("open result")
+    }
+
+    impl Engine {
+        /// A pick and its open, in one step.
+        fn load(&mut self, path: PathBuf, play: bool, gain: ReplayGain, token: LoadToken) {
+            let then = if play {
+                PlayerState::Playing
+            } else {
+                PlayerState::Stopped
+            };
+            self.start_load(path, then, Duration::ZERO, gain, token);
+            settle_load(self);
+        }
+    }
+
     /// Waits for the next background open to report (any generation).
     fn recv_prefetch(e: &Engine) -> Prefetched {
         e.prefetch_rx
@@ -1514,6 +1664,284 @@ mod tests {
                 .any(|ev| matches!(ev, Event::Advanced { .. }))
         );
         assert_eq!(e.last_path.as_ref(), Some(&c));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn the_last_pick_wins_in_any_order() {
+        let dir = crate::config::test_dir("engine-last-pick");
+        let [a, b] = ["a.wav", "b.wav"].map(|n| dir.join(n));
+        for p in [&a, &b] {
+            crate::library::scanner::tests::write_wav(p, 8000);
+        }
+        let load = (PlayerState::Playing, Duration::ZERO);
+        let resume = (PlayerState::Paused, Duration::from_millis(500));
+        for (first, second) in [(load, load), (resume, load), (load, resume)] {
+            for newest_first in [false, true] {
+                let (mut e, events, _ring) = test_engine();
+                let gain = ReplayGain::default();
+                e.start_load(a.clone(), first.0, first.1, gain, 1);
+                e.start_load(b.clone(), second.0, second.1, gain, 2);
+                let mut results = [recv_opened(&e), recv_opened(&e)];
+                results.sort_by_key(|r| r.0);
+                if newest_first {
+                    results.reverse();
+                }
+                for r in results {
+                    e.opened(r);
+                }
+                let loaded: Vec<LoadToken> = events
+                    .try_iter()
+                    .filter_map(|ev| match ev {
+                        Event::Loaded { token, .. } => Some(token),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(loaded, [2], "newest first: {newest_first}");
+                assert_eq!(e.cur.as_ref().map(|c| &c.decoder.info.path), Some(&b));
+                assert_eq!(e.state, second.0);
+                assert!(e.opening.is_none());
+            }
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_pick_during_a_join_silences_it() {
+        let dir = crate::config::test_dir("engine-pick-during-join");
+        let [a, b, c] = ["a.wav", "b.wav", "c.wav"].map(|n| dir.join(n));
+        for p in [&a, &b, &c] {
+            crate::library::scanner::tests::write_wav(p, 800);
+        }
+        let (mut e, events, mut ring) = test_engine();
+        e.load(a, true, ReplayGain::default(), 1);
+        consume(&e, &mut ring, 0);
+        prefetch_now(&mut e, b);
+        e.fill();
+        assert_eq!(e.transitions.len(), 1);
+        events.try_iter().for_each(drop);
+
+        e.start_load(
+            c,
+            PlayerState::Playing,
+            Duration::ZERO,
+            ReplayGain::default(),
+            3,
+        );
+        let pushed = e.pushed_total;
+        for _ in 0..50 {
+            e.fill();
+            e.check_progress();
+            consume(&e, &mut ring, 777);
+        }
+        let evs: Vec<Event> = events.try_iter().collect();
+        assert!(
+            !evs.iter()
+                .any(|ev| matches!(ev, Event::Advanced { .. } | Event::TrackEnded { .. })),
+            "{evs:?}"
+        );
+        assert_eq!(e.pushed_total, pushed);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A named pipe with no writer blocks the open thread, as a hung mount does.
+    #[cfg(unix)]
+    #[test]
+    fn a_blocked_open_does_not_block_the_engine() {
+        let dir = crate::config::test_dir("engine-hung-fifo");
+        let pipe = dir.join("pipe.wav");
+        let made = std::process::Command::new("mkfifo")
+            .arg(&pipe)
+            .status()
+            .is_ok_and(|s| s.success());
+        if !made {
+            return;
+        }
+        let path = dir.join("t.wav");
+        crate::library::scanner::tests::write_wav(&path, 8000 * 4);
+        let load = |path: &Path, token| Command::Load {
+            path: path.to_path_buf(),
+            play: true,
+            gain: ReplayGain::default(),
+            token,
+        };
+
+        let t = spawn_engine();
+        t.tx.send(load(&pipe, 1)).unwrap();
+        t.tx.send(load(&path, 2)).unwrap();
+        wait_for(
+            &t.events,
+            |e| matches!(e, Event::Loaded { token: 2, .. }),
+            5,
+        );
+        wait_until(|| t.pos() > Duration::ZERO, 5);
+        t.finish(true);
+
+        // Quit while a file hangs.
+        let t = spawn_engine();
+        t.tx.send(load(&pipe, 1)).unwrap();
+        t.finish(true);
+
+        // Frees the open threads. Read and write: a write-only open would block if
+        // neither had reached its `open` yet.
+        drop(
+            std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&pipe)
+                .unwrap(),
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Starts opening `path` to play, with no offset.
+    fn pick(e: &mut Engine, path: &Path, token: LoadToken) {
+        e.start_load(
+            path.to_path_buf(),
+            PlayerState::Playing,
+            Duration::ZERO,
+            ReplayGain::default(),
+            token,
+        );
+    }
+
+    #[test]
+    fn play_pause_and_seek_apply_to_the_opening_file() {
+        let dir = crate::config::test_dir("engine-opening-commands");
+        let path = dir.join("t.wav");
+        crate::library::scanner::tests::write_wav(&path, 8000 * 4);
+        let seeked = |evs: &[Event]| -> Vec<Duration> {
+            evs.iter()
+                .filter_map(|ev| match ev {
+                    Event::Seeked { pos, .. } => Some(*pos),
+                    _ => None,
+                })
+                .collect()
+        };
+        // Sends `cmds` while the file opens, then delivers the answer.
+        let run = |cmds: Vec<Command>| {
+            let (mut e, events, _ring) = test_engine();
+            pick(&mut e, &path, 1);
+            for c in cmds {
+                assert!(e.handle(c));
+            }
+            settle_load(&mut e);
+            let evs: Vec<Event> = events.try_iter().collect();
+            assert!(e.cur.is_some(), "{evs:?}");
+            (e.state, seeked(&evs))
+        };
+        assert_eq!(run(vec![Command::Pause]), (PlayerState::Paused, vec![]));
+        assert_eq!(
+            run(vec![Command::Pause, Command::Play]),
+            (PlayerState::Playing, vec![])
+        );
+        let at = Duration::from_millis(1500);
+        assert_eq!(
+            run(vec![
+                Command::Seek(Duration::from_secs(1)),
+                Command::SeekRelMs(500),
+            ]),
+            (PlayerState::Playing, vec![at])
+        );
+        assert_eq!(
+            run(vec![
+                Command::Seek(Duration::from_secs(1)),
+                Command::SeekRelMs(-5000),
+            ]),
+            (PlayerState::Playing, vec![])
+        );
+        // Pause keeps the seek; Play on a playing pick clears it.
+        assert_eq!(
+            run(vec![Command::Seek(at), Command::Pause]),
+            (PlayerState::Paused, vec![at])
+        );
+        assert_eq!(
+            run(vec![Command::Seek(at), Command::Play]),
+            (PlayerState::Playing, vec![])
+        );
+
+        // Over a playing track the state follows the key at once, so that the
+        // next press does the opposite.
+        let (mut e, events, _ring) = test_engine();
+        e.load(path.clone(), true, ReplayGain::default(), 1);
+        pick(&mut e, &path, 2);
+        e.handle(Command::Pause);
+        assert_eq!(e.state, PlayerState::Paused);
+        e.handle(Command::Play);
+        assert_eq!(e.state, PlayerState::Playing);
+        settle_load(&mut e);
+        assert_eq!(e.state, PlayerState::Playing);
+
+        events.try_iter().for_each(drop);
+        let missing = dir.join("missing.wav");
+        pick(&mut e, &missing, 3);
+        e.handle(Command::Pause);
+        settle_load(&mut e);
+        let evs: Vec<Event> = events.try_iter().collect();
+        assert!(
+            evs.iter().any(|ev| matches!(
+                ev,
+                Event::LoadFailed { path, play: false, token: 3, .. } if *path == missing
+            )),
+            "{evs:?}"
+        );
+        assert_eq!(e.state, PlayerState::Stopped);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn stop_drops_the_opening_file() {
+        let dir = crate::config::test_dir("engine-opening-stop");
+        let path = dir.join("t.wav");
+        crate::library::scanner::tests::write_wav(&path, 8000);
+        let (mut e, events, _ring) = test_engine();
+        pick(&mut e, &path, 7);
+        e.handle(Command::Stop);
+        let r = recv_opened(&e);
+        e.opened(r);
+        let evs: Vec<Event> = events.try_iter().collect();
+        assert!(
+            !evs.iter().any(|ev| matches!(ev, Event::Loaded { .. })),
+            "{evs:?}"
+        );
+        assert!(e.cur.is_none());
+        assert_eq!(e.state, PlayerState::Stopped);
+
+        e.handle(Command::Play);
+        assert_eq!(e.opening.as_ref().map(|o| &o.path), Some(&path));
+        settle_load(&mut e);
+        let evs: Vec<Event> = events.try_iter().collect();
+        assert!(
+            evs.iter()
+                .any(|ev| matches!(ev, Event::Loaded { token: 7, .. })),
+            "{evs:?}"
+        );
+        assert_eq!(e.state, PlayerState::Playing);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn speed_and_output_changes_reach_the_opening_file() {
+        let dir = crate::config::test_dir("engine-opening-output");
+        let path = dir.join("t.wav");
+        crate::library::scanner::tests::write_wav(&path, 8000);
+        let (mut e, events, _ring) = test_engine();
+        pick(&mut e, &path, 1);
+        e.handle(Command::SetSpeed(1.5));
+        let (ring, mut ring_rx) = rtrb::RingBuffer::new(44100 * 2 * 3 / 10);
+        e.handle(Command::SetOutput {
+            ring,
+            rate: 44100,
+            generation: 0,
+        });
+        settle_load(&mut e);
+        assert_eq!(e.shared.speed(), 1.5);
+        assert_eq!(e.position(), Duration::ZERO);
+        let start = e.pushed_total;
+        run_to_end(&mut e, &events, &mut ring_rx);
+        // 1 s of file at speed 1.5 and 44.1 kHz.
+        let frames = e.pushed_total - start;
+        assert!((frames - 29_400).abs() < 300, "{frames} frames");
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -5489,6 +5917,7 @@ mod tests {
             token: 2,
         });
         assert!(more);
+        settle_load(&mut e);
         let evs: Vec<Event> = events.try_iter().collect();
         assert!(
             evs.iter()
@@ -5715,6 +6144,7 @@ mod tests {
             gain: ReplayGain::default(),
             token: 1,
         });
+        settle_load(&mut e);
         assert_eq!(seeked(&events), [Duration::from_millis(3500)]);
         assert_eq!(e.state, PlayerState::Paused);
 

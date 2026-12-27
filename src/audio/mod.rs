@@ -103,6 +103,9 @@ pub enum SpeedMode {
 
 #[derive(Debug)]
 pub enum Command {
+    /// Silences the current track and opens `path` in the background; `Loaded`
+    /// or `LoadFailed` follows unless a newer pick or `Stop` drops this one.
+    /// Until then `Play`, `Pause` and seeks act on this file.
     Load {
         path: PathBuf,
         play: bool,
@@ -162,7 +165,8 @@ pub enum Event {
         token: LoadToken,
     },
     /// `Load`/`Resume` could not open the file; `play` is whether playback
-    /// was requested.
+    /// was requested, as of the answer: a `Pause` or `Play` sent while the file
+    /// was opening counts.
     LoadFailed {
         path: PathBuf,
         msg: String,
