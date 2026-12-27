@@ -84,6 +84,19 @@ pub struct ClickMods {
     pub shift: bool,
 }
 
+/// What `Playlist::remove` took out, for `Playlist::restore`.
+#[derive(Debug, Clone, Default)]
+pub struct Removed {
+    /// (index before the removal, track), ascending.
+    pub rows: Vec<(usize, Track)>,
+    /// (place in the queue, row index), both from before the removal; ascending by place.
+    queue: Vec<(usize, usize)>,
+    /// The current row, if it was removed.
+    current: Option<usize>,
+    /// The old `resume_at`, if its row was removed (after `clear`: always).
+    resume: Option<usize>,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Playlist {
     /// Database row id; `None` until first saved.
@@ -204,11 +217,25 @@ impl Playlist {
     /// If the current track is removed, `current` becomes `None` and the next
     /// track is the one that followed it. Afterwards one row stays selected
     /// and holds the cursor: the lowest removed index, clamped to the list.
-    pub fn remove(&mut self, indices: &BTreeSet<usize>) {
-        if indices.is_empty() {
-            return;
-        }
-        let lowest = *indices.first().expect("not empty");
+    /// Returns what went, for `restore`.
+    pub fn remove(&mut self, indices: &BTreeSet<usize>) -> Removed {
+        let Some(&lowest) = indices.first() else {
+            return Removed::default();
+        };
+        let n = self.tracks.len();
+        let gone = |i: &usize| *i < n && indices.contains(i);
+        let mut removed = Removed {
+            rows: Vec::new(),
+            queue: self
+                .queue
+                .iter()
+                .copied()
+                .enumerate()
+                .filter(|(_, q)| gone(q))
+                .collect(),
+            current: self.current.filter(gone),
+            resume: self.resume_at.filter(gone),
+        };
         let mut new_current = None;
         let mut resume_at = None;
         let mut kept = Vec::with_capacity(self.tracks.len());
@@ -222,6 +249,7 @@ impl Playlist {
                     resume_at = Some(kept.len());
                 }
                 new_index.push(None);
+                removed.rows.push((i, t));
                 continue;
             }
             if self.current == Some(i) {
@@ -251,6 +279,62 @@ impl Playlist {
             self.anchor = Some(c);
             self.selected = BTreeSet::from([c]);
         }
+        self.invalidate_shuffle();
+        self.dirty = true;
+        removed
+    }
+
+    /// Puts removed rows back into the list as it is now, at their old index or
+    /// at the end, and selects them. Current, queue and resume point move with
+    /// their tracks; the cursor and the anchor go to the first restored row.
+    pub fn restore(&mut self, removed: Removed) {
+        if removed.rows.is_empty() {
+            return;
+        }
+        let n = self.tracks.len();
+        let total = n + removed.rows.len();
+        // Merged in one pass: inserting row by row is quadratic after a large crop.
+        let mut present = std::mem::take(&mut self.tracks).into_iter().peekable();
+        let mut rows = removed.rows.into_iter().peekable();
+        let mut new_index = Vec::with_capacity(n);
+        // (old index, new index) of each removed row, ascending in both.
+        let mut back: Vec<(usize, usize)> = Vec::with_capacity(total - n);
+        self.tracks.reserve(total);
+        for pos in 0..total {
+            let due = present.peek().is_none();
+            if let Some((old, t)) = rows.next_if(|(old, _)| *old <= pos || due) {
+                back.push((old, pos));
+                self.tracks.push(t);
+            } else {
+                new_index.push(pos);
+                self.tracks.extend(present.next());
+            }
+        }
+        let restored = |old: usize| {
+            back.binary_search_by_key(&old, |&(o, _)| o)
+                .ok()
+                .map(|k| back[k].1)
+        };
+        let at = |i: usize| new_index.get(i).copied();
+        self.current = self.current.and_then(at);
+        self.queue = self.queue.iter().copied().filter_map(at).collect();
+        self.resume_at = self.resume_at.map(|r| at(r).unwrap_or(total));
+        for (place, row) in removed.queue {
+            if let Some(i) = restored(row) {
+                self.queue.insert(place.min(self.queue.len()), i);
+            }
+        }
+        if self.current.is_none() {
+            if let Some(c) = removed.current {
+                self.current = restored(c);
+                self.resume_at = None;
+            } else if let Some(r) = removed.resume {
+                self.resume_at = Some(restored(r).unwrap_or(r.min(total)));
+            }
+        }
+        self.selected = back.iter().map(|&(_, new)| new).collect();
+        self.cursor = self.selected.first().copied();
+        self.anchor = self.cursor;
         self.invalidate_shuffle();
         self.dirty = true;
     }
@@ -1425,6 +1509,138 @@ mod tests {
         p.remove(&[0, 1].into());
         assert_eq!(p.queue, VecDeque::from([2, 3]));
         assert_eq!(queued_paths_of(&p), ["/m/4.mp3", "/m/5.mp3"]);
+    }
+
+    #[test]
+    fn remove_reports_rows_queue_and_current() {
+        let mut p = pl(5);
+        p.set_current(3);
+        for i in [4, 3, 1] {
+            p.enqueue(i);
+        }
+        let r = p.remove(&[1, 3].into());
+        let rows: Vec<_> = r
+            .rows
+            .iter()
+            .map(|(i, t)| (*i, t.path.display().to_string()))
+            .collect();
+        assert_eq!(
+            rows,
+            [(1, "/m/1.mp3".to_string()), (3, "/m/3.mp3".to_string())]
+        );
+        assert_eq!(r.queue, [(1, 3), (2, 1)]);
+        assert_eq!(r.current, Some(3));
+        assert_eq!(r.resume, None);
+    }
+
+    /// Everything `restore` right after `remove` must give back.
+    type Before = (
+        Vec<PathBuf>,
+        Option<usize>,
+        VecDeque<usize>,
+        Option<usize>,
+        Option<usize>,
+    );
+
+    fn before(p: &mut Playlist) -> Before {
+        (
+            p.tracks.iter().map(|t| t.path.clone()).collect(),
+            p.current,
+            p.queue.clone(),
+            p.resume_at,
+            p.peek_next(Repeat::Off, false, true),
+        )
+    }
+
+    #[test]
+    fn restore_reverses_remove() {
+        // Rows 0 and 4 share a path.
+        let mut base = Playlist::new("t");
+        base.add([0, 1, 2, 3, 0].map(|i| Track::from_path(PathBuf::from(format!("/m/{i}.mp3")))));
+        for mask in 1u32..32 {
+            let rows: BTreeSet<usize> = (0..5).filter(|i| mask & (1 << i) != 0).collect();
+            for current in [None, Some(0), Some(1), Some(2), Some(3), Some(4)] {
+                for queue in [vec![], vec![3, 1]] {
+                    let mut p = base.clone();
+                    p.current = current;
+                    p.queue = queue.clone().into();
+                    let was = before(&mut p);
+                    let r = p.remove(&rows);
+                    p.restore(r);
+                    assert_eq!(
+                        before(&mut p),
+                        was,
+                        "rows {rows:?} current {current:?} queue {queue:?}"
+                    );
+                }
+            }
+        }
+        // The current row, then the row that would have played next.
+        for (first, second) in [(2, 2), (4, 3)] {
+            let mut p = base.clone();
+            p.set_current(first);
+            let was_first = before(&mut p);
+            let a = p.remove(&[first].into());
+            let was_second = before(&mut p);
+            let b = p.remove(&[second].into());
+            p.restore(b);
+            assert_eq!(before(&mut p), was_second, "current {first}");
+            p.restore(a);
+            assert_eq!(before(&mut p), was_first, "current {first}");
+        }
+    }
+
+    #[test]
+    fn restore_keeps_later_edits() {
+        // Tracks added after the removal stay.
+        let mut p = pl(5);
+        p.enqueue(4);
+        let r = p.remove(&[1, 3].into());
+        p.add(["/m/a.mp3", "/m/b.mp3"].map(|s| Track::from_path(PathBuf::from(s))));
+        p.dirty = false;
+        p.restore(r);
+        assert_eq!(names(&p), ["0", "1", "2", "3", "4", "a", "b"]);
+        assert_eq!(p.selected, [1, 3].into());
+        assert!(p.dirty);
+        assert_eq!(p.cursor, Some(1));
+        assert_eq!(p.anchor, Some(1));
+        assert_eq!(queued_paths_of(&p), ["/m/4.mp3"]);
+
+        // The list became shorter than the old indices.
+        let mut p = pl(5);
+        let r = p.remove(&[3, 4].into());
+        p.remove(&[0, 1].into());
+        p.restore(r);
+        assert_eq!(names(&p), ["2", "3", "4"]);
+
+        // Another row became current meanwhile.
+        let mut p = pl(5);
+        p.set_current(2);
+        let r = p.remove(&[2].into());
+        p.set_current(0);
+        p.restore(r);
+        assert_eq!(p.current, Some(0));
+        assert_eq!(p.resume_at, None);
+
+        // Everything removed.
+        let mut p = pl(3);
+        let r = p.remove(&[0, 1, 2].into());
+        p.restore(r);
+        assert_eq!(p.cursor, Some(0));
+        assert_eq!(p.anchor, Some(0));
+
+        // Nothing removed: nothing changes.
+        let mut p = pl(3);
+        p.click(2, ClickMods::default());
+        p.dirty = false;
+        for indices in [BTreeSet::new(), BTreeSet::from([7])] {
+            let r = p.clone().remove(&indices);
+            assert!(r.rows.is_empty());
+            p.restore(r);
+            assert_eq!(p.selected, [2].into());
+            assert_eq!(p.cursor, Some(2));
+            assert!(!p.dirty);
+        }
     }
 
     #[test]
