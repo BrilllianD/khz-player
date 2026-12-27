@@ -14,3 +14,11 @@ why: Reuses the one failure path of the app; 10 s leaves room for a disk that sp
 evidence: guess: 10 s was not measured; the app path is on_load_failed in src/app/events.rs
 result: open
 
+## 2026-12-27T14:42:38Z — Bronnikov Aleksandr
+
+phase: design
+decision: Stuck open threads are bounded to 8 plus one per further folder, picks and prefetches together; over that a pick waits and is reported at the deadline
+why: A flat limit would refuse healthy files after a dead share was skipped through; a mount lookup gets symlinked music folders wrong
+evidence: inferred: skip_failed walks the whole list, one open per track, after each failure
+result: open
+
