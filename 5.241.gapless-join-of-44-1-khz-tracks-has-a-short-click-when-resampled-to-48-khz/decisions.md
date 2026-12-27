@@ -22,3 +22,11 @@ why: Same effect with one borrow
 evidence: measured: successor_read_error_keeps_the_resampled_tail passes, red without the finish call
 result: open
 
+## 2026-12-27T02:02:52Z — Bronnikov Aleksandr
+
+phase: -
+decision: The mode case of the window-command test also counts all frames heard after the command
+why: The count from track_start stays 38400 when a mode change keeps the old chain and ring, so speed 1.25 alone did not catch the defect
+evidence: measured: with respeed disabled in set_speed_mode only the new assertion failed, 56148 frames heard
+result: open
+
