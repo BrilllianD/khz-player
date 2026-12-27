@@ -294,6 +294,7 @@ mod tests {
     use crate::config::{Config, LibraryView};
     use crate::library::Track;
     use crate::playlist::Playlist;
+    use crate::shortcuts::Action;
     use egui::{Event, PointerButton, Pos2, Rect, Vec2, vec2};
 
     #[test]
@@ -503,6 +504,200 @@ mod tests {
         assert_eq!(app.ui.seek_drag, None);
         assert_eq!(lcd(&mut app, &ctx, size), blank);
         assert_ne!(running, blank);
+    }
+
+    /// A window of `MAIN_W` x `MAIN_H` that plays a track of 200 s.
+    fn playing_200s() -> (App, crate::app::TestPorts, egui::Context, Vec2) {
+        let size = vec2(MAIN_W, MAIN_H);
+        let mut cfg = Config::default();
+        cfg.video.enabled = false;
+        let (mut app, ports) = App::for_test(cfg, None);
+        app.now = Some(crate::audio::TrackInfo {
+            path: "/nonexistent/khz/a.flac".into(),
+            sample_rate: 48_000,
+            channels: 2,
+            duration: Some(std::time::Duration::from_secs(200)),
+            kbps: None,
+            codec: String::new(),
+        });
+        app.state = crate::audio::PlayerState::Playing;
+        let ctx = themed(&mut app, size, 1.0);
+        (app, ports, ctx, size)
+    }
+
+    /// The popups among `found`: the only texts with a total after a slash.
+    fn popups(found: &[(String, Rect)]) -> Vec<(String, Rect)> {
+        let ours = |t: &str| t.ends_with(" / 3:20");
+        found.iter().filter(|(t, _)| ours(t)).cloned().collect()
+    }
+
+    fn popup_texts(found: &[(String, Rect)]) -> Vec<String> {
+        popups(found).into_iter().map(|(t, _)| t).collect()
+    }
+
+    #[test]
+    fn drag_shows_the_target_over_the_bar() {
+        let (mut app, ports, ctx, size) = playing_200s();
+        let found = texts(&mut app, &ctx, size, Vec::new());
+        let vol = found.iter().find(|(t, _)| t == "VOL").expect("VOL").1;
+        let y = vol.center().y + 25.0;
+        let at = |x: f32| Pos2::new(x, y);
+        let button = |pos, pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        // One frame at `time` seconds of input time.
+        let mut time = 10.0;
+        let mut frame = |app: &mut App, step: f64, events: Vec<Event>| {
+            time += step;
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+                time: Some(time),
+                events,
+                ..Default::default()
+            };
+            let out = ctx.run_ui(input, |ui| show(app, ui));
+            let found = painted_texts(&out);
+            out.drop_without_applying_deltas();
+            found
+        };
+        let seeks = || {
+            ports
+                .commands
+                .try_iter()
+                .filter(|c| matches!(c, crate::audio::Command::Seek(_)))
+                .count()
+        };
+
+        let start = at(100.0);
+        frame(&mut app, 0.1, vec![Event::PointerMoved(start)]);
+        frame(&mut app, 0.1, vec![button(start, true)]);
+        let middle = at(size.x / 2.0);
+        frame(&mut app, 0.1, vec![Event::PointerMoved(middle)]);
+        for _ in 0..10 {
+            frame(&mut app, 0.1, Vec::new());
+        }
+        let held = frame(&mut app, 0.1, Vec::new());
+        assert_eq!(popup_texts(&held), ["1:40 / 3:20"], "{held:?}");
+        let r = popups(&held)[0].1;
+        assert!(r.bottom() <= y - 7.0, "not above the bar: {r:?}");
+        assert!((r.center().x - size.x / 2.0).abs() <= 1.0, "{r:?}");
+        assert!(!has(&held, "1:40"), "{held:?}");
+        assert_eq!(seeks(), 0);
+
+        let released = frame(&mut app, 0.1, vec![button(middle, false)]);
+        assert_eq!(popup_texts(&released), [""; 0], "{released:?}");
+        assert_eq!(seeks(), 1);
+
+        frame(&mut app, 0.1, vec![Event::PointerGone]);
+        frame(&mut app, 0.1, vec![Event::PointerMoved(start)]);
+        frame(&mut app, 0.1, vec![button(start, true)]);
+        let clicked = frame(&mut app, 0.1, vec![button(start, false)]);
+        assert_eq!(popup_texts(&clicked), [""; 0], "{clicked:?}");
+        let after = frame(&mut app, 0.1, Vec::new());
+        assert_eq!(popup_texts(&after), [""; 0], "{after:?}");
+        assert_eq!(seeks(), 1);
+
+        // The popup over the VOL bar takes no click from it.
+        ports
+            .shared
+            .consumed
+            .store(60 * 48_000, std::sync::atomic::Ordering::Release);
+        app.dispatch(&ctx, Action::SeekRel(5000));
+        frame(&mut app, 0.1, vec![Event::PointerGone]);
+        let shown = frame(&mut app, 0.1, Vec::new());
+        let r = popups(&shown)[0].1;
+        // Inside both: the popup's text and the VOL bar, 16 points high around its label.
+        let pos = Pos2::new(r.center().x, r.top() + 1.0);
+        assert!(
+            pos.y < vol.center().y + 8.0 && pos.x < 36.0 + 170.0,
+            "{r:?}"
+        );
+        let before = app.cfg.volume;
+        frame(&mut app, 0.1, vec![Event::PointerMoved(pos)]);
+        frame(&mut app, 0.1, vec![button(pos, true)]);
+        frame(&mut app, 0.1, vec![button(pos, false)]);
+        assert_ne!(app.cfg.volume, before);
+    }
+
+    #[test]
+    fn keyboard_seek_shows_the_popup_for_a_second() {
+        use crate::audio::PlayerState;
+        use std::sync::atomic::Ordering;
+        use std::time::{Duration, Instant};
+
+        let (mut app, ports, ctx, size) = playing_200s();
+        let at = |secs: u64| {
+            ports
+                .shared
+                .consumed
+                .store(secs * 48_000, Ordering::Release);
+        };
+        let shown = |app: &mut App| popup_texts(&settle(app, &ctx, size, Vec::new(), 3));
+        let press = |app: &mut App| app.dispatch(&ctx, Action::SeekRel(5000));
+        let delay = |app: &mut App| {
+            let out = output(app, &ctx, size);
+            let d = out.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+            out.drop_without_applying_deltas();
+            d
+        };
+
+        at(60);
+        press(&mut app);
+        assert_eq!(shown(&mut app), ["1:00 / 3:20"]);
+        press(&mut app);
+        at(65);
+        assert_eq!(shown(&mut app), ["1:05 / 3:20"]);
+
+        // A held key: each press starts the second again.
+        let ago = |ms| Instant::now().checked_sub(Duration::from_millis(ms));
+        app.ui.seek_key_at = ago(900);
+        press(&mut app);
+        let age = app.ui.seek_key_at.expect("pressed").elapsed();
+        assert!(age < Duration::from_millis(100), "{age:?}");
+
+        app.ui.seek_key_at = ago(1000);
+        assert_eq!(shown(&mut app), [""; 0]);
+        assert_eq!(app.ui.seek_key_at, None);
+
+        app.state = PlayerState::Paused;
+        press(&mut app);
+        settle(&mut app, &ctx, size, Vec::new(), 5);
+        let d = delay(&mut app);
+        assert!(d <= Duration::from_millis(100), "{d:?}");
+        app.ui.seek_key_at = None;
+        settle(&mut app, &ctx, size, Vec::new(), 5);
+        let d = delay(&mut app);
+        assert!(d > Duration::from_millis(100), "{d:?}");
+
+        app.state = PlayerState::Stopped;
+        press(&mut app);
+        assert_eq!(shown(&mut app), [""; 0]);
+        assert_eq!(app.ui.seek_key_at, None);
+        app.state = PlayerState::Playing;
+
+        let duration = app.now.as_mut().and_then(|n| n.duration.take());
+        press(&mut app);
+        assert_eq!(shown(&mut app), [""; 0]);
+        assert_eq!(app.ui.seek_key_at, None);
+        app.now.as_mut().expect("loaded").duration = duration;
+
+        app.dispatch(&ctx, Action::SeekOrNext(1_000_000));
+        app.dispatch(&ctx, Action::SeekTo(Duration::from_secs(10)));
+        assert_eq!(app.ui.seek_key_at, None);
+
+        app.playlists = vec![Playlist::new("A")];
+        app.playlists[0].add([Track::from_path("/nonexistent/khz/new.flac".into())]);
+        app.active = 0;
+        app.play_index(0, 0);
+        app.tick_opening(Instant::now() + Duration::from_secs(1));
+        press(&mut app);
+        let found = settle(&mut app, &ctx, size, Vec::new(), 3);
+        assert!(has(&found, "Opening: 1. new"), "{found:?}");
+        assert_eq!(popup_texts(&found), [""; 0]);
+        assert_eq!(app.ui.seek_key_at, None);
     }
 
     #[test]

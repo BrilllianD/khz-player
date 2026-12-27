@@ -194,7 +194,7 @@ keys to the player.
 - Shift-click and Ctrl-click select ranges and single tracks.
 - Click the time display to switch between elapsed and remaining.
 - Click the speed mark (for example 1.25x, shown under the time when the speed is not 1x) to return to normal speed.
-- Hover over the seek bar to see the time under the pointer.
+- Hover over the seek bar to see the time under the pointer. Dragging it, or `←` and `→`, shows the new time and the total over the bar.
 - Scroll over the volume bar to change volume; double-click the balance bar to center it.
 - Drag the title strip to move the window.
 - Dropping files or folders onto the window adds them under X11 only; under

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Dragging the seek bar or seeking with `←` and `→` shows the new time and the track length
+  over the bar.
 - `Ctrl+Z` brings back the tracks last removed from a playlist: Del, crop, missing files,
   duplicates and Clear, up to 20 removals, until the player is closed. A deleted playlist and a
   playlist replaced from the library do not come back.

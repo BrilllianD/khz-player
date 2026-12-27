@@ -700,7 +700,10 @@ impl App {
                     self.play();
                 }
             }
-            Action::SeekRel(ms) => self.t_seek_rel(ms),
+            Action::SeekRel(ms) => {
+                self.ui.seek_key_at = Some(Instant::now());
+                self.t_seek_rel(ms);
+            }
             Action::VolumeDelta(d) => self.set_volume(self.cfg.volume + d),
             Action::CycleRepeat => self.set_repeat(self.cfg.repeat.cycle()),
             Action::ToggleShuffle => self.set_shuffle(!self.cfg.shuffle),

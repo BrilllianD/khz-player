@@ -51,6 +51,8 @@ pub struct UiState {
     pub info_cover: crate::ui::cover::CoverTexture,
     /// While dragging the seek bar: fraction 0..1.
     pub seek_drag: Option<f32>,
+    /// When a key last moved the position; the seek popup shows for `SEEK_POPUP` after it.
+    pub seek_key_at: Option<Instant>,
     /// While dragging the speed slider: the value it shows; applied on release.
     pub speed_drag: Option<f32>,
     /// While dragging the interface scale slider: the value it shows; applied on release.
@@ -87,6 +89,7 @@ impl Default for UiState {
             cover_tex: crate::ui::cover::CoverTexture::new("cover"),
             info_cover: crate::ui::cover::CoverTexture::new("info-cover"),
             seek_drag: None,
+            seek_key_at: None,
             speed_drag: None,
             scale_drag: None,
             speed_wait_since: None,

@@ -2,7 +2,7 @@
 
 use std::time::{Duration, Instant};
 
-use egui::{Align2, Color32, FontId, Id, Pos2, Rect, Sense, Ui, pos2, vec2};
+use egui::{Align2, Color32, FontId, Id, Pos2, Rect, Sense, Ui, Vec2, pos2, vec2};
 
 use super::widgets;
 use crate::app::{App, DownloadRow, DownloadState};
@@ -14,6 +14,8 @@ use crate::shortcuts::{Action, PAUSE_BUTTON};
 
 const PAD: f32 = 8.0;
 pub(super) const TITLE_H: f32 = 20.0;
+/// How long the seek popup stays after a keyboard seek.
+const SEEK_POPUP: Duration = Duration::from_secs(1);
 
 pub fn show(app: &mut App, ui: &mut Ui) {
     let r = ui.max_rect();
@@ -328,22 +330,38 @@ pub fn show(app: &mut App, ui: &mut Ui) {
         _ => 0.0,
     };
     let (sresp, s) = widgets::bar(ui, seek_r, frac, false, &theme);
-    if dur.is_some() && app.now.is_some() && app.state != PlayerState::Stopped {
+    let mut popup = None;
+    if let Some(d) = dur
+        && app.now.is_some()
+        && app.state != PlayerState::Stopped
+    {
         if let Some(f) = s {
             app.ui.seek_drag = Some(f);
         }
         if (sresp.drag_stopped() || (sresp.clicked() && !sresp.dragged()))
-            && let (Some(f), Some(d)) = (app.ui.seek_drag.take(), dur)
+            && let Some(f) = app.ui.seek_drag.take()
         {
             app.t_seek(d.mul_f32(f));
         }
-        if let Some(p) = sresp.hover_pos()
-            && let Some(d) = dur
+        if app.ui.seek_drag.is_none()
+            && let Some(p) = sresp.hover_pos()
         {
             sresp.on_hover_text_at_pointer(format_duration(seek_time_at(p.x, seek_r, d)));
         }
+        let rest = app
+            .ui
+            .seek_key_at
+            .and_then(|at| SEEK_POPUP.checked_sub(at.elapsed()))
+            .filter(|rest| !rest.is_zero() && !d.is_zero());
+        match rest {
+            // A paused player asks for no frame, and mpv's position arrives without one.
+            Some(rest) => ctx.request_repaint_after(rest.min(Duration::from_millis(100))),
+            None => app.ui.seek_key_at = None,
+        }
+        popup = seek_popup(app.ui.seek_drag, rest.is_some(), pos, d);
     } else {
         app.ui.seek_drag = None;
+        app.ui.seek_key_at = None;
     }
 
     // --- transport ---------------------------------------------------------
@@ -443,6 +461,46 @@ pub fn show(app: &mut App, ui: &mut Ui) {
     if open_files {
         app.open_dialog(Purpose::AddFiles);
     }
+
+    // Painted last, over the row above the bar. No widget, so it takes no clicks.
+    if let Some((frac, text)) = popup {
+        let p = ui.painter();
+        let galley = p.layout_no_wrap(text, FontId::monospace(11.0), theme.text_bright);
+        let x = seek_r.left() + frac * seek_r.width();
+        let boxed = popup_rect(x, seek_r, galley.size() + vec2(12.0, 6.0));
+        p.rect_filled(boxed, 0.0, theme.bg_darker);
+        p.rect_stroke(
+            boxed,
+            0.0,
+            egui::Stroke::new(1.0, theme.frame),
+            egui::StrokeKind::Inside,
+        );
+        p.galley(boxed.min + vec2(6.0, 3.0), galley, theme.text_bright);
+    }
+}
+
+/// Where the popup stands on the bar (0..1) and its text; `None` hides it.
+fn seek_popup(drag: Option<f32>, key: bool, pos: Duration, dur: Duration) -> Option<(f32, String)> {
+    if dur.is_zero() {
+        return None;
+    }
+    let (frac, at) = match drag {
+        Some(f) => (f, dur.mul_f32(f)),
+        None if key => {
+            let at = pos.min(dur);
+            (at.as_secs_f32() / dur.as_secs_f32(), at)
+        }
+        None => return None,
+    };
+    let text = format!("{} / {}", format_duration(at), format_duration(dur));
+    Some((frac, text))
+}
+
+/// The popup's box: centred on `x`, above the bar, moved inside the bar's ends.
+fn popup_rect(x: f32, bar: Rect, size: Vec2) -> Rect {
+    // Not `clamp`: it panics when the bar is narrower than the box.
+    let left = (x - size.x / 2.0).min(bar.right() - size.x).max(bar.left());
+    Rect::from_min_size(pos2(left, bar.top() - 2.0 - size.y), size)
 }
 
 /// Registers the window drag area and, while downloads are active, the
@@ -737,6 +795,40 @@ mod tests {
         let d = Some(secs(200));
         assert_eq!(time_text(false, false, secs(10), d, Some(0.25)), "0:50");
         assert_eq!(time_text(false, true, secs(10), d, Some(0.25)), "-2:30");
+    }
+
+    #[test]
+    fn seek_popup_rules() {
+        let text = |drag, key, pos, dur| seek_popup(drag, key, secs(pos), secs(dur));
+        let at = |frac, t: &str| Some((frac, t.to_string()));
+        // A drag shows its target, also while the key's second runs.
+        assert_eq!(text(Some(0.5), false, 10, 200), at(0.5, "1:40 / 3:20"));
+        assert_eq!(text(Some(0.5), true, 10, 200), at(0.5, "1:40 / 3:20"));
+        // A key shows the player's position.
+        assert_eq!(text(None, true, 50, 200), at(0.25, "0:50 / 3:20"));
+        // A position past the total is shown as the total.
+        assert_eq!(text(None, true, 250, 200), at(1.0, "3:20 / 3:20"));
+        // Neither, or no length.
+        assert_eq!(text(None, false, 50, 200), None);
+        assert_eq!(text(Some(0.5), false, 0, 0), None);
+        assert_eq!(text(None, true, 0, 0), None);
+    }
+
+    #[test]
+    fn popup_stays_inside_the_bar() {
+        let bar = Rect::from_min_max(pos2(8.0, 100.0), pos2(208.0, 114.0));
+        let size = vec2(80.0, 20.0);
+        let left = |x| popup_rect(x, bar, size).left();
+        assert_eq!(left(108.0), 68.0);
+        assert_eq!(left(8.0), 8.0);
+        assert_eq!(left(208.0), 128.0);
+        assert_eq!(popup_rect(108.0, bar, size).bottom(), 98.0);
+        assert_eq!(popup_rect(108.0, bar, size).size(), size);
+        // Narrower than the box: the left edge stays at the padding.
+        let narrow = Rect::from_min_max(pos2(8.0, 100.0), pos2(48.0, 114.0));
+        for x in [8.0, 28.0, 48.0] {
+            assert_eq!(popup_rect(x, narrow, size).left(), 8.0, "{x}");
+        }
     }
 
     fn row(state: DownloadState) -> DownloadRow {

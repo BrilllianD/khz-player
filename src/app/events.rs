@@ -384,6 +384,8 @@ impl App {
         self.now = Some(info);
         self.sync_title();
         self.ui.marquee_start = Instant::now();
+        // A seek popup of the old track would show the new one at 0:00.
+        self.ui.seek_key_at = None;
         self.ui.scroll_to = self
             .playlists
             .get(self.playing_list)
@@ -1209,6 +1211,14 @@ mod routing_tests {
                 _ => None,
             })
             .collect()
+    }
+
+    #[test]
+    fn a_track_start_drops_the_seek_popup() {
+        let (mut app, _ports) = App::for_test(Config::default(), None);
+        app.ui.seek_key_at = Some(Instant::now());
+        app.on_track_started(info("/m/next.opus"), true);
+        assert_eq!(app.ui.seek_key_at, None);
     }
 
     #[test]
