@@ -46,3 +46,11 @@ why: The user chose to stop on 2026-12-27; play false already means report and s
 evidence: inferred: on_load_failed in src/app/events.rs calls skip_failed only when play is set
 result: open
 
+## 2026-12-27T18:32:30Z — Bronnikov Aleksandr
+
+phase: -
+decision: The limit of 8 stuck open threads plus one per further folder stays, although nothing skips through a dead share any more
+why: A flat limit would still block healthy files in other folders after a few picks on a dead share
+evidence: inferred: each pick can add an open of its own and one of its successor
+result: open
+
