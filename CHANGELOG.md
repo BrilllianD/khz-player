@@ -15,7 +15,8 @@
 - With several files on a hung network mount, a video could play once as sound only, and a
   video that ended could replace the track just picked; both are fixed.
 - A track that takes long to open, for example from a network mount, is named in the window title
-  and in media controls while it opens.
+  and in media controls while it opens. The main panel shows `Opening:` and the name of the new
+  track when opening takes longer than a moment.
 
 ## 0.6.2 — 2026-12-27
 

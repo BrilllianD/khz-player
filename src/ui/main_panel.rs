@@ -110,9 +110,11 @@ pub fn show(app: &mut App, ui: &mut Ui) {
     let top = title.bottom() + 6.0;
     let digits_r = Rect::from_min_size(pos2(x0, top), vec2(180.0, 60.0));
     let pos = app.position();
-    let dur = app.duration();
+    // A file shown as opening reads like Stopped: the numbers are still the previous track's.
+    let opening = app.opening_track().is_some();
+    let dur = if opening { None } else { app.duration() };
     let time_text = time_text(
-        app.now.is_none() || app.state == PlayerState::Stopped,
+        opening || app.now.is_none() || app.state == PlayerState::Stopped,
         app.cfg.time_remaining,
         pos,
         dur,
@@ -171,7 +173,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
     // Info line under the digits.
     let info_y = digits_r.bottom() + 12.0;
     let (kbps, khz, stereo) = match (&app.now, &app.now_track) {
-        (Some(n), t) => (
+        (Some(n), t) if !opening => (
             n.kbps.or(t.as_ref().and_then(|t| t.bitrate)),
             Some(n.sample_rate),
             n.channels >= 2,
@@ -194,7 +196,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
         &format!("{kh} kHz"),
         theme.text,
     );
-    let loaded = app.now.is_some();
+    let loaded = app.now.is_some() && !opening;
     widgets::small_label(
         ui,
         pos2(x0 + 138.0, info_y),
@@ -502,15 +504,21 @@ fn draw_cover(ui: &Ui, r: Rect, tex: Option<&egui::TextureHandle>, theme: &crate
 }
 
 fn marquee_text(app: &App) -> String {
+    let list = app.playlists.get(app.playing_list);
+    let number = |i: usize| format!("{}. ", i + 1);
+    if let Some(t) = app.opening_track() {
+        // The row number only while the current row is the file being opened.
+        let idx = list
+            .filter(|p| p.current_track().is_some_and(|c| c.path == t.path))
+            .and_then(|p| p.current)
+            .map(number)
+            .unwrap_or_default();
+        return format!("Opening: {idx}{}", t.display_name());
+    }
     let Some(t) = &app.now_track else {
         return "khz-player — drop files here or press L to open".into();
     };
-    let idx = app
-        .playlists
-        .get(app.playing_list)
-        .and_then(|p| p.current)
-        .map(|i| format!("{}. ", i + 1))
-        .unwrap_or_default();
+    let idx = list.and_then(|p| p.current).map(number).unwrap_or_default();
     let dur = app
         .duration()
         .map(|d| format!(" ({})", format_duration(d)))
@@ -609,6 +617,34 @@ fn speed_mark_at(ui: &mut Ui, pos: Pos2, text: &str, color: Color32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_title_names_the_opening_file() {
+        let mut cfg = crate::config::Config::default();
+        cfg.video.enabled = false;
+        let (mut app, _ports) = App::for_test(cfg, None);
+        let tracks = ["/nonexistent/khz/a.flac", "/nonexistent/khz/b.flac"]
+            .map(|p| crate::library::Track::from_path(p.into()));
+        let mut list = crate::playlist::Playlist::new("A");
+        list.add(tracks.clone());
+        app.playlists = vec![list];
+        app.active = 0;
+        app.playing_list = 0;
+        app.playlists[0].current = Some(0);
+        app.now_track = Some(tracks[0].clone());
+        assert_eq!(marquee_text(&app), "1. a");
+
+        app.play_index(0, 1);
+        // Not shown yet: the panel is as before, the previous name with the new row number.
+        assert_eq!(marquee_text(&app), "2. a");
+        app.tick_opening(Instant::now() + Duration::from_secs(1));
+        assert_eq!(marquee_text(&app), "Opening: 2. b");
+
+        app.playlists[0].current = Some(0);
+        assert_eq!(marquee_text(&app), "Opening: b");
+        app.playlists.clear();
+        assert_eq!(marquee_text(&app), "Opening: b");
+    }
 
     #[test]
     fn armed_label_clears_the_digits() {

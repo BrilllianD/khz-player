@@ -89,7 +89,7 @@ impl App {
     }
 
     /// Shows the opening file once it is due, else asks for a frame at that time.
-    pub(super) fn tick_opening(&mut self, now: Instant) {
+    pub(crate) fn tick_opening(&mut self, now: Instant) {
         let Some(o) = self.opening.as_ref().filter(|o| !o.shown) else {
             return;
         };

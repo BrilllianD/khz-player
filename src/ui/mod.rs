@@ -424,6 +424,86 @@ mod tests {
         found.iter().any(|(t, _)| t == text)
     }
 
+    /// The painted shapes of the time readout, its texts (the state glyph) aside.
+    fn lcd(app: &mut App, ctx: &egui::Context, size: Vec2) -> Vec<String> {
+        let digits = Rect::from_min_size(egui::pos2(8.0, 26.0), vec2(180.0, 60.0));
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+            ..Default::default()
+        };
+        let out = ctx.run_ui(input, |ui| show(app, ui));
+        let found = out
+            .shapes
+            .iter()
+            .filter(|c| !matches!(c.shape, egui::Shape::Text(_)))
+            .filter(|c| digits.contains_rect(c.shape.visual_bounding_rect()))
+            .map(|c| format!("{:?}", c.shape))
+            .collect();
+        out.drop_without_applying_deltas();
+        found
+    }
+
+    #[test]
+    fn an_opening_file_shows_no_old_numbers() {
+        let size = vec2(560.0, 600.0);
+        let mut cfg = Config::default();
+        cfg.video.enabled = false;
+        cfg.time_remaining = true;
+        let (mut app, ports) = App::for_test(cfg, None);
+        let old = Track {
+            path: "/nonexistent/khz/old.flac".into(),
+            duration_ms: Some(100_000),
+            ..Default::default()
+        };
+        let new = Track::from_path("/nonexistent/khz/new.flac".into());
+        app.playlists = vec![Playlist::new("A")];
+        app.playlists[0].add([old.clone(), new]);
+        app.active = 0;
+        app.playing_list = 0;
+        app.now = Some(crate::audio::TrackInfo {
+            path: old.path.clone(),
+            sample_rate: 44_000,
+            channels: 2,
+            duration: old.duration(),
+            kbps: Some(320),
+            codec: String::new(),
+        });
+        app.now_track = Some(old);
+        app.state = crate::audio::PlayerState::Playing;
+        let ctx = themed(&mut app, size, 1.0);
+        // The middle of the seek bar.
+        let seek = egui::pos2(280.0, 143.0);
+        let seeks = || {
+            ports
+                .commands
+                .try_iter()
+                .filter(|c| matches!(c, crate::audio::Command::Seek(_)))
+                .count()
+        };
+        let painted = |found: &[(String, Rect)]| {
+            ["(1:40)", "320 kbps", "44 kHz"].map(|n| found.iter().any(|(t, _)| t.contains(n)))
+        };
+
+        let found = click(&mut app, &ctx, size, seek);
+        assert_eq!(painted(&found), [true; 3], "{found:?}");
+        assert_eq!(seeks(), 1, "the bar seeks before the opening");
+        let running = lcd(&mut app, &ctx, size);
+        let now = app.now.take();
+        let blank = lcd(&mut app, &ctx, size);
+        app.now = now;
+
+        app.play_index(0, 1);
+        app.tick_opening(std::time::Instant::now() + std::time::Duration::from_secs(1));
+        app.ui.seek_drag = Some(0.5);
+        let found = click(&mut app, &ctx, size, seek);
+        assert!(has(&found, "Opening: 2. new"), "{found:?}");
+        assert_eq!(painted(&found), [false; 3], "{found:?}");
+        assert_eq!(seeks(), 0);
+        assert_eq!(app.ui.seek_drag, None);
+        assert_eq!(lcd(&mut app, &ctx, size), blank);
+        assert_ne!(running, blank);
+    }
+
     #[test]
     fn hover_moves_no_text() {
         let size = vec2(980.0, 736.0);

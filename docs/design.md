@@ -172,6 +172,7 @@ Playlist 560×fill min 200 (toggle Alt+E / PL): tabs [Default][Rock][+]; ScrollA
   "1. Artist - Title   3:45"; [ADD v][REM v][SEL v][MISC v][LIST v]  total
 Library SidePanel::right 420 (Alt+L): search, rescan + ProgressBar, Artist > Album > Track tree
 ```
+While a file takes longer than 300 ms to open, the title line reads `Opening:` and its name, and time, kbps, kHz and the seek bar are blank and inert.
 Viewport: `with_inner_size(size).with_min_inner_size(min).with_decorations(false).with_app_id("khz-player")`. `size` comes from `window_size(cfg)` (the saved `[window]` w/h/library_w, else the `ui/mod.rs` constants), `min` is always `MAIN_W`×`MAIN_H`, and `app::initial_viewport` multiplies both by the zoom.
 Zoom: `app::zoom` = `ui_scale` (Settings, Appearance; 0.75 to 2.0 in steps of 0.05, applied on release) times 2.0 with double size (Ctrl+D); Ctrl+0 returns to scale 1 with double size off; keyboard zoom off. `App::sync_zoom` applies a change. Sizes are saved in 1x points; `app::initial_viewport` multiplies the creation sizes (`main.rs` only calls it), while viewport commands take points. A size the window took by itself after a start, a zoom change or a panel toggle (tiled, clamped, rounded to whole pixels) is held and not saved until the user changes that axis or drags the library edge. No size above the monitor is requested; when the shown panels do not fit at a zoom above 1, a notice and a line in Settings say so.
 
