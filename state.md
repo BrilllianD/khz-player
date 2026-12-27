@@ -1,6 +1,11 @@
-Roadmap (user approved, 2026-12-27): 0.7.0, 0.7.1, 0.8.0 and 0.8.1 DJ panel (218, epic 246), 0.9.0 living library (epic 247), 0.10.0 tags and loudness (epic 248). Plan: ~/.claude/plans/snuggly-seeking-nest-of-a3391b33-e4f9-4ae6-b49e-5147243d9895.md. Slices 6 to 15, plans and reports: ~/.claude/plans/khz-0.7/ (outline.md). Run through the `orchestrate` pipeline.
-Last release: 0.6.2, 2026-12-27, c4cb566, tag v0.6.2, Arch package in ~/pkgs, no GitHub release. Installing it is up to the user.
-In progress: 0.7.0, slice 6 (233 interface scale), base c4cb566, slice-6.md; reports slice-6-task-N-report.md beside it.
-Next in 0.7.0: 6b (234), 7 (232), 8 (227 228 229), 9 (223), 11 (187 192), 12 (185 219).
-Open bugs: 189 (needs the user's stalling YouTube link; slice-4.md, "When the URL arrives"). For 0.7.1: 239 (Tempo on slowed-down video, needs the user's ear), 244 (WirePlumber behaviour), 245 (fragmented mp4 bitrate).
-Blockers: none.
+# In progress
+0.7.0 through the orchestrate pipeline. Release plan: ~/.claude/plans/snuggly-seeking-nest-of-a3391b33-e4f9-4ae6-b49e-5147243d9895.md; slices: ~/.claude/plans/khz-0.7/outline.md.
+- Slice 6 (233) is done.
+- Plans of slice 6b (234) and slice 7 (232) are back with their designers after the user's answers (see the comments on both tasks). No implementer has started.
+
+# Next
+Implement 6b, then 7, 8, 9, 11, 12. The slice 11 designer waits for the settled 6b plan (both touch the main panel); its map is ready.
+Then the 0.7.0 gate with the user's hand checks, including slice 6 on real Hyprland: tiled, scale 2, restart, scale 1, float.
+
+# Blockers
+189 waits for a stalling link from the user.
