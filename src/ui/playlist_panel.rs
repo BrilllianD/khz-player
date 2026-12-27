@@ -63,17 +63,19 @@ pub(crate) fn scaled_menu<R>(ui: &mut Ui, k: f32, add: impl FnOnce(&mut Ui) -> R
     }
     // The menu's frame takes 4 points on each side.
     let room = ui.ctx().content_rect().size() - Vec2::splat(8.0);
-    // Only while the menu is measured: a menu's layout is justified, so on a later frame its
-    // entries would stretch to the whole width.
-    if ui.is_sizing_pass() {
-        ui.set_max_width(room.x);
-    }
     // Without the minimum the area keeps the height the popup had in its first frame.
-    egui::ScrollArea::vertical()
+    let mut area = egui::ScrollArea::vertical()
         .max_height(room.y)
-        .min_scrolled_height(room.y)
-        .show(ui, add)
-        .inner
+        .min_scrolled_height(room.y);
+    // A menu is measured once, as it opens.
+    if ui.is_sizing_pass() {
+        // Only now: a menu's layout is justified, so on a later frame its entries would
+        // stretch to the whole width.
+        ui.set_max_width(room.x);
+        // The area remembers its offset from the last opening.
+        area = area.vertical_scroll_offset(0.0);
+    }
+    area.show(ui, add).inner
 }
 
 /// `on_hover_text` with the text scaled.
@@ -2459,12 +2461,41 @@ mod tests {
     }
 
     #[test]
+    fn menu_reopens_at_its_top() {
+        for zoom in ZOOMS {
+            let mut rig = Rig::new(200, 24.0, zoom);
+            let sorted = rig.order();
+            // Lower than the six entries of MISC.
+            rig.panel = 220.0;
+            let texts = open_menu(&mut rig, "MISC");
+            let menu = menu_area(&rig, &texts, "Sort by title");
+            let pos = reach(&mut rig, menu, "Randomize", "MISC").center();
+            // The menu stays where it was scrolled to while it is open.
+            rig.settle();
+            assert!(wholly_shown(&rig, "Sort by title").is_none(), "zoom {zoom}");
+            assert!(wholly_shown(&rig, "Randomize").is_some(), "zoom {zoom}");
+            click_button(&mut rig, pos, egui::PointerButton::Primary);
+            assert_ne!(rig.order(), sorted, "zoom {zoom}");
+
+            open_menu(&mut rig, "MISC");
+            let first = wholly_shown(&rig, "Sort by title");
+            let pos = first
+                .unwrap_or_else(|| panic!("zoom {zoom}: the menu opened scrolled"))
+                .center();
+            click_button(&mut rig, pos, egui::PointerButton::Primary);
+            assert_eq!(rig.order(), sorted, "zoom {zoom}");
+        }
+    }
+
+    #[test]
     fn menus_follow_the_size() {
         // What opens each menu, and one of its entries.
-        const OPENERS: [(&str, &str); 7] = [
+        const OPENERS: [(&str, &str); 8] = [
             ("Default", "Rename…"),
             ("t00000", "Play"),
             ("ADD", "Type a path…"),
+            // Disabled: there is no download.
+            ("ADD", "Downloads…"),
             ("REM", "Crop (keep selected)"),
             ("SEL", "Select none"),
             ("MISC", "Reverse"),
