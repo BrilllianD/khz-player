@@ -2,3 +2,7 @@
 
 on it
 
+## 2026-12-27T01:34:05Z — Bronnikov Aleksandr
+
+af6bfd3: an mp4 row's bitrate is the first audio track's, as the decoder reports it; fragmented mp4 keeps lofty's value (yman 245)
+

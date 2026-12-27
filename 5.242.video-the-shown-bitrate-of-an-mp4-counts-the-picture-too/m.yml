@@ -1,4 +1,4 @@
-status: doing
+status: done
 tags:
 - bug
 - video
@@ -10,3 +10,4 @@ links: []
 related:
 - '222'
 type: bug
+closed: 2026-12-27T01:34:05Z
