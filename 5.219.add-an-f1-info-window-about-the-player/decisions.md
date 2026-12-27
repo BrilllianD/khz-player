@@ -14,3 +14,11 @@ why: one job for all tools has no time limit, so a hung yt-dlp hides ffmpeg
 evidence: inferred: probe_tools runs both in turn without a timeout
 result: open
 
+## 2026-12-27T21:34:10Z — Bronnikov Aleksandr
+
+phase: -
+decision: The project link is opened with xdg-open, not with the links feature of eframe
+why: no new dependency, and a failed start can be shown as a toast
+evidence: inferred: webbrowser is not in Cargo.lock
+result: open
+
