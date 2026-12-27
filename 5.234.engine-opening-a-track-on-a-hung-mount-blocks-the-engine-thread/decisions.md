@@ -134,3 +134,11 @@ why: The UI thread waits during those 500 ms, so a normal close is never seen as
 evidence: inferred: only the UI thread closes cores and reads the count
 result: open
 
+## 2026-12-27T18:49:05Z — Bronnikov Aleksandr
+
+phase: -
+decision: A refused video stops playback with a message: no skip, no sound-only fallback, video is not turned off for the session. Turning video on past the limit shows the message and the sound goes on.
+why: Same as for a silent file, as the user chose. Turning video on picks nothing new, so there is nothing to stop.
+evidence: guess: the case of turning video on was not asked
+result: open
+
