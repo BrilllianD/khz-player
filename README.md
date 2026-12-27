@@ -162,6 +162,7 @@ only the Arch package, with no Docker, from a dirty or untagged tree.
 | `Ctrl+V` | Stop after the current track (toggle; Ctrl may be released first) |
 | `Ctrl+S` | Start / cancel the sleep timer (fades out over 10 s, then pauses) |
 | `Ctrl+D` | Double size (toggle) |
+| `Ctrl+0` | Interface scale back to 1, double size off |
 | `Alt+G` / `Alt+E` / `Alt+L` | Show or hide equalizer / playlist / library |
 | `Alt+V` | Raise the video window |
 | `Alt+3` | File info of the cursor track (or the playing one) |
@@ -260,6 +261,8 @@ Useful keys in `config.toml`:
   through fontconfig.
 - `follow_omarchy_theme`: `true` (default) follows the current Omarchy theme; `false`
   uses the Winamp colours.
+- `ui_scale`: interface scale, `0.75` to `2.0` (default `1.0`); also in Settings >
+  Appearance. Double size doubles it, and `Ctrl+0` returns to `1.0` with double size off.
 - `speed`: playback speed, `0.5` to `2.0` in steps of `0.05` (default `1.0`); kept
   across tracks and restarts.
 - `speed_mode`: `"varispeed"` (default) resamples, so the pitch follows the speed;
@@ -275,7 +278,7 @@ Useful keys in `config.toml`:
 
 `Ctrl+P` (or the gear in the title bar) opens the settings window. It has five
 sections: Library (library folders, rescan, re-read all tags, clear cover cache), Playback (speed, speed mode, gapless, sleep timer, "Play video in a separate window", "Notify on track change"), Audio (ReplayGain, output device), Appearance (theme,
-animation frame rate, remaining-time display, show cover, visualization, double size, font file)
+animation frame rate, remaining-time display, show cover, visualization, interface scale, double size, font file)
 and Downloads (folder, keep video default, highest resolution, whole playlists, tool versions).
 
 A rescan reads only files whose size or modification time (whole seconds) changed. After a tag

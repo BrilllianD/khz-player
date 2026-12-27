@@ -35,6 +35,7 @@ mod transport;
 mod ui_state;
 
 pub use downloads::{DownloadRow, DownloadState};
+pub(crate) use persist::TOO_SMALL;
 use persist::should_save;
 use playlists::{AddJob, AddRequest, AddTarget, DeadCheck};
 // Nothing names `Modals` through `app` yet; yman 208 puts it next to `UiState` for the UI.
@@ -200,6 +201,8 @@ pub struct App {
     last_frame: Instant,
     zoom_pending: bool,
     zoom_settle: Option<Instant>,
+    /// The zoom changed since the start; cleared when the window has settled after it.
+    zoom_changed: bool,
     /// Content size when settling last ended, per axis; `None` once the user changed that axis.
     held: [Option<f32>; 2],
     /// Monitor size in points at zoom 1.0.
@@ -231,11 +234,29 @@ pub fn window_size(cfg: &Config) -> egui::Vec2 {
     egui::vec2(w, h)
 }
 
+/// The zoom factor: the interface scale, doubled by double size.
 pub fn zoom(cfg: &Config) -> f32 {
-    if cfg.double_size { DOUBLE_ZOOM } else { 1.0 }
+    cfg.ui_scale * if cfg.double_size { DOUBLE_ZOOM } else { 1.0 }
 }
 
-/// Creation size and minimum size, in physical-scale points (1x sizes times the zoom).
+/// Content size, in points, at which the shown main panel, equalizer, playlist and library all
+/// fit.
+pub fn needed_size(cfg: &Config) -> egui::Vec2 {
+    let mut size = egui::vec2(ui::MAIN_W, ui::MAIN_H);
+    if cfg.show_library {
+        size.x += 260.0;
+    }
+    if cfg.show_eq {
+        size.y += ui::EQ_H;
+    }
+    if cfg.show_playlist {
+        size.y += ui::PLAYLIST_MIN_H;
+    }
+    size
+}
+
+/// Creation size and minimum size of the window: the 1x sizes times the zoom, because eframe
+/// creates the window before `App::new` sets the zoom.
 pub fn initial_viewport(cfg: &Config) -> (egui::Vec2, egui::Vec2) {
     let z = zoom(cfg);
     (window_size(cfg) * z, egui::vec2(ui::MAIN_W, ui::MAIN_H) * z)
@@ -378,6 +399,7 @@ impl App {
             zoom_pending: false,
             // A start settles too: the size the window opens with is not the user's choice.
             zoom_settle: Some(Instant::now() + ZOOM_SETTLE),
+            zoom_changed: false,
             held: [None; 2],
             monitor: None,
             last_zoom: 0.0,
@@ -722,6 +744,7 @@ impl App {
                 self.cfg.double_size = !self.cfg.double_size;
                 self.mark_cfg();
             }
+            Action::ResetScale => self.reset_scale(),
             Action::Resume => {
                 if self.state != PlayerState::Playing {
                     self.play();
@@ -782,6 +805,17 @@ impl App {
         self.ui.modals.info = None;
         self.ui.info_art = None;
         self.cover_gens.bump(events::CoverSlot::Info);
+    }
+
+    /// Interface scale 1 with double size off; a scale the slider still holds is dropped.
+    pub fn reset_scale(&mut self) {
+        self.ui.scale_drag = None;
+        if self.cfg.ui_scale != 1.0 || self.cfg.double_size {
+            self.update_cfg(|c| {
+                c.ui_scale = 1.0;
+                c.double_size = false;
+            });
+        }
     }
 
     pub fn cycle_visualization(&mut self) {
@@ -1467,13 +1501,36 @@ mod tests {
     }
 
     #[test]
-    fn initial_viewport_scales_only_when_double() {
+    fn initial_viewport_scales_with_the_zoom() {
         let mut cfg = Config::default();
         let base = (window_size(&cfg), egui::vec2(ui::MAIN_W, ui::MAIN_H));
         assert_eq!(initial_viewport(&cfg), base);
         cfg.double_size = true;
         assert_eq!(initial_viewport(&cfg), (base.0 * 2.0, base.1 * 2.0));
         assert_eq!(window_size(&cfg), base.0);
+        cfg.ui_scale = 1.25;
+        assert_eq!(zoom(&cfg), 2.5);
+        cfg.double_size = false;
+        assert_eq!(zoom(&cfg), 1.25);
+        assert_eq!(initial_viewport(&cfg), (base.0 * 1.25, base.1 * 1.25));
+    }
+
+    #[test]
+    fn reset_scale_returns_to_1_and_saves_only_a_change() {
+        let ctx = egui::Context::default();
+        let (mut app, _ports) = App::for_test(Config::default(), None);
+        app.dispatch(&ctx, Action::ResetScale);
+        assert!(app.cfg_changed.is_none());
+        for (scale, double) in [(1.5, false), (1.0, true), (0.75, true)] {
+            app.cfg.ui_scale = scale;
+            app.cfg.double_size = double;
+            app.cfg_changed = None;
+            app.ui.scale_drag = Some(2.0);
+            app.dispatch(&ctx, Action::ResetScale);
+            assert_eq!((app.cfg.ui_scale, app.cfg.double_size), (1.0, false));
+            assert!(app.cfg_changed.is_some(), "{scale}, {double}");
+            assert_eq!(app.ui.scale_drag, None);
+        }
     }
 
     #[test]

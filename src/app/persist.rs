@@ -1,5 +1,9 @@
 use super::*;
 
+/// Shown after a scale change, and in Settings while it holds.
+pub(crate) const TOO_SMALL: &str =
+    "The window is too small to show everything at this scale. Ctrl+0 returns to 1.";
+
 const SAVE_DEBOUNCE: Duration = Duration::from_secs(1);
 /// Save anyway after this long of continuous changes (a long slider drag).
 const SAVE_CAP: Duration = Duration::from_secs(10);
@@ -70,6 +74,7 @@ impl App {
             self.held = [None; 2];
         } else if self.zoom_pending {
             self.zoom_pending = false;
+            self.zoom_changed = true;
             ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(self.min_size()));
             self.resize_window(ctx);
             self.zoom_settle = Some(now + ZOOM_SETTLE);
@@ -89,6 +94,9 @@ impl App {
                 self.held = [Some(content.x), Some(content.y)];
                 // The monitor may have been unknown when the minimum was set.
                 ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(self.min_size()));
+                if std::mem::take(&mut self.zoom_changed) && self.window_too_small(ctx) {
+                    self.notice(TOO_SMALL);
+                }
             }
             return;
         }
@@ -122,6 +130,24 @@ impl App {
             self.cfg.window.w = Some(main_w);
             self.mark_cfg();
         }
+    }
+
+    /// True while the window width is one it took by itself, not one the user chose.
+    pub(crate) fn width_held(&self) -> bool {
+        self.held[0].is_some()
+    }
+
+    /// The user chose the layout across the width: it is saved again.
+    pub(crate) fn release_held_width(&mut self) {
+        self.held[0] = None;
+    }
+
+    /// True at a zoom above 1 when the content is too small for the shown panels.
+    pub(crate) fn window_too_small(&self, ctx: &egui::Context) -> bool {
+        // The same 2 points of tolerance as `zoom_settled`.
+        let room = ctx.content_rect().size() + egui::Vec2::splat(2.0);
+        let need = needed_size(&self.cfg);
+        zoom(&self.cfg) > 1.0 && (room.x < need.x || room.y < need.y)
     }
 
     /// True while a zoom change is applied or the window is still growing to it.
@@ -638,6 +664,118 @@ mod tests {
                 assert_eq!(window.px, wanted * 2.0);
             }
         }
+    }
+
+    /// The notices about a too small window after a change to `scale` has settled.
+    fn too_small_notices(
+        scale: f32,
+        monitor: Option<egui::Vec2>,
+        tile: Option<egui::Vec2>,
+        start_at_scale: bool,
+    ) -> usize {
+        let cfg = Config {
+            ui_scale: if start_at_scale { scale } else { 1.0 },
+            ..Default::default()
+        };
+        let (mut app, _ports) = App::for_test(cfg, None);
+        let (mut window, ctx) = FakeWindow::start(&mut app, monitor, tile);
+        let mut now = Instant::now();
+        window.run(&mut app, &ctx, now);
+        now += LATER;
+        window.run(&mut app, &ctx, now);
+        app.cfg.ui_scale = scale;
+        window.run(&mut app, &ctx, now);
+        let early = app.ui.toasts.iter().any(|t| t.0 == TOO_SMALL);
+        assert!(start_at_scale || !early, "before the window settled");
+        for _ in 0..2 {
+            now += LATER;
+            window.run(&mut app, &ctx, now);
+        }
+        app.ui.toasts.iter().filter(|t| t.0 == TOO_SMALL).count()
+    }
+
+    #[test]
+    fn a_window_too_small_for_the_scale_is_announced_once() {
+        let screen = Some(egui::vec2(1920.0, 1080.0));
+        let tile = Some(egui::vec2(950.0, 1040.0));
+        assert_eq!(too_small_notices(2.0, screen, tile, false), 1);
+        assert_eq!(too_small_notices(2.0, None, None, false), 0);
+        assert_eq!(too_small_notices(2.0, screen, tile, true), 0, "at a start");
+        assert_eq!(too_small_notices(0.75, screen, tile, false), 0);
+    }
+
+    #[test]
+    fn only_a_scale_above_1_is_too_small() {
+        let (mut app, _ports) = App::for_test(Config::default(), None);
+        let ctx = egui::Context::default();
+        let need = crate::app::needed_size(&app.cfg);
+        let mut small = |size: egui::Vec2, scale: f32| {
+            app.cfg.ui_scale = scale;
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                ..Default::default()
+            };
+            let mut out = false;
+            ctx.run_ui(input, |ui| out = app.window_too_small(ui.ctx()))
+                .drop_without_applying_deltas();
+            out
+        };
+        assert!(!small(egui::vec2(200.0, 100.0), 1.0), "made small by hand");
+        assert!(!small(need - egui::vec2(2.0, 2.0), 1.5));
+        assert!(small(need - egui::vec2(3.0, 0.0), 1.5));
+        assert!(small(need - egui::vec2(0.0, 3.0), 1.5));
+    }
+
+    /// A library saved at 600 points in a tiled window at scale 2, settled: 475 points wide.
+    fn squeezed_library() -> (App, FakeWindow, egui::Context, Instant) {
+        let mut cfg = Config {
+            ui_scale: 2.0,
+            show_library: true,
+            ..Default::default()
+        };
+        cfg.window.library_w = Some(600.0);
+        let (mut app, _ports) = App::for_test(cfg, None);
+        let monitor = Some(egui::vec2(1920.0, 1080.0));
+        let tile = Some(egui::vec2(950.0, 1040.0));
+        let (mut window, ctx) = FakeWindow::start(&mut app, monitor, tile);
+        let mut now = Instant::now();
+        window.run(&mut app, &ctx, now);
+        now += LATER;
+        window.run(&mut app, &ctx, now);
+        window.run(&mut app, &ctx, now);
+        assert!(!app.window_settling() && app.width_held());
+        (app, window, ctx, now)
+    }
+
+    #[test]
+    fn a_squeezed_library_keeps_its_saved_width() {
+        let (app, ..) = squeezed_library();
+        assert_eq!(app.cfg.window.library_w, Some(600.0));
+    }
+
+    #[test]
+    fn a_drag_of_the_library_edge_is_saved_while_the_width_is_held() {
+        let (mut app, mut window, ctx, now) = squeezed_library();
+        // The squeezed library fills the window, so its edge is at the left.
+        let at = |x| egui::pos2(x, 400.0);
+        let button = |x, pressed| egui::Event::PointerButton {
+            pos: at(x),
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        for events in [
+            vec![egui::Event::PointerMoved(at(1.0))],
+            vec![button(1.0, true)],
+            vec![egui::Event::PointerMoved(at(60.0))],
+            vec![egui::Event::PointerMoved(at(150.0))],
+            Vec::new(),
+            vec![button(150.0, false)],
+        ] {
+            window.frame(&mut app, &ctx, now, events);
+        }
+        assert!(!app.width_held());
+        assert_eq!(app.cfg.window.library_w, Some(325.0));
     }
 
     #[test]

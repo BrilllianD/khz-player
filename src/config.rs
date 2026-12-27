@@ -180,6 +180,11 @@ impl Default for VideoConfig {
     }
 }
 
+/// Range and slider step of `Config::ui_scale`.
+pub const UI_SCALE_MIN: f32 = 0.75;
+pub const UI_SCALE_MAX: f32 = 2.0;
+pub const UI_SCALE_STEP: f32 = 0.05;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -221,7 +226,9 @@ pub struct Config {
     pub library_sort: TrackSort,
     /// Track list sorts descending.
     pub library_sort_desc: bool,
-    /// UI at zoom 2.0 (Ctrl+D); window sizes stay saved at 1x.
+    /// Interface scale, `UI_SCALE_MIN` to `UI_SCALE_MAX`; window sizes stay saved at 1x.
+    pub ui_scale: f32,
+    /// The interface at twice `ui_scale` (Ctrl+D).
     pub double_size: bool,
     /// Output device as a cpal `DeviceId` string (`pulseaudio:<sink>`); None = system default.
     pub output_device: Option<String>,
@@ -266,6 +273,7 @@ impl Default for Config {
             library_view: LibraryView::ArtistAlbum,
             library_sort: TrackSort::Artist,
             library_sort_desc: false,
+            ui_scale: 1.0,
             double_size: false,
             output_device: None,
             eq: EqConfig::default(),
@@ -460,6 +468,7 @@ impl Config {
         self.balance = in_range(self.balance, -1.0, 1.0, 0.0);
         self.speed = crate::audio::snap_speed(self.speed);
         self.animation_fps = self.animation_fps.clamp(10, 60);
+        self.ui_scale = in_range(self.ui_scale, UI_SCALE_MIN, UI_SCALE_MAX, 1.0);
         self.sleep_minutes = self.sleep_minutes.clamp(1, 480);
         self.output_device = self.output_device.take().filter(|s| !s.trim().is_empty());
         let max = crate::eq_presets::MAX_DB;
@@ -495,6 +504,7 @@ impl Config {
         note("balance", !same(before.balance, self.balance));
         note("speed", !same(before.speed, self.speed));
         note("animation_fps", before.animation_fps != self.animation_fps);
+        note("ui_scale", !same(before.ui_scale, self.ui_scale));
         note("sleep_minutes", before.sleep_minutes != self.sleep_minutes);
         note("eq.preamp", !same(before.eq.preamp, self.eq.preamp));
         note(
@@ -1036,6 +1046,7 @@ mod tests {
             "speed",
             "speed_mode",
             "time_remaining",
+            "ui_scale",
             "video.enabled",
             "visualization",
             "volume",
@@ -1094,6 +1105,7 @@ mod tests {
             library_view: LibraryView::FolderTree,
             library_sort: TrackSort::Added,
             library_sort_desc: true,
+            ui_scale: 1.15,
             double_size: true,
             output_device: Some("pulseaudio:x".into()),
             eq: EqConfig {
@@ -1267,6 +1279,7 @@ mod tests {
         assert!(!c.show_cover);
         assert_eq!(c.visualization, Visualization::Bars);
         assert!(!c.double_size);
+        assert_eq!(c.ui_scale, 1.0);
         assert_eq!(c.output_device, None);
         assert_eq!(c.replaygain, ReplayGainConfig::default());
     }
@@ -1544,6 +1557,30 @@ mod tests {
         assert_eq!(c.replaygain.mode, ReplayGainMode::Album);
         assert_eq!(c.replaygain.preamp_db, 15.0);
         assert_eq!(c.replaygain.untagged_db, -15.0);
+    }
+
+    #[test]
+    fn ui_scale_is_clamped_or_dropped_alone() {
+        for (text, want) in [("5.0", 2.0), ("0.1", 0.75), ("nan", 1.0)] {
+            let dir = test_dir("config-ui-scale");
+            let path = dir.join("config.toml");
+            std::fs::write(&path, format!("ui_scale = {text}\n")).unwrap();
+            let (c, msg) = Config::load_from(&path);
+            assert_eq!(c.ui_scale, want, "{text}");
+            assert_eq!(
+                msg.as_deref(),
+                Some("config.toml: out-of-range value(s) pulled into range: ui_scale"),
+                "{text}"
+            );
+        }
+
+        let dir = test_dir("config-ui-scale-type");
+        let path = dir.join("config.toml");
+        std::fs::write(&path, "ui_scale = \"big\"\nvolume = 0.5\n").unwrap();
+        let (c, msg) = Config::load_from(&path);
+        assert_eq!((c.ui_scale, c.volume), (1.0, 0.5));
+        let msg = msg.unwrap();
+        assert!(msg.contains("invalid value for ui_scale"), "{msg}");
     }
 
     #[test]

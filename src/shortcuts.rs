@@ -42,6 +42,8 @@ pub enum Action {
     ToggleTimeDisplay,
     /// Ctrl+D: UI at double size (toggle).
     ToggleDoubleSize,
+    /// Ctrl+0: interface scale back to 1, double size off.
+    ResetScale,
     /// Alt+V: raise the video window.
     ShowVideo,
     /// Move the playlist cursor; the bool extends the selection (Shift).
@@ -107,6 +109,7 @@ const BINDINGS: &[(Modifiers, Key, Action)] = &[
     (Modifiers::CTRL, Key::T, Action::ToggleTimeDisplay),
     (Modifiers::CTRL, Key::S, Action::SleepTimer),
     (Modifiers::CTRL, Key::D, Action::ToggleDoubleSize),
+    (Modifiers::CTRL, Key::Num0, Action::ResetScale),
     (Modifiers::CTRL, Key::F, Action::FocusLibrarySearch),
     (Modifiers::CTRL, Key::PageDown, Action::NextPlaylist),
     (Modifiers::CTRL, Key::PageUp, Action::PrevPlaylist),
@@ -982,6 +985,7 @@ mod tests {
             Key::B => "B",
             Key::C => "C",
             Key::D => "D",
+            Key::Num0 => "0",
             Key::E => "E",
             Key::F => "F",
             Key::G => "G",
@@ -1142,6 +1146,15 @@ mod tests {
         assert_eq!(press(false, c, Key::D), [Action::ToggleDoubleSize]);
         assert_eq!(press(true, c, Key::D), [Action::ToggleDoubleSize]);
         assert!(press(false, Modifiers::NONE, Key::D).is_empty());
+    }
+
+    #[test]
+    fn ctrl_0_resets_the_scale() {
+        let c = Modifiers::CTRL;
+        assert_eq!(press(false, c, Key::Num0), [Action::ResetScale]);
+        assert_eq!(press(true, c, Key::Num0), [Action::ResetScale]);
+        assert!(press(false, Modifiers::NONE, Key::Num0).is_empty());
+        assert!(!Action::ResetScale.repeats());
     }
 
     #[test]

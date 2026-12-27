@@ -6,9 +6,9 @@ use std::path::{Path, PathBuf};
 use egui::{Id, Modal, RichText};
 
 use super::widgets;
-use crate::app::App;
+use crate::app::{App, TOO_SMALL, zoom};
 use crate::audio::{SPEED_MAX, SPEED_MIN, SPEED_STEP, SpeedMode};
-use crate::config::Visualization;
+use crate::config::{UI_SCALE_MAX, UI_SCALE_MIN, UI_SCALE_STEP, Visualization};
 use crate::dialog::Purpose;
 use crate::shortcuts::Action;
 
@@ -120,9 +120,15 @@ const BODY_ROWS: f32 = 13.0;
 /// Minimum width of the label column of a settings grid.
 const LABEL_WIDTH: f32 = 140.0;
 
-/// Height of the settings body, the same for every section.
+/// Rows of the window around the body: title, two separators, Close and the modal margins.
+const CHROME_ROWS: f32 = 5.0;
+
+/// Height of the settings body, the same for every section: `BODY_ROWS`, fewer in a low window,
+/// at least three.
 fn body_height(ui: &egui::Ui) -> f32 {
-    BODY_ROWS * (ui.spacing().interact_size.y + ui.spacing().item_spacing.y)
+    let row = ui.spacing().interact_size.y + ui.spacing().item_spacing.y;
+    let room = ui.ctx().content_rect().height() - (CHROME_ROWS * row + 32.0);
+    (BODY_ROWS * row).min(room).max(3.0 * row)
 }
 
 /// A two-column grid: labels left, controls in one column.
@@ -244,7 +250,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     let mut close = false;
 
     let resp = Modal::new(Id::new("settings")).show(ctx, |ui| {
-        ui.set_width(560.0);
+        ui.set_width(560f32.min(ui.ctx().content_rect().width() - 32.0));
         ui.label(RichText::new("Settings").strong());
         ui.separator();
 
@@ -265,6 +271,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     ctx.data_mut(|d| d.insert_temp(section_id, section));
     if close || resp.should_close() {
         app.ui.modals.settings_open = false;
+        app.ui.scale_drag = None;
         ctx.data_mut(|d| {
             d.remove::<String>(font_id());
             d.remove::<String>(dl_folder_id());
@@ -600,6 +607,10 @@ fn appearance(app: &mut App, ui: &mut egui::Ui) {
                 dim,
             );
         }
+        interface_scale_row(app, ui);
+        if app.window_too_small(ui.ctx()) {
+            hint(ui, TOO_SMALL, app.theme.warn);
+        }
         let mut double = app.cfg.double_size;
         if row_check_with(ui, "Double size", &mut double, |ui| {
             ui.label(RichText::new("Ctrl+D").color(dim));
@@ -660,6 +671,41 @@ fn appearance(app: &mut App, ui: &mut egui::Ui) {
         }
     });
     ui.ctx().data_mut(|d| d.insert_temp(font_id(), font_text));
+}
+
+/// The scale applies on release or when the typed value is committed: the window resizes under
+/// the pointer.
+fn interface_scale_row(app: &mut App, ui: &mut egui::Ui) {
+    // The `f32` step widened as it is would give values such as 1.1500001.
+    let step = (f64::from(UI_SCALE_STEP) * 100.0).round() / 100.0;
+    row(ui, "Interface scale", |ui| {
+        let mut s = app.ui.scale_drag.unwrap_or(app.cfg.ui_scale);
+        let resp = ui.add(
+            egui::Slider::new(&mut s, UI_SCALE_MIN..=UI_SCALE_MAX)
+                .step_by(step)
+                .fixed_decimals(2)
+                .suffix("x")
+                .update_while_editing(false),
+        );
+        let (held, apply) = slider_apply(
+            resp.dragged(),
+            resp.drag_stopped(),
+            resp.changed(),
+            app.ui.scale_drag,
+            s,
+        );
+        app.ui.scale_drag = held;
+        if let Some(v) = apply {
+            app.update_cfg(|c| c.ui_scale = v);
+        }
+        if ui
+            .add_enabled(zoom(&app.cfg) != 1.0, egui::Button::new("Reset"))
+            .on_hover_text("Ctrl+0")
+            .clicked()
+        {
+            app.reset_scale();
+        }
+    });
 }
 
 fn downloads(app: &mut App, ui: &mut egui::Ui) {
@@ -746,6 +792,196 @@ mod tests {
             let (dragged, stopped, changed, held, s) = input;
             let got = slider_apply(dragged, stopped, changed, held, s);
             assert_eq!(got, want, "{input:?}");
+        }
+    }
+
+    /// One frame of the Settings window over `size`, with the texts it painted.
+    fn settings_frame(
+        app: &mut App,
+        ctx: &egui::Context,
+        size: egui::Vec2,
+        events: Vec<Event>,
+    ) -> Vec<(String, Rect)> {
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+            events,
+            ..Default::default()
+        };
+        let out = ctx.run_ui(input, |ui| show(app, ui.ctx()));
+        let found = crate::ui::painted_texts(&out);
+        out.drop_without_applying_deltas();
+        found
+    }
+
+    /// An open Settings window at the Appearance section, laid out over `size`.
+    fn appearance_settings(app: &mut App, ctx: &egui::Context, size: egui::Vec2) {
+        app.ui.modals.settings_open = true;
+        ctx.data_mut(|d| d.insert_temp(Id::new("settings-section"), Section::Appearance));
+        for _ in 0..4 {
+            settings_frame(app, ctx, size, Vec::new());
+        }
+    }
+
+    fn find(found: &[(String, Rect)], text: &str) -> Option<Rect> {
+        found.iter().find(|(t, _)| t == text).map(|(_, r)| *r)
+    }
+
+    fn press(pos: Pos2, pressed: bool) -> Event {
+        Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    fn key(key: egui::Key, modifiers: egui::Modifiers) -> Event {
+        Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        }
+    }
+
+    #[test]
+    fn scale_applies_on_release() {
+        let (mut app, _ports) = App::for_test(crate::config::Config::default(), None);
+        let ctx = ctx();
+        appearance_settings(&mut app, &ctx, SCREEN);
+        let found = settings_frame(&mut app, &ctx, SCREEN, Vec::new());
+        // egui paints the number and the suffix "x" as two texts.
+        let value = find(&found, "1.00").expect("the scale value is painted");
+        let label = find(&found, "Interface scale").expect("the row label");
+        let spacing = ctx.global_style().spacing.clone();
+        // The slider rail ends one item spacing and the value button's padding left of the text.
+        let rail_right = value.left() - spacing.button_padding.x - spacing.item_spacing.x;
+        let from = Pos2::new(rail_right - spacing.slider_width * 0.75, label.center().y);
+        let step = |app: &mut App, events| {
+            settings_frame(app, &ctx, SCREEN, events);
+        };
+        step(&mut app, vec![Event::PointerMoved(from)]);
+        step(&mut app, vec![press(from, true)]);
+        for dx in [15.0, 30.0] {
+            step(
+                &mut app,
+                vec![Event::PointerMoved(from + egui::vec2(dx, 0.0))],
+            );
+            assert!(app.ui.scale_drag.is_some(), "no drag at {from:?}");
+        }
+        assert_eq!(app.cfg.ui_scale, 1.0, "applied during the drag");
+        let held = app.ui.scale_drag.unwrap();
+        assert_ne!(held, 1.0);
+        step(&mut app, vec![press(from + egui::vec2(30.0, 0.0), false)]);
+        assert_eq!(app.cfg.ui_scale, held);
+        assert_eq!(app.ui.scale_drag, None);
+        let hundredths = (held * 100.0).round() as i32;
+        assert_eq!(hundredths % 5, 0, "{held}");
+        let saved = toml::to_string(&app.cfg).unwrap();
+        let line = format!("ui_scale = {}", f64::from(hundredths) / 100.0);
+        assert!(saved.lines().any(|l| l == line), "{line}: {saved}");
+    }
+
+    #[test]
+    fn typed_scale_applies_on_enter() {
+        let (mut app, _ports) = App::for_test(crate::config::Config::default(), None);
+        let ctx = ctx();
+        appearance_settings(&mut app, &ctx, SCREEN);
+        let found = settings_frame(&mut app, &ctx, SCREEN, Vec::new());
+        let at = find(&found, "1.00")
+            .expect("the scale value is painted")
+            .center();
+        let step = |app: &mut App, events| {
+            settings_frame(app, &ctx, SCREEN, events);
+        };
+        step(&mut app, vec![Event::PointerMoved(at)]);
+        step(&mut app, vec![press(at, true)]);
+        step(&mut app, vec![press(at, false)]);
+        step(&mut app, Vec::new());
+        step(&mut app, vec![key(egui::Key::A, egui::Modifiers::COMMAND)]);
+        for c in ["1", ".", "5"] {
+            step(&mut app, vec![Event::Text(c.to_owned())]);
+            assert_eq!(app.cfg.ui_scale, 1.0, "applied while typing {c}");
+        }
+        step(&mut app, vec![key(egui::Key::Enter, egui::Modifiers::NONE)]);
+        step(&mut app, Vec::new());
+        assert_eq!(app.cfg.ui_scale, 1.5);
+    }
+
+    #[test]
+    fn closing_settings_drops_a_held_scale() {
+        let (mut app, _ports) = App::for_test(crate::config::Config::default(), None);
+        let ctx = ctx();
+        appearance_settings(&mut app, &ctx, SCREEN);
+        app.ui.scale_drag = Some(1.5);
+        settings_frame(
+            &mut app,
+            &ctx,
+            SCREEN,
+            vec![key(egui::Key::Escape, egui::Modifiers::NONE)],
+        );
+        assert!(!app.ui.modals.settings_open);
+        assert_eq!((app.ui.scale_drag, app.cfg.ui_scale), (None, 1.0));
+    }
+
+    #[test]
+    fn settings_fit_small_window() {
+        let sizes = [egui::vec2(480.0, 270.0), egui::vec2(560.0, 206.0), SCREEN];
+        for (tall, size) in [false, true]
+            .into_iter()
+            .flat_map(|t| sizes.map(|s| (t, s)))
+        {
+            let (mut app, _ports) = App::for_test(crate::config::Config::default(), None);
+            let ctx = if tall { tall_ctx() } else { ctx() };
+            appearance_settings(&mut app, &ctx, size);
+            let found = settings_frame(&mut app, &ctx, size, Vec::new());
+            let window = Rect::from_min_size(Pos2::ZERO, size);
+            let state = format!("{size:?}, tall {tall}");
+            for text in ["Close"].into_iter().chain(SECTIONS.map(|(_, l)| l)) {
+                let r = find(&found, text).unwrap_or_else(|| panic!("{state}: no {text}"));
+                assert!(window.contains_rect(r), "{state}: {text} at {r:?}");
+            }
+            let modal = ctx
+                .memory(|m| m.area_rect(Id::new("settings")))
+                .expect("the modal");
+            // In the lowest window a tall font makes the section list the height, and the
+            // frame margin overhangs by a few points; Close and the list are inside (above).
+            if size.y > crate::ui::MAIN_H || !tall {
+                assert!(window.contains_rect(modal), "{state}: {modal:?}");
+            }
+            if size.y == 270.0 && !tall {
+                let r = find(&found, "Interface scale").expect("the row without scrolling");
+                assert!(window.contains_rect(r), "{state}: {r:?}");
+            }
+            if size == SCREEN {
+                // As wide as before: 560 points and the frame around them.
+                let frame = egui::Frame::popup(&ctx.global_style()).total_margin();
+                assert_eq!(modal.width(), 560.0 + frame.sum().x, "{state}");
+            }
+        }
+    }
+
+    #[test]
+    fn settings_warn_while_the_window_is_too_small() {
+        for (scale, size, want) in [
+            (2.0, egui::vec2(480.0, 1048.0), true),
+            (2.0, SCREEN, false),
+            (1.0, egui::vec2(480.0, 1048.0), false),
+        ] {
+            let cfg = crate::config::Config {
+                ui_scale: scale,
+                ..Default::default()
+            };
+            let (mut app, _ports) = App::for_test(cfg, None);
+            let ctx = ctx();
+            appearance_settings(&mut app, &ctx, size);
+            let found = settings_frame(&mut app, &ctx, size, Vec::new());
+            // The hint wraps, so only its start is matched.
+            let shown = found
+                .iter()
+                .any(|(t, _)| t.starts_with("The window is too small"));
+            assert_eq!(shown, want, "scale {scale}, {size:?}");
         }
     }
 

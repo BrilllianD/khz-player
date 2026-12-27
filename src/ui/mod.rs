@@ -125,7 +125,14 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         let resp = library_size(panel, saved, pinned).show(ui, |ui| library_panel::show(app, ui));
         library_rect = Some(resp.response.rect);
         let w = resp.response.rect.width().round();
-        if let Some(w) = library_w_to_save(w, app.cfg.window.library_w, pinned) {
+        // egui registers a panel's resize handle under this id (`resize_widget_id`).
+        let edge = Id::new("library").with("__resize");
+        if ctx.read_response(edge).is_some_and(|r| r.dragged()) {
+            app.release_held_width();
+        }
+        // A library squeezed into a held width is not the user's choice either.
+        let squeezed = pinned || app.width_held();
+        if let Some(w) = library_w_to_save(w, app.cfg.window.library_w, squeezed) {
             app.update_cfg(|c| c.window.library_w = Some(w));
         }
     }
@@ -646,6 +653,21 @@ mod tests {
         };
         ctx.run_ui(input, |ui| toasts(&app, ui.ctx()))
             .drop_without_applying_deltas();
+    }
+
+    #[test]
+    fn too_small_notice_wraps_in_a_narrow_window() {
+        let size = vec2(240.0, 270.0);
+        let (mut app, _ports) = App::for_test(Config::default(), None);
+        let ctx = themed(&mut app, size, 1.0);
+        app.notice(crate::app::TOO_SMALL);
+        settle(&mut app, &ctx, size, Vec::new(), 20);
+        let out = output(&mut app, &ctx, size);
+        let (r, _) = frame_of(&out, crate::app::TOO_SMALL).expect("the notice is painted");
+        out.drop_without_applying_deltas();
+        let window = Rect::from_min_size(Pos2::ZERO, size);
+        assert!(window.contains_rect(r), "{r:?}");
+        assert!(r.height() > 20.0, "one line, cut: {r:?}");
     }
 
     #[test]

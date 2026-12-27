@@ -53,6 +53,8 @@ pub struct UiState {
     pub seek_drag: Option<f32>,
     /// While dragging the speed slider: the value it shows; applied on release.
     pub speed_drag: Option<f32>,
+    /// While dragging the interface scale slider: the value it shows; applied on release.
+    pub scale_drag: Option<f32>,
     /// When the engine's speed was first seen differing from the configured
     /// one; bounds how long the UI waits for the engine to publish.
     pub speed_wait_since: Option<Instant>,
@@ -86,6 +88,7 @@ impl Default for UiState {
             info_cover: crate::ui::cover::CoverTexture::new("info-cover"),
             seek_drag: None,
             speed_drag: None,
+            scale_drag: None,
             speed_wait_since: None,
             marquee_start: Instant::now(),
             library_search: String::new(),

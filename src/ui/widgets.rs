@@ -221,6 +221,15 @@ pub fn marquee(ui: &mut Ui, rect: Rect, text: &str, elapsed: f32, theme: &Theme)
     painter.galley(pos2(rect.left() + 6.0 - off, y), g, theme.text);
 }
 
+/// Step and gap of the horizontal stripes of a spectrum bar, in points: about 3 and 1, each a
+/// whole number of pixels, so the stripes stay even at any scale.
+fn stripes(ppp: f32) -> (f32, f32) {
+    (
+        (3.0 * ppp).round().max(2.0) / ppp,
+        ppp.round().max(1.0) / ppp,
+    )
+}
+
 pub fn spectrum(ui: &mut Ui, rect: Rect, bars: &[f32; BARS], peaks: &[f32; BARS], theme: &Theme) {
     lcd(ui, rect, theme);
     let p = ui.painter().with_clip_rect(rect.shrink(1.0));
@@ -228,7 +237,7 @@ pub fn spectrum(ui: &mut Ui, rect: Rect, bars: &[f32; BARS], peaks: &[f32; BARS]
     let gap = 2.0;
     let bw = (inner.width() - gap * (BARS as f32 - 1.0)) / BARS as f32;
     // Segmented bars: draw in horizontal slices for the gradient look.
-    let seg = 3.0;
+    let (seg, seg_gap) = stripes(ui.ctx().pixels_per_point());
     let n_seg = (inner.height() / seg).floor().max(1.0) as usize;
     for k in 0..BARS {
         let x = inner.left() + k as f32 * (bw + gap);
@@ -236,7 +245,7 @@ pub fn spectrum(ui: &mut Ui, rect: Rect, bars: &[f32; BARS], peaks: &[f32; BARS]
         for s in 0..lit {
             let t = s as f32 / n_seg as f32;
             let y1 = inner.bottom() - s as f32 * seg;
-            let r = Rect::from_min_max(pos2(x, y1 - seg + 1.0), pos2(x + bw, y1));
+            let r = Rect::from_min_max(pos2(x, y1 - seg + seg_gap), pos2(x + bw, y1));
             p.rect_filled(
                 r,
                 CornerRadius::ZERO,
@@ -449,6 +458,7 @@ pub fn small_label(ui: &Ui, pos: Pos2, align: Align2, text: &str, color: Color32
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::{UI_SCALE_MAX, UI_SCALE_MIN, UI_SCALE_STEP};
 
     /// One frame with an unselected and a selected button and a label in a row: their rects and
     /// the two buttons' responses.
@@ -552,5 +562,26 @@ mod tests {
             assert!(rect.contains_rect(*c));
         }
         assert!(cells[0].1.left() >= rect.left() + 36.0 - 0.01);
+    }
+
+    #[test]
+    fn spectrum_stripes_are_whole_pixels() {
+        assert_eq!(stripes(1.0), (3.0, 1.0));
+        assert_eq!(stripes(2.0), (3.0, 1.0));
+        let (min, max, step) = (UI_SCALE_MIN, UI_SCALE_MAX, UI_SCALE_STEP);
+        let values = ((max - min) / step).round() as u32;
+        for i in 0..=values {
+            for double in [1.0, 2.0] {
+                let ppp = (min + i as f32 * step) * double;
+                let (seg, gap) = stripes(ppp);
+                for v in [seg * ppp, gap * ppp] {
+                    assert!(
+                        (v - v.round()).abs() < 1e-4 && v.round() >= 1.0,
+                        "{ppp}: {v}"
+                    );
+                }
+                assert!(gap < seg, "{ppp}: {seg} {gap}");
+            }
+        }
     }
 }
