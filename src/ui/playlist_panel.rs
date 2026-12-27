@@ -69,6 +69,54 @@ fn row_muted(t: &Track, failed: &HashSet<PathBuf>) -> bool {
     failed.contains(&t.path) || t.meta == Meta::Missing
 }
 
+/// The footer's menus, left to right.
+const MENUS: [&str; 5] = ["ADD", "REM", "SEL", "MISC", "LIST"];
+/// Gap between the footer's items at text size 12.
+const FOOTER_GAP: f32 = 3.0;
+
+/// Width of `s` on one line in `style`.
+fn text_width(ui: &Ui, s: &str, style: TextStyle) -> f32 {
+    let text = match style {
+        TextStyle::Monospace => RichText::new(s).monospace(),
+        _ => RichText::new(s),
+    };
+    WidgetText::from(text)
+        .into_galley(ui, Some(TextWrapMode::Extend), f32::INFINITY, style)
+        .size()
+        .x
+}
+
+/// What the menus take from the footer's first row, each with the gap after it.
+fn menus_width(ui: &Ui, gap: f32) -> f32 {
+    // A button's frame takes its padding in whole points.
+    let pad = 2.0 * ui.spacing().button_padding.x.round();
+    MENUS
+        .iter()
+        .map(|name| text_width(ui, name, TextStyle::Button) + pad + gap)
+        .sum()
+}
+
+/// Widest footer line `pl` can show: every track selected, the totals, and the download label
+/// `dl` with its gap. The selection, the "adding…" note and the progress are not looked at.
+fn footer_need(ui: &Ui, pl: &Playlist, k: f32, dl: Option<&str>) -> f32 {
+    let width = |s: &str| text_width(ui, s, TextStyle::Monospace);
+    let (n, total) = (pl.len(), pl.total_duration_ms());
+    let total = format_duration(std::time::Duration::from_millis(total));
+    let line = if n == 0 {
+        format!("{n} tracks {total}")
+    } else {
+        format!("{n} sel {total} / {n} tracks {total}")
+    };
+    let dl = dl.map_or(0.0, |d| FOOTER_GAP * k + width(d).max(width("DL 100% +99")));
+    width(&line) + dl
+}
+
+/// Rows of the footer: 2 above size 12 when `need`, the widest line this list can show, is wider
+/// than `room`, the space right of the menus.
+fn footer_rows(k: f32, need: f32, room: f32) -> usize {
+    if k > 1.0 && need > room { 2 } else { 1 }
+}
+
 pub fn show(app: &mut App, ui: &mut Ui) {
     let theme = app.theme.clone();
     let full = ui.max_rect().shrink(4.0);
@@ -76,7 +124,17 @@ pub fn show(app: &mut App, ui: &mut Ui) {
         let k = app.cfg.playlist_text_size / PLAYLIST_TEXT_DEFAULT;
         scale_style(ui, k);
         tabs(app, ui);
-        let footer_h = 24.0 * k;
+        let dl = app.download_label();
+        let need = footer_need(ui, &app.playlists[app.active], k, dl.as_deref());
+        let room = ui.available_width() - menus_width(ui, FOOTER_GAP * k);
+        let mut rows_of_footer = footer_rows(k, need, room);
+        // A gap of 3 and a row of 18.
+        let second_h = 21.0 * k;
+        // In a window lower than the text needs, a second row would push the footer out.
+        if ui.available_height() - (24.0 * k + second_h) < 40.0 {
+            rows_of_footer = 1;
+        }
+        let footer_h = 24.0 * k + if rows_of_footer == 2 { second_h } else { 0.0 };
         let list_h = (ui.available_height() - footer_h).max(40.0);
         let list_rect = Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), list_h));
         ui.painter().rect_filled(list_rect, 0.0, theme.bg_darker);
@@ -84,7 +142,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
             rows(app, ui);
         });
         ui.advance_cursor_after_rect(list_rect);
-        footer(app, ui);
+        footer(app, ui, rows_of_footer);
     });
 }
 
@@ -212,7 +270,10 @@ fn rows(app: &mut App, ui: &mut Ui) {
             area.width() - 16.0,
         );
         let at = Align2::CENTER_CENTER.anchor_size(area.center(), galley.size());
-        ui.painter().galley(at.min, galley, theme.text_dim);
+        // A list in a low window is lower than the wrapped hint.
+        ui.painter()
+            .with_clip_rect(area)
+            .galley(at.min, galley, theme.text_dim);
         return;
     }
     let num_w = m.num_width(n);
@@ -615,13 +676,71 @@ fn footer_fit(
     }
 }
 
-fn footer(app: &mut App, ui: &mut Ui) {
+/// The download label, which opens the Downloads window; true when clicked.
+fn download_link(ui: &mut Ui, color: egui::Color32, text: &str) -> bool {
+    ui.add(egui::Label::new(RichText::new(text).monospace().color(color)).sense(Sense::click()))
+        .on_hover_text("Downloads")
+        .clicked()
+}
+
+/// Paints the totals, the selection and the download label `dl` in what is left of a right to
+/// left `ui`, as far as they fit; true when the label was clicked.
+fn footer_info(app: &App, ui: &mut Ui, dl: Option<&str>) -> bool {
+    let theme = &app.theme;
+    // Taken before anything is added.
+    let avail = ui.available_width();
+    let width = |s: &str| text_width(ui, s, TextStyle::Monospace);
+    // Not even an ellipsis fits: anything painted would cover a button.
+    if avail < width("…") {
+        return false;
+    }
+    let pl = &app.playlists[app.active];
+    let total = std::time::Duration::from_millis(pl.total_duration_ms());
+    let sel = if pl.selected.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "{} sel {} / ",
+            pl.selected.len(),
+            format_duration(std::time::Duration::from_millis(pl.selected_duration_ms()))
+        )
+    };
+    let adding = if app.adding() { "adding… " } else { "" };
+    let totals = format!("{} tracks {}", pl.len(), format_duration(total));
+    let gap = ui.spacing().item_spacing.x;
+    let fit = footer_fit(adding, &sel, &totals, dl, avail, gap, width);
+    let info = ui.add(
+        egui::Label::new(RichText::new(fit.info).monospace().color(theme.text_dim))
+            .truncate()
+            // egui's tooltip would show only the shortened text.
+            .show_tooltip_when_elided(false),
+    );
+    if let Some(full) = fit.full {
+        info.on_hover_text(full);
+    }
+    dl.filter(|_| fit.dl)
+        .is_some_and(|s| download_link(ui, theme.accent, s))
+}
+
+/// The menus and the info line. With two `rows` the info line is on the second one, and the
+/// download label at the right of the first when it fits there.
+fn footer(app: &mut App, ui: &mut Ui, rows: usize) {
     let theme = app.theme.clone();
     let k = app.cfg.playlist_text_size / PLAYLIST_TEXT_DEFAULT;
-    ui.add_space(3.0 * k);
+    ui.add_space(FOOTER_GAP * k);
+    if rows == 2 {
+        // The gap between the rows is added below, once.
+        ui.spacing_mut().item_spacing.y = 0.0;
+    }
+    let dl = app.download_label();
+    let mut open_jobs = false;
+    // Menus wider than a narrow panel stretch `ui`; the second row keeps this width.
+    let full_width = ui.available_width();
+    // Whether the first of two rows painted the label.
+    let mut dl_above = false;
     ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 3.0 * k;
-        ui.menu_button("ADD", |ui| {
+        ui.spacing_mut().item_spacing.x = FOOTER_GAP * k;
+        ui.menu_button(MENUS[0], |ui| {
             let idle = !app.dialog_open();
             if ui
                 .add_enabled(idle, egui::Button::new("Add files…"))
@@ -662,7 +781,7 @@ fn footer(app: &mut App, ui: &mut Ui) {
         let mut remove_sel = false;
         let mut remove_missing = false;
         let mut clear = false;
-        ui.menu_button("REM", |ui| {
+        ui.menu_button(MENUS[1], |ui| {
             if ui.button("Remove selected (Del)").clicked() {
                 remove_sel = true;
                 ui.close();
@@ -693,7 +812,7 @@ fn footer(app: &mut App, ui: &mut Ui) {
                 ui.close();
             }
         });
-        ui.menu_button("SEL", |ui| {
+        ui.menu_button(MENUS[2], |ui| {
             let pl = &mut app.playlists[app.active];
             if ui.button("Select all (Ctrl+A)").clicked() {
                 pl.select_all();
@@ -708,7 +827,7 @@ fn footer(app: &mut App, ui: &mut Ui) {
                 ui.close();
             }
         });
-        ui.menu_button("MISC", |ui| {
+        ui.menu_button(MENUS[3], |ui| {
             if ui.button("Sort by title").clicked() {
                 app.edit_playlist(app.active, |p| p.sort(SortKey::Title));
                 ui.close();
@@ -735,7 +854,7 @@ fn footer(app: &mut App, ui: &mut Ui) {
                 ui.close();
             }
         });
-        ui.menu_button("LIST", |ui| {
+        ui.menu_button(MENUS[4], |ui| {
             let mut kind = None;
             if ui.button("New…").clicked() {
                 kind = Some(PromptKind::NewPlaylist);
@@ -783,64 +902,29 @@ fn footer(app: &mut App, ui: &mut Ui) {
             app.request_confirm(Confirm::ClearPlaylist(app.active));
         }
 
-        let dl = app.download_label();
-        let mut open_jobs = false;
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            // The space right of the menus; taken before anything is added.
-            let avail = ui.available_width();
-            let width = |s: &str| {
-                WidgetText::from(RichText::new(s).monospace())
-                    .into_galley(
-                        ui,
-                        Some(TextWrapMode::Extend),
-                        f32::INFINITY,
-                        TextStyle::Monospace,
-                    )
-                    .size()
-                    .x
-            };
-            // Not even an ellipsis fits: anything painted would cover a button.
-            if avail < width("…") {
-                return;
-            }
-            let pl = &app.playlists[app.active];
-            let total = std::time::Duration::from_millis(pl.total_duration_ms());
-            let sel = if pl.selected.is_empty() {
-                String::new()
-            } else {
-                format!(
-                    "{} sel {} / ",
-                    pl.selected.len(),
-                    format_duration(std::time::Duration::from_millis(pl.selected_duration_ms()))
-                )
-            };
-            let adding = if app.adding() { "adding… " } else { "" };
-            let totals = format!("{} tracks {}", pl.len(), format_duration(total));
-            let gap = ui.spacing().item_spacing.x;
-            let fit = footer_fit(adding, &sel, &totals, dl.as_deref(), avail, gap, width);
-            let info = ui.add(
-                egui::Label::new(RichText::new(fit.info).monospace().color(theme.text_dim))
-                    .truncate()
-                    // egui's tooltip would show only the shortened text.
-                    .show_tooltip_when_elided(false),
-            );
-            if let Some(full) = fit.full {
-                info.on_hover_text(full);
-            }
-            if let Some(s) = dl.filter(|_| fit.dl) {
-                let l = ui.add(
-                    egui::Label::new(RichText::new(s).monospace().color(theme.accent))
-                        .sense(Sense::click()),
-                );
-                if l.on_hover_text("Downloads").clicked() {
-                    open_jobs = true;
-                }
+            if rows == 1 {
+                open_jobs = footer_info(app, ui, dl.as_deref());
+            } else if let Some(d) = dl.as_deref()
+                && text_width(ui, d, TextStyle::Monospace) <= ui.available_width()
+            {
+                dl_above = true;
+                open_jobs = download_link(ui, theme.accent, d);
             }
         });
-        if open_jobs {
-            app.open_jobs();
-        }
     });
+    if rows == 2 {
+        ui.add_space(FOOTER_GAP * k);
+        let size = vec2(full_width, 18.0 * k);
+        let layout = egui::Layout::right_to_left(egui::Align::Center);
+        ui.allocate_ui_with_layout(size, layout, |ui| {
+            ui.spacing_mut().item_spacing.x = FOOTER_GAP * k;
+            open_jobs |= footer_info(app, ui, dl.as_deref().filter(|_| !dl_above));
+        });
+    }
+    if open_jobs {
+        app.open_jobs();
+    }
 }
 
 #[cfg(test)]
@@ -1241,7 +1325,7 @@ mod tests {
         let (mut app, _ports) = App::for_test(crate::config::Config::default(), None);
         app.playlists = vec![Playlist::new("Default")];
         app.active = 0;
-        app.playlists[0].tracks = (0..30)
+        app.playlists[0].tracks = (0..1000)
             .map(|i| Track {
                 path: format!("/nonexistent/khz/{i}.mp3").into(),
                 ..Default::default()
@@ -1270,7 +1354,6 @@ mod tests {
 
     #[test]
     fn footer_text_stays_right_of_the_menus() {
-        const MENUS: [&str; 5] = ["ADD", "REM", "SEL", "MISC", "LIST"];
         let mut cfg = crate::config::Config::default();
         cfg.download.folder = Some(crate::config::test_dir("footer-dl"));
         let (mut app, _ports) = App::for_test(cfg, None);
@@ -1305,12 +1388,27 @@ mod tests {
                     "size {size}, width {width}: {t:?} at {r:?} leaves {limit}..{width}"
                 );
             }
+            // Above size 12 the info line may be on a second row, below the menus.
+            let below: Vec<_> = texts
+                .iter()
+                .filter(|(_, r)| r.center().y > row_y + 6.0)
+                .collect();
+            assert!(size > 12.0 || below.is_empty(), "size {size}: {below:?}");
+            for (t, r) in &below {
+                assert!(
+                    r.left() >= 0.0 && r.right() <= width,
+                    "size {size}, width {width}: {t:?} at {r:?}"
+                );
+            }
             if width == 560.0 {
                 for menu in MENUS {
                     let r = find(menu).expect(menu);
                     assert!(r.right() <= width, "size {size}: {menu} at {r:?}");
                 }
-                assert!(row.iter().any(|(t, _)| t.contains("tracks")), "{row:?}");
+                assert!(
+                    row.iter().chain(&below).any(|(t, _)| t.contains("tracks")),
+                    "{row:?} {below:?}"
+                );
             }
         }
     }
@@ -1443,9 +1541,14 @@ mod tests {
             self.view().0
         }
 
-        /// Top and bottom of the list.
+        /// Top and bottom of the list, in a panel high enough for every footer row: at size 24
+        /// these 200 tracks take two rows.
         fn list(&self) -> (f32, f32) {
-            let bottom = self.panel - 4.0 - 24.0 * self.size() / 12.0;
+            let footer = match self.size() {
+                24.0 => 90.0,
+                size => 24.0 * size / 12.0,
+            };
+            let bottom = self.panel - 4.0 - footer;
             (bottom - self.view().1, bottom)
         }
 
@@ -1924,7 +2027,7 @@ mod tests {
         assert!(!rig.app.window_settling());
     }
 
-    /// A playlist saved 200 points high, grown to 312 by size 24, with the cursor on the sixth
+    /// A playlist saved 200 points high, grown to 312 by size 24, with the cursor on the fifth
     /// row in view and the size just reset: the window has not taken the smaller height yet.
     fn reset_in_a_grown_window() -> (Rig, usize) {
         let mut rig = Rig::new(200, 24.0, 1.0);
@@ -1934,7 +2037,7 @@ mod tests {
         rig.settle();
         end_settling(&mut rig);
         rig.wheel(40.0 * band(24.0));
-        let row = rig.full_range().0 + 5;
+        let row = rig.full_range().0 + 4;
         let (t, b) = rig.inside(row);
         rig.click_selects((t + b) / 2.0, row);
         rig.resize_text(12.0);
@@ -2006,6 +2109,203 @@ mod tests {
             assert!(
                 number.right() < name.left(),
                 "{n}, zoom {zoom}: {number:?} over {name:?}"
+            );
+        }
+    }
+
+    /// Hour long `numbered` tracks.
+    fn hours(n: usize) -> Vec<Track> {
+        let mut tracks = numbered(n);
+        for t in &mut tracks {
+            t.duration_ms = Some(3_600_000);
+        }
+        tracks
+    }
+
+    /// Stored list height of one panel of `size` points, settled.
+    fn list_height(app: &mut App, ctx: &egui::Context, size: egui::Vec2) -> f32 {
+        frames(app, ctx, size, 3).drop_without_applying_deltas();
+        let id = list_id(app.playlists[app.active].id, app.active).with("view");
+        ctx.data(|d| d.get_temp::<(f32, f32, f32)>(id))
+            .expect("the list was shown")
+            .1
+    }
+
+    #[test]
+    fn footer_rows_ignore_selection_and_progress() {
+        let (mut app, _ports) = App::for_test(crate::config::Config::default(), None);
+        app.playlists = vec![Playlist::new("Default")];
+        app.active = 0;
+        let ctx = egui::Context::default();
+        app.theme.apply(&ctx);
+        for size in 9..=24 {
+            let k = size as f32 / PLAYLIST_TEXT_DEFAULT;
+            ctx.run_ui(Default::default(), |ui| {
+                scale_style(ui, k);
+                for n in [0, 3, 1000] {
+                    let mut pl = Playlist::new("P");
+                    pl.tracks = hours(n);
+                    for room in (0..3000).step_by(5).map(|r| r as f32) {
+                        let at = format!("size {size}, {n} tracks, room {room}");
+                        let rows =
+                            |pl: &Playlist, dl| footer_rows(k, footer_need(ui, pl, k, dl), room);
+                        let bare = rows(&pl, None);
+                        let loading = rows(&pl, Some("DL 1"));
+                        assert!(bare <= loading, "{at}");
+                        for selected in [0, n.min(1), n] {
+                            let mut pl = pl.clone();
+                            pl.selected = (0..selected).collect();
+                            assert_eq!(rows(&pl, None), bare, "{at}, {selected} selected");
+                            for dl in ["DL 1", "DL 42%", "DL 100% +2"] {
+                                assert_eq!(rows(&pl, Some(dl)), loading, "{at}, {dl}");
+                            }
+                        }
+                        if size <= 12 || room >= 2500.0 {
+                            assert_eq!((bare, loading), (1, 1), "{at}");
+                        }
+                    }
+                }
+            })
+            .drop_without_applying_deltas();
+        }
+
+        // In the panel: neither the selection nor a width dragged back and forth flips it.
+        app.playlists[0].tracks = hours(1000);
+        app.update_cfg(|c| c.playlist_text_size = 24.0);
+        let widths: Vec<f32> = (6..=28).map(|w| 50.0 * w as f32).collect();
+        let heights = |app: &mut App, widths: &[f32]| -> Vec<f32> {
+            widths
+                .iter()
+                .map(|&w| list_height(app, &ctx, vec2(w, 400.0)))
+                .collect()
+        };
+        let none = heights(&mut app, &widths);
+        app.playlists[0].select_all();
+        assert_eq!(heights(&mut app, &widths), none);
+        app.playlists[0].select_none();
+        let mut back: Vec<f32> = widths.iter().rev().copied().collect();
+        back = heights(&mut app, &back);
+        back.reverse();
+        assert_eq!(back, none);
+        let changes = none.windows(2).filter(|w| w[0] != w[1]).count();
+        assert_eq!(changes, 1, "{none:?}");
+
+        // The computed end of the menus is where LIST ends.
+        for size in [9.0, 12.0, 18.0, 24.0] {
+            app.update_cfg(|c| c.playlist_text_size = size);
+            let k = size / PLAYLIST_TEXT_DEFAULT;
+            let out = frames(&mut app, &ctx, vec2(560.0, 400.0), 3);
+            let list = rect_of(&line_boxes(&out), "LIST");
+            out.drop_without_applying_deltas();
+            let mut computed = 0.0;
+            ctx.run_ui(Default::default(), |ui| {
+                scale_style(ui, k);
+                computed = 4.0 + menus_width(ui, FOOTER_GAP * k) - FOOTER_GAP * k;
+            })
+            .drop_without_applying_deltas();
+            let painted = list.right() + ctx.global_style().spacing.button_padding.x * k;
+            assert!(
+                (painted - computed).abs() <= 1.0,
+                "size {size}: {painted} and {computed}"
+            );
+        }
+    }
+
+    #[test]
+    fn second_row_takes_list_height() {
+        let mut cfg = crate::config::Config::default();
+        cfg.download.folder = Some(crate::config::test_dir("second-row-dl"));
+        let (mut app, _ports) = App::for_test(cfg, None);
+        app.playlists = vec![Playlist::new("Default")];
+        app.active = 0;
+        app.playlists[0].tracks = hours(3);
+        app.playlists[0].selected.insert(0);
+        app.update_cfg(|c| c.playlist_text_size = 24.0);
+        let ctx = egui::Context::default();
+        app.theme.apply(&ctx);
+        let one = list_height(&mut app, &ctx, vec2(2000.0, 400.0));
+        let two = list_height(&mut app, &ctx, vec2(560.0, 400.0));
+        assert_eq!(one - two, 42.0);
+
+        app.start_download("https://e/x", false);
+        app.playlists[0].select_none();
+        // 560 has room for the label right of the menus, 430 has not.
+        for (width, above) in [(2000.0, true), (560.0, true), (430.0, false)] {
+            let size = vec2(width, 400.0);
+            let out = frames(&mut app, &ctx, size, 3);
+            let texts = line_boxes(&out);
+            out.drop_without_applying_deltas();
+            let panel = Rect::from_min_size(egui::Pos2::ZERO, size).shrink(4.0);
+            let add = rect_of(&texts, "ADD");
+            let label = rect_of(&texts, "DL 1");
+            let info = texts
+                .iter()
+                .find(|(t, _)| t.contains("tracks"))
+                .expect("the totals are painted")
+                .1;
+            for r in [add, label, info] {
+                assert!(panel.contains_rect(r), "width {width}: {r:?}");
+            }
+            let first_row = |r: Rect| (r.center().y - add.center().y).abs() <= 6.0;
+            assert_eq!(first_row(label), above, "width {width}: {label:?}, {add:?}");
+            assert_eq!(first_row(info), width == 2000.0, "width {width}: {info:?}");
+
+            // A click on the label opens the Downloads window.
+            app.ui.modals.jobs_open = false;
+            let pos = label.center();
+            for events in [
+                vec![egui::Event::PointerMoved(pos)],
+                vec![button(pos, true)],
+                vec![button(pos, false)],
+            ] {
+                let input = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, size)),
+                    events,
+                    ..Default::default()
+                };
+                ctx.run_ui(input, |ui| show(&mut app, ui))
+                    .drop_without_applying_deltas();
+            }
+            assert!(app.ui.modals.jobs_open, "width {width}");
+        }
+    }
+
+    #[test]
+    fn low_window_keeps_one_footer_row() {
+        for zoom in ZOOMS {
+            let mut rig = Rig::new(200, 24.0, zoom);
+            rig.panel = 144.0;
+            let texts = rig.settle();
+            let panel = Rect::from_min_max(pos2(4.0, 4.0), pos2(556.0, 140.0));
+            let add = rect_of(&texts, "ADD");
+            let info = texts
+                .iter()
+                .find(|(t, _)| t.contains("tracks"))
+                .expect("the totals are painted")
+                .1;
+            assert!(panel.contains_rect(add), "{add:?}");
+            assert!(panel.contains_rect(info), "{info:?}");
+            assert!((info.center().y - add.center().y).abs() <= 6.0, "{info:?}");
+            assert!(rig.view().1 >= 40.0, "{:?}", rig.view());
+
+            // The hint of an empty list is cut at the list.
+            rig.app.playlists[0].tracks.clear();
+            rig.settle();
+            let list = rig.background();
+            let (hint, clip) = rig
+                .shapes
+                .iter()
+                .find_map(|c| match &c.shape {
+                    egui::Shape::Text(t) if t.galley.text().starts_with("Empty") => {
+                        Some((t.galley.rect.translate(t.pos.to_vec2()), c.clip_rect))
+                    }
+                    _ => None,
+                })
+                .expect("the hint is painted");
+            assert!(hint.height() > list.height(), "{hint:?} fits {list:?}");
+            assert!(
+                clip.top() >= list.top() - 0.5 && clip.bottom() <= list.bottom() + 0.5,
+                "zoom {zoom}: {clip:?} leaves {list:?}"
             );
         }
     }

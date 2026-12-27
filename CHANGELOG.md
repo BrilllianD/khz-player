@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- At playlist text sizes above 12 the footer puts the track totals and the selection on a second
+  row when they do not fit beside the buttons.
 - In a very low window the playlist rows no longer run over the buttons under the list.
 - Settings, Appearance has a "Playlist text" slider from 9 to 24 for the size of the playlist:
   rows, tabs, footer and the empty hint (`playlist_text_size` in `config.toml`, default 12), with

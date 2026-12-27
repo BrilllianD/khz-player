@@ -621,7 +621,23 @@ mod tests {
                         (r.center().y - list.center().y).abs() <= 6.0 && !MENUS.contains(&&**t)
                     })
                     .collect();
-                assert!(row.iter().any(|(t, _)| t.contains("tracks")), "{row:?}");
+                // Above size 12 the info line may be on a second row, below the menus.
+                let below: Vec<_> = found
+                    .iter()
+                    .filter(|(_, r)| r.center().y > list.center().y + 6.0)
+                    .collect();
+                let footer: Vec<_> = row.iter().chain(&below).copied().collect();
+                assert!(
+                    footer.iter().any(|(t, _)| t.contains("tracks")),
+                    "{footer:?}"
+                );
+                assert!(text_size > 12.0 || below.is_empty(), "{below:?}");
+                for (t, r) in &below {
+                    assert!(
+                        r.left() >= 0.0 && r.right() <= size.x,
+                        "zoom {zoom}, size {text_size}, {n} tracks: {t:?} at {r:?}"
+                    );
+                }
                 for (t, r) in &row {
                     assert!(
                         r.left() >= limit && r.right() <= size.x,
@@ -629,10 +645,12 @@ mod tests {
                         size.x
                     );
                 }
-                // Larger text has no room for more than the totals.
-                if !all && text_size <= 12.0 {
-                    assert!(row.iter().any(|(t, _)| t.contains("1 sel")), "{row:?}");
-                    assert!(row.iter().any(|(t, _)| t == "DL 1"), "{row:?}");
+                if !all {
+                    assert!(
+                        footer.iter().any(|(t, _)| t.contains("1 sel")),
+                        "{footer:?}"
+                    );
+                    assert!(footer.iter().any(|(t, _)| t == "DL 1"), "{footer:?}");
                 }
             }
         }
