@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.6.2 — 2026-12-27
+
 - Gapless tracks no longer click at the join when the output runs at another sample rate, such as
   44.1 kHz files on a 48 kHz device, or at a speed other than 1x.
 - Turning on stop-after-current, turning off gapless playback or changing the order just as the
