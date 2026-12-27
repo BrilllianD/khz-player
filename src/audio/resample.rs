@@ -64,9 +64,17 @@ impl Resampler {
         self.in_rate
     }
 
-    #[cfg(test)]
+    /// True at equal rates and unit speed: input passes through unchanged.
     pub fn is_bypass(&self) -> bool {
         self.inner.is_none()
+    }
+
+    /// Output frames the input so far still owes: the end of the track, in
+    /// frames past the last one appended. 0 in bypass.
+    pub fn owed(&self) -> u64 {
+        self.inner
+            .as_ref()
+            .map_or(0, |i| i.expected().saturating_sub(i.out_total))
     }
 
     pub fn reset(&mut self) {
@@ -105,7 +113,7 @@ impl Resampler {
         let Some(i) = &mut self.inner else {
             return Ok(());
         };
-        let expected = (i.in_total as f64 * i.ratio).round() as u64;
+        let expected = i.expected();
         let mut guard = 0;
         while i.out_total < expected && guard < 64 {
             let need = i.rs.input_frames_next();
@@ -129,6 +137,11 @@ impl Resampler {
 }
 
 impl Inner {
+    /// Output length of all input since the last reset.
+    fn expected(&self) -> u64 {
+        (self.in_total as f64 * self.ratio).round() as u64
+    }
+
     fn run(
         &mut self,
         start: usize,

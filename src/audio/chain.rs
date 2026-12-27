@@ -1,5 +1,6 @@
 //! The speed chain of one track: varispeed resampling, or Tempo time-stretching
-//! followed by a rate conversion. ReplayGain is applied here, once per frame.
+//! followed by a rate conversion. ReplayGain is applied here, once per frame, to
+//! the decoded frames.
 
 use crate::audio::SpeedMode;
 use crate::audio::resample::Resampler;
@@ -11,6 +12,8 @@ pub(crate) struct Chain {
     resampler: Resampler,
     adapter: Adapter,
     out_rate: u32,
+    /// End of stream reached and the tail not yet drained.
+    held: bool,
 }
 
 enum Adapter {
@@ -24,8 +27,6 @@ struct Tempo {
     stretch: Stretcher,
     /// Frames the resampler appended to the buffer since its last reset.
     emitted: u64,
-    /// End of stream reached and the tail not yet drained.
-    held: bool,
     /// Output of the stretcher, before the resampler.
     stretched: Vec<f32>,
 }
@@ -35,7 +36,6 @@ impl Tempo {
     fn reset(&mut self) {
         self.stretch.reset();
         self.emitted = 0;
-        self.held = false;
         self.stretched.clear();
     }
 }
@@ -63,7 +63,6 @@ impl Chain {
             let tempo = Tempo {
                 stretch,
                 emitted: 0,
-                held: false,
                 stretched: Vec::new(),
             };
             (
@@ -80,6 +79,7 @@ impl Chain {
             resampler,
             adapter,
             out_rate,
+            held: false,
         })
     }
 
@@ -96,21 +96,14 @@ impl Chain {
         gain: f32,
         out: &mut Vec<f32>,
     ) -> anyhow::Result<()> {
+        // ReplayGain goes on the decoded frames: a carried resampler or stretcher
+        // holds audio of two tracks, each already at its own gain.
+        if gain != 1.0 {
+            scale(decoded, gain);
+        }
         match &mut self.adapter {
-            Adapter::Varispeed => {
-                let start = out.len();
-                let result = self.resampler.process(decoded, out);
-                if gain != 1.0 {
-                    scale(&mut out[start..], gain);
-                }
-                result
-            }
+            Adapter::Varispeed => self.resampler.process(decoded, out),
             Adapter::Tempo(t) => {
-                // ReplayGain goes on the decoded frames, before the stretcher:
-                // it must not scale the same audio twice.
-                if gain != 1.0 {
-                    scale(decoded, gain);
-                }
                 t.stretch.process(decoded, &mut t.stretched);
                 let before = out.len();
                 let result = self.resampler.process(&t.stretched, out);
@@ -121,51 +114,41 @@ impl Chain {
         }
     }
 
-    /// Decoder end of stream. Varispeed appends the resampler tail; Tempo keeps
-    /// its tail and is `held` until `drain` or `carry`.
-    pub(crate) fn finish(&mut self, gain: f32, out: &mut Vec<f32>) -> anyhow::Result<()> {
-        match &mut self.adapter {
-            Adapter::Varispeed => self.drain(gain, out),
-            Adapter::Tempo(t) => {
-                t.held = true;
-                Ok(())
-            }
-        }
+    /// Decoder end of stream. Appends nothing: the chain keeps its tail and is
+    /// `held` until `drain` or `carry`. A bypassed resampler has no tail and is
+    /// never held.
+    pub(crate) fn finish(&mut self) {
+        self.held = match self.adapter {
+            Adapter::Varispeed => !self.resampler.is_bypass(),
+            Adapter::Tempo(_) => true,
+        };
     }
 
-    /// True while a Tempo chain at end of stream still holds its tail.
+    /// True while a chain at end of stream still holds its tail.
     pub(crate) fn held(&self) -> bool {
-        matches!(&self.adapter, Adapter::Tempo(t) if t.held)
+        self.held
     }
 
-    /// Appends everything buffered. Tempo frames were scaled on the way in, and
-    /// the Tempo state is reset, also on error.
-    pub(crate) fn drain(&mut self, gain: f32, out: &mut Vec<f32>) -> anyhow::Result<()> {
-        match &mut self.adapter {
-            Adapter::Varispeed => {
-                let start = out.len();
-                let result = self.resampler.finish(out);
-                if gain != 1.0 {
-                    scale(&mut out[start..], gain);
-                }
-                result
-            }
+    /// Appends everything buffered and resets the chain, also on error.
+    pub(crate) fn drain(&mut self, out: &mut Vec<f32>) -> anyhow::Result<()> {
+        let result = match &mut self.adapter {
+            Adapter::Varispeed => self.resampler.finish(out),
             Adapter::Tempo(t) => {
                 t.stretched.clear();
                 t.stretch.finish(&mut t.stretched);
-                let result = self
-                    .resampler
+                self.resampler
                     .process(&t.stretched, out)
-                    .and_then(|()| self.resampler.finish(out));
-                t.reset();
-                result
+                    .and_then(|()| self.resampler.finish(out))
             }
-        }
+        };
+        self.reset();
+        result
     }
 
     /// Drops all buffered audio.
     pub(crate) fn reset(&mut self) {
         self.resampler.reset();
+        self.held = false;
         if let Adapter::Tempo(t) = &mut self.adapter {
             t.reset();
         }
@@ -181,7 +164,7 @@ impl Chain {
         let Adapter::Tempo(t) = &mut self.adapter else {
             return None;
         };
-        if t.held || t.emitted == 0 {
+        if self.held || t.emitted == 0 {
             return None;
         }
         let o_break = t.stretch.change_tempo(speed);
@@ -191,24 +174,26 @@ impl Chain {
         )
     }
 
-    /// True when a held Tempo chain can go on with a successor at `next_rate`.
+    /// True when a held chain can go on with a successor at `next_rate`.
     pub(crate) fn can_carry(&self, next_rate: u32) -> bool {
         self.held() && self.in_rate() == next_rate
     }
 
     /// Hands the held chain to the successor; `can_carry` must be true. The
-    /// stretcher still holds the predecessor's last input frames, so the
-    /// successor starts at the output frame of the predecessor's last input
-    /// frame, not at everything emitted so far. Returns that frame relative to
-    /// the end of what the chain has appended.
+    /// resampler or stretcher still holds the predecessor's last input frames,
+    /// so the successor starts at the output frame of the predecessor's last
+    /// input frame, not at everything appended so far. Returns that frame
+    /// relative to the end of what the chain has appended.
     pub(crate) fn carry(&mut self) -> i64 {
         let in_rate = self.resampler.in_rate() as f64;
-        let Adapter::Tempo(t) = &mut self.adapter else {
-            unreachable!("carry without a Tempo chain");
-        };
-        t.held = false;
-        (t.stretch.expected_out() * self.out_rate as f64 / in_rate).round() as i64
-            - t.emitted as i64
+        self.held = false;
+        match &self.adapter {
+            Adapter::Varispeed => self.resampler.owed() as i64,
+            Adapter::Tempo(t) => {
+                (t.stretch.expected_out() * self.out_rate as f64 / in_rate).round() as i64
+                    - t.emitted as i64
+            }
+        }
     }
 
     /// Stretcher tempo; `None` for varispeed.
@@ -249,31 +234,41 @@ mod tests {
     }
 
     #[test]
-    fn varispeed_gain_after_resampling() {
+    fn varispeed_gain_before_resampling() {
         let mut chain = Chain::new(44100, 48000, 1.0, SpeedMode::Varispeed).unwrap();
         let mut out = Vec::new();
         feed(&mut chain, 0.5, &mut out);
-        chain.finish(0.5, &mut out).unwrap();
+        let len = out.len();
+        chain.finish();
+        assert_eq!(out.len(), len);
+        assert!(chain.held());
+        assert!(chain.can_carry(44100));
+        assert!(!chain.can_carry(48000));
+        assert_eq!(chain.change_speed(1.25), None);
+        chain.drain(&mut out).unwrap();
+        assert!(!chain.held());
 
         let mut bare = Resampler::new(44100, 48000, 1.0).unwrap();
         let mut reference = Vec::new();
         for piece in input().chunks(1152 * 2) {
-            let start = reference.len();
-            bare.process(piece, &mut reference).unwrap();
-            scale(&mut reference[start..], 0.5);
+            let scaled: Vec<f32> = piece.iter().map(|x| x * 0.5).collect();
+            bare.process(&scaled, &mut reference).unwrap();
         }
-        let start = reference.len();
         bare.finish(&mut reference).unwrap();
-        assert!(reference.len() > start, "no resampler tail");
-        scale(&mut reference[start..], 0.5);
-
+        assert!(reference.len() > len, "no resampler tail");
         assert_eq!(out.len(), reference.len());
         assert!(bits(&out) == bits(&reference), "samples differ");
-        assert!(!chain.held());
-        assert!(!chain.can_carry(44100));
-        assert_eq!(chain.change_speed(1.25), None);
         let unit = Chain::new(44100, 48000, 1.0, SpeedMode::Tempo).unwrap();
         assert_eq!(unit.tempo(), None);
+    }
+
+    #[test]
+    fn bypass_is_never_held() {
+        let mut chain = Chain::new(48000, 48000, 1.0, SpeedMode::Varispeed).unwrap();
+        feed(&mut chain, 1.0, &mut Vec::new());
+        chain.finish();
+        assert!(!chain.held());
+        assert!(!chain.can_carry(48000));
     }
 
     #[test]
@@ -303,7 +298,7 @@ mod tests {
         let mut out = Vec::new();
         feed(&mut chain, 1.0, &mut out);
         let len = out.len();
-        chain.finish(1.0, &mut out).unwrap();
+        chain.finish();
         assert_eq!(out.len(), len);
         assert!(chain.held());
         assert!(chain.can_carry(44100));
@@ -320,8 +315,8 @@ mod tests {
         let mut chain = Chain::new(44100, 48000, 1.5, SpeedMode::Tempo).unwrap();
         let mut out = Vec::new();
         feed(&mut chain, 1.0, &mut out);
-        chain.finish(1.0, &mut out).unwrap();
-        chain.drain(1.0, &mut out).unwrap();
+        chain.finish();
+        chain.drain(&mut out).unwrap();
         assert!(out.len() > len, "no tail");
         assert!(!chain.held());
         // The drained chain starts over: no frame of the tail comes again.
@@ -340,10 +335,50 @@ mod tests {
         assert!(!out.is_empty());
         assert!(chain.change_speed(1.25).is_some());
         assert_eq!(chain.tempo(), Some(1.25));
-        chain.finish(1.0, &mut out).unwrap();
+        chain.finish();
         assert_eq!(chain.change_speed(1.5), None);
         chain.reset();
         assert!(!chain.held());
         assert_eq!(chain.change_speed(1.5), None);
+    }
+
+    /// Cuts one sine into many tracks and carries the chain over every join.
+    #[test]
+    fn varispeed_carry_equals_the_unsplit_signal() {
+        for (in_rate, out_rate, speed) in [
+            (44100, 48000, 1.0),
+            (48000, 44100, 1.0),
+            (44100, 48000, 1.25),
+            (48000, 48000, 0.5),
+        ] {
+            let case = format!("{in_rate} to {out_rate} at {speed}");
+            let lens = [44111, 7, 0, 1023, 5001].repeat(20);
+            let whole = sine(440.0, lens.iter().sum(), in_rate);
+            let ratio = out_rate as f64 / (in_rate as f64 * speed as f64);
+            let mut chain = Chain::new(in_rate, out_rate, speed, SpeedMode::Varispeed).unwrap();
+            let mut out = Vec::new();
+            let mut cut = 0;
+            for len in lens {
+                let mut piece = whole[cut * 2..(cut + len) * 2].to_vec();
+                chain.process(&mut piece, 1.0, &mut out).unwrap();
+                cut += len;
+                chain.finish();
+                assert!(chain.can_carry(in_rate), "{case}");
+                let mark = (out.len() / 2) as i64 + chain.carry();
+                assert_eq!(
+                    mark,
+                    (cut as f64 * ratio).round() as i64,
+                    "{case}: at {cut}"
+                );
+            }
+            chain.drain(&mut out).unwrap();
+
+            let mut bare = Resampler::new(in_rate, out_rate, speed).unwrap();
+            let mut want = Vec::new();
+            bare.process(&whole, &mut want).unwrap();
+            bare.finish(&mut want).unwrap();
+            assert_eq!(out.len(), want.len(), "{case}: length");
+            assert!(bits(&out) == bits(&want), "{case}: samples differ");
+        }
     }
 }

@@ -801,12 +801,12 @@ impl Engine {
         let i = self.transitions.iter().take_while(|t| late(t)).count();
         if let Some(&(mark, ..)) = self.transitions.get(i) {
             self.transitions.truncate(i);
-            // In Tempo the predecessor's last frames can still be in `buf` and
-            // in the stretcher: keep those up to the mark.
+            // The predecessor's last frames can still be in `buf` and in the
+            // carried chain: keep those up to the mark.
             let ahead = (mark - self.pushed_total).max(0) as usize;
             if (self.buf.len() - self.buf_pos) / 2 < ahead
                 && let Some(cur) = self.cur.as_mut()
-                && let Err(e) = cur.chain.drain(1.0, &mut self.buf)
+                && let Err(e) = cur.chain.drain(&mut self.buf)
             {
                 tracing::warn!("chain drain: {e:#}");
             }
@@ -903,16 +903,15 @@ impl Engine {
                 return;
             }
             if self.eof {
-                // A Tempo chain still holds the tail unless the prefetched
-                // successor can carry the chain on.
+                // A held chain is drained unless the prefetched successor can
+                // carry it on.
                 if let Some(cur) = self.cur.as_mut() {
                     let carry = self
                         .next
                         .as_ref()
                         .is_some_and(|(_, d, ..)| cur.chain.can_carry(d.info.sample_rate));
                     if !carry && cur.chain.held() {
-                        let g = self.shared.rg_factor(&cur.gain);
-                        if let Err(e) = cur.chain.drain(g, &mut self.buf) {
+                        if let Err(e) = cur.chain.drain(&mut self.buf) {
                             tracing::warn!("chain drain: {e:#}");
                         }
                         continue;
@@ -934,7 +933,7 @@ impl Engine {
                     // Chained streams may change rate mid-track: flush the
                     // old rate's tail, then rebuild the chain at the new rate.
                     if cur.decoder.info.sample_rate != cur.chain.in_rate() {
-                        let rebuilt = cur.chain.drain(g, &mut self.buf).and_then(|()| {
+                        let rebuilt = cur.chain.drain(&mut self.buf).and_then(|()| {
                             cur.chain = Chain::new(
                                 cur.decoder.info.sample_rate,
                                 self.out_rate,
@@ -957,14 +956,15 @@ impl Engine {
                 Ok(false) => {
                     // A held tail is drained once the successor question is
                     // settled, in the `eof` branch above.
-                    if let Err(e) = cur.chain.finish(g, &mut self.buf) {
-                        tracing::warn!("resampler finish: {e:#}");
-                    }
+                    cur.chain.finish();
                     self.eof = true;
                 }
                 Err(e) => {
                     let path = cur.decoder.info.path.clone();
                     tracing::warn!("decode {}: {e:#}", path.display());
+                    // The resampler or stretcher still holds good frames: the
+                    // `eof` branch drains or carries them.
+                    cur.chain.finish();
                     self.emit(Event::Error {
                         path: Some(path),
                         msg: format!("{e:#}"),
@@ -1050,8 +1050,9 @@ impl Engine {
     /// Applies the speed marks and announces the successors whose mark has
     /// been consumed. The speed marks go first: applied after a transition they
     /// would overwrite the successor's `track_start`. Once a drained stream is
-    /// consumed to its end every queued successor is announced: in Tempo an
-    /// empty one can have its mark a frame past the last one.
+    /// consumed to its end every queued successor is announced: a carried chain
+    /// marks a successor from the input counts, and in Tempo an empty one can
+    /// have its mark a frame past the last one.
     fn announce_heard(&mut self) {
         self.apply_speed_marks();
         let consumed = self.consumed();
@@ -2271,25 +2272,32 @@ mod tests {
         let mut offset = 0;
 
         if mode != SpeedMode::Tempo || speed == 1.0 {
-            for (i, (rate, g, chunks)) in tracks.into_iter().enumerate() {
-                let mut resampler = Resampler::new(rate, 48000, speed).unwrap();
-                let apply = |part: &mut [f32]| {
+            let [(rate_a, g_a, chunks_a), (rate_b, g_b, chunks_b)] = tracks;
+            let new_resampler = |rate: u32| Resampler::new(rate, 48000, speed).unwrap();
+            let mut resampler = new_resampler(rate_a);
+            let mut frames_a = 0;
+            for (i, (g, chunks)) in [(g_a, chunks_a), (g_b, chunks_b)].into_iter().enumerate() {
+                for mut chunk in chunks {
                     if g != 1.0 {
-                        part.iter_mut().for_each(|s| *s *= g);
+                        chunk.iter_mut().for_each(|s| *s *= g);
                     }
-                };
-                for chunk in chunks {
-                    let start = out.len();
+                    if i == 0 {
+                        frames_a += chunk.len() / 2;
+                    }
                     resampler.process(&chunk, &mut out).unwrap();
-                    apply(&mut out[start..]);
                 }
-                let start = out.len();
-                resampler.finish(&mut out).unwrap();
-                apply(&mut out[start..]);
                 if i == 0 {
-                    offset = (out.len() / 2) as i64;
+                    if rate_a == rate_b {
+                        let ratio = 48000.0 / (rate_a as f64 * speed as f64);
+                        offset = (frames_a as f64 * ratio).round() as i64;
+                    } else {
+                        resampler.finish(&mut out).unwrap();
+                        offset = (out.len() / 2) as i64;
+                        resampler = new_resampler(rate_b);
+                    }
                 }
             }
+            resampler.finish(&mut out).unwrap();
             return (out, offset);
         }
 
@@ -2354,6 +2362,21 @@ mod tests {
                 &a_odd,
                 &b48,
             ),
+            (
+                "varispeed, carried resampler",
+                SpeedMode::Varispeed,
+                1.0,
+                &a_odd,
+                &b44,
+            ),
+            (
+                "varispeed 1.25, carried resampler",
+                SpeedMode::Varispeed,
+                1.25,
+                &a_odd,
+                &b44,
+            ),
+            ("varispeed, bypass", SpeedMode::Varispeed, 1.0, &b48, &b48),
         ] {
             let (out, ts_a, mark) = engine_output(mode, speed, (a, gain_a), (b, gain_b));
             let (want, offset) = reference_output(mode, speed, (a, gain_a), (b, gain_b));
@@ -5185,6 +5208,38 @@ mod tests {
     }
 
     #[test]
+    fn successor_read_error_keeps_the_resampled_tail() {
+        use crate::audio::decoder::fixtures::TestSource;
+        let dir = crate::config::test_dir("engine-successor-read-error");
+        let [a, b] = ["a.wav", "b.wav"].map(|n| dir.join(n));
+        for p in [&a, &b] {
+            write_tone_wav(p, 44100, 0, 44100, 440.0);
+        }
+        let failing = || {
+            let bytes = std::fs::read(&b).unwrap();
+            Decoder::open_source(&b, Box::new(TestSource::new(bytes, Some(65536), false))).unwrap()
+        };
+        let mut probe = failing();
+        let mut scratch = Vec::new();
+        while let Ok(true) = probe.next_frames(&mut scratch) {}
+        let readable = scratch.len() / 2;
+        assert!(readable > 0 && readable < 44100, "{readable}");
+
+        let (mut e, events, mut ring) = test_engine();
+        e.load(a.clone(), true, ReplayGain::default(), 1);
+        consume(&e, &mut ring, 0);
+        prefetch_now(&mut e, b.clone());
+        e.next.as_mut().unwrap().1 = failing();
+        events.try_iter().for_each(drop);
+        let evs = run_to_end(&mut e, &events, &mut ring);
+        let errors = evs.iter().filter(|ev| matches!(ev, Event::Error { .. }));
+        assert_eq!(errors.count(), 1, "{evs:?}");
+        let want = ((44100 + readable) as f64 * 48000.0 / 44100.0).round() as i64;
+        assert_eq!(e.consumed(), want);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn guard_turns_panic_into_error() {
         let e = guard(|| -> anyhow::Result<()> { panic!("boom") }).unwrap_err();
         assert!(format!("{e:#}").contains("decoder panicked: boom"), "{e:#}");
@@ -5288,7 +5343,7 @@ mod tests {
         // Mid-track rate change: the next packet is at 8000 Hz, the resampler still at 16000.
         let out_rate = e.out_rate;
         let cur = e.cur.as_mut().unwrap();
-        cur.chain.drain(1.0, &mut e.buf).unwrap();
+        cur.chain.drain(&mut e.buf).unwrap();
         cur.chain = Chain::new(16000, out_rate, 1.0, SpeedMode::Varispeed).unwrap();
         assert_eq!(cur.chain.in_rate(), 16000);
         prefetch_now(&mut e, b.clone());
