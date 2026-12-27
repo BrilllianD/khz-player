@@ -14,3 +14,11 @@ why: A row with replacement characters or a damaged length is worse than the fil
 evidence: guess: no such file was found on this machine
 result: open
 
+## 2026-12-27T01:37:31Z — Bronnikov Aleksandr
+
+phase: -
+decision: Title is read by a bounded EBML walk in src/library/matroska.rs, which stats the path before opening it
+why: An mpv media-title read works only during playback; opening a FIFO first would wait for a writer
+evidence: inferred: symphonia 0.6.1 keeps the title private; test fifo_is_not_opened passes
+result: open
+
