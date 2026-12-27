@@ -1464,6 +1464,7 @@ mod tests {
         match size as u32 {
             9 => 13.0,
             12 => 17.0,
+            16 => 23.0,
             24 => 34.0,
             _ => panic!("no literal row height for {size}"),
         }
@@ -1515,6 +1516,8 @@ mod tests {
         panel: f32,
         /// Shapes of the last frame.
         shapes: Vec<egui::epaint::ClippedShape>,
+        /// Window commands of every frame so far.
+        commands: Vec<egui::ViewportCommand>,
     }
 
     impl Rig {
@@ -1534,6 +1537,7 @@ mod tests {
                 ink: Vec::new(),
                 panel: 400.0,
                 shapes: Vec::new(),
+                commands: Vec::new(),
             };
             rig.settle();
             rig
@@ -1555,6 +1559,8 @@ mod tests {
             let texts = line_boxes(&out);
             self.ink = crate::ui::painted_texts(&out);
             self.shapes = out.shapes.clone();
+            let sent = out.viewport_output.values().flat_map(|v| &v.commands);
+            self.commands.extend(sent.cloned());
             out.drop_without_applying_deltas();
             texts
         }
@@ -2570,6 +2576,286 @@ mod tests {
                 clip.contains_rect(text),
                 "zoom {zoom}: {text:?} cut to {clip:?}"
             );
+        }
+    }
+
+    /// Where `text` is painted, when all of it shows: inside its clip rect and the window.
+    fn wholly_shown(rig: &Rig, text: &str) -> Option<Rect> {
+        let window = Rect::from_min_size(egui::Pos2::ZERO, vec2(560.0, rig.panel));
+        rig.shapes.iter().find_map(|c| match &c.shape {
+            egui::Shape::Text(t) if t.galley.text() == text => {
+                let line = t.galley.rect.translate(t.pos.to_vec2());
+                (window.contains_rect(line) && c.clip_rect.contains_rect(line)).then_some(line)
+            }
+            _ => None,
+        })
+    }
+
+    /// Turns the wheel over the open menu `menu` until `entry` shows wholly; where it is then.
+    #[track_caller]
+    fn reach(rig: &mut Rig, menu: Rect, entry: &str, at: &str) -> Rect {
+        for _ in 0..40 {
+            if let Some(found) = wholly_shown(rig, entry) {
+                return found;
+            }
+            rig.frame(vec![egui::Event::PointerMoved(menu.center())]);
+            rig.frame(vec![egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: vec2(0.0, -40.0),
+                phase: egui::TouchPhase::Move,
+                modifiers: egui::Modifiers::NONE,
+            }]);
+            rig.settle();
+        }
+        panic!("{at}: {entry} cannot be brought into the window");
+    }
+
+    /// Backgrounds in the hover colour under `pos` that fit in the menu `menu`. The selected tab
+    /// or row behind the menu has that colour too, so only the change under the pointer counts.
+    fn highlights(rig: &Rig, menu: Rect, pos: egui::Pos2) -> usize {
+        let fill = rig.app.theme.selection;
+        rig.shapes
+            .iter()
+            .filter(|c| match &c.shape {
+                egui::Shape::Rect(r) => {
+                    r.fill == fill
+                        && r.rect.contains(pos)
+                        && c.clip_rect.contains(pos)
+                        && menu.expand(2.0).contains_rect(r.rect)
+                }
+                _ => false,
+            })
+            .count()
+    }
+
+    /// The area of the menu just opened, found through its entry `first`.
+    #[track_caller]
+    fn menu_area(rig: &Rig, texts: &[(String, Rect)], first: &str) -> Rect {
+        let at = rect_of(texts, first).center();
+        rig.ctx
+            .memory(|m| m.layer_id_at(at))
+            .and_then(|l| rig.ctx.memory(|m| m.area_rect(l.id)))
+            .expect("the menu's area")
+    }
+
+    #[test]
+    fn every_menu_entry_is_reachable() {
+        // What opens each menu, and its entries from the top.
+        const MENU_ENTRIES: [(&str, &[&str]); 7] = [
+            ("Default", &["Rename…", "Delete"]),
+            (
+                "t00000",
+                &[
+                    "Play",
+                    "Queue / unqueue (Q)",
+                    "File info (Alt+3)",
+                    "Remove selected",
+                ],
+            ),
+            (
+                "ADD",
+                &[
+                    "Add files…",
+                    "Add folder…",
+                    "Type a path…",
+                    "Download URL… (Ctrl+L)",
+                    "Downloads…",
+                    "Whole library",
+                ],
+            ),
+            (
+                "REM",
+                &[
+                    "Remove selected (Del)",
+                    "Crop (keep selected)",
+                    "Remove missing files",
+                    "Remove duplicates",
+                    "Remove duplicate songs (tags)",
+                    "Clear playlist",
+                ],
+            ),
+            (
+                "SEL",
+                &["Select all (Ctrl+A)", "Select none", "Invert selection"],
+            ),
+            (
+                "MISC",
+                &[
+                    "Sort by title",
+                    "Sort by artist",
+                    "Sort by album",
+                    "Sort by path",
+                    "Reverse",
+                    "Randomize",
+                ],
+            ),
+            (
+                "LIST",
+                &[
+                    "New…",
+                    "Rename…",
+                    "Import M3U…",
+                    "Export M3U…",
+                    "Delete playlist",
+                ],
+            ),
+        ];
+        let folder = crate::config::test_dir("menu-reach-dl");
+        let long = format!("/nonexistent/{}/end.mp3", "long folder name/".repeat(45));
+        for (size, zoom) in SIZES.into_iter().flat_map(|s| ZOOMS.map(|z| (s, z))) {
+            // The minimum is that of the section; the panel's border takes 2 of it.
+            let mut heights = vec![300.0, min_height(size) - 2.0];
+            // Lower than the text needs: at 24 most menus have to scroll.
+            if size == 24.0 {
+                heights.push(144.0);
+            }
+            for height in heights {
+                let open = |name: &str, first: &str| {
+                    let mut rig = Rig::new(3, size, zoom);
+                    rig.app.playlists[0].tracks[0].path = long.clone().into();
+                    // "Downloads…" is enabled only with a download.
+                    rig.app
+                        .update_cfg(|c| c.download.folder = Some(folder.clone()));
+                    rig.app.start_download("https://e/x", false);
+                    rig.panel = height;
+                    let texts = open_menu(&mut rig, name);
+                    let menu = menu_area(&rig, &texts, first);
+                    (rig, menu)
+                };
+                let at = format!("size {size}, zoom {zoom}, height {height}");
+                let mut scrolled = 0;
+                for (name, entries) in MENU_ENTRIES {
+                    let at = format!("{at}, {name}");
+                    let (mut rig, menu) = open(name, entries[0]);
+                    let hidden = |e: &&str| wholly_shown(&rig, e).is_none();
+                    scrolled += usize::from(entries.iter().any(hidden));
+                    for entry in entries {
+                        let pos = reach(&mut rig, menu, entry, &at).center();
+                        rig.frame(vec![egui::Event::PointerGone]);
+                        rig.frame(Vec::new());
+                        let unlit = highlights(&rig, menu, pos);
+                        rig.frame(vec![egui::Event::PointerMoved(pos)]);
+                        rig.frame(Vec::new());
+                        assert_eq!(highlights(&rig, menu, pos), unlit + 1, "{at}: {entry}");
+                    }
+                }
+                if height == 144.0 {
+                    assert!(scrolled >= 4, "{at}: only {scrolled} menus had to scroll");
+                }
+
+                let (mut rig, menu) = open("MISC", "Sort by title");
+                let pos = reach(&mut rig, menu, "Reverse", &at).center();
+                click_button(&mut rig, pos, egui::PointerButton::Primary);
+                assert_eq!(rig.order(), [2, 1, 0], "{at}");
+
+                let (mut rig, menu) = open("SEL", "Select all (Ctrl+A)");
+                let pos = reach(&mut rig, menu, "Select all (Ctrl+A)", &at).center();
+                assert!(rig.app.playlists[0].selected.is_empty(), "{at}");
+                click_button(&mut rig, pos, egui::PointerButton::Primary);
+                assert_eq!(rig.app.playlists[0].selected.len(), 3, "{at}");
+            }
+        }
+    }
+
+    /// What happens between the two clicks of a double click.
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Between {
+        Nothing,
+        /// A second download changes the label of the one there from the start.
+        DownloadTick,
+        SelectAll,
+    }
+
+    #[test]
+    fn double_click_on_the_last_row() {
+        let folder = crate::config::test_dir("double-click-dl");
+        // At 16 the totals alone would fit beside the menus, the line with a selection would not:
+        // a footer that looked at the selection would grow with the first click.
+        for (size, zoom) in [9.0, 12.0, 16.0, 24.0]
+            .into_iter()
+            .flat_map(|s| ZOOMS.map(|z| (s, z)))
+        {
+            // At 24 a low window keeps one footer row.
+            let heights: &[f32] = if size == 24.0 {
+                &[300.0, 144.0]
+            } else {
+                &[300.0]
+            };
+            let cases = [Between::Nothing, Between::DownloadTick, Between::SelectAll];
+            for (&height, between, at_end) in heights
+                .iter()
+                .flat_map(|h| cases.map(|c| (h, c)))
+                .flat_map(|(h, c)| [false, true].map(|e| (h, c, e)))
+            {
+                let at = format!(
+                    "size {size}, zoom {zoom}, height {height}, {between:?}, at end {at_end}"
+                );
+                let mut rig = Rig::new(0, size, zoom);
+                rig.app.playlists[0].tracks = hours(200);
+                if between == Between::DownloadTick {
+                    rig.app
+                        .update_cfg(|c| c.download.folder = Some(folder.clone()));
+                    rig.app.start_download("https://e/x", false);
+                }
+                rig.panel = height;
+                rig.settle();
+                if at_end {
+                    rig.scroll(199, ScrollMode::Nearest);
+                }
+
+                let texts = rig.frame(Vec::new());
+                let add = rect_of(&texts, "ADD").center().y;
+                let two_rows = texts
+                    .iter()
+                    .any(|(t, r)| t.contains("tracks") && r.center().y > add + 6.0);
+                let list = rig.background();
+                let (row, top, bottom) = rig
+                    .bands()
+                    .into_iter()
+                    .rfind(|&(_, t, b)| t >= list.top() - 1.0 && b <= list.bottom() + 1.0)
+                    .unwrap_or_else(|| panic!("{at}: no whole row in {list:?}"));
+                assert!(!at_end || row == 199, "{at}: {row}");
+                assert!(rig.app.playlists[0].selected.is_empty(), "{at}");
+                assert_eq!(rig.app.playlists[0].current, None, "{at}");
+
+                let before = rig.view().1;
+                let pos = pos2(200.0, (top + bottom) / 2.0);
+                rig.time += 1.0;
+                rig.frame(vec![egui::Event::PointerMoved(pos)]);
+                rig.frame(vec![button(pos, true)]);
+                rig.frame(vec![button(pos, false)]);
+                assert_eq!(rig.app.playlists[0].cursor, Some(row), "{at}");
+                match between {
+                    Between::Nothing => {}
+                    Between::DownloadTick => {
+                        let label = rig.app.download_label();
+                        rig.app.start_download("https://e/y", false);
+                        assert_ne!(rig.app.download_label(), label, "{at}");
+                    }
+                    Between::SelectAll => rig.app.playlists[0].select_all(),
+                }
+                // Shows what the click and the change did to the layout.
+                rig.frame(Vec::new());
+                assert_eq!(rig.view().1, before, "{at}: between the clicks");
+                assert_eq!(rig.app.playlists[0].current, None, "{at}");
+                rig.frame(vec![button(pos, true)]);
+                rig.frame(vec![button(pos, false)]);
+                assert_eq!(rig.app.playlists[0].current, Some(row), "{at}");
+                rig.settle();
+                assert_eq!(rig.view().1, before, "{at}: after");
+                let resized = rig
+                    .commands
+                    .iter()
+                    .any(|c| matches!(c, egui::ViewportCommand::InnerSize(_)));
+                assert!(!resized, "{at}: {:?}", rig.commands);
+                // Both footers were tried: one row, and two.
+                let expected = match size as u32 {
+                    16 => true,
+                    24 => height == 300.0,
+                    _ => false,
+                };
+                assert_eq!(two_rows, expected, "{at}");
+            }
         }
     }
 }
