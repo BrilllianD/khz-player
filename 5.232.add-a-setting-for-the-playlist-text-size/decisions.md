@@ -22,3 +22,11 @@ why: Unlike the interface scale nothing moves under the pointer, and the result 
 evidence: inferred: only playlist rows read the value
 result: open
 
+## 2026-12-27T14:59:13Z — Bronnikov Aleksandr
+
+phase: -
+decision: The edge scroll zone is one row, at most half the list; its speed stays 6 points a step
+why: Two 34 point zones overlap in a very low list; at size 12 nothing changes
+evidence: inferred: the list is never lower than 40 points
+result: open
+
