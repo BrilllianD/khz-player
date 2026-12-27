@@ -14,3 +14,11 @@ why: tags::read runs it for every library file, and boxes of 8 bytes would other
 evidence: inferred: 64 MiB is about 16 million samples or 16384 box headers
 result: open
 
+## 2026-12-27T01:34:05Z — Bronnikov Aleksandr
+
+phase: -
+decision: stsz and stts tables are summed by one helper, table_sum, which holds the bounds check for both
+why: The read loop is the same for both tables, so one check covers both
+evidence: measured: with the check removed media_length_is_the_stts_sum fails; with an unchecked u32 multiplication damaged_mp4_never_panics fails
+result: open
+
