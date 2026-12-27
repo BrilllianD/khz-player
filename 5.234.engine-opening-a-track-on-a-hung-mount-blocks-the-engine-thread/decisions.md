@@ -94,3 +94,11 @@ why: No link reaches mpv, links are only downloaded
 evidence: inferred: ytdl is no in src/video/player.rs; m3u, MPRIS and the adder drop anything that is not a local file
 result: open
 
+## 2026-12-27T18:40:58Z — Bronnikov Aleksandr
+
+phase: -
+decision: At the deadline the app drops the whole mpv core with its event channel, so a late file-loaded starts nothing, and the next video gets a new core
+why: A core with a stuck open never gets to the next file
+evidence: measured: libmpv 0.42 with an open callback that never returns; stop and loadfile answer at once, the queued file does not start, a second core plays
+result: open
+
