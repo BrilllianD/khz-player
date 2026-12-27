@@ -26,7 +26,12 @@ impl App {
             match ev {
                 Event::Loaded { info, .. } => self.on_track_started(info, false),
                 Event::Advanced { info, .. } => self.on_track_started(info, true),
-                Event::StateChanged(s) => self.set_state(s),
+                Event::StateChanged(s) => {
+                    self.set_state(s);
+                    if s != PlayerState::Stopped {
+                        self.end_reopening();
+                    }
+                }
                 Event::TrackEnded { .. } => self.on_track_end(),
                 Event::Seeked { pos, .. } => self.mpris.send(MprisUpdate::Seeked(pos)),
                 Event::LoadFailed {
@@ -48,6 +53,10 @@ impl App {
 
     /// Reports a dead engine thread once: stopped player, one toast.
     pub(super) fn check_engine(&mut self) {
+        // Every frame: a pick made after the engine died never opens either.
+        if self.audio.engine_stopped() && self.backend == Backend::Engine && !self.pick_parked() {
+            self.stop_opening();
+        }
         if !engine_stop_due(self.audio.engine_stopped(), &mut self.engine_stop_reported) {
             return;
         }
@@ -67,12 +76,12 @@ impl App {
         }
         self.state = s;
         self.mpris.send(MprisUpdate::Status(s));
-        self.mpris
-            .send(MprisUpdate::Position(if s == PlayerState::Stopped {
-                Duration::ZERO
-            } else {
-                self.position()
-            }));
+        let at_start = s == PlayerState::Stopped || self.opening_track().is_some();
+        self.mpris.send(MprisUpdate::Position(if at_start {
+            Duration::ZERO
+        } else {
+            self.position()
+        }));
     }
 
     /// The current track ended: stop as asked, or play the next one.
@@ -97,6 +106,8 @@ impl App {
         let name = path.file_name().unwrap_or_default().to_string_lossy();
         self.toast(format!("{name}: {msg}"));
         self.failed.insert(path.to_path_buf());
+        // Before the skip, which can begin a new opening.
+        self.end_opening(path);
         // The backend forgot the failed file; Play reloads the shown row.
         self.now = None;
         self.now_track = None;
@@ -177,6 +188,9 @@ impl App {
                     self.video = None;
                     if let Some(c) = &mut self.video_cur {
                         c.loaded = false;
+                    }
+                    if !self.pick_parked() {
+                        self.stop_opening();
                     }
                     self.set_state(PlayerState::Stopped);
                     break;
@@ -293,7 +307,10 @@ impl App {
             return;
         }
         self.cover = cover.clone();
-        self.mpris.send(MprisUpdate::Art(cover.clone()));
+        // MPRIS names the opening file, which this cover is not of.
+        if self.opening_track().is_none() {
+            self.mpris.send(MprisUpdate::Art(cover.clone()));
+        }
         let focused = self.ctx.input(|i| i.viewport().focused);
         if mpris::should_notify(self.cfg.notify_track_change, focused)
             && let Some(t) = self.now_track.as_ref().filter(|t| t.path == track)
@@ -321,6 +338,7 @@ impl App {
     pub(super) fn on_track_started(&mut self, info: TrackInfo, gapless: bool) {
         self.load_failures = 0;
         self.failed.remove(&info.path);
+        self.end_opening(&info.path);
         if gapless && self.playing_list < self.playlists.len() {
             let (repeat, shuffle) = self.play_order();
             sync_gapless(
@@ -338,7 +356,10 @@ impl App {
             .cloned()
             .unwrap_or_else(|| self.track_for(&info.path));
         self.track_counter += 1;
-        self.mpris.send(self.mpris_track(&track, &info));
+        // An older video may start while a newer pick is shown: MPRIS keeps naming the pick.
+        if self.opening_track().is_none() {
+            self.mpris.send(self.mpris_track(&track, &info));
+        }
         self.request_cover(CoverSlot::Now, info.path.clone());
         self.auto_eq_for(&info.path);
         self.now_track = Some(track);
@@ -422,9 +443,10 @@ impl App {
 
     /// Window title follows the current track, like Winamp's "Artist - Title - Winamp".
     pub(super) fn sync_title(&self) {
-        let title = match &self.now_track {
-            Some(t) => format!("{} - khz-player", t.display_name()),
-            None => "khz-player".into(),
+        let title = match (self.opening_track(), &self.now_track) {
+            (Some(t), _) => format!("Opening: {} - khz-player", t.display_name()),
+            (None, Some(t)) => format!("{} - khz-player", t.display_name()),
+            (None, None) => "khz-player".into(),
         };
         self.ctx
             .send_viewport_cmd(egui::ViewportCommand::Title(title));
@@ -462,7 +484,10 @@ impl App {
                 }
             }
         }
-        if self.state == PlayerState::Playing
+        // The position and length of the old track are not the opening file's.
+        let opening = self.opening_track().is_some();
+        if !opening
+            && self.state == PlayerState::Playing
             && self.last_mpris_pos.elapsed() > Duration::from_millis(500)
         {
             self.last_mpris_pos = Instant::now();
@@ -472,7 +497,8 @@ impl App {
         let play_list = self.playlists.get(self.playing_list);
         let caps = Caps {
             play: self.now.is_some() || nonempty(self.playlists.get(self.active)),
-            seek: self.state != PlayerState::Stopped
+            seek: !opening
+                && self.state != PlayerState::Stopped
                 && self.now.as_ref().is_some_and(|n| n.duration.is_some()),
             next: nonempty(play_list),
             prev: nonempty(play_list),
@@ -993,6 +1019,9 @@ mod routing_tests {
                 .collect()
         };
 
+        // A track was shown before the pick, so a successor could be announced.
+        app.on_track_started(info("/m/c.opus"), false);
+        sent();
         app.play_index(0, 0);
         assert_eq!(sent(), [paths[0].clone()]);
         app.on_load_failed(&paths[0], "no answer".into(), false);
@@ -1213,6 +1242,101 @@ mod routing_tests {
         app.set_volume(0.6);
         assert_eq!(app.sleep_gain, 0.25);
         assert_eq!(ports.shared.sleep_gain.load(), 0.25);
+    }
+
+    #[test]
+    fn mpris_names_the_opening_file() {
+        let mut cfg = Config::default();
+        cfg.video.enabled = false;
+        let (mut app, ports) = App::for_test(cfg, None);
+        let mut list = Playlist::new("A");
+        list.add(["/m/a.opus", "/m/b.opus"].map(|p| Track::from_path(PathBuf::from(p))));
+        app.playlists = vec![list];
+        app.playing_list = 0;
+        let player = Recorder::default();
+        let m = || player.metadata.borrow().clone();
+        let updates = || std::iter::from_fn(|| ports.mpris.try_recv().ok()).collect::<Vec<_>>();
+        let caps = |app: &mut App| {
+            app.mpris_caps = None;
+            app.handle_mpris(&egui::Context::default());
+        };
+        let long = |p: &str| TrackInfo {
+            duration: Some(Duration::from_secs(60)),
+            ..info(p)
+        };
+
+        app.play_index(0, 0);
+        app.on_track_started(long("/m/a.opus"), false);
+        app.set_state(PlayerState::Playing);
+        fold(&ports, &player);
+        let old_id = m().trackid();
+        titles(&app);
+
+        app.play_index(0, 1);
+        app.tick_opening(Instant::now() + Duration::from_secs(1));
+        let got = updates();
+        let [
+            track @ MprisUpdate::Track { length: None, .. },
+            MprisUpdate::Position(Duration::ZERO),
+        ] = &got[..]
+        else {
+            panic!("{}", got.len());
+        };
+        futures_lite::future::block_on(crate::mpris::publish_metadata(&player, track)).unwrap();
+        assert_eq!(m().title(), Some("b"));
+        assert_ne!(m().trackid(), old_id);
+        assert_eq!(titles(&app).last().unwrap(), "Opening: b - khz-player");
+
+        // Nothing of the old track replaces it: position, seeking, tags, cover, a late start.
+        app.last_mpris_pos = Instant::now() - Duration::from_secs(1);
+        caps(&mut app);
+        let got = updates();
+        assert!(
+            matches!(&got[..], [MprisUpdate::Caps(c)] if !c.seek),
+            "{}",
+            got.len()
+        );
+        app.set_state(PlayerState::Playing);
+        assert!(
+            updates()
+                .iter()
+                .any(|u| matches!(u, MprisUpdate::Position(Duration::ZERO)))
+        );
+        let fresh = app.now_track.clone();
+        app.after_entries_refreshed(crate::app::playlists::Refreshed {
+            changed: false,
+            now: fresh,
+        });
+        app.on_cover_ready(Path::new("/m/a.opus"), Some("/c/a.jpg".into()));
+        app.on_track_started(long("/m/a.opus"), false);
+        assert!(
+            !updates()
+                .iter()
+                .any(|u| matches!(u, MprisUpdate::Track { .. } | MprisUpdate::Art(_)))
+        );
+        assert_eq!(titles(&app).last().unwrap(), "Opening: b - khz-player");
+
+        app.on_track_started(long("/m/b.opus"), false);
+        fold(&ports, &player);
+        assert_eq!(m().title(), Some("b"));
+        assert_eq!(m().length().map(|l| l.as_secs()), Some(60));
+        assert_eq!(titles(&app).last().unwrap(), "b - khz-player");
+
+        // A slow reopen by Play publishes the length again, when it ends or is stopped.
+        for stop in [false, true] {
+            app.set_state(PlayerState::Stopped);
+            app.t_play();
+            app.tick_opening(Instant::now() + Duration::from_secs(1));
+            fold(&ports, &player);
+            assert!(m().length().is_none(), "{stop}");
+            if stop {
+                app.t_stop();
+            } else {
+                app.end_reopening();
+            }
+            fold(&ports, &player);
+            assert_eq!(m().length().map(|l| l.as_secs()), Some(60), "{stop}");
+        }
     }
 
     #[test]

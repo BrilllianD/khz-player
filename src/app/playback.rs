@@ -188,7 +188,11 @@ impl App {
 
     pub fn prev(&mut self) {
         // Winamp: restart the track if more than a few seconds in.
-        if self.state == PlayerState::Playing && self.position() > Duration::from_secs(5) {
+        // While a file opens, the position is not that of the picked track.
+        if self.opening.is_none()
+            && self.state == PlayerState::Playing
+            && self.position() > Duration::from_secs(5)
+        {
             self.t_seek(Duration::ZERO);
             return;
         }
@@ -199,7 +203,18 @@ impl App {
     }
 
     pub fn play(&mut self) {
-        if self.state == PlayerState::Stopped && self.now.is_none() {
+        if self.opening.is_some() {
+            self.t_play();
+        } else if self.state == PlayerState::Stopped && self.now.is_none() {
+            // A pick stopped while it opened is the current row: load that one again.
+            let stopped_pick = self.playlists.get(self.playing_list).and_then(|p| {
+                let same = p.current_track()?.path == self.now_track.as_ref()?.path;
+                p.current.filter(|_| same)
+            });
+            if let Some(i) = stopped_pick {
+                self.play_index(self.playing_list, i);
+                return;
+            }
             // Nothing loaded: start the target row, else the current, else the first track.
             let pl = &self.playlists[self.active];
             if pl.is_empty() {

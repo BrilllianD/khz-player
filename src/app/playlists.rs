@@ -273,7 +273,8 @@ impl App {
     /// Follows entry changes: the playing track's title and MPRIS metadata, the prefetched next gain.
     pub(super) fn after_entries_refreshed(&mut self, r: Refreshed) {
         if let Some(fresh) = r.now {
-            if let Some(info) = &self.now {
+            // While a file opens, MPRIS names that file, not the refreshed one.
+            if let Some(info) = self.now.as_ref().filter(|_| self.opening_track().is_none()) {
                 self.mpris.send(self.mpris_track(&fresh, info));
             }
             self.now_track = Some(fresh);

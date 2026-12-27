@@ -253,6 +253,10 @@ impl App {
         if self.backend != Backend::Engine {
             return;
         }
+        // The shown track is the previous one; a new load token would lose the pick.
+        if self.opening.is_some() && !self.pick_parked() {
+            return;
+        }
         let Some((path, gain)) = self
             .now_track
             .as_ref()
@@ -559,6 +563,19 @@ impl App {
             *play = true;
         }
         let (backend, state) = (self.backend, self.state);
+        if state == PlayerState::Stopped {
+            // The backend still holds the previous track: Play must not revive it.
+            if self.pick_parked() {
+                return;
+            }
+            // The engine reopens its stopped track without a `Loaded`.
+            if backend == Backend::Engine
+                && self.opening.is_none()
+                && let Some(path) = self.now_track.as_ref().map(|t| t.path.clone())
+            {
+                self.begin_opening(&path, true);
+            }
+        }
         let done = self.player(backend).play(state);
         // A reload here would replace the newer track that waits for its probe.
         if let Play::Reload { path, gain } = done
@@ -582,6 +599,7 @@ impl App {
     /// Stop playback and unload the track.
     pub fn t_stop(&mut self) {
         self.deferred = None;
+        self.stop_opening();
         let backend = self.backend;
         let entered = self.player(backend).stop();
         if let Some(state) = entered {
@@ -603,6 +621,7 @@ impl App {
 
     /// Load a track, playing it at once when `play` is set.
     pub fn t_load(&mut self, path: PathBuf, play: bool, gain: ReplayGain) {
+        self.begin_opening(&path, false);
         let token = self.tokens.begin();
         let Some(backend) = self.route(&path) else {
             self.deferred = Some(Deferred::Load { path, play, gain });
@@ -620,6 +639,7 @@ impl App {
 
     /// `t_resume`, then playing when `play` is set (Play pressed while the request was parked).
     fn resume(&mut self, path: PathBuf, at: Duration, gain: ReplayGain, play: bool) {
+        self.begin_opening(&path, false);
         let token = self.tokens.begin();
         let Some(backend) = self.route(&path) else {
             self.deferred = Some(Deferred::Resume {
@@ -1423,7 +1443,16 @@ mod tests {
                 });
                 let _tx = (!started_here).then(|| hang(&mut app, purpose, "a.mkv"));
                 match purpose {
-                    Purpose::Current => load(&mut app, "a.mkv"),
+                    // Parked as `t_load` parks it, without the opening's earlier repaint,
+                    // which hides this one; its frame runs `expire_probes`, which asks again.
+                    Purpose::Current => {
+                        app.deferred = Some(Deferred::Load {
+                            path: probe_path("a.mkv"),
+                            play: true,
+                            gain: ReplayGain::default(),
+                        });
+                        app.start_probes();
+                    }
                     Purpose::Prefetch => app.refresh_prefetch(),
                 }
                 if !started_here {

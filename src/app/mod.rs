@@ -27,6 +27,7 @@ use crate::{fonts, m3u};
 mod downloads;
 mod eq;
 mod events;
+mod opening;
 mod persist;
 mod playback;
 mod player;
@@ -134,6 +135,8 @@ pub struct App {
     deferred: Option<transport::Deferred>,
     /// The gapless successor waiting for its probe.
     prefetch_wait: Option<PathBuf>,
+    /// The file being opened, until it starts, fails or is given up.
+    opening: Option<opening::Opening>,
     /// Polls the pulse default sink while "System default" is selected.
     sink_watch: SinkWatch,
     /// The follow decision: the last default sink name a reopen acted on.
@@ -357,6 +360,7 @@ impl App {
             probe_deadline: transport::PROBE_DEADLINE,
             deferred: None,
             prefetch_wait: None,
+            opening: None,
             sink_watch,
             sink_follow: Follow::default(),
             engine_stop_reported: false,
@@ -896,8 +900,11 @@ impl eframe::App for App {
         self.check_engine();
         self.handle_video_events();
         self.handle_probe_events();
+        self.tick_opening(now);
         self.handle_cover_events();
-        let want = self.cover.as_deref().filter(|_| self.cfg.show_cover);
+        // The old cover does not go with the name of the opening file.
+        let show_cover = self.cfg.show_cover && self.opening_track().is_none();
+        let want = self.cover.as_deref().filter(|_| show_cover);
         self.ui.cover_tex.sync(ctx, want);
         self.handle_output();
         self.follow_default_sink();

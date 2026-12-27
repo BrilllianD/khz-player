@@ -14,6 +14,8 @@
   playback stops there; pick it again to retry.
 - With several files on a hung network mount, a video could play once as sound only, and a
   video that ended could replace the track just picked; both are fixed.
+- A track that takes long to open, for example from a network mount, is named in the window title
+  and in media controls while it opens.
 
 ## 0.6.2 — 2026-12-27
 
