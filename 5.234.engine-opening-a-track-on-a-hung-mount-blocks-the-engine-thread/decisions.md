@@ -150,3 +150,11 @@ why: They cannot be freed, and settings are saved before any core is closed.
 evidence: measured: a process with 5 stuck cores exits at once (null outputs)
 result: open
 
+## 2026-12-27T18:49:05Z — Bronnikov Aleksandr
+
+phase: -
+decision: The deadline and the limit for videos move from slice 6c to a new slice 6d. Replaces task 3 of slice 6c.
+why: With the limit slice 6c would weigh more than 8; 6c ships alone without it.
+evidence: inferred: 6c weighs 6 and 6d weighs 8 by the plan's sizing rules
+result: open
+
