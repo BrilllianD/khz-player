@@ -10,3 +10,7 @@ User, 2026-12-27: menus, tooltips and the Rename dialog opened from the playlist
 
 User, 2026-12-27: no third footer row; when even the second row is too short, the selection part is dropped and the tooltip has the full text. As the 7b plan assumes.
 
+## 2026-12-27T20:01:15Z — Bronnikov Aleksandr
+
+Starting slice 7 (plan ~/.claude/plans/khz-0.7/slice-7.md), then 7b.
+
