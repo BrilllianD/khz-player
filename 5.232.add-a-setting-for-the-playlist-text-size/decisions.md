@@ -78,3 +78,11 @@ why: At size 24 a menu of six entries is about 250 points high and can be higher
 evidence: inferred: egui 0.36.2 popup and scroll area code, not run
 result: open
 
+## 2026-12-27T18:39:33Z — Bronnikov Aleksandr
+
+phase: -
+decision: The footer takes a second row above size 12 when the totals, a selection of every track and the downloads label do not fit beside the buttons; the current selection does not matter. Replaces the one-row decision
+why: Deciding from the current selection would move the footer under the second click of a double click. A list can therefore show two rows a little earlier than strictly needed
+evidence: inferred: show() reserves the footer height before the list is laid out
+result: open
+
