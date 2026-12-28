@@ -10,3 +10,7 @@ Slice 2 Task 2 of 0.7.2.
 
 Implemented in db80e20; closes after the slice review.
 
+## 2026-12-28T19:54:20Z — claude
+
+db80e20: text of pressed and focused buttons is at least 4.5 to 1 on the accent; key check in 3728de2.
+
