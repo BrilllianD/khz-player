@@ -744,7 +744,7 @@ impl App {
                 self.ui.seek_key_at = Some(Instant::now());
                 self.t_seek_rel(ms);
             }
-            Action::VolumeDelta(d) => self.set_volume(self.cfg.volume + d),
+            Action::VolumeDelta(d) => self.nudge_volume(d),
             Action::ToggleSpeedMode => self.toggle_speed_mode(),
             Action::About => self.open_about(),
             Action::CycleRepeat => self.set_repeat(self.cfg.repeat.cycle()),

@@ -963,6 +963,177 @@ mod tests {
         assert_eq!(app.ui.seek_key_at, None);
     }
 
+    /// The volume texts among `found`: the popup and the hover tooltip of the bar.
+    fn volume_texts(found: &[(String, Rect)]) -> Vec<String> {
+        let ours = |t: &str| t.starts_with("Volume ") && t.ends_with('%');
+        found
+            .iter()
+            .filter(|(t, _)| ours(t))
+            .map(|(t, _)| t.clone())
+            .collect()
+    }
+
+    fn millis_ago(ms: u64) -> Option<std::time::Instant> {
+        std::time::Instant::now().checked_sub(std::time::Duration::from_millis(ms))
+    }
+
+    #[test]
+    fn keyboard_volume_shows_the_popup_for_a_second() {
+        use std::time::Duration;
+
+        let (mut app, _ports, ctx, size) = playing_200s();
+        let shown = |app: &mut App| volume_texts(&settle(app, &ctx, size, Vec::new(), 3));
+        app.update_cfg(|c| c.volume = 0.6);
+        assert_eq!(shown(&mut app), [""; 0]);
+        for (start, step, text) in [(0.6, 0.02, "Volume 62%"), (1.0, 0.02, "Volume 100%")]
+            .into_iter()
+            .chain([(0.0, -0.02, "Volume 0%")])
+        {
+            app.update_cfg(|c| c.volume = start);
+            app.dispatch(&ctx, Action::VolumeDelta(step));
+            assert_eq!(shown(&mut app), [text]);
+
+            app.ui.volume_key_at = millis_ago(1000);
+            assert_eq!(shown(&mut app), [""; 0]);
+            assert_eq!(app.ui.volume_key_at, None);
+
+            // A held key: each repeat starts the second again.
+            app.ui.volume_key_at = millis_ago(900);
+            app.dispatch(&ctx, Action::VolumeDelta(step));
+            let age = app.ui.volume_key_at.expect("pressed").elapsed();
+            assert!(age < Duration::from_millis(100), "{age:?}");
+            app.ui.volume_key_at = None;
+        }
+    }
+
+    #[test]
+    fn volume_popup_asks_for_the_frame_that_removes_it() {
+        use crate::audio::PlayerState;
+        use std::time::Duration;
+
+        let (mut app, _ports, ctx, size) = playing_200s();
+        app.state = PlayerState::Stopped;
+        let delay = |app: &mut App| {
+            // Past the fade-in of the window's area, which asks for frames of its own.
+            settle(app, &ctx, size, Vec::new(), 30);
+            let out = output(app, &ctx, size);
+            let d = out.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+            out.drop_without_applying_deltas();
+            d
+        };
+        for loaded in [true, false] {
+            if !loaded {
+                app.now = None;
+            }
+            let idle = delay(&mut app);
+            assert!(idle > Duration::from_secs(1), "{loaded}: {idle:?}");
+            app.dispatch(&ctx, Action::VolumeDelta(-0.02));
+            let d = delay(&mut app);
+            assert!(d <= Duration::from_secs(1), "{loaded}: {d:?}");
+            let found = settle(&mut app, &ctx, size, Vec::new(), 1);
+            assert_eq!(volume_texts(&found).len(), 1, "{found:?}");
+            app.ui.volume_key_at = millis_ago(1000);
+            let found = settle(&mut app, &ctx, size, Vec::new(), 3);
+            assert_eq!(volume_texts(&found), [""; 0]);
+        }
+    }
+
+    #[test]
+    fn volume_popup_and_seek_popup_do_not_meet() {
+        let (mut app, _ports, ctx, size) = playing_200s();
+        app.dispatch(&ctx, Action::VolumeDelta(-0.02));
+        app.dispatch(&ctx, Action::SeekRel(5000));
+        let found = settle(&mut app, &ctx, size, Vec::new(), 3);
+        let out = output(&mut app, &ctx, size);
+        let rects = painted_rects(&out);
+        out.drop_without_applying_deltas();
+        // The box of a popup: the smallest painted rectangle around its text.
+        let boxed = |text: &str| {
+            *rects
+                .iter()
+                .filter(|r| r.contains_rect(rect_of(&found, text)))
+                .min_by(|a, b| a.area().total_cmp(&b.area()))
+                .expect("a box")
+        };
+        let volume = boxed(&volume_texts(&found)[0]);
+        let seek = boxed(&popup_texts(&found)[0]);
+        assert!(volume.height() < 30.0 && seek.height() < 30.0);
+        assert!(!volume.intersects(seek), "{volume:?} {seek:?}");
+    }
+
+    #[test]
+    fn wheel_and_drag_on_the_bar_and_the_volume_popup() {
+        let (mut app, _ports, ctx, size) = playing_200s();
+        app.update_cfg(|c| c.volume = 0.5);
+        let found = texts(&mut app, &ctx, size, Vec::new());
+        let label = rect_of(&found, "VOL");
+        let on_bar = pos2(label.right() + 40.0, label.center().y);
+        let button = |pos, pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let mut time = 10.0;
+        let mut frame = |app: &mut App, step: f64, events: Vec<Event>| {
+            time += step;
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+                time: Some(time),
+                events,
+                ..Default::default()
+            };
+            let out = ctx.run_ui(input, |ui| show(app, ui));
+            let found = painted_texts(&out);
+            out.drop_without_applying_deltas();
+            found
+        };
+
+        // MPRIS sets the volume with this action.
+        app.dispatch(&ctx, Action::SetVolume(0.5));
+        assert_eq!(app.ui.volume_key_at, None);
+
+        frame(&mut app, 0.1, vec![Event::PointerMoved(on_bar)]);
+        frame(&mut app, 1.0, Vec::new());
+        let hovered = frame(&mut app, 1.0, Vec::new());
+        assert_eq!(volume_texts(&hovered), ["Volume 50%"], "the tooltip");
+
+        let wheel = Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: vec2(0.0, 1.0),
+            phase: egui::TouchPhase::Move,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let turned = frame(&mut app, 0.1, vec![wheel]);
+        assert_eq!(volume_texts(&turned), ["Volume 52%"], "{turned:?}");
+        assert!(app.ui.volume_key_at.is_some());
+        for _ in 0..3 {
+            let after = frame(&mut app, 1.0, Vec::new());
+            assert_eq!(volume_texts(&after), ["Volume 52%"], "{after:?}");
+        }
+
+        // A click or a drag on the bar: the box goes, the tooltip takes over.
+        for drag in [false, true] {
+            app.ui.volume_key_at = Some(std::time::Instant::now());
+            frame(&mut app, 0.1, vec![button(on_bar, true)]);
+            if drag {
+                let to = on_bar + vec2(30.0, 0.0);
+                frame(&mut app, 0.1, vec![Event::PointerMoved(to)]);
+                assert_eq!(app.ui.volume_key_at, None, "drag");
+                frame(&mut app, 0.1, vec![button(to, false)]);
+            } else {
+                frame(&mut app, 0.1, vec![button(on_bar, false)]);
+            }
+            assert_eq!(app.ui.volume_key_at, None, "drag {drag}");
+            // egui holds tooltips back after a click until the pointer comes again.
+            frame(&mut app, 0.1, vec![Event::PointerGone]);
+            frame(&mut app, 0.1, vec![Event::PointerMoved(on_bar)]);
+            frame(&mut app, 1.0, Vec::new());
+            let after = frame(&mut app, 1.0, Vec::new());
+            assert_eq!(volume_texts(&after).len(), 1, "drag {drag}: {after:?}");
+        }
+    }
+
     #[test]
     fn hover_moves_no_text() {
         let size = vec2(980.0, 736.0);

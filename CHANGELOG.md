@@ -4,6 +4,7 @@
 
 - Tooltips of the LIB, PL and EQ buttons with their keys; the empty playlist names F1, the list of
   all keys.
+- The new volume is shown over the volume bar while the keys or the wheel change it.
 
 ## 0.7.1 — 2026-12-28
 

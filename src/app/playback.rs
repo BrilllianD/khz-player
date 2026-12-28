@@ -346,6 +346,12 @@ impl App {
         self.mark_cfg();
     }
 
+    /// A volume step by a key or the wheel, which the player shows as a number.
+    pub fn nudge_volume(&mut self, d: f32) {
+        self.ui.volume_key_at = Some(Instant::now());
+        self.set_volume(self.cfg.volume + d);
+    }
+
     pub fn set_balance(&mut self, b: f32) {
         let Some(b) = balance_input(b) else { return };
         self.cfg.balance = b;

@@ -14,8 +14,8 @@ use crate::shortcuts::{Action, PAUSE_BUTTON, hint, key_of};
 
 const PAD: f32 = 8.0;
 pub(super) const TITLE_H: f32 = 20.0;
-/// How long the seek popup stays after a keyboard seek.
-const SEEK_POPUP: Duration = Duration::from_secs(1);
+/// How long a value popup stays after a key or the wheel changed the value.
+const VALUE_POPUP: Duration = Duration::from_secs(1);
 /// The version as the title strip shows it.
 pub(super) const VERSION: &str = concat!("v", env!("CARGO_PKG_VERSION"));
 /// Between the labels of the title strip, and between them and the gear.
@@ -298,6 +298,8 @@ pub fn show(app: &mut App, ui: &mut Ui) {
     let vol_r = Rect::from_min_size(pos2(x0 + 28.0, row_y), vec2(vol_w, 16.0));
     let (vresp, v) = widgets::bar(ui, vol_r, app.cfg.volume, false, &theme);
     if let Some(v) = v {
+        // The hand on the bar has the tooltip, not the popup.
+        app.ui.volume_key_at = None;
         app.set_volume(v);
     }
     // 2 % per wheel notch. Read the raw events: the smoothed scroll delta
@@ -308,9 +310,18 @@ pub fn show(app: &mut App, ui: &mut Ui) {
         0.0
     };
     if notches != 0.0 {
-        app.set_volume(app.cfg.volume + notches * 0.02);
+        app.nudge_volume(notches * 0.02);
     }
-    vresp.on_hover_text(format!("Volume {:.0}%", app.cfg.volume * 100.0));
+    let volume_left = popup_left(app.ui.volume_key_at);
+    let volume_text = format!("Volume {:.0}%", app.cfg.volume * 100.0);
+    match volume_left {
+        // Nothing else asks for the frame that removes the popup of a stopped player.
+        Some(left) => ctx.request_repaint_after(left),
+        None => {
+            app.ui.volume_key_at = None;
+            vresp.on_hover_text(&volume_text);
+        }
+    }
 
     widgets::small_label(
         ui,
@@ -394,11 +405,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
         {
             sresp.on_hover_text_at_pointer(format_duration(seek_time_at(p.x, seek_r, d)));
         }
-        let rest = app
-            .ui
-            .seek_key_at
-            .and_then(|at| SEEK_POPUP.checked_sub(at.elapsed()))
-            .filter(|rest| !rest.is_zero() && !d.is_zero());
+        let rest = popup_left(app.ui.seek_key_at).filter(|_| !d.is_zero());
         match rest {
             // A paused player asks for no frame, and mpv's position arrives without one.
             Some(rest) => ctx.request_repaint_after(rest.min(Duration::from_millis(100))),
@@ -511,21 +518,35 @@ pub fn show(app: &mut App, ui: &mut Ui) {
         app.open_dialog(Purpose::AddFiles);
     }
 
-    // Painted last, over the row above the bar. No widget, so it takes no clicks.
+    // Painted last, over the row above their bar. No widget, so they take no clicks.
     if let Some((frac, text)) = popup {
-        let p = ui.painter();
-        let galley = p.layout_no_wrap(text, FontId::monospace(11.0), theme.text_bright);
-        let x = seek_r.left() + frac * seek_r.width();
-        let boxed = popup_rect(x, seek_r, galley.size() + vec2(12.0, 6.0));
-        p.rect_filled(boxed, 0.0, theme.bg_darker);
-        p.rect_stroke(
-            boxed,
-            0.0,
-            egui::Stroke::new(1.0, theme.frame),
-            egui::StrokeKind::Inside,
-        );
-        p.galley(boxed.min + vec2(6.0, 3.0), galley, theme.text_bright);
+        paint_popup(ui, seek_r, frac, &text, &theme);
     }
+    if volume_left.is_some() {
+        paint_popup(ui, vol_r, app.cfg.volume, &volume_text, &theme);
+    }
+}
+
+/// How much is left of the popup of a change made at `at`; `None` once it is over.
+fn popup_left(at: Option<Instant>) -> Option<Duration> {
+    at.and_then(|at| VALUE_POPUP.checked_sub(at.elapsed()))
+        .filter(|left| !left.is_zero())
+}
+
+/// A box with `text` above `bar`, at `frac` (0..1) of its width.
+fn paint_popup(ui: &Ui, bar: Rect, frac: f32, text: &str, theme: &crate::theme::Theme) {
+    let p = ui.painter();
+    let galley = p.layout_no_wrap(text.to_owned(), FontId::monospace(11.0), theme.text_bright);
+    let x = bar.left() + frac * bar.width();
+    let boxed = popup_rect(x, bar, galley.size() + vec2(12.0, 6.0));
+    p.rect_filled(boxed, 0.0, theme.bg_darker);
+    p.rect_stroke(
+        boxed,
+        0.0,
+        egui::Stroke::new(1.0, theme.frame),
+        egui::StrokeKind::Inside,
+    );
+    p.galley(boxed.min + vec2(6.0, 3.0), galley, theme.text_bright);
 }
 
 /// Where the popup stands on the bar (0..1) and its text; `None` hides it.
