@@ -6,3 +6,7 @@ Seen at 3c5dfcd: a 560-point window with the library open now gives the player 3
 
 Taken into 0.7.2: same code as a step of the epic.
 
+## 2026-12-28T19:20:35Z — claude
+
+Slice 1 Task 4
+
