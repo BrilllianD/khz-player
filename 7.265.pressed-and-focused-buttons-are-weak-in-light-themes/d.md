@@ -6,3 +6,7 @@ Taken into 0.7.2: same code as a step of the epic.
 
 Slice 2 Task 2 of 0.7.2.
 
+## 2026-12-28T19:43:01Z — claude
+
+Implemented in db80e20; closes after the slice review.
+
