@@ -14,3 +14,7 @@ Magnifier landed: 4483394, own revertible commit. Seen in a headless window at 5
 
 Ready for the user's judgement, build e2abb89. To drop it: git revert e2abb89 4483394.
 
+## 2026-12-28T11:11:02Z — claude
+
+The revert (git revert e2abb89 4483394) now conflicts in CHANGELOG.md only; the sources merge clean and the reverted tree passes the tests (tried at cbc9562).
+
