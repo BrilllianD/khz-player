@@ -1,6 +1,6 @@
 //! "Jump to file" (J): filter the visible playlist and play the chosen track.
 
-use egui::{Id, Key, Modal, RichText};
+use egui::{Id, Key, Modal, RichText, TextStyle, TextWrapMode, vec2};
 
 use crate::app::{App, JumpState, ScrollMode};
 use crate::library::Track;
@@ -9,6 +9,9 @@ use crate::ui::{search, settings, widgets};
 
 const MAX_SHOWN: usize = 200;
 const LIST_H: f32 = 360.0;
+/// The keys of the dialog, shown under Enqueue.
+const HINT: &str =
+    "Enter play · Ctrl+Enter enqueue · Esc close · ↑↓ PgUp PgDn Ctrl+Home/End select";
 
 fn hits(tracks: &[Track], query: &str) -> Vec<usize> {
     let terms = search::terms(query);
@@ -48,6 +51,28 @@ fn step_cursor(cursor: usize, len: usize, mv: Move, page: usize) -> usize {
     mv.target(Some(cursor), len, page).unwrap_or(0)
 }
 
+/// Height of the hit list and of one row with its gap, for a dialog `width` wide.
+fn list_heights(ctx: &egui::Context, width: f32) -> (f32, f32) {
+    let s = ctx.global_style();
+    let font = |style: TextStyle| style.resolve(&s);
+    let (mono_h, body_h, small_h) = ctx.fonts_mut(|f| {
+        let mut hint = |style| {
+            let galley = f.layout(HINT.into(), font(style), s.visuals.text_color(), width);
+            galley.size().y
+        };
+        let (body_h, small_h) = (hint(TextStyle::Body), hint(TextStyle::Small));
+        (f.row_height(&font(TextStyle::Monospace)), body_h, small_h)
+    });
+    let row_h = s
+        .spacing
+        .interact_size
+        .y
+        .max(mono_h + 2.0 * s.spacing.button_padding.y);
+    // `room` allows for a small hint, so the list gives up what the normal size adds.
+    let list_h = LIST_H.min(settings::room(ctx).y) - (body_h - small_h);
+    (list_h.max(row_h), row_h + s.spacing.item_spacing.y)
+}
+
 pub fn show(app: &mut App, ctx: &egui::Context) {
     let Some(jump) = &mut app.ui.modals.jump else {
         return;
@@ -57,11 +82,9 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     refresh_hits(jump, app.active, &pl.tracks);
     let hits = jump.hits.clone();
 
-    let s = ctx.global_style();
-    let row_h = s.spacing.interact_size.y + s.spacing.item_spacing.y;
-    let room = settings::room(ctx);
-    let list_h = LIST_H.min(room.y);
-    let page = ((list_h / row_h) as usize).max(1);
+    let width = 480f32.min(settings::room(ctx).x);
+    let (list_h, pitch) = list_heights(ctx, width);
+    let page = ((list_h / pitch) as usize).max(1);
     let (up, down, page_up, page_down, first, last, ctrl_enter, enter) = ctx.input_mut(|i| {
         (
             i.consume_key(egui::Modifiers::NONE, Key::ArrowUp),
@@ -95,7 +118,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     let mut queued = if ctrl_enter { highlighted } else { None };
     let mut chosen = if enter { highlighted } else { None };
     let resp = Modal::new(Id::new("jump")).show(ctx, |ui| {
-        ui.set_width(480f32.min(room.x));
+        ui.set_width(width);
         super::widgets::title(ui, "Jump to file");
         let te = ui.add(
             egui::TextEdit::singleline(&mut jump.query)
@@ -106,7 +129,8 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
             te.request_focus();
             jump.focus = false;
         }
-        if te.changed() {
+        let typed = te.changed();
+        if typed {
             jump.cursor = 0;
         }
         let area = egui::ScrollArea::vertical()
@@ -114,20 +138,36 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
             .min_scrolled_height(list_h)
             .auto_shrink([false, false]);
         widgets::scroll_body(ui, &theme, area, |ui| {
+            ui.style_mut().wrap_mode = Some(TextWrapMode::Truncate);
             for (n, &i) in hits.iter().enumerate() {
                 let t = &pl.tracks[i];
                 let sel = n == jump.cursor;
-                let tag = queue_pos[n]
-                    .map(|k| format!(" [{}]", k + 1))
-                    .unwrap_or_default();
-                let r = widgets::steady_selectable(
-                    ui,
-                    sel,
-                    RichText::new(format!("{}. {}{}", i + 1, t.display_name(), tag)).monospace(),
-                );
-                if sel && moved {
+                let name = t.display_name();
+                let name = widgets::one_line(&name);
+                let text = RichText::new(format!("{}. {name}", i + 1)).monospace();
+                let size = vec2(ui.available_width(), 0.0);
+                // egui shortens only the first text, so the queue mark stays whole.
+                let r = match queue_pos[n] {
+                    Some(k) => {
+                        let tag = RichText::new(format!("[{}]", k + 1)).monospace();
+                        let atoms = (text, egui::Atom::grow(), tag);
+                        widgets::steady_selectable_min(ui, sel, atoms, size)
+                    }
+                    None => widgets::steady_selectable_min(ui, sel, text, size),
+                };
+                if sel && (moved || typed) {
                     r.scroll_to_me(None);
                 }
+                // A button has no tooltip of its own for a cut text. It is wider than the row
+                // when all of it does not fit.
+                let cut = r
+                    .intrinsic_size()
+                    .is_some_and(|s| s.x > r.rect.width() + 0.5);
+                let r = if cut {
+                    r.on_hover_text(name.as_ref())
+                } else {
+                    r
+                };
                 if r.clicked() {
                     chosen = Some(i);
                 }
@@ -137,13 +177,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
             queued = highlighted;
             te.request_focus();
         }
-        ui.label(
-            RichText::new(
-                "Enter play · Ctrl+Enter enqueue · Esc close · ↑↓ PgUp PgDn Ctrl+Home/End select",
-            )
-            .small()
-            .color(theme.text_dim),
-        );
+        ui.label(RichText::new(HINT).color(theme.text_dim));
     });
     let close = resp.should_close();
     if let Some(i) = queued {

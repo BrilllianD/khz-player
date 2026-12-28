@@ -2953,31 +2953,242 @@ mod tests {
         }
     }
 
+    /// The text shapes of the Jump dialog that read `text`, each with its clip rect.
+    fn galleys(
+        app: &mut App,
+        ctx: &egui::Context,
+        size: Vec2,
+        text: &str,
+    ) -> Vec<(egui::epaint::TextShape, Rect)> {
+        with_output(app, ctx, size, |out| {
+            dialog_shapes(out, "Jump to file")
+                .into_iter()
+                .filter_map(|(s, clip)| match s {
+                    egui::Shape::Text(t) if t.galley.text() == text => Some((t.clone(), clip)),
+                    _ => None,
+                })
+                .collect()
+        })
+    }
+
+    /// The only text shape that reads `text`: the rect of its glyphs, its clip rect and itself.
+    #[track_caller]
+    fn galley(
+        app: &mut App,
+        ctx: &egui::Context,
+        size: Vec2,
+        text: &str,
+    ) -> (Rect, Rect, egui::epaint::TextShape) {
+        let mut found = galleys(app, ctx, size, text);
+        assert_eq!(found.len(), 1, "{text:?}");
+        let (t, clip) = found.remove(0);
+        (t.visual_bounding_rect(), clip, t)
+    }
+
+    fn ctrl_key(key: egui::Key) -> Event {
+        Event::Key {
+            key,
+            physical_key: Some(key),
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::CTRL,
+        }
+    }
+
     #[test]
-    fn jump_pages_by_the_visible_rows() {
-        let size = vec2(MAIN_W, MAIN_H);
-        let (mut app, _ports) = strip_app(false, false, "window-jump-page-dl");
-        let tracks = (0..100).map(|i| Track::from_path(format!("/nonexistent/khz/{i}.mp3").into()));
+    fn jump_rows_span_the_list() {
+        let size = vec2(1000.0, 900.0);
+        let (mut app, _ports) = strip_app(false, false, "window-jump-rows-dl");
+        let long = "Ж".repeat(200);
+        let mut tracks: Vec<Track> = some_tracks(100).collect();
+        tracks[1].title = Some(long.clone());
+        tracks[2].title = Some("a\nb\tc".into());
         app.playlists[app.active].add(tracks);
         let ctx = themed(&mut app, size, 1.0);
         app.open_jump();
-        settle(&mut app, &ctx, size, Vec::new(), 5);
+        settle(&mut app, &ctx, size, vec![Event::PointerGone], SETTLED);
+        // Queued while the dialog is open.
+        app.enqueue_row(1);
+        settle(&mut app, &ctx, size, Vec::new(), SETTLED);
 
-        let spacing = ctx.global_style().spacing.clone();
-        let row_h = spacing.interact_size.y + spacing.item_spacing.y;
-        let list_h = super::settings::room(&ctx).y;
-        assert!(list_h < 360.0, "a low window: {list_h}");
-        let page = (list_h / row_h) as usize;
-        settle(
-            &mut app,
-            &ctx,
-            size,
-            vec![key(egui::Key::PageDown, true, false)],
-            2,
+        let (first, clip, short) = galley(&mut app, &ctx, size, "1. 0");
+        assert!(!short.galley.elided);
+        let (title, ..) = galley(&mut app, &ctx, size, "Jump to file");
+        let (track, fill) = with_output(&mut app, &ctx, size, |out| {
+            let fill = leaf_shapes(out)
+                .into_iter()
+                .filter_map(|(s, _)| match s {
+                    egui::Shape::Rect(r)
+                        if r.fill != egui::Color32::TRANSPARENT
+                            && r.rect.contains(first.center()) =>
+                    {
+                        Some(r.rect)
+                    }
+                    _ => None,
+                })
+                .next_back()
+                .expect("the fill of the marked row");
+            (bar(out, "Jump to file", "rows").0.rect, fill)
+        });
+        let gap = egui::style::ScrollStyle::solid().bar_inner_margin;
+        assert!(
+            (track.left() - gap - fill.right()).abs() <= 1.0,
+            "{fill:?} and the bar {track:?}"
         );
-        let cursor = app.ui.modals.jump.as_ref().expect("still open").cursor;
-        let want = crate::playlist::Move::Page(1).target(Some(0), 100, page);
-        assert_eq!(Some(cursor), want, "page {page}");
+        assert!((fill.left() - title.left()).abs() <= 1.0, "{fill:?}");
+
+        let long_row = format!("2. {long}");
+        let (row, _, cut) = galley(&mut app, &ctx, size, &long_row);
+        assert!(cut.galley.elided);
+        assert_eq!(cut.galley.rows.len(), 1);
+        let (tag, ..) = galley(&mut app, &ctx, size, "[1]");
+        assert!(row.right() <= tag.left(), "{row:?} and {tag:?}");
+        assert!(clip.contains_rect(tag), "{tag:?} in {clip:?}");
+        let padding = ctx.global_style().spacing.button_padding.x;
+        assert!(
+            (fill.right() - padding - tag.right()).abs() <= 2.0,
+            "{tag:?} at the right edge of {fill:?}"
+        );
+
+        let (_, _, flat) = galley(&mut app, &ctx, size, "3. a b c");
+        assert_eq!(flat.galley.rows.len(), 1);
+        assert!(!flat.galley.elided);
+        assert_eq!(flat.galley.size().y, short.galley.size().y);
+        let (.., next) = galley(&mut app, &ctx, size, "4. 3");
+        assert_eq!(flat.pos.y - cut.pos.y, next.pos.y - flat.pos.y);
+
+        // The whole title shows on hover, once, and only for a cut one.
+        let hover = |p: Pos2| vec![Event::PointerMoved(p)];
+        // The playlist behind paints the same titles.
+        let found = settle(&mut app, &ctx, size, hover(row.center()), 60);
+        let found = dialog_texts(found, "Jump to file");
+        let shown = found.iter().filter(|(t, _)| *t == long).count();
+        assert_eq!(shown, 1, "{found:?}");
+        settle(&mut app, &ctx, size, vec![Event::PointerGone], SETTLED);
+        let found = settle(&mut app, &ctx, size, hover(first.center()), 60);
+        let found = dialog_texts(found, "Jump to file");
+        assert!(!has(&found, "0"), "{found:?}");
+        assert!(!has(&found, &long), "{found:?}");
+    }
+
+    #[test]
+    fn jump_hint_has_the_normal_size() {
+        for size in [
+            vec2(1000.0, 900.0),
+            vec2(MAIN_W, MAIN_H),
+            vec2(280.0, MAIN_H),
+        ] {
+            for zoom in [0.75, 1.0, 2.0] {
+                let at = format!("{size:?}, zoom {zoom}");
+                let (mut app, _ports) = strip_app(false, false, "window-jump-hint-dl");
+                app.playlists[app.active].add(some_tracks(100));
+                let ctx = themed(&mut app, size, zoom);
+                app.open_jump();
+                settle(&mut app, &ctx, size, Vec::new(), SETTLED);
+
+                let (hint, _, text) = galley(&mut app, &ctx, size, JUMP_HINT);
+                let body = egui::TextStyle::Body.resolve(&ctx.global_style());
+                assert_eq!(text.galley.job.sections[0].format.font_id, body, "{at}");
+                let window = Rect::from_min_size(Pos2::ZERO, size);
+                let area = ctx
+                    .memory(|m| m.area_rect(Id::new("jump")))
+                    .expect("the dialog has an area");
+                assert!(window.contains_rect(area), "{area:?}, {at}");
+                let (enqueue, ..) = galley(&mut app, &ctx, size, "Enqueue");
+                for r in [hint, enqueue] {
+                    assert!(area.contains_rect(r), "{r:?} in {area:?}, {at}");
+                }
+
+                // The dialog is as high as with a small hint: the list gave up the rest.
+                let room = super::settings::room(&ctx);
+                let small = egui::TextStyle::Small.resolve(&ctx.global_style());
+                let small_h = ctx.fonts_mut(|f| {
+                    let wide = 480f32.min(room.x);
+                    let galley = f.layout(JUMP_HINT.into(), small, egui::Color32::WHITE, wide);
+                    galley.size().y
+                });
+                let (_, list, _) = galley(&mut app, &ctx, size, "1. 0");
+                let taken = list.height() + text.galley.size().y;
+                let before = room.y.min(360.0) + small_h;
+                assert!((taken - before).abs() <= 1.0, "{taken} and {before}, {at}");
+            }
+        }
+    }
+
+    #[test]
+    fn jump_keeps_the_marked_row_in_view() {
+        let size = vec2(MAIN_W, MAIN_H);
+        let (mut app, _ports) = strip_app(false, false, "window-jump-view-dl");
+        let mut tracks: Vec<Track> = some_tracks(100).collect();
+        for (i, t) in tracks.iter_mut().enumerate() {
+            t.title = Some(format!("a{i}"));
+        }
+        app.playlists[app.active].add(tracks);
+        let ctx = themed(&mut app, size, 1.0);
+        app.open_jump();
+        settle(&mut app, &ctx, size, Vec::new(), SETTLED);
+        #[track_caller]
+        fn in_view(app: &mut App, ctx: &egui::Context, size: Vec2, row: &str) {
+            let (r, clip, _) = galley(app, ctx, size, row);
+            assert!(clip.contains_rect(r), "{row:?} at {r:?} in {clip:?}");
+        }
+
+        let end = vec![ctrl_key(egui::Key::End)];
+        settle(&mut app, &ctx, size, end, SETTLED);
+        in_view(&mut app, &ctx, size, "100. a99");
+        let up = vec![key(egui::Key::ArrowUp, true, false)];
+        settle(&mut app, &ctx, size, up, SETTLED);
+        in_view(&mut app, &ctx, size, "99. a98");
+
+        let home = vec![ctrl_key(egui::Key::Home)];
+        settle(&mut app, &ctx, size, home, SETTLED);
+        in_view(&mut app, &ctx, size, "1. a0");
+        let found = wheel_down(&mut app, &ctx, size);
+        assert!(!has(&found, "1. a0"), "{found:?}");
+        let at = rect_of(&found, "100. a99");
+        let later = settle(&mut app, &ctx, size, Vec::new(), 3);
+        assert_eq!(rect_of(&later, "100. a99"), at);
+
+        let typed = vec![Event::Text("a".into())];
+        settle(&mut app, &ctx, size, typed, SETTLED);
+        in_view(&mut app, &ctx, size, "1. a0");
+
+        let typed = vec![Event::Text("zzz".into())];
+        settle(&mut app, &ctx, size, typed, 2);
+        let enter = vec![key(egui::Key::Enter, true, false)];
+        settle(&mut app, &ctx, size, enter, 2);
+        let jump = app.ui.modals.jump.as_ref().expect("still open");
+        assert_eq!(jump.query, "azzz");
+        assert!(jump.hits.is_empty(), "{:?}", jump.hits);
+    }
+
+    #[test]
+    fn jump_pages_by_the_visible_rows() {
+        let size = vec2(MAIN_W, MAIN_H);
+        for mono in [None, Some(20.0)] {
+            let (mut app, _ports) = strip_app(false, false, "window-jump-page-dl");
+            app.playlists[app.active].add(some_tracks(100));
+            let ctx = themed(&mut app, size, 1.0);
+            if let Some(points) = mono {
+                ctx.all_styles_mut(|s| {
+                    s.text_styles
+                        .insert(egui::TextStyle::Monospace, egui::FontId::monospace(points));
+                });
+            }
+            app.open_jump();
+            settle(&mut app, &ctx, size, Vec::new(), SETTLED);
+
+            let (first, clip, _) = galley(&mut app, &ctx, size, "1. 0");
+            let (second, ..) = galley(&mut app, &ctx, size, "2. 1");
+            let pitch = second.top() - first.top();
+            assert!(clip.height() < 360.0, "a low window: {clip:?}");
+            let page = (clip.height() / pitch) as usize;
+            let down = vec![key(egui::Key::PageDown, true, false)];
+            settle(&mut app, &ctx, size, down, 2);
+            let cursor = app.ui.modals.jump.as_ref().expect("still open").cursor;
+            let want = crate::playlist::Move::Page(1).target(Some(0), 100, page);
+            assert_eq!(Some(cursor), want, "page {page}, pitch {pitch}, {mono:?}");
+        }
     }
 
     #[test]

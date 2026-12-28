@@ -266,7 +266,7 @@ pub fn digits(ui: &mut Ui, rect: Rect, text: &str, theme: &Theme) -> Response {
 /// Scrolling title. Scrolls only when the text does not fit.
 /// `text` with each control character (a line break, a tab) replaced by a space, so a title
 /// with a line break still scrolls on one line.
-fn one_line(text: &str) -> std::borrow::Cow<'_, str> {
+pub(super) fn one_line(text: &str) -> std::borrow::Cow<'_, str> {
     if text.chars().any(char::is_control) {
         text.chars()
             .map(|c| if c.is_control() { ' ' } else { c })

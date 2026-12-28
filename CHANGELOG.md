@@ -15,6 +15,9 @@
   beside the playlist tabs and the lit play and pause symbols are clearer.
 - About, File info, Downloads, Jump to file and Settings show a thin scroll bar at once when there
   is more than fits. Before, the bar appeared only near the mouse.
+- In Jump to file the marked row spans the whole list, a title too long for it ends in "…" and
+  shows in full on hover, and the line of keys has the size of the other text. PgDn and PgUp move by
+  the rows in view, and a new query brings its first hit into view.
 
 ## 0.7.1 — 2026-12-28
 
