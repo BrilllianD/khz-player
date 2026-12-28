@@ -2231,7 +2231,7 @@ mod tests {
             case(
                 "confirm",
                 "Clear playlist",
-                &["Clear", "Cancel"],
+                &["Cancel", "Clear playlist"],
                 380.0,
                 open_confirm,
             ),
@@ -2261,15 +2261,35 @@ mod tests {
         state: &str,
     ) -> Rect {
         let window = Rect::from_min_size(Pos2::ZERO, size);
-        // The dialog is painted last: its texts run from its title on.
-        let from = found
-            .iter()
-            .rposition(|(t, _)| t == case.title)
-            .unwrap_or_else(|| panic!("no title at {state}: {found:?}"));
+        // The dialog is painted last: its texts run from its title on. A button can bear the words
+        // of the title, so the title is the last such text that every control follows.
+        let from = (0..found.len())
+            .rev()
+            .find(|&at| {
+                let after = &found[at + 1..];
+                found[at].0 == case.title
+                    && case
+                        .inside
+                        .iter()
+                        .all(|name| after.iter().any(|(t, _)| t == name))
+            })
+            .unwrap_or_else(|| panic!("no title with its controls at {state}: {found:?}"));
         let found = &found[from..];
-        for name in [case.title].iter().chain(case.inside) {
-            let r = rect_of(found, name);
+        let title = (case.title, found[0].1);
+        let controls = case
+            .inside
+            .iter()
+            .map(|&name| (name, rect_of(&found[1..], name)));
+        for (name, r) in std::iter::once(title).chain(controls) {
             assert!(window.contains_rect(r), "{name:?} at {r:?}, {state}");
+        }
+        if case.id == "confirm" {
+            let cancel = rect_of(found, "Cancel");
+            let verb = rect_of(&found[1..], "Clear playlist");
+            assert!(
+                verb.left() > cancel.right(),
+                "{verb:?} is not right of {cancel:?}, {state}"
+            );
         }
         let area = ctx
             .memory(|m| m.area_rect(Id::new(case.id)))
@@ -4367,6 +4387,87 @@ mod tests {
                 })
             })
             .collect()
+    }
+
+    #[test]
+    fn the_deleting_button_is_readable_as_painted() {
+        use crate::app::Confirm;
+        use crate::theme::{Theme, contrast};
+        const SIZE: Vec2 = Vec2::new(900.0, 700.0);
+        let questions = [
+            (Confirm::DeletePlaylist(0), "Delete playlist"),
+            (Confirm::ClearPlaylist(0), "Clear playlist"),
+        ];
+        for theme in Theme::test_palettes() {
+            for (question, verb) in questions {
+                let (mut app, _ports, ctx) = painted_window(&theme, Config::default(), SIZE);
+                app.playlists[0].add([Track::from_path("/nonexistent/khz/a.mp3".into())]);
+                app.request_confirm(question);
+                settle(&mut app, &ctx, SIZE, Vec::new(), 20);
+                // Text and fill of the button, the fill of Cancel and the outline of the button.
+                let look = |app: &mut App, state: &str| {
+                    settle(app, &ctx, SIZE, Vec::new(), 3);
+                    let out = output(app, &ctx, SIZE);
+                    let (text, ground, at) = painted(&out, verb);
+                    let (_, cancel, _) = painted(&out, "Cancel");
+                    // The smallest stroked rect around the text. `frame_of` would take the
+                    // title, which has the same words.
+                    let outline = leaf_shapes(&out)
+                        .iter()
+                        .filter_map(|(s, _)| match s {
+                            egui::Shape::Rect(r)
+                                if !r.stroke.is_empty() && r.rect.contains_rect(at) =>
+                            {
+                                Some((r.rect.area(), r.stroke.color))
+                            }
+                            _ => None,
+                        })
+                        .min_by(|a, b| a.0.total_cmp(&b.0))
+                        .expect("the button has an outline")
+                        .1;
+                    out.drop_without_applying_deltas();
+                    let what = format!("{}, {verb}, {state}", theme.name);
+                    let ratio = contrast(ground.blend(text), ground);
+                    assert!(
+                        ratio >= Theme::TEXT_CONTRAST,
+                        "{what}: {text:?} on {ground:?} is {ratio}"
+                    );
+                    (ground, cancel, outline)
+                };
+                // The button is a mark on the dialog, and not one more button like Cancel.
+                let warns = |ground: egui::Color32, cancel, state: &str| {
+                    let what = format!("{}, {verb}, {state}", theme.name);
+                    stands_out(ground, theme.bg_dark, &what);
+                    assert_ne!(ground, cancel, "{what}");
+                };
+
+                let (ground, cancel, rest) = look(&mut app, "at rest");
+                warns(ground, cancel, "at rest");
+
+                let out = output(&mut app, &ctx, SIZE);
+                let at = painted(&out, verb).2.center();
+                out.drop_without_applying_deltas();
+                texts(&mut app, &ctx, SIZE, vec![Event::PointerMoved(at)]);
+                let (ground, cancel, outline) = look(&mut app, "hovered");
+                assert_ne!(outline, rest, "{}: not hovered", theme.name);
+                warns(ground, cancel, "hovered");
+
+                texts(&mut app, &ctx, SIZE, vec![Event::PointerGone]);
+                for _ in 0..2 {
+                    let tab = [true, false].map(|pressed| Event::Key {
+                        key: egui::Key::Tab,
+                        physical_key: Some(egui::Key::Tab),
+                        pressed,
+                        repeat: false,
+                        modifiers: egui::Modifiers::NONE,
+                    });
+                    texts(&mut app, &ctx, SIZE, tab.to_vec());
+                }
+                let (ground, _, _) = look(&mut app, "focused");
+                // The focus fill of every button, so that focus shows.
+                assert_eq!(ground, theme.bg_dark.blend(theme.accent), "{}", theme.name);
+            }
+        }
     }
 
     #[test]

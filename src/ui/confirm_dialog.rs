@@ -4,6 +4,7 @@
 use egui::{Id, Modal};
 
 use crate::app::{App, Confirm};
+use crate::theme::Theme;
 
 pub fn show(app: &mut App, ctx: &egui::Context) {
     let Some(c) = app.ui.modals.confirm else {
@@ -15,7 +16,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         return;
     };
     let (title, line, verb) = question(c, &p.name, p.len());
-    match answer(ctx, title, &line, verb) {
+    match answer(ctx, &app.theme, title, &line, verb) {
         Some(true) => {
             app.ui.modals.confirm = None;
             app.run_confirm(c);
@@ -31,18 +32,18 @@ fn question(c: Confirm, name: &str, n: usize) -> (&'static str, String, &'static
         Confirm::DeletePlaylist(_) => (
             "Delete playlist",
             format!("Delete \"{name}\" and its {n} tracks?"),
-            "Delete",
+            "Delete playlist",
         ),
         Confirm::ClearPlaylist(_) => (
             "Clear playlist",
             format!("Remove all {n} tracks from \"{name}\"?"),
-            "Clear",
+            "Clear playlist",
         ),
     }
 }
 
 /// `Some(true)` on the action button, `Some(false)` on Cancel, Escape or a click outside.
-fn answer(ctx: &egui::Context, title: &str, line: &str, verb: &str) -> Option<bool> {
+fn answer(ctx: &egui::Context, theme: &Theme, title: &str, line: &str, verb: &str) -> Option<bool> {
     let mut yes = false;
     let mut no = false;
     let resp = Modal::new(Id::new("confirm")).show(ctx, |ui| {
@@ -50,8 +51,8 @@ fn answer(ctx: &egui::Context, title: &str, line: &str, verb: &str) -> Option<bo
         super::widgets::title(ui, title);
         ui.label(line);
         ui.horizontal(|ui| {
-            yes = ui.button(verb).clicked();
             no = ui.button("Cancel").clicked();
+            yes = warn_button(ui, theme, verb).clicked();
         });
     });
     if yes {
@@ -61,6 +62,24 @@ fn answer(ctx: &egui::Context, title: &str, line: &str, verb: &str) -> Option<bo
     } else {
         None
     }
+}
+
+/// A button in the warning colour. A focused one looks like every other button, so the focus
+/// shows.
+fn warn_button(ui: &mut egui::Ui, theme: &Theme, text: &str) -> egui::Response {
+    let ground = theme.bg_dark;
+    let fill = Theme::readable(ground.blend(theme.warn), ground, Theme::MARK_CONTRAST);
+    let ink = Theme::readable(theme.bg_darker, fill, Theme::TEXT_CONTRAST);
+    ui.scope(|ui| {
+        let widgets = &mut ui.visuals_mut().widgets;
+        for w in [&mut widgets.inactive, &mut widgets.hovered] {
+            w.bg_fill = fill;
+            w.weak_bg_fill = fill;
+            w.fg_stroke.color = ink;
+        }
+        ui.button(text)
+    })
+    .inner
 }
 
 #[cfg(test)]
@@ -88,7 +107,7 @@ mod tests {
                 ..Default::default()
             },
             |ui| {
-                out = answer(ui.ctx(), "t", "l", "Delete");
+                out = answer(ui.ctx(), &Theme::winamp(), "t", "l", "Delete playlist");
             },
         )
         .drop_without_applying_deltas();
@@ -143,7 +162,7 @@ mod tests {
             (
                 "Clear playlist",
                 "Remove all 12 tracks from \"Rock\"?".to_string(),
-                "Clear"
+                "Clear playlist"
             )
         );
         assert_eq!(
@@ -151,7 +170,7 @@ mod tests {
             (
                 "Delete playlist",
                 "Delete \"Jazz\" and its 3 tracks?".to_string(),
-                "Delete"
+                "Delete playlist"
             )
         );
     }
@@ -162,5 +181,96 @@ mod tests {
         assert_eq!(frame(&ctx, vec![]), None);
         assert_eq!(frame(&ctx, vec![key(Key::Enter), key(Key::Delete)]), None);
         assert_eq!(frame(&ctx, vec![key(Key::Escape)]), Some(false));
+    }
+
+    /// Press and release in one frame, so that no press counts as a repeat.
+    fn tap(k: Key, modifiers: Modifiers) -> Vec<Event> {
+        [true, false]
+            .map(|pressed| Event::Key {
+                key: k,
+                physical_key: Some(k),
+                pressed,
+                repeat: false,
+                modifiers,
+            })
+            .to_vec()
+    }
+
+    #[test]
+    fn enter_deletes_only_on_the_deleting_button() {
+        let enter = || tap(Key::Enter, Modifiers::NONE);
+        let tab = || tap(Key::Tab, Modifiers::NONE);
+        let back = || tap(Key::Tab, Modifiers::SHIFT);
+        let click_outside = || {
+            let pos = egui::pos2(1.0, 1.0);
+            let button = |pressed| Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            };
+            vec![Event::PointerMoved(pos), button(true), button(false)]
+        };
+        // Enter kept down: the press, then its repeats.
+        let held = |repeat| {
+            let mut e = key(Key::Enter);
+            if let Event::Key { repeat: r, .. } = &mut e {
+                *r = repeat;
+            }
+            vec![e]
+        };
+        let cases = [
+            ("Enter", vec![enter()], None),
+            ("Delete", vec![tap(Key::Delete, Modifiers::NONE)], None),
+            (
+                "Enter held",
+                vec![held(false), held(true), held(true)],
+                None,
+            ),
+            ("Tab, Enter", vec![tab(), enter()], Some(false)),
+            ("Tab, Tab, Enter", vec![tab(), tab(), enter()], Some(true)),
+            ("Shift+Tab, Enter", vec![back(), enter()], Some(true)),
+            (
+                "Escape",
+                vec![tap(Key::Escape, Modifiers::NONE)],
+                Some(false),
+            ),
+            ("click outside", vec![click_outside()], Some(false)),
+        ];
+        for (what, frames, expected) in cases {
+            let ctx = egui::Context::default();
+            assert_eq!(frame(&ctx, vec![]), None);
+            assert_eq!(frame(&ctx, vec![]), None);
+            let answered = frames.into_iter().find_map(|events| frame(&ctx, events));
+            assert_eq!(answered, expected, "{what}");
+        }
+
+        // Cancelled with the deleting button focused, then asked again.
+        let (mut app, _ports) = App::for_test(crate::config::Config::default(), None);
+        app.playlists[0].add([Track::from_path("/m/0.mp3".into())]);
+        let ctx = egui::Context::default();
+        let run = |app: &mut App, events| {
+            let input = RawInput {
+                events,
+                ..Default::default()
+            };
+            ctx.run_ui(input, |ui| show(app, ui.ctx()))
+                .drop_without_applying_deltas();
+        };
+        app.request_confirm(Confirm::ClearPlaylist(0));
+        for events in [vec![], vec![], tab(), tab()] {
+            run(&mut app, events);
+        }
+        assert!(ctx.memory(|m| m.focused()).is_some());
+        run(&mut app, tap(Key::Escape, Modifiers::NONE));
+        assert_eq!(app.ui.modals.confirm, None);
+        run(&mut app, vec![]);
+        app.request_confirm(Confirm::ClearPlaylist(0));
+        run(&mut app, vec![]);
+        run(&mut app, vec![]);
+        assert_eq!(ctx.memory(|m| m.focused()), None);
+        run(&mut app, enter());
+        assert_eq!(app.ui.modals.confirm, Some(Confirm::ClearPlaylist(0)));
+        assert_eq!(app.playlists[0].len(), 1);
     }
 }

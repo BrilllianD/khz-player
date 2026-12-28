@@ -27,6 +27,8 @@
   says why in plain words, and Details opens Downloads.
 - Ctrl+Z also brings back a deleted playlist, in its place and with its tracks, until the player is
   closed. A message says so after the deletion.
+- The question before a playlist is deleted or cleared has Cancel first, and the other button names
+  what it does and has the warning colour.
 
 ## 0.7.1 — 2026-12-28
 
