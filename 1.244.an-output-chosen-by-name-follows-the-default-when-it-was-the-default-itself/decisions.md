@@ -22,3 +22,11 @@ why: it is another client's stream and needs its own pin; the task's accepted al
 evidence: measured: mpv with pulse/A and pipewire/A both moved to B; with linking.follow-default-target false pipewire/A stayed
 result: open
 
+## 2026-12-28T10:55:10Z — Bronnikov Aleksandr
+
+phase: -
+decision: Correction to the evidence of the repeated move: at least 11 one-shot failures were seen under full CPU load, not 12
+why: the log was cut at 70 lines and shows 11
+evidence: measured: 11 failed runs listed among the first 27
+result: open
+
