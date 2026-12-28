@@ -3757,6 +3757,314 @@ mod tests {
         }
     }
 
+    /// Frames without events for 0.3 s, twice the length of an effect, then asks for sleep.
+    #[track_caller]
+    fn assert_sleeps(rig: &mut Rig, case: &str) {
+        for _ in 0..18 {
+            rig.frame(Vec::new());
+        }
+        assert_eq!(rig.delay, std::time::Duration::MAX, "{case}");
+    }
+
+    /// Removes `rows` and runs to the middle of the effect, which has to be running.
+    #[track_caller]
+    fn halfway(rig: &mut Rig, rows: impl IntoIterator<Item = usize>, case: &str) {
+        rig.remove(rows);
+        for _ in 0..3 {
+            rig.frame(Vec::new());
+        }
+        assert!(rig.app.ui.row_motion.fade.is_some(), "{case}: no effect");
+        assert!(rig.delay <= FRAME, "{case}: {:?}", rig.delay);
+    }
+
+    /// Frames for `frames` sixtieths of a second in which the panel is not painted.
+    fn hidden(rig: &mut Rig, frames: usize) {
+        for _ in 0..frames {
+            rig.time += 1.0 / 60.0;
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    vec2(560.0, rig.panel),
+                )),
+                time: Some(rig.time),
+                ..Default::default()
+            };
+            let out = rig.ctx.run_ui(input, |_| {});
+            rig.delay = out.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+            out.drop_without_applying_deltas();
+        }
+    }
+
+    // Size 12 only: its footer keeps one row, so no removal changes the height of the list.
+    #[test]
+    fn an_idle_list_asks_for_no_repaint() {
+        for state in [PlayerState::Stopped, PlayerState::Playing] {
+            let rig = |rows: usize| {
+                let mut rig = Rig::new(rows, 12.0, 1.0);
+                now_playing(&mut rig, 1, state);
+                rig.settle();
+                assert_eq!(rig.delay, std::time::Duration::MAX, "{state:?}, at rest");
+                rig
+            };
+
+            let case = format!("normal, {state:?}");
+            let mut normal = rig(200);
+            halfway(&mut normal, [3], &case);
+            assert_sleeps(&mut normal, &case);
+
+            let case = format!("far, {state:?}");
+            let mut far = rig(1000);
+            far.scroll(500, ScrollMode::Nearest);
+            halfway(&mut far, 0..300, &case);
+            assert_sleeps(&mut far, &case);
+
+            let case = format!("emptied, {state:?}");
+            let mut emptied = rig(200);
+            halfway(&mut emptied, 0..200, &case);
+            assert_sleeps(&mut emptied, &case);
+
+            for cut in ["undo", "tab", "text", "switch"] {
+                let case = format!("cut by {cut}, {state:?}");
+                let mut rig = rig(200);
+                let mut second = Playlist::new("Second");
+                second.tracks = numbered(200);
+                rig.app.playlists.push(second);
+                rig.settle();
+                halfway(&mut rig, [3], &case);
+                match cut {
+                    "undo" => rig.app.undo_removal(),
+                    "tab" => {
+                        rig.app.active = 1;
+                        rig.frame(Vec::new());
+                        rig.app.active = 0;
+                    }
+                    "text" => {
+                        let ctx = rig.ctx.clone();
+                        rig.app.set_playlist_text_size(&ctx, 9.0);
+                    }
+                    _ => rig.app.update_cfg(|c| c.row_effects = false),
+                }
+                // Less than the rest of the effect: the cut alone ends the repaints.
+                for _ in 0..3 {
+                    rig.frame(Vec::new());
+                }
+                assert_eq!(rig.delay, std::time::Duration::MAX, "{case}");
+                assert_sleeps(&mut rig, &case);
+            }
+
+            let case = format!("playlist hidden, {state:?}");
+            let mut shown_later = rig(200);
+            halfway(&mut shown_later, [3], &case);
+            shown_later.app.update_cfg(|c| c.show_playlist = false);
+            hidden(&mut shown_later, 18);
+            assert_eq!(shown_later.delay, std::time::Duration::MAX, "{case}");
+            shown_later.app.update_cfg(|c| c.show_playlist = true);
+            shown_later.settle();
+            assert_at_rest(&mut shown_later, &case);
+            assert_sleeps(&mut shown_later, &case);
+
+            let case = format!("key, {state:?}");
+            let mut key = rig(200);
+            press_down(&mut key);
+            for _ in 0..60 {
+                key.frame(Vec::new());
+            }
+            assert_eq!(key.delay, std::time::Duration::MAX, "{case}");
+
+            let case = format!("switch off, {state:?}");
+            let mut off = rig(200);
+            off.app.update_cfg(|c| c.row_effects = false);
+            off.settle();
+            off.remove([3]);
+            for _ in 0..3 {
+                off.frame(Vec::new());
+            }
+            assert_eq!(off.delay, std::time::Duration::MAX, "{case}");
+            assert_sleeps(&mut off, &case);
+        }
+    }
+
+    // Size 12 only, as above.
+    #[test]
+    fn long_lists_cost_the_same() {
+        let h = band(12.0);
+        // Scrolled by part of a row, the pointer away.
+        let scrolled = |rows: usize| {
+            let mut rig = Rig::new(rows, 12.0, 1.0);
+            rig.wheel(10.4 * h);
+            rig.frame(vec![egui::Event::PointerGone]);
+            rig.settle();
+            rig
+        };
+        let shapes = |rig: &mut Rig| {
+            rig.frame(Vec::new());
+            rig.shapes.len()
+        };
+        let halfway_shapes = |rig: &mut Rig, rows: Vec<usize>| {
+            halfway(rig, rows, "long list");
+            rig.shapes.len()
+        };
+        let run = |rows: usize| {
+            let mut rig = scrolled(rows);
+            let offset = rig.offset();
+            let third = (offset / h).floor() as usize + 2;
+            let rest = shapes(&mut rig);
+            let one = halfway_shapes(&mut rig, vec![third + 1]);
+            let mut rig = scrolled(rows);
+            // The last 40 stay.
+            let most = halfway_shapes(&mut rig, (third..rows - 40).collect());
+            (offset, [rest, one, most])
+        };
+        assert_eq!(run(100), run(10_000));
+
+        let mut rig = scrolled(10_000);
+        let rest = shapes(&mut rig);
+        let half = halfway_shapes(&mut rig, (0..10_000).step_by(2).collect());
+        assert!(half <= 3 * rest, "{half} shapes, {rest} at rest");
+    }
+
+    /// Height of the middle of row `row` at rest.
+    fn resting(rig: &Rig, row: usize) -> f32 {
+        rig.list().0 + (row as f32 + 0.5) * band(rig.size()) - rig.offset()
+    }
+
+    /// Whether a kept row is painted off its resting place in `texts`.
+    fn moving(rig: &Rig, texts: &[(String, Rect)]) -> bool {
+        let tracks = &rig.app.playlists[rig.app.active].tracks;
+        names(texts).iter().any(|(name, y)| {
+            tracks
+                .iter()
+                .position(|t| t.display_name() == *name)
+                .is_some_and(|row| !near(*y, resting(rig, row)))
+        })
+    }
+
+    fn press_down(rig: &mut Rig) {
+        let ctx = rig.ctx.clone();
+        rig.app.dispatch(&ctx, Action::Cursor(Move::By(1), false));
+    }
+
+    #[test]
+    fn actions_during_the_effect_hit_the_real_rows() {
+        const ROWS: usize = 200;
+        for (size, zoom) in SIZES.into_iter().flat_map(|s| ZOOMS.map(|z| (s, z))) {
+            let h = band(size);
+            for scrolled in [false, true] {
+                let at = format!("size {size}, zoom {zoom}, scrolled {scrolled}");
+                // The second visible row, one far below the view and, when scrolled, two
+                // above it are removed.
+                let removed = || {
+                    let mut rig = Rig::new(ROWS, size, zoom);
+                    if scrolled {
+                        rig.wheel(10.4 * h);
+                        rig.frame(vec![egui::Event::PointerGone]);
+                        rig.settle();
+                        let part = (rig.offset() / h).fract();
+                        assert!(part > 0.1 && part < 0.9, "{at}: {}", rig.offset());
+                    }
+                    let mut out = vec![(rig.offset() / h).floor() as usize + 1, 150];
+                    if scrolled {
+                        out.extend([2, 5]);
+                    }
+                    rig.remove(out);
+                    rig
+                };
+                // The same, one frame into the effect.
+                let started = || {
+                    let mut rig = removed();
+                    let texts = rig.frame(Vec::new());
+                    assert!(moving(&rig, &texts), "{at}: no effect");
+                    rig
+                };
+
+                let mut probe = removed();
+                probe.settle();
+                let (offset, top, bottom) = (probe.offset(), probe.list().0, probe.list().1);
+                // The part of row `row` inside the list.
+                let visible = |row: usize| {
+                    let t = top + row as f32 * h - offset;
+                    (t.max(top), (t + h).min(bottom))
+                };
+                let in_view: Vec<usize> = (0..probe.app.playlists[0].len())
+                    .filter(|&row| {
+                        let (t, b) = visible(row);
+                        // A sliver at the edge has no room for two points inside it.
+                        b - t > 5.0
+                    })
+                    .collect();
+                let (first, last) = (in_view[0], in_view[in_view.len() - 1]);
+
+                for row in [first, in_view[in_view.len() / 2], last] {
+                    let (t, b) = visible(row);
+                    for y in [t + 2.0, b - 2.0] {
+                        let mut rig = started();
+                        rig.app.playlists[0].cursor = None;
+                        let pos = pos2(200.0, y);
+                        rig.frame(vec![egui::Event::PointerMoved(pos)]);
+                        let texts = rig.frame(vec![button(pos, true)]);
+                        assert!(moving(&rig, &texts), "{at}: effect over at the press");
+                        rig.frame(vec![button(pos, false)]);
+                        let want = ((y - top + offset) / h).floor() as usize;
+                        assert_eq!(
+                            rig.app.playlists[0].cursor,
+                            Some(want),
+                            "{at}: click at {y}"
+                        );
+                    }
+                }
+
+                // Down, and with it the row Enter would play.
+                let mut rig = started();
+                let cursor = rig.app.playlists[0].cursor.expect("a removal sets it");
+                press_down(&mut rig);
+                rig.frame(Vec::new());
+                assert_eq!(rig.app.playlists[0].cursor, Some(cursor + 1), "{at}");
+                assert_eq!(rig.app.playlists[0].target_row(), Some(cursor + 1), "{at}");
+
+                // A second Del takes the row under the cursor.
+                let mut rig = started();
+                let cursor = rig.app.playlists[0].cursor.expect("a removal sets it");
+                let mut want = rig.order();
+                want.remove(cursor);
+                let ctx = rig.ctx.clone();
+                rig.app.dispatch(&ctx, Action::RemoveSelected);
+                rig.frame(Vec::new());
+                assert_eq!(rig.order(), want, "{at}: second Del");
+
+                let mut rig = started();
+                let ctx = rig.ctx.clone();
+                rig.app.dispatch(&ctx, Action::UndoRemove);
+                rig.frame(Vec::new());
+                assert_eq!(rig.order(), (0..ROWS).collect::<Vec<_>>(), "{at}: undo");
+
+                // A row dragged into the gap below another one.
+                let (from, to) = (first + 3, first + 5);
+                let start = pos2(200.0, top + (from as f32 + 0.5) * h - offset);
+                let end = pos2(212.0, top + (to as f32 + 0.75) * h - offset);
+                let drag = |rig: &mut Rig, during: bool| {
+                    rig.frame(vec![egui::Event::PointerMoved(start)]);
+                    let texts = rig.frame(vec![button(start, true)]);
+                    assert_eq!(
+                        moving(rig, &texts),
+                        during,
+                        "{at}: at the press of the drag"
+                    );
+                    rig.frame(vec![egui::Event::PointerMoved(start + vec2(12.0, 0.0))]);
+                    rig.frame(vec![egui::Event::PointerMoved(end)]);
+                    rig.frame(Vec::new());
+                    rig.frame(vec![button(end, false)]);
+                    rig.order()
+                };
+                let mut still = removed();
+                still.settle();
+                let untouched = still.order();
+                let want = drag(&mut still, false);
+                assert_ne!(want, untouched, "{at}: the drag moved nothing");
+                assert_eq!(drag(&mut started(), true), want, "{at}: drag");
+            }
+        }
+    }
+
     /// The painted track names of one frame and the height of their centres.
     fn names(texts: &[(String, Rect)]) -> Vec<(String, f32)> {
         let name = |t: &str| {
