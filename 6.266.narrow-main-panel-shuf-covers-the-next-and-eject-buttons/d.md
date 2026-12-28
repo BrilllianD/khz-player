@@ -14,3 +14,7 @@ Slice 1 Task 4
 
 Implemented in 2d4fe3c; closes after the slice review.
 
+## 2026-12-28T19:37:12Z — claude
+
+SHUF and REP shrink to symbols and move to a strip in a narrow player (2d4fe3c, f2c10b9). Reviewed, and checked live in a light and a dark theme.
+
