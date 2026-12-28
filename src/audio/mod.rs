@@ -6,6 +6,7 @@ mod mp4;
 pub mod output;
 pub mod resample;
 mod shared;
+mod sink_pin;
 pub mod sink_watch;
 pub mod spectrum;
 pub mod stretch;

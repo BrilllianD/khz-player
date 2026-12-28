@@ -15,6 +15,7 @@ use cpal::{
 
 use crate::audio::dsp::{Equalizer, approach, channel_gains, soft_clip};
 use crate::audio::shared::Shared;
+use crate::audio::sink_pin::SinkPin;
 
 /// Ring capacity in seconds of stereo audio.
 const RING_SECONDS: f32 = 0.3;
@@ -30,6 +31,9 @@ const WORK_FRAMES: usize = 8192;
 const CLOSE_TIMEOUT: Duration = Duration::from_millis(500);
 
 pub struct Output {
+    /// Keeps a named output on its sink. First, so it ends before a stream
+    /// whose close may hang.
+    _pin: Option<SinkPin>,
     /// Always `Some` outside tests.
     _stream: Option<cpal::Stream>,
     /// Set by `retire`: the callback then outputs silence and touches nothing.
@@ -57,6 +61,7 @@ pub(crate) fn test_parts(rate: u32, sink: Option<&str>, fell_back: bool) -> Outp
     let (_, tap) = rtrb::RingBuffer::new(TAP_CAPACITY);
     OutputParts {
         output: Output {
+            _pin: None,
             _stream: None,
             retired: Arc::new(AtomicBool::new(false)),
         },
@@ -79,6 +84,11 @@ fn wanted_id(wanted: &str, host: cpal::HostId) -> Option<cpal::DeviceId> {
 /// `id`'s sink name when it names a PulseAudio device; other hosts give None.
 fn pulse_sink(id: &cpal::DeviceId) -> Option<String> {
     (id.host() == cpal::HostId::PulseAudio).then(|| id.id().to_owned())
+}
+
+/// The sink to keep the stream on: that of a named device that was found.
+fn pin_target(requested: bool, fell_back: bool, sink: Option<&str>) -> Option<&str> {
+    sink.filter(|_| requested && !fell_back)
 }
 
 /// The output device `wanted` names on `host`, else the default one; the flag
@@ -137,6 +147,7 @@ pub fn open(
     repaint: egui::Context,
     device: Option<&str>,
 ) -> anyhow::Result<OutputParts> {
+    let device_wanted = device.is_some();
     let host = cpal::default_host();
     let host_id = host.id();
     let (picked, fell_back) = pick_device(&host, device);
@@ -189,6 +200,7 @@ pub fn open(
             // The stream may have started and run a callback: retire it so it goes
             // silent and its close is bounded.
             retire(Output {
+                _pin: None,
                 _stream: Some(stream),
                 retired,
             });
@@ -199,8 +211,11 @@ pub fn open(
             config.channels,
             config.buffer_size
         );
+        let pin = pin_target(device_wanted, fell_back, sink.as_deref())
+            .and_then(|sink| SinkPin::spawn(sink.to_owned()));
         return Ok(OutputParts {
             output: Output {
+                _pin: pin,
                 _stream: Some(stream),
                 retired,
             },
@@ -689,6 +704,14 @@ mod tests {
     fn pulse_sink_other_host_is_none() {
         let id = cpal::DeviceId::new(cpal::HostId::Alsa, "alsa_output.x");
         assert!(pulse_sink(&id).is_none());
+    }
+
+    #[test]
+    fn pin_target_table() {
+        assert_eq!(pin_target(true, false, Some("A")), Some("A"));
+        assert_eq!(pin_target(true, true, Some("A")), None, "fallback");
+        assert_eq!(pin_target(false, false, Some("A")), None, "system default");
+        assert_eq!(pin_target(true, false, None), None, "not a pulse sink");
     }
 
     #[test]

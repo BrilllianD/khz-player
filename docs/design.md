@@ -55,6 +55,7 @@ src/
   audio/stretch.rs   streaming stereo time-stretcher (Signalsmith Stretch), library latency dropped
   audio/output.rs    cpal stream at device default rate; realtime callback: ring -> EQ -> vol/bal -> spectrum tap
   audio/sink_watch.rs follows the default sink: `sink-watch` poll thread, `Follow` decides when to reopen
+  audio/sink_pin.rs  keeps a named output's stream on its sink when the default changes (`sink-pin` thread)
   audio/dsp.rs       Biquad (RBJ peaking), Equalizer (10 bands x 2 ch, preamp, smoothing), volume/balance
   audio/spectrum.rs  UI-side FFT: Hann, realfft 2048, 20 log bands, dB, fall-off + peak hold; FFT only in Bars mode; recent(n) for the scope
   eq_presets.rs      Winamp preset table, user presets TOML load/save
@@ -99,6 +100,7 @@ src/
 | `audio-close` | drops an old stream, bounded wait | none |
 | `sink-watch` | polls the pulse server's default sink every second while active | sends the name over crossbeam + repaint; the UI reads it (`SinkWatch::latest`) and calls `AudioHandle::follow_sink`, which reopens the output on the UI thread and queues the notice that `AudioHandle::tick` returns |
 | `sink-watch-deadline` | watchdog per connect handshake: shuts the socket down when it overruns | expiry flag returned through `join` |
+| `sink-pin` | one per named PulseAudio output: subscribes to server and sink-input events and moves our stream back to its sink until it stays; leaves a mixer move alone; ends on any pulse error or when the output is dropped | none; `MoveSinkInput` to the server |
 | `library-scan` | job; own rusqlite Connection, WAL, 200-row transactions | `ScanEvent::{Progress, Done(Vec<Track>, walk errors), Error}` |
 | `playlist-add` | job; expands files, folders and M3U lists | `AddEvent` |
 | `remove-dead` | job; checks which files of a list are gone | `DeadPaths` |

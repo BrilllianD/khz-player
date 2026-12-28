@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- An output device you picked by name keeps the music when the system default output changes;
+  moving the player's stream in a mixer still works. Video sound is not covered: see the README.
 - Shift+F10 opens the context menu of the cursor row, in the playlist and in the library tree;
   arrows, Enter and Esc work in it. The README shows how to make the Menu key send Shift+F10.
 - A row's context menu closes when its row leaves the selection (a removal elsewhere in the list,

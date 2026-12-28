@@ -17,6 +17,9 @@ A Winamp-classic style music player for Linux, written in Rust.
   EQ, ReplayGain, balance, spectrum and gapless do not apply to them.
 - ReplayGain (track, album or auto) with preamp and a gain for untagged tracks; peaks are never clipped (a track without a peak tag is never boosted above unity).
 - Output device choice (Settings, Audio): any PulseAudio sink, or the system default.
+  A named device keeps the sound when the system default changes. Video sound is mpv's own
+  stream: it follows the default while the named device is the default;
+  `wpctl settings --save linking.follow-default-target false` stops that for all programs.
 - MPRIS, so media keys and desktop widgets can control it, with cover art.
 - File info dialog (Alt+3 or right-click): tags, format, ReplayGain and cover.
 - Optional cover of the current track in the main window (off by default).

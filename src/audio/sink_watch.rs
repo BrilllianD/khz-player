@@ -29,10 +29,10 @@ pub const POLL_INTERVAL: Duration = Duration::from_secs(1);
 const RETRY_DELAY: Duration = Duration::from_secs(30);
 
 /// How long the whole connect handshake may take.
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(1);
+pub(super) const CONNECT_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// How long a `server_info` call may take.
-const INFO_TIMEOUT: Duration = Duration::from_secs(1);
+pub(super) const INFO_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// Why following is off this frame; every field except `system_default` names
 /// something that owns the output.
@@ -171,7 +171,7 @@ impl SinkWatch {
 
 /// Shuts its socket when dropped. The pulseaudio crate's reactor thread exits
 /// only on socket EOF, not when its `Client` is dropped.
-struct Closer(UnixStream);
+pub(super) struct Closer(pub(super) UnixStream);
 
 impl Drop for Closer {
     fn drop(&mut self) {
@@ -188,7 +188,7 @@ struct PulseConn {
 
 /// `UnixStream::connect` that never waits: a server whose accept queue is full
 /// fails it at once (EAGAIN), where the blocking call would wait for room.
-fn connect_nonblocking(path: &Path) -> io::Result<UnixStream> {
+pub(super) fn connect_nonblocking(path: &Path) -> io::Result<UnixStream> {
     // SAFETY: all zeroes is a valid `sockaddr_un`.
     let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
     addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
@@ -228,7 +228,7 @@ fn connect_nonblocking(path: &Path) -> io::Result<UnixStream> {
 /// Runs the blocking `handshake` on `socket`, shutting the socket down if it is
 /// still running after `limit`; the result is then `TimedOut`. A per-read
 /// timeout would not do: a server that trickles its reply restarts it each time.
-fn with_deadline<T>(
+pub(super) fn with_deadline<T>(
     socket: &UnixStream,
     limit: Duration,
     handshake: impl FnOnce() -> Result<T, ClientError>,
