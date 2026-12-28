@@ -2813,6 +2813,303 @@ mod tests {
         (color, ground, rect)
     }
 
+    /// The shapes of `out` in paint order, groups flattened, each with its clip rect.
+    fn leaf_shapes(out: &egui::FullOutput) -> Vec<(&egui::Shape, Rect)> {
+        fn leaves<'a>(s: &'a egui::Shape, clip: Rect, out: &mut Vec<(&'a egui::Shape, Rect)>) {
+            match s {
+                egui::Shape::Vec(v) => v.iter().for_each(|s| leaves(s, clip, out)),
+                _ => out.push((s, clip)),
+            }
+        }
+        let mut shapes = Vec::new();
+        for c in &out.shapes {
+            leaves(&c.shape, c.clip_rect, &mut shapes);
+        }
+        shapes
+    }
+
+    /// The colour painted at `at`: every rect fill there, in paint order over black.
+    fn ground_at(out: &egui::FullOutput, at: Pos2) -> egui::Color32 {
+        leaf_shapes(out)
+            .into_iter()
+            .filter_map(|(s, clip)| match s {
+                egui::Shape::Rect(r) if r.rect.contains(at) && clip.contains(at) => Some(r.fill),
+                _ => None,
+            })
+            .fold(egui::Color32::BLACK, |ground, fill| ground.blend(fill))
+    }
+
+    /// `color`, painted on `ground`, is a visible mark there.
+    #[track_caller]
+    fn stands_out(color: egui::Color32, ground: egui::Color32, what: &str) {
+        let ratio = crate::theme::contrast(ground.blend(color), ground);
+        assert!(
+            ratio >= crate::theme::Theme::MARK_CONTRAST,
+            "{what}: {color:?} on {ground:?} is {ratio}"
+        );
+    }
+
+    /// The window of `size` with `theme` and one empty playlist, settled.
+    fn painted_window(
+        theme: &crate::theme::Theme,
+        cfg: Config,
+        size: Vec2,
+    ) -> (App, impl Sized + use<>, egui::Context) {
+        let (mut app, ports) = App::for_test(cfg, None);
+        app.playlists = vec![Playlist::new("Default")];
+        app.active = 0;
+        app.theme = theme.clone();
+        let ctx = themed(&mut app, size, 1.0);
+        settle(&mut app, &ctx, size, Vec::new(), 3);
+        (app, ports, ctx)
+    }
+
+    /// The slider rails painted inside `area`, each with the ground beside it: equalizer rails
+    /// when `vertical`, else those of Settings.
+    fn rails(
+        out: &egui::FullOutput,
+        theme: &crate::theme::Theme,
+        area: Rect,
+        vertical: bool,
+    ) -> Vec<(egui::Color32, egui::Color32)> {
+        // The filled part of the seek and volume bars is as thin as a rail.
+        let bar_fill = theme.accent.gamma_multiply(0.7);
+        leaf_shapes(out)
+            .into_iter()
+            .filter_map(|(s, clip)| {
+                let egui::Shape::Rect(r) = s else { return None };
+                let size = r.rect.size();
+                let (thick, long) = if vertical {
+                    (size.x, size.y)
+                } else {
+                    (size.y, size.x)
+                };
+                let rail = r.stroke.width == 0.0
+                    && r.fill != bar_fill
+                    && (thick - 4.0).abs() < 0.1
+                    && long > 50.0
+                    && area.contains_rect(r.rect)
+                    && clip.contains_rect(r.rect);
+                // Three quarters along: the knobs of the default values are left of it.
+                let beside = if vertical {
+                    pos2(r.rect.left() - 1.5, r.rect.top() + size.y * 0.75)
+                } else {
+                    pos2(r.rect.left() + size.x * 0.75, r.rect.top() - 1.5)
+                };
+                rail.then(|| (r.fill, ground_at(out, beside)))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn rails_stand_out_as_painted() {
+        use crate::config::ReplayGainMode;
+        const SIZE: Vec2 = Vec2::new(900.0, 700.0);
+        for theme in crate::theme::Theme::test_palettes() {
+            let mut cfg = Config {
+                show_eq: true,
+                ..Config::default()
+            };
+            cfg.replaygain.mode = ReplayGainMode::Track;
+            let (mut app, _ports, ctx) = painted_window(&theme, cfg, SIZE);
+            let out = output(&mut app, &ctx, SIZE);
+            let found = rails(&out, &theme, Rect::from_min_size(Pos2::ZERO, SIZE), true);
+            out.drop_without_applying_deltas();
+            assert_eq!(found.len(), 11, "{}: equalizer", theme.name);
+            for (fill, ground) in found {
+                stands_out(fill, ground, &format!("{}: equalizer rail", theme.name));
+            }
+
+            app.ui.modals.settings_open = true;
+            settle(&mut app, &ctx, SIZE, Vec::new(), 20);
+            for (section, count) in [("Playback", 1), ("Audio", 2), ("Appearance", 3)] {
+                let out = output(&mut app, &ctx, SIZE);
+                let at = painted(&out, section).2.center();
+                out.drop_without_applying_deltas();
+                click(&mut app, &ctx, SIZE, at);
+                settle(&mut app, &ctx, SIZE, Vec::new(), 20);
+                let out = output(&mut app, &ctx, SIZE);
+                let dialog = ctx
+                    .memory(|m| m.area_rect(Id::new("settings")))
+                    .expect("the dialog");
+                let found = rails(&out, &theme, dialog, false);
+                out.drop_without_applying_deltas();
+                assert_eq!(found.len(), count, "{}: {section}", theme.name);
+                for (fill, ground) in found {
+                    stands_out(fill, ground, &format!("{}: {section} rail", theme.name));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn bar_outlines_stand_out_as_painted() {
+        const SIZE: Vec2 = Vec2::new(900.0, 700.0);
+        for theme in crate::theme::Theme::test_palettes() {
+            let (mut app, _ports, ctx) = painted_window(&theme, Config::default(), SIZE);
+            let out = output(&mut app, &ctx, SIZE);
+            // The seek, volume and balance tracks: the stroked rects 6 points high.
+            let tracks: Vec<_> = leaf_shapes(&out)
+                .into_iter()
+                .filter_map(|(s, _)| match s {
+                    egui::Shape::Rect(r)
+                        if r.stroke.width > 0.0 && (r.rect.height() - 6.0).abs() < 0.1 =>
+                    {
+                        Some((r.rect, r.fill, r.stroke.color))
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(tracks.len(), 3, "{}", theme.name);
+            for (rect, fill, stroke) in tracks {
+                let at = pos2(rect.left() + rect.width() / 4.0, rect.top() - 1.0);
+                let outside = ground_at(&out, at);
+                let what = format!("{}: track at {rect:?}", theme.name);
+                stands_out(stroke, outside, &what);
+                stands_out(stroke, outside.blend(fill), &what);
+            }
+            out.drop_without_applying_deltas();
+        }
+    }
+
+    /// The outline of each switch of `labels` against the ground inside and outside it. Returns
+    /// the inside grounds.
+    #[track_caller]
+    fn switches(out: &egui::FullOutput, labels: &[&str], state: &str) -> Vec<egui::Color32> {
+        labels
+            .iter()
+            .map(|label| {
+                let (rect, stroke) =
+                    frame_of(out, label).unwrap_or_else(|| panic!("{state}: no switch {label}"));
+                let inside = ground_at(out, rect.left_top() + vec2(2.0, 2.0));
+                let outside = ground_at(out, rect.left_top() + vec2(2.0, -1.0));
+                stands_out(stroke, inside, &format!("{state}: {label}, inside"));
+                stands_out(stroke, outside, &format!("{state}: {label}, outside"));
+                inside
+            })
+            .collect()
+    }
+
+    #[test]
+    fn switches_stand_out_as_painted() {
+        use crate::playlist::Repeat;
+        for theme in crate::theme::Theme::test_palettes() {
+            // Every switch off or on; EQ and PL, whose panels they hide, as `panels` says.
+            let cfg = |on: bool, panels: bool| {
+                let mut cfg = Config {
+                    show_eq: panels,
+                    show_playlist: panels,
+                    show_library: on,
+                    shuffle: on,
+                    repeat: if on { Repeat::All } else { Repeat::Off },
+                    ..Config::default()
+                };
+                cfg.eq.enabled = on;
+                cfg.eq.auto = on;
+                cfg
+            };
+            for (on, panels, width) in [
+                (false, true, 900.0),
+                (true, true, 1100.0),
+                (false, false, 900.0),
+            ] {
+                let size = vec2(width, 700.0);
+                let (mut app, _ports, ctx) = painted_window(&theme, cfg(on, panels), size);
+                let icons = icons(app.nerd_font);
+                let shuffle = format!("{} SHUF", icons.shuffle);
+                let repeat = format!("{} {}", icons.repeat, app.cfg.repeat.label());
+                let mut labels = vec!["EQ", "PL", "LIB", &shuffle, &repeat];
+                if panels {
+                    labels.extend(["ON", "AUTO"]);
+                }
+                let out = output(&mut app, &ctx, size);
+                let state = format!("{}, on {on}, panels {panels}", theme.name);
+                switches(&out, &labels, &state);
+                out.drop_without_applying_deltas();
+            }
+
+            // A narrow player: SHUF and REP are symbols.
+            let size = vec2(300.0, 700.0);
+            for on in [false, true] {
+                let (mut app, _ports, ctx) = painted_window(&theme, cfg(false, true), size);
+                app.update_cfg(|c| c.shuffle = on);
+                settle(&mut app, &ctx, size, Vec::new(), 3);
+                let icons = icons(app.nerd_font);
+                let out = output(&mut app, &ctx, size);
+                let labels = ["EQ", "PL", "LIB", icons.shuffle, icons.repeat];
+                switches(&out, &labels, &format!("{}, narrow", theme.name));
+                out.drop_without_applying_deltas();
+            }
+
+            // The pointer on LIB, before its tooltip opens.
+            let size = vec2(900.0, 700.0);
+            let (mut app, _ports, ctx) = painted_window(&theme, cfg(false, true), size);
+            let out = output(&mut app, &ctx, size);
+            let at = painted(&out, "LIB").2.center();
+            out.drop_without_applying_deltas();
+            settle(&mut app, &ctx, size, vec![Event::PointerMoved(at)], 3);
+            let out = output(&mut app, &ctx, size);
+            let state = format!("{}, pointer on LIB", theme.name);
+            assert_eq!(switches(&out, &["LIB"], &state), [theme.panel], "{state}");
+            out.drop_without_applying_deltas();
+        }
+    }
+
+    #[test]
+    fn focused_buttons_are_readable_as_painted() {
+        use crate::theme::{Theme, contrast};
+        const SIZE: Vec2 = Vec2::new(900.0, 700.0);
+        for theme in Theme::test_palettes() {
+            let cfg = Config {
+                show_eq: true,
+                show_playlist: true,
+                ..Config::default()
+            };
+            let (mut app, _ports, ctx) = painted_window(&theme, cfg, SIZE);
+            let mut read = std::collections::HashSet::new();
+            for _ in 0..60 {
+                let tab = Event::Key {
+                    key: egui::Key::Tab,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Default::default(),
+                };
+                texts(&mut app, &ctx, SIZE, vec![tab]);
+                let out = output(&mut app, &ctx, SIZE);
+                let focused = ctx
+                    .memory(|m| m.focused())
+                    .and_then(|id| ctx.read_response(id));
+                if let Some(focused) = focused {
+                    for (text, at) in painted_texts(&out) {
+                        if !focused.rect.contains(at.center()) {
+                            continue;
+                        }
+                        let (color, ground, _) = painted(&out, &text);
+                        if ground != theme.bg.blend(theme.accent) {
+                            continue;
+                        }
+                        let ratio = contrast(color, ground);
+                        assert!(
+                            ratio >= Theme::TEXT_CONTRAST,
+                            "{}: {text} focused: {color:?} on {ground:?} is {ratio}",
+                            theme.name
+                        );
+                        read.insert(text);
+                    }
+                }
+                out.drop_without_applying_deltas();
+            }
+            for text in ["Save…", "ADD", "+"] {
+                assert!(
+                    read.contains(text),
+                    "{}: {text} not reached: {read:?}",
+                    theme.name
+                );
+            }
+        }
+    }
+
     #[test]
     fn pressed_buttons_are_readable() {
         use crate::audio::PlayerState;
