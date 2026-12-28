@@ -1,5 +1,7 @@
 use std::collections::{HashMap, HashSet};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::Receiver;
@@ -201,6 +203,8 @@ pub struct App {
     mpris: Mpris,
     last_mpris_pos: Instant,
     mpris_caps: Option<Caps>,
+    /// The program that opens a link; tests give one that cannot start.
+    link_opener: PathBuf,
 
     pub builtin_presets: Vec<Preset>,
     pub user_presets: Vec<Preset>,
@@ -298,6 +302,7 @@ struct Parts {
     sink_watch: SinkWatch,
     open_video: OpenVideo,
     closer: Closer,
+    link_opener: PathBuf,
 }
 
 /// The ports a test owns instead of a device: sent commands, MPRIS updates, engine clock.
@@ -328,6 +333,7 @@ impl App {
             sink_watch,
             open_video,
             closer,
+            link_opener,
         } = p;
         let Session {
             library,
@@ -408,6 +414,7 @@ impl App {
             mpris,
             last_mpris_pos: Instant::now(),
             mpris_caps: None,
+            link_opener,
             ui: UiState::default(),
             last_frame: Instant::now(),
             zoom_pending: false,
@@ -453,6 +460,7 @@ impl App {
             sink_watch: SinkWatch::inert(),
             open_video: Box::new(move |_| Ok(Box::new(fake.port()) as Box<dyn MpvPort>)),
             closer: Closer::default(),
+            link_opener: "/nonexistent/khz-opener".into(),
         });
         let ports = TestPorts {
             commands,
@@ -531,6 +539,7 @@ impl App {
             sink_watch,
             open_video,
             closer,
+            link_opener: "xdg-open".into(),
         });
         app.push_eq();
         app.publish_replay_gain();
@@ -671,6 +680,32 @@ impl App {
         self.ui.modals.jobs_open = true;
     }
 
+    /// Opens the About dialog.
+    pub fn open_about(&mut self) {
+        self.ui.modals.about_open = true;
+    }
+
+    /// Opens `url` with the desktop's opener; when that cannot start, a toast says so.
+    pub fn open_link(&mut self, url: &str) {
+        let opener = Command::new(&self.link_opener)
+            .arg(url)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .process_group(0)
+            .spawn();
+        match opener {
+            Ok(mut child) => {
+                std::thread::spawn(move || match child.wait() {
+                    Ok(status) if status.success() => {}
+                    Ok(status) => tracing::warn!("link opener: {status}"),
+                    Err(e) => tracing::warn!("link opener: {e}"),
+                });
+            }
+            Err(e) => self.toast(format!("Cannot open {url}: {e}")),
+        }
+    }
+
     /// Opens the jump-to-track dialog with an empty query.
     pub fn open_jump(&mut self) {
         self.ui.modals.jump = Some(JumpState {
@@ -706,6 +741,7 @@ impl App {
             }
             Action::VolumeDelta(d) => self.set_volume(self.cfg.volume + d),
             Action::ToggleSpeedMode => self.toggle_speed_mode(),
+            Action::About => self.open_about(),
             Action::CycleRepeat => self.set_repeat(self.cfg.repeat.cycle()),
             Action::ToggleShuffle => self.set_shuffle(!self.cfg.shuffle),
             Action::ToggleEq => {
@@ -1634,6 +1670,28 @@ mod tests {
     type Opener = (&'static str, fn(&mut App));
 
     #[test]
+    fn open_link_runs_the_opener() {
+        let (mut app, _ports) = App::for_test(Config::default(), None);
+        app.open_link("https://example.com");
+        let failures: Vec<_> = app.ui.toasts.iter().map(|(m, _, s)| (m, *s)).collect();
+        assert!(
+            matches!(failures[..], [(m, Severity::Failure)]
+                if m.starts_with("Cannot open https://example.com: ")),
+            "{failures:?}"
+        );
+
+        let opened = crate::config::test_dir("open-link").join("opened");
+        app.link_opener = "touch".into();
+        app.open_link(opened.to_str().unwrap());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !opened.exists() {
+            assert!(Instant::now() < deadline, "the opener did not run");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(app.ui.toasts.len(), 1);
+    }
+
+    #[test]
     fn every_opener_gates_shortcuts() {
         // Press and release: a key still held makes egui mark the next press as a repeat,
         // which no binding fires, so the gated frame would be empty without any gate.
@@ -1648,9 +1706,10 @@ mod tests {
                 })
                 .to_vec()
         };
-        let openers: [Opener; 6] = [
+        let openers: [Opener; 7] = [
             ("settings", |a| a.open_settings()),
             ("jobs", |a| a.open_jobs()),
+            ("about", |a| a.open_about()),
             ("jump", |a| a.open_jump()),
             ("prompt", |a| a.open_prompt(PromptKind::NewPlaylist, "")),
             ("info", |a| a.open_info(lib_track("x"))),

@@ -42,10 +42,10 @@ pub(crate) use fake::{FakeMpv, MpvCall};
 #[cfg(feature = "video")]
 mod player;
 #[cfg(feature = "video")]
-pub use player::VideoPlayer;
+pub use player::{VideoPlayer, libmpv_version};
 
 #[cfg(not(feature = "video"))]
-pub use stub::VideoPlayer;
+pub use stub::{VideoPlayer, libmpv_version};
 
 #[cfg(not(feature = "video"))]
 mod stub {
@@ -53,6 +53,10 @@ mod stub {
     use std::time::Duration;
 
     use super::{Closer, MpvPort, VideoEvent};
+
+    pub fn libmpv_version() -> Result<String, String> {
+        Err("built without video support".into())
+    }
 
     /// Placeholder in builds without the `video` feature; it cannot be constructed.
     pub struct VideoPlayer {
@@ -117,6 +121,11 @@ mod stub {
         #[test]
         fn new_fails_without_video() {
             assert!(VideoPlayer::new(egui::Context::default(), Closer::default()).is_err());
+        }
+
+        #[test]
+        fn libmpv_version_needs_video() {
+            assert_eq!(libmpv_version(), Err("built without video support".into()));
         }
     }
 }

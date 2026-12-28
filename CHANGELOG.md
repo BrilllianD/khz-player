@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- `F1` or a click on the version in the title bar opens an About window with the version, the
+  licence, a link to the project, the versions of yt-dlp, ffmpeg and mpv, and the main keys.
+- A yt-dlp or ffmpeg that does not answer no longer leaves the Downloads window and Settings at
+  "Checking…"; it is reported after 5 seconds.
 - `Shift+Backspace` switches the speed mode between varispeed and tempo.
 - The title bar shows the version, left of the settings button.
 - Dragging the seek bar or seeking with `←` and `→` shows the new time and the track length

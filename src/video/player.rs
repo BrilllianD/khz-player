@@ -492,6 +492,15 @@ fn end_reason(r: libmpv2::EndFileReason) -> EndReason {
     }
 }
 
+/// Version of the libmpv in use. It opens a core of its own: no file, no window.
+pub fn libmpv_version() -> Result<String, String> {
+    let mpv = Mpv::new().map_err(|e| error_text(&e))?;
+    let v = mpv
+        .get_property::<String>("mpv-version")
+        .map_err(|e| error_text(&e))?;
+    Ok(v.strip_prefix("mpv ").unwrap_or(&v).to_string())
+}
+
 /// `libmpv2::Error` prints as `Debug`; this gives short texts for the codes users hit.
 fn error_text(e: &libmpv2::Error) -> String {
     match e {
@@ -520,6 +529,12 @@ mod tests {
     use std::time::Instant;
 
     const NULL_OUT: &[(&str, &str)] = &[("vo", "null"), ("ao", "null"), ("force-window", "no")];
+
+    #[test]
+    fn libmpv_reports_its_version() {
+        let v = libmpv_version().expect("libmpv version");
+        assert!(!v.is_empty() && !v.starts_with("mpv "), "{v}");
+    }
 
     #[test]
     fn start_path_prefers_live_then_newest_load() {

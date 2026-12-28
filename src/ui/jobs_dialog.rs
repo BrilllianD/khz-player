@@ -9,7 +9,6 @@ use crate::app::{App, DownloadRow, DownloadState};
 use crate::download::ToolStatus;
 use crate::library::format_duration;
 
-const PENDING: &str = "Checking yt-dlp and ffmpeg…";
 const TITLE_W: f32 = 280.0;
 const STATE_W: f32 = 130.0;
 
@@ -18,7 +17,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         return;
     }
     let theme = app.theme.clone();
-    let tools = app.tool_status().map(tool_lines);
+    let tools = tool_lines(app.tool_status());
     let rows: Vec<DownloadRow> = app.downloads().to_vec();
 
     let mut close = false;
@@ -26,7 +25,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     let resp = Modal::new(Id::new("jobs")).show(ctx, |ui| {
         ui.set_width(520.0);
         super::widgets::title(ui, "Downloads");
-        tools_ui(ui, tools, &theme);
+        tools_ui(ui, &tools[..2], &theme);
         ui.separator();
         if rows.is_empty() {
             ui.label(RichText::new("No downloads this session.").color(theme.text_dim));
@@ -70,27 +69,20 @@ fn capped(ui: &mut egui::Ui, w: f32, widget: impl egui::Widget) -> egui::Respons
     .inner
 }
 
-/// The two tool lines as a grid, or the pending text while the probe runs.
+/// Tool lines as a grid: name and version, or why there is none.
 pub(crate) fn tools_ui(
     ui: &mut egui::Ui,
-    tools: Option<[(&'static str, String, bool); 2]>,
+    lines: &[(&'static str, String, bool)],
     theme: &crate::theme::Theme,
 ) {
-    match tools {
-        Some(lines) => {
-            egui::Grid::new("tool-grid").num_columns(2).show(ui, |ui| {
-                for (name, text, ok) in lines {
-                    ui.label(name);
-                    let color = if ok { theme.text_dim } else { theme.warn };
-                    ui.label(RichText::new(text).color(color));
-                    ui.end_row();
-                }
-            });
+    egui::Grid::new("tool-grid").num_columns(2).show(ui, |ui| {
+        for (name, text, ok) in lines {
+            ui.label(*name);
+            let color = if *ok { theme.text_dim } else { theme.warn };
+            ui.add(egui::Label::new(RichText::new(text).color(color)).wrap());
+            ui.end_row();
         }
-        None => {
-            ui.label(RichText::new(PENDING).color(theme.text_dim));
-        }
-    }
+    });
 }
 
 pub(crate) fn state_text(s: &DownloadState) -> String {
@@ -290,12 +282,18 @@ pub(crate) fn row_label(r: &DownloadRow) -> &str {
     }
 }
 
-pub(crate) fn tool_lines(t: &ToolStatus) -> [(&'static str, String, bool); 2] {
-    let line = |name: &'static str, r: &Result<String, String>| match r {
-        Ok(v) => (name, v.clone(), true),
-        Err(e) => (name, format!("unavailable: {e}"), false),
+/// Name, text and false for a failure: yt-dlp, ffmpeg, mpv.
+pub(crate) fn tool_lines(t: &ToolStatus) -> [(&'static str, String, bool); 3] {
+    let line = |name: &'static str, r: &Option<Result<String, String>>| match r {
+        Some(Ok(v)) => (name, v.clone(), true),
+        Some(Err(e)) => (name, format!("unavailable: {e}"), false),
+        None => (name, "checking…".to_string(), true),
     };
-    [line("yt-dlp", &t.ytdlp), line("ffmpeg", &t.ffmpeg)]
+    [
+        line("yt-dlp", &t.ytdlp),
+        line("ffmpeg", &t.ffmpeg),
+        line("mpv", &t.mpv),
+    ]
 }
 
 #[cfg(test)]
@@ -448,8 +446,9 @@ mod tests {
     #[test]
     fn tool_lines_ok_and_err() {
         let t = ToolStatus {
-            ytdlp: Ok("2025.10.22".into()),
-            ffmpeg: Err("not found".into()),
+            ytdlp: Some(Ok("2025.10.22".into())),
+            ffmpeg: Some(Err("not found".into())),
+            mpv: None,
         };
         let l = tool_lines(&t);
         assert_eq!(l[0], ("yt-dlp", "2025.10.22".to_string(), true));
@@ -457,6 +456,7 @@ mod tests {
             l[1],
             ("ffmpeg", "unavailable: not found".to_string(), false)
         );
+        assert_eq!(l[2], ("mpv", "checking…".to_string(), true));
     }
 
     #[test]

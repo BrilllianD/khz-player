@@ -4,7 +4,7 @@ use std::collections::{HashMap, VecDeque};
 
 use super::playlists::{self, AddTarget};
 use super::*;
-use crate::download::{self, DownloadEvent, Request, ToolStatus, Tools};
+use crate::download::{self, DownloadEvent, Request, Tool, ToolStatus, Tools};
 use crate::job::{self, Terminal};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -285,8 +285,8 @@ pub(super) fn inside_root(path: &Path, roots: &[PathBuf]) -> bool {
     roots.iter().any(|r| path.starts_with(r))
 }
 
-/// Result of the one-shot tool probe.
-pub(super) struct Probed(pub(super) ToolStatus);
+/// Answer of one tool probe.
+pub(super) struct Probed(pub(super) Tool, pub(super) Result<String, String>);
 
 impl Terminal for Probed {
     fn is_terminal(&self) -> bool {
@@ -347,10 +347,27 @@ pub(super) struct Downloads {
     reload_owed: bool,
     #[cfg(test)]
     pub(super) upserts_started: Vec<FakeUpsert>,
-    probe: Option<Job<Probed>>,
+    /// Version probes still running.
+    probes: Vec<(Tool, Job<Probed>)>,
+    /// `None` until the probes start, which happens once.
     tools: Option<ToolStatus>,
     #[cfg(test)]
     pub(super) started: Vec<FakeStart>,
+}
+
+impl Downloads {
+    /// One job per tool, so that a slow one holds up no other.
+    fn start_probes(&mut self, tools: Tools, repaint: &egui::Context) {
+        self.tools = Some(ToolStatus::default());
+        for tool in [Tool::Ytdlp, Tool::Ffmpeg, Tool::Mpv] {
+            let tools = tools.clone();
+            let job = job::spawn("tool-probe", repaint.clone(), move |sink, _| {
+                let answer = download::probe(tool, &tools, download::PROBE_LIMIT);
+                sink.send(Probed(tool, answer));
+            });
+            self.probes.push((tool, job));
+        }
+    }
 }
 
 impl App {
@@ -409,14 +426,18 @@ impl App {
         self.dl.queue.label()
     }
 
-    /// Cached tool probe; the first call starts it on a job and returns `None`.
-    pub fn tool_status(&mut self) -> Option<&ToolStatus> {
-        if self.dl.tools.is_none() && self.dl.probe.is_none() {
-            self.dl.probe = Some(job::spawn("tool-probe", self.ctx.clone(), |sink, _| {
-                sink.send(Probed(download::probe_tools(&Tools::default())));
-            }));
+    /// Cached tool versions; the first call starts the probes.
+    pub fn tool_status(&mut self) -> &ToolStatus {
+        if self.dl.tools.is_none() {
+            self.dl.start_probes(Tools::default(), &self.ctx);
         }
-        self.dl.tools.as_ref()
+        self.dl.tools.get_or_insert_default()
+    }
+
+    /// Presets the tool versions: no probe runs after it.
+    #[cfg(test)]
+    pub(crate) fn set_tool_status(&mut self, tools: ToolStatus) {
+        self.dl.tools = Some(tools);
     }
 
     /// Cancels the running download on exit; the job thread stops its process group.
@@ -494,22 +515,22 @@ impl App {
                 self.start_next_download();
             }
         }
-        if let Some(probe) = &mut self.dl.probe {
-            let polled = probe.poll();
-            let finished = probe.is_finished();
-            for item in polled {
-                self.dl.tools = Some(match item {
-                    Poll::Event(Probed(s)) => s,
-                    Poll::Lost => ToolStatus {
-                        ytdlp: Err("probe stopped".into()),
-                        ffmpeg: Err("probe stopped".into()),
-                    },
-                });
+        self.dl.probes.retain_mut(|(tool, job)| {
+            for item in job.poll() {
+                let (tool, answer) = match item {
+                    Poll::Event(Probed(tool, answer)) => (tool, answer),
+                    Poll::Lost => (*tool, Err("probe stopped".into())),
+                };
+                let status = self.dl.tools.get_or_insert_default();
+                let field = match tool {
+                    Tool::Ytdlp => &mut status.ytdlp,
+                    Tool::Ffmpeg => &mut status.ffmpeg,
+                    Tool::Mpv => &mut status.mpv,
+                };
+                *field = Some(answer);
             }
-            if finished {
-                self.dl.probe = None;
-            }
-        }
+            !job.is_finished()
+        });
         self.handle_upsert_events();
         self.flush_download_pending();
     }
@@ -1483,5 +1504,61 @@ mod tests {
         app.start_download("https://e/2", false);
         send(&mut app, 1, file_event(&dest.join("c.opus")));
         assert_eq!(outside_notices(&app), 2);
+    }
+
+    fn script(dir: &Path, name: &str, body: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let p = dir.join(name);
+        std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        p
+    }
+
+    #[test]
+    fn a_hung_tool_does_not_hold_up_the_others() {
+        let dir = crate::config::test_dir("tool-probes");
+        let tools = Tools {
+            ytdlp: script(&dir, "yt-dlp", "sleep 3"),
+            ffmpeg: script(&dir, "ffmpeg", "echo ffmpeg version 1"),
+        };
+        let (mut app, _ports) = App::for_test(Config::default(), None);
+        app.dl.start_probes(tools, &app.ctx);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            app.handle_download_events();
+            let st = app.tool_status();
+            if st.ffmpeg.is_some() && st.mpv.is_some() {
+                assert_eq!(st.ytdlp, None);
+                break;
+            }
+            assert!(Instant::now() < deadline, "held up: {st:?}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn probes_start_once() {
+        let (mut app, _ports) = App::for_test(Config::default(), None);
+        let (ytdlp, job) = job::fake();
+        app.dl.probes.push((Tool::Ytdlp, job));
+        let (ffmpeg, job) = job::fake();
+        app.dl.probes.push((Tool::Ffmpeg, job));
+        app.dl.tools = Some(ToolStatus::default());
+
+        app.tool_status();
+        app.tool_status();
+        assert_eq!(app.dl.probes.len(), 2);
+
+        drop(ytdlp);
+        app.handle_download_events();
+        let st = app.tool_status();
+        assert_eq!(st.ytdlp, Some(Err("probe stopped".into())));
+        assert_eq!(st.ffmpeg, None);
+        assert_eq!(app.dl.probes.len(), 1);
+
+        ffmpeg.send(Probed(Tool::Ffmpeg, Ok("7".into()))).unwrap();
+        app.handle_download_events();
+        assert_eq!(app.tool_status().ffmpeg, Some(Ok("7".into())));
+        assert!(app.dl.probes.is_empty());
     }
 }

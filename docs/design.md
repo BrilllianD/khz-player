@@ -80,6 +80,7 @@ src/
   ui/library_panel.rs search, rescan + progress, Artist > Album > Track tree, add to playlist
   ui/library_select.rs library row selection: stable keys, anchor, cursor, double-click snapshot
   ui/jobs_dialog.rs  Downloads modal: rows, Cancel, tool versions
+  ui/about_dialog.rs About modal: version, licence, project link, tool versions, main keys
   ui/jump_dialog.rs  J: filter current playlist, Enter plays
   ui/search.rs       search terms shared by the jump dialog and the library panel
   ui/prompt_dialog.rs text prompt modal, one dialog for every `PromptKind`
@@ -90,7 +91,7 @@ src/
 
 | Thread | Role | Communication |
 |---|---|---|
-| UI (eframe) | drains engine `Event`, `VideoEvent`, job `Poll`s (`ScanEvent`, `AddEvent`, `DownloadEvent`, `ToolStatus`, `Upserted`, `Probed`, `DeadPaths`), `MprisAction`, the theme-watch signal, dialog `Picked`, cover results, the default sink name; sends `Command`, `MprisUpdate` | crossbeam-channel, `async_channel` for mpris |
+| UI (eframe) | drains engine `Event`, `VideoEvent`, job `Poll`s (`ScanEvent`, `AddEvent`, `DownloadEvent`, `Upserted`, `Probed`, `DeadPaths`), `MprisAction`, the theme-watch signal, dialog `Picked`, cover results, the default sink name; sends `Command`, `MprisUpdate` | crossbeam-channel, `async_channel` for mpris |
 | `audio-engine` | `recv_timeout(2-5ms)` loop, decode + resample, push to `rtrb::Producer<f32>` | sends `Event` + `ctx.request_repaint()` |
 | `track-open` | one per picked file (`Load`, `Resume`, Play after Stop): opens the decoder. A pick with no answer after 10 s is reported; with 8 opens waiting, a folder that has one of them gets no other | returns it with the id of the pick |
 | `prefetch` | one per `PrefetchNext`: opens the decoder, under the same limit of 8 | returns it with its generation |
@@ -103,7 +104,7 @@ src/
 | `remove-dead` | job; checks which files of a list are gone | `DeadPaths` |
 | `download` | job; yt-dlp child in its own process group, two pipe reader threads | `DownloadEvent` via `job::Sink` |
 | `library-upsert` | job; upserts downloaded tracks into the DB and reloads the library | `Upserted` |
-| `tool-probe` | job; runs `yt-dlp`/`ffmpeg` version probes | `ToolStatus` |
+| `tool-probe` | one job per tool; asks `yt-dlp` and `ffmpeg` for their version and mpv through libmpv, 5 s limit | `Probed` |
 | `khz-probe` | job; checks whether a file has video (`tags::has_video`); after the deadline the path plays as audio and the thread is left waiting, at most 5 of them | `Probed` |
 | `cover` | cover lookup for the started track | result channel + repaint |
 | `cover-decode` | decodes the cover image | result channel + repaint |
@@ -162,7 +163,7 @@ Drain tap into rolling 2048-sample buffer; Hann; realfft; 20 log bands 50 Hz–1
 
 ```
 Main 560×206 (always)
-  title strip 560×20 "kHz" + [download] + version + [gear][_][x]; drag -> ViewportCommand::StartDrag, close -> Close
+  title strip 560×20 "kHz" + [download] + version + [gear][_][x]; drag -> ViewportCommand::StartDrag, click on the version -> About, close -> Close
   [digits 180×60 "-02:34"] [marquee 340×20 title]
                            [spectrum 340×60, 20 bars | scope | off; click cycles]
   [kbps][kHz] [mono/stereo LED]  vol 220  bal 100
@@ -197,7 +198,7 @@ Omarchy mapping: bg=background, bg_dark=dark_background, bg_darker=darker_backgr
 Watch parent `~/.local/state/omarchy/current/` NonRecursive (symlink swapped atomically); re-resolve path on each reload.
 
 ### Shortcuts (only when `!ctx.wants_keyboard_input()`)
-Z prev, X play, C pause, V stop, B next, Space toggle, L add files (file dialog), J jump dialog, Ctrl+F library search, Ctrl+PgDn / Ctrl+PgUp next / previous playlist, Ctrl+Z bring back the tracks last removed from a playlist, Ctrl+P settings, +/= and - vol ±2%, Left/Right ±5 s, Up/Down vol ±2% when the playlist is not focused (while focused: Up/Down cursor, Shift extends, PgUp/PgDn page, Home/End ends, Ctrl+Up/Down reorder selected, Delete remove selected, Enter play the cursor row (or first selected), Q queue, Ctrl+A select all; `PLAYLIST_BINDINGS`, consumed first; focus is set by a primary press in the CentralPanel), R repeat cycle Off/All/One, S shuffle, Alt+G EQ, Alt+E playlist, Alt+L library, Alt+3 file info, Ctrl+T elapsed/remaining time, Ctrl+V stop after current (fired on the V release when no plain V press preceded it: egui-winit turns the press into Paste), Ctrl+S sleep timer, Ctrl+D double size, Ctrl+0 interface scale 1 and double size off, Ctrl+L download URL, ] / [ speed ±0.05 (pitch per `speed_mode`), Backspace speed 1.0, Shift+Backspace speed mode, Alt+V raise video window. In the video window mpv gets the keys; `WINDOW_KEYS` (`video/events.rs`) is the table of those sent to the app or ignored. Toggles ignore key repeat (only seek, volume, cursor and block moves repeat).
+Z prev, X play, C pause, V stop, B next, Space toggle, L add files (file dialog), J jump dialog, Ctrl+F library search, Ctrl+PgDn / Ctrl+PgUp next / previous playlist, Ctrl+Z bring back the tracks last removed from a playlist, Ctrl+P settings, F1 about, +/= and - vol ±2%, Left/Right ±5 s, Up/Down vol ±2% when the playlist is not focused (while focused: Up/Down cursor, Shift extends, PgUp/PgDn page, Home/End ends, Ctrl+Up/Down reorder selected, Delete remove selected, Enter play the cursor row (or first selected), Q queue, Ctrl+A select all; `PLAYLIST_BINDINGS`, consumed first; focus is set by a primary press in the CentralPanel), R repeat cycle Off/All/One, S shuffle, Alt+G EQ, Alt+E playlist, Alt+L library, Alt+3 file info, Ctrl+T elapsed/remaining time, Ctrl+V stop after current (fired on the V release when no plain V press preceded it: egui-winit turns the press into Paste), Ctrl+S sleep timer, Ctrl+D double size, Ctrl+0 interface scale 1 and double size off, Ctrl+L download URL, ] / [ speed ±0.05 (pitch per `speed_mode`), Backspace speed 1.0, Shift+Backspace speed mode, Alt+V raise video window. In the video window mpv gets the keys; `WINDOW_KEYS` (`video/events.rs`) is the table of those sent to the app or ignored. Toggles ignore key repeat (only seek, volume, cursor and block moves repeat).
 
 Ctrl+Z takes from a stack of at most 20 removals, in memory only, each naming its list; the entries follow list deletes. The removed rows are re-inserted into the list as it is now, never an old copy of the list swapped in, so later additions survive.
 

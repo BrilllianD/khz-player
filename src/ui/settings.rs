@@ -130,8 +130,15 @@ const CHROME_ROWS: f32 = 5.0;
 /// at least three.
 fn body_height(ui: &egui::Ui) -> f32 {
     let row = ui.spacing().interact_size.y + ui.spacing().item_spacing.y;
+    (BODY_ROWS * row).min(body_room(ui))
+}
+
+/// Height left for the body of a dialog with a title, two separators and Close: at least three
+/// rows.
+pub(super) fn body_room(ui: &egui::Ui) -> f32 {
+    let row = ui.spacing().interact_size.y + ui.spacing().item_spacing.y;
     let room = ui.ctx().content_rect().height() - (CHROME_ROWS * row + 32.0);
-    (BODY_ROWS * row).min(room).max(3.0 * row)
+    room.max(3.0 * row)
 }
 
 /// A two-column grid: labels left, controls in one column.
@@ -792,9 +799,9 @@ fn downloads(app: &mut App, ui: &mut egui::Ui) {
     ui.ctx().data_mut(|d| d.insert_temp(dl_folder_id(), folder));
     ui.separator();
     super::widgets::title(ui, "Tools");
-    let tools = app.tool_status().map(super::jobs_dialog::tool_lines);
+    let tools = super::jobs_dialog::tool_lines(app.tool_status());
     let theme = app.theme.clone();
-    super::jobs_dialog::tools_ui(ui, tools, &theme);
+    super::jobs_dialog::tools_ui(ui, &tools[..2], &theme);
     ui.label(RichText::new("Your yt-dlp config file applies.").color(dim));
 }
 

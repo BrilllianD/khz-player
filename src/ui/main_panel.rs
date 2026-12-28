@@ -74,15 +74,15 @@ pub fn show(app: &mut App, ui: &mut Ui) {
         version_w,
         download_w,
     );
-    if let Some(x) = version_x {
+    let version_r = version_x.map(|x| {
         widgets::small_label(
             ui,
             pos2(x, title.center().y),
             Align2::RIGHT_CENTER,
             VERSION,
             theme.text_dim,
-        );
-    }
+        )
+    });
     let download = label
         .as_deref()
         .zip(download_x)
@@ -95,6 +95,15 @@ pub fn show(app: &mut App, ui: &mut Ui) {
     }
     if open_jobs {
         app.open_jobs();
+    }
+    // Also after "title-drag": a click opens About, a drag from here still moves the window.
+    if let Some(rect) = version_r
+        && ui
+            .interact(rect.expand(2.0), Id::new("title-version"), Sense::click())
+            .on_hover_text("About (F1)")
+            .clicked()
+    {
+        app.open_about();
     }
     if widgets::button_at(
         ui,

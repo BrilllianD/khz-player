@@ -31,6 +31,8 @@ pub enum Action {
     UndoRemove,
     /// Shift+Backspace: switch the speed mode between varispeed and tempo.
     ToggleSpeedMode,
+    /// F1 or a click on the version: the About window.
+    About,
     /// Q: queue or unqueue the selection.
     EnqueueSelected,
     /// Ctrl+V: stop when the current track ends (toggle).
@@ -122,6 +124,7 @@ const BINDINGS: &[(Modifiers, Key, Action)] = &[
     (Modifiers::NONE, Key::OpenBracket, Action::SpeedDelta(-1)),
     (Modifiers::NONE, Key::Backspace, Action::SpeedReset),
     (Modifiers::SHIFT, Key::Backspace, Action::ToggleSpeedMode),
+    (Modifiers::NONE, Key::F1, Action::About),
 ];
 
 /// Consumed before BINDINGS while the playlist has focus (set by a click in it): the cursor
@@ -187,6 +190,113 @@ const PLAYLIST_BINDINGS: &[(Modifiers, Key, Action)] = &[
     (Modifiers::NONE, Key::Delete, Action::RemoveSelected),
     (Modifiers::NONE, Key::Enter, Action::PlaySelected),
 ];
+
+/// The rows of the About window's key list: what the keys of these actions do.
+const MAIN_KEYS: &[(&[Action], &str)] = &[
+    (
+        &[
+            Action::Prev,
+            Action::Play,
+            Action::PauseToggle,
+            Action::Stop,
+            Action::Next,
+        ],
+        "Previous, play, pause / resume, stop, next",
+    ),
+    (&[Action::TogglePlay], "Play / pause"),
+    (
+        &[Action::SeekRel(-5000), Action::SeekRel(5000)],
+        "Seek 5 s back / forward",
+    ),
+    (&[Action::VolumeDelta(0.02)], "Volume up"),
+    (&[Action::VolumeDelta(-0.02)], "Volume down"),
+    (
+        &[Action::SpeedDelta(1), Action::SpeedDelta(-1)],
+        "Speed up / down",
+    ),
+    (&[Action::SpeedReset], "Normal speed"),
+    (&[Action::ToggleSpeedMode], "Switch the speed mode"),
+    (&[Action::CycleRepeat], "Cycle repeat"),
+    (&[Action::ToggleShuffle], "Shuffle"),
+    (&[Action::AddFiles], "Add files"),
+    (&[Action::DownloadUrl], "Download a URL"),
+    (&[Action::Jump], "Jump to a track"),
+    (&[Action::FocusLibrarySearch], "Search the library"),
+    (&[Action::RemoveSelected], "Remove (in the playlist)"),
+    (&[Action::EnqueueSelected], "Queue (in the playlist)"),
+    (&[Action::UndoRemove], "Undo a removal"),
+    (
+        &[
+            Action::ToggleEq,
+            Action::TogglePlaylist,
+            Action::ToggleLibrary,
+        ],
+        "Equalizer / playlist / library",
+    ),
+    (&[Action::FileInfo], "File info"),
+    (&[Action::Settings], "Settings"),
+    (&[Action::ToggleDoubleSize], "Double size"),
+    (&[Action::About], "About"),
+];
+
+/// A binding as the man page spells it.
+pub fn key_text(m: Modifiers, k: Key) -> String {
+    let word = match k {
+        Key::PageUp => "PgUp",
+        Key::PageDown => "PgDn",
+        Key::Delete => "Del",
+        Key::Plus => "+",
+        Key::Equals => "=",
+        Key::Minus => "-",
+        Key::OpenBracket => "[",
+        Key::CloseBracket => "]",
+        other => other.name(),
+    };
+    let mut s = String::new();
+    if m.ctrl || m.command {
+        s.push_str("Ctrl+");
+    }
+    if m.alt {
+        s.push_str("Alt+");
+    }
+    if m.shift {
+        s.push_str("Shift+");
+    }
+    s + word
+}
+
+/// The key list of the About window: the keys of each row, from the binding tables, and what
+/// they do.
+pub fn main_keys() -> Vec<(String, &'static str)> {
+    MAIN_KEYS
+        .iter()
+        .map(|&(actions, text)| {
+            let keys: Vec<String> = actions
+                .iter()
+                .flat_map(|a| {
+                    BINDINGS
+                        .iter()
+                        .chain(PLAYLIST_BINDINGS)
+                        .filter(move |(.., b)| b == a)
+                        .map(|&(m, k, _)| key_text(m, k))
+                })
+                .collect();
+            (keys.join(", "), text)
+        })
+        .collect()
+}
+
+/// Consumes the presses of the global keys bound to `a`; true for a fresh one, not a repeat.
+/// For a dialog, where `collect` does not run.
+pub fn pressed(ctx: &egui::Context, a: Action) -> bool {
+    ctx.input_mut(|i| {
+        let mut fresh = false;
+        for (m, k, _) in BINDINGS.iter().filter(|(.., b)| *b == a) {
+            fresh |= take(i, *m, *k) == Some(true);
+        }
+        fresh
+    })
+}
 
 /// The Pause button in the main panel: the same action as the C key.
 pub const PAUSE_BUTTON: Action = Action::PauseToggle;
@@ -991,57 +1101,19 @@ mod tests {
 
     /// The spelling of a binding in the docs: README uses arrow glyphs, the man page words.
     fn doc_key(m: Modifiers, k: Key, arrows: bool) -> String {
-        let pick = |glyph, word| if arrows { glyph } else { word };
-        let word = match k {
-            Key::A => "A",
-            Key::B => "B",
-            Key::C => "C",
-            Key::D => "D",
-            Key::Num0 => "0",
-            Key::E => "E",
-            Key::F => "F",
-            Key::G => "G",
-            Key::J => "J",
-            Key::L => "L",
-            Key::P => "P",
-            Key::Q => "Q",
-            Key::R => "R",
-            Key::S => "S",
-            Key::T => "T",
-            Key::V => "V",
-            Key::X => "X",
-            Key::Z => "Z",
-            Key::Num3 => "3",
-            Key::Space => "Space",
-            Key::Plus => "+",
-            Key::Equals => "=",
-            Key::Minus => "-",
-            Key::OpenBracket => "[",
-            Key::CloseBracket => "]",
-            Key::Backspace => "Backspace",
-            Key::Delete => "Del",
-            Key::Enter => "Enter",
-            Key::Home => "Home",
-            Key::End => "End",
-            Key::PageUp => "PgUp",
-            Key::PageDown => "PgDn",
-            Key::ArrowLeft => pick("←", "Left"),
-            Key::ArrowRight => pick("→", "Right"),
-            Key::ArrowUp => pick("↑", "Up"),
-            Key::ArrowDown => pick("↓", "Down"),
-            other => panic!("no doc spelling for {other:?}; add one to doc_key"),
+        let text = key_text(m, k);
+        let (word, glyph) = match k {
+            Key::ArrowLeft => ("Left", "←"),
+            Key::ArrowRight => ("Right", "→"),
+            Key::ArrowUp => ("Up", "↑"),
+            Key::ArrowDown => ("Down", "↓"),
+            _ => return text,
         };
-        let mut s = String::new();
-        if m.ctrl || m.command {
-            s.push_str("Ctrl+");
+        if arrows {
+            text.replace(word, glyph)
+        } else {
+            text
         }
-        if m.alt {
-            s.push_str("Alt+");
-        }
-        if m.shift {
-            s.push_str("Shift+");
-        }
-        s + word
     }
 
     /// The backtick spans in the key column (first cell) of the table rows in README's
@@ -1110,6 +1182,49 @@ mod tests {
             no_readme.is_empty() && no_man.is_empty(),
             "missing from README.md Keyboard: {no_readme:?}; missing from khz-player.1 KEYS: {no_man:?}"
         );
+    }
+
+    #[test]
+    fn f1_opens_about() {
+        for focus in [false, true] {
+            assert_eq!(press(focus, Modifiers::NONE, Key::F1), [Action::About]);
+            for m in [Modifiers::SHIFT, Modifiers::CTRL, Modifiers::ALT] {
+                assert!(press(focus, m, Key::F1).is_empty(), "{m:?}");
+            }
+            let down = vec![key_event(Key::F1, true, false, Modifiers::NONE)];
+            let held = vec![key_event(Key::F1, true, true, Modifiers::NONE)];
+            assert_eq!(
+                frames(focus, &[down, held.clone(), held]),
+                [Action::About],
+                "held"
+            );
+        }
+    }
+
+    #[test]
+    fn main_keys_come_from_the_tables() {
+        for &(actions, text) in MAIN_KEYS {
+            for a in actions {
+                assert!(
+                    BINDINGS
+                        .iter()
+                        .chain(PLAYLIST_BINDINGS)
+                        .any(|(.., b)| b == a),
+                    "{text}: {a:?} has no key"
+                );
+            }
+        }
+        let rows = main_keys();
+        let keys = |a: Action| {
+            let at = MAIN_KEYS
+                .iter()
+                .position(|(actions, _)| actions.contains(&a))
+                .unwrap();
+            rows[at].0.as_str()
+        };
+        assert_eq!(keys(Action::Prev), "Z, X, C, V, B");
+        assert_eq!(keys(Action::VolumeDelta(0.02)), "Up, +, =");
+        assert_eq!(keys(Action::About), "F1");
     }
 
     #[test]

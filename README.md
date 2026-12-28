@@ -168,6 +168,7 @@ only the Arch package, with no Docker, from a dirty or untagged tree.
 | `Alt+G` / `Alt+E` / `Alt+L` | Show or hide equalizer / playlist / library |
 | `Alt+V` | Raise the video window |
 | `Alt+3` | File info of the cursor track (or the playing one) |
+| `F1` | About window: version, licence, tool versions and the main keys |
 
 In the video window `]` `[` and Backspace change the speed, and `0` `*`, the wheel up and the
 volume-up key raise the volume, `9` `/`, the wheel down and the volume-down key lower it, with the
@@ -197,7 +198,8 @@ keys to the player.
 - Click the speed mark (for example 1.25x, shown under the time when the speed is not 1x) to return to normal speed.
 - Hover over the seek bar to see the time under the pointer. Dragging it, or `←` and `→`, shows the new time and the total over the bar.
 - Scroll over the volume bar to change volume; double-click the balance bar to center it.
-- Drag the title strip to move the window.
+- Drag the title strip to move the window. Click the version in it to open the About window; in a
+  narrow window the version may be hidden, use `F1`.
 - Dropping files or folders onto the window adds them under X11 only; under
   Wayland it does nothing (winit has no Wayland drag and drop), so use the
   file dialog (`L`, eject button), ADD > "Type a path…" or the library.

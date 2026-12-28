@@ -1,3 +1,4 @@
+pub mod about_dialog;
 pub mod confirm_dialog;
 pub mod cover;
 pub mod eq_panel;
@@ -189,6 +190,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     info_dialog::show(app, &ctx);
     jobs_dialog::show(app, &ctx);
     settings::show(app, &ctx);
+    about_dialog::show(app, &ctx);
     toasts(app, &ctx);
     resize_grip(&ctx, &app.theme);
 }
@@ -292,9 +294,10 @@ pub(crate) fn painted_texts(out: &egui::FullOutput) -> Vec<(String, egui::Rect)>
 mod tests {
     use super::*;
     use crate::config::{Config, LibraryView};
+    use crate::download::ToolStatus;
     use crate::library::Track;
     use crate::playlist::Playlist;
-    use crate::shortcuts::Action;
+    use crate::shortcuts::{self, Action};
     use egui::{Event, PointerButton, Pos2, Rect, Vec2, vec2};
 
     #[test]
@@ -871,6 +874,17 @@ mod tests {
         })
     }
 
+    /// Preset tool answers, so that no probe starts; ffmpeg's line is as long as a real one.
+    fn tool_versions() -> ToolStatus {
+        ToolStatus {
+            ytdlp: Some(Ok("2026.12.12".into())),
+            ffmpeg: Some(Ok(FFMPEG_LINE.into())),
+            mpv: Some(Ok("v0.42.0".into())),
+        }
+    }
+
+    const FFMPEG_LINE: &str = "ffmpeg version n9.0 Copyright (c) 2000-2026 the FFmpeg developers";
+
     fn strip_app(library: bool, download: bool, dir: &str) -> (App, impl Sized + use<>) {
         let mut cfg = Config {
             show_library: library,
@@ -879,6 +893,8 @@ mod tests {
         cfg.window.library_w = Some(LIBRARY_W);
         cfg.download.folder = Some(crate::config::test_dir(dir));
         let (mut app, ports) = App::for_test(cfg, None);
+        // About is drawn too: no test may start the real tools.
+        app.set_tool_status(tool_versions());
         if download {
             app.start_download("https://e/x", false);
             assert_eq!(app.download_label().as_deref(), Some("DL 1"));
@@ -1017,13 +1033,24 @@ mod tests {
         use egui::ViewportCommand::{Close, Minimized, StartDrag};
 
         let gear = icons(false).settings;
+        let version = main_panel::VERSION;
+        // Each text, and how far down the pointer moves between press and release.
+        let targets = [
+            (gear, 0.0),
+            ("_", 0.0),
+            ("x", 0.0),
+            ("DL 1", 0.0),
+            (version, 20.0),
+            (version, 0.0),
+        ];
         for (size, library, zoom, download) in strip_cases() {
-            for target in [gear, "_", "x", "DL 1", main_panel::VERSION] {
+            for (target, moved) in targets {
                 let (mut app, _ports) = strip_app(library, download, "window-title-click-dl");
                 let ctx = themed(&mut app, size, zoom);
                 let strip = strip(&settle(&mut app, &ctx, size, Vec::new(), 3));
                 let state = format!(
-                    "{target:?} at {size:?}, library {library}, zoom {zoom}, download {download}"
+                    "{target:?} moved {moved} at {size:?}, library {library}, zoom {zoom}, \
+                     download {download}"
                 );
                 let Some(from) = strip
                     .iter()
@@ -1031,16 +1058,19 @@ mod tests {
                     .map(|(_, r)| r.center())
                 else {
                     // A label may be left out; `title_strip_never_overlaps` says when.
-                    assert!(target == "DL 1" || target == main_panel::VERSION, "{state}");
+                    assert!(target == "DL 1" || target == version, "{state}");
+                    assert!(
+                        target != version || size.x != MAIN_W || library,
+                        "no version at {state}"
+                    );
                     continue;
                 };
-                // The version is plain strip: a drag that starts on it moves the window.
-                let drag = target == main_panel::VERSION;
-                let to = if drag { from + vec2(0.0, 20.0) } else { from };
+                let to = from + vec2(0.0, moved);
                 let commands = press_and_release(&mut app, &ctx, size, from, to);
                 let sent = |c: egui::ViewportCommand| commands.contains(&c);
 
-                assert_eq!(sent(StartDrag), drag, "{state}: {commands:?}");
+                // A drag that starts on the version moves the window.
+                assert_eq!(sent(StartDrag), moved > 0.0, "{state}: {commands:?}");
                 assert_eq!(app.ui.modals.settings_open, target == gear, "{state}");
                 assert_eq!(
                     sent(Minimized(true)),
@@ -1049,8 +1079,212 @@ mod tests {
                 );
                 assert_eq!(sent(Close), target == "x", "{state}: {commands:?}");
                 assert_eq!(app.ui.modals.jobs_open, target == "DL 1", "{state}");
+                assert_eq!(
+                    app.ui.modals.about_open,
+                    target == version && moved == 0.0,
+                    "{state}"
+                );
             }
         }
+    }
+
+    #[test]
+    fn a_dialog_keeps_the_version_click() {
+        let size = vec2(1000.0, 900.0);
+        for settings in [true, false] {
+            let (mut app, _ports) = strip_app(false, false, "window-version-dialog-dl");
+            let ctx = themed(&mut app, size, 1.0);
+            let found = settle(&mut app, &ctx, size, Vec::new(), 3);
+            let at = rect_of(&found, main_panel::VERSION).center();
+            if settings {
+                app.open_settings();
+            } else {
+                app.open_about();
+            }
+            settle(&mut app, &ctx, size, Vec::new(), 5);
+
+            click(&mut app, &ctx, size, at);
+            settle(&mut app, &ctx, size, Vec::new(), 3);
+            assert!(!app.ui.modals.settings_open, "settings {settings}");
+            assert!(!app.ui.modals.about_open, "settings {settings}");
+        }
+    }
+
+    #[track_caller]
+    fn rect_of(found: &[(String, Rect)], text: &str) -> Rect {
+        found
+            .iter()
+            .find(|(t, _)| t == text)
+            .unwrap_or_else(|| panic!("{text:?} is not painted: {found:?}"))
+            .1
+    }
+
+    /// One frame as the app runs it: the global keys, their actions, then the window.
+    fn app_frame(app: &mut App, ctx: &egui::Context, events: Vec<Event>) -> Vec<Action> {
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 900.0))),
+            events,
+            ..Default::default()
+        };
+        let mut sent = Vec::new();
+        ctx.run_ui(input, |ui| {
+            let ctx = ui.ctx().clone();
+            sent = app.frame_keys(&ctx);
+            for a in &sent {
+                app.dispatch(&ctx, *a);
+            }
+            show(app, ui);
+        })
+        .drop_without_applying_deltas();
+        sent
+    }
+
+    fn key(key: egui::Key, pressed: bool, repeat: bool) -> Event {
+        Event::Key {
+            key,
+            physical_key: Some(key),
+            pressed,
+            repeat,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    #[test]
+    fn about_opens_and_closes_with_f1() {
+        use egui::Key::{Escape, F1, Space};
+
+        let (mut app, _ports) = strip_app(false, false, "window-about-f1-dl");
+        let ctx = themed(&mut app, vec2(1000.0, 900.0), 1.0);
+        let down = |k| vec![key(k, true, false)];
+        let held = |k| vec![key(k, true, true)];
+        let again = |k| vec![key(k, false, false), key(k, true, false)];
+        let up = |k| vec![key(k, false, false)];
+
+        assert_eq!(app_frame(&mut app, &ctx, down(F1)), [Action::About]);
+        assert!(app.ui.modals.about_open, "after the opening press");
+        for _ in 0..2 {
+            app_frame(&mut app, &ctx, held(F1));
+            assert!(app.ui.modals.about_open, "F1 held");
+        }
+        app_frame(&mut app, &ctx, again(F1));
+        assert!(!app.ui.modals.about_open, "second press");
+        app_frame(&mut app, &ctx, held(F1));
+        assert!(!app.ui.modals.about_open, "held after closing");
+        app_frame(&mut app, &ctx, up(F1));
+
+        app_frame(&mut app, &ctx, down(F1));
+        app_frame(&mut app, &ctx, up(F1));
+        assert!(app.ui.modals.about_open);
+        assert_eq!(app_frame(&mut app, &ctx, down(Space)), []);
+        app_frame(&mut app, &ctx, up(Space));
+        app_frame(&mut app, &ctx, down(Escape));
+        assert!(!app.ui.modals.about_open, "Esc");
+        app_frame(&mut app, &ctx, up(Escape));
+
+        app.open_settings();
+        app_frame(&mut app, &ctx, Vec::new());
+        assert_eq!(app_frame(&mut app, &ctx, down(F1)), []);
+        assert!(!app.ui.modals.about_open, "over Settings");
+        assert!(app.ui.modals.settings_open);
+    }
+
+    #[test]
+    fn about_fits_every_window() {
+        let url = env!("CARGO_PKG_REPOSITORY");
+        let cases = [
+            (vec2(MAIN_W, MAIN_H), 0.75),
+            (vec2(MAIN_W, MAIN_H), 1.0),
+            (vec2(MAIN_W, MAIN_H), 2.0),
+            (vec2(MAIN_W, MAIN_H), 3.0),
+            (vec2(280.0, MAIN_H), 2.0),
+            (vec2(1000.0, 900.0), 1.0),
+        ];
+        for (size, zoom) in cases {
+            let state = format!("{size:?}, zoom {zoom}");
+            let (mut app, _ports) = strip_app(false, false, "window-about-fit-dl");
+            let ctx = themed(&mut app, size, zoom);
+            app.open_about();
+            let window = Rect::from_min_size(Pos2::ZERO, size);
+            // The dialog is painted last: its texts run from its title on.
+            let dialog = |found: Vec<(String, Rect)>| {
+                let from = found
+                    .iter()
+                    .position(|(t, _)| t == "About kHz player")
+                    .unwrap_or_else(|| panic!("no title at {state}: {found:?}"));
+                found[from..].to_vec()
+            };
+            let check = |found: &[(String, Rect)]| {
+                let area = ctx
+                    .memory(|m| m.area_rect(Id::new("about")))
+                    .expect("the dialog has an area");
+                for name in ["About kHz player", "Close"] {
+                    let r = rect_of(found, name);
+                    assert!(window.contains_rect(r), "{name} at {r:?}, {state}");
+                }
+                for (t, r) in found {
+                    let edge = area.right().min(window.right());
+                    assert!(r.right() <= edge, "{t:?} passes {edge}: {r:?}, {state}");
+                }
+            };
+
+            let found = dialog(settle(&mut app, &ctx, size, Vec::new(), 5));
+            check(&found);
+            if size.y > 800.0 {
+                let close = rect_of(&found, "Close");
+                for text in [
+                    env!("CARGO_PKG_VERSION"),
+                    env!("CARGO_PKG_LICENSE"),
+                    url,
+                    "yt-dlp",
+                    "2026.12.12",
+                    "ffmpeg",
+                    FFMPEG_LINE,
+                    "mpv",
+                    "v0.42.0",
+                ] {
+                    assert!(rect_of(&found, text).bottom() <= close.top(), "{text}");
+                }
+            }
+
+            let over = window.center();
+            texts(&mut app, &ctx, size, vec![Event::PointerMoved(over)]);
+            let wheel = Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: vec2(0.0, -5000.0),
+                phase: egui::TouchPhase::Move,
+                modifiers: egui::Modifiers::NONE,
+            };
+            let found = dialog(settle(&mut app, &ctx, size, vec![wheel], 40));
+            check(&found);
+            let (keys, text) = shortcuts::main_keys().pop().expect("a key row");
+            let close = rect_of(&found, "Close");
+            for t in [keys.as_str(), text] {
+                let r = rect_of(&found, t);
+                assert!(
+                    window.contains_rect(r) && r.bottom() <= close.top(),
+                    "{t:?} at {r:?}, Close at {close:?}, {state}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn about_link_reports_a_failure() {
+        let size = vec2(1000.0, 900.0);
+        let url = env!("CARGO_PKG_REPOSITORY");
+        let (mut app, _ports) = strip_app(false, false, "window-about-link-dl");
+        let ctx = themed(&mut app, size, 1.0);
+        app.open_about();
+        let found = settle(&mut app, &ctx, size, Vec::new(), 5);
+
+        click(&mut app, &ctx, size, rect_of(&found, url).center());
+
+        let toasts: Vec<&str> = app.ui.toasts.iter().map(|(m, ..)| m.as_str()).collect();
+        assert!(
+            matches!(toasts[..], [m] if m.starts_with(&format!("Cannot open {url}: "))),
+            "{toasts:?}"
+        );
+        assert!(app.ui.modals.about_open);
     }
 
     /// The frame of the toast that reads `text`: the smallest stroked rect around it, cut to its

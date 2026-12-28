@@ -38,6 +38,10 @@ const STALL_LIMIT: Duration = Duration::from_secs(300);
 const EXIT_DRAIN: Duration = Duration::from_millis(300);
 /// Poll interval for pipe reads and child status.
 const TICK: Duration = Duration::from_millis(100);
+/// Longest a tool may take to print its version.
+pub const PROBE_LIMIT: Duration = Duration::from_secs(5);
+/// Poll interval of a version probe.
+const PROBE_TICK: Duration = Duration::from_millis(20);
 
 static JOB_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -57,11 +61,20 @@ impl Default for Tools {
     }
 }
 
-/// Result of probing the tools: `Ok(version line)` or the reason it failed.
-#[derive(Debug, Clone)]
+/// A program or library whose version is shown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tool {
+    Ytdlp,
+    Ffmpeg,
+    Mpv,
+}
+
+/// Probe answers: `Ok(version line)` or the reason it failed; `None` while checking.
+#[derive(Debug, Clone, Default)]
 pub struct ToolStatus {
-    pub ytdlp: Result<String, String>,
-    pub ffmpeg: Result<String, String>,
+    pub ytdlp: Option<Result<String, String>>,
+    pub ffmpeg: Option<Result<String, String>>,
+    pub mpv: Option<Result<String, String>>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -111,25 +124,65 @@ impl Terminal for DownloadEvent {
     }
 }
 
-/// Runs `<ytdlp> --version` and `<ffmpeg> -version`. Blocking; never call on the UI thread.
-pub fn probe_tools(tools: &Tools) -> ToolStatus {
-    ToolStatus {
-        ytdlp: probe_one(&tools.ytdlp, "--version"),
-        ffmpeg: probe_one(&tools.ffmpeg, "-version"),
+/// Version of `tool`: the first line that `<ytdlp> --version` or `<ffmpeg> -version` prints,
+/// or that of libmpv. Blocks for up to `limit`; never call on the UI thread.
+pub fn probe(tool: Tool, tools: &Tools, limit: Duration) -> Result<String, String> {
+    let (bin, flag) = match tool {
+        Tool::Ytdlp => (&tools.ytdlp, "--version"),
+        Tool::Ffmpeg => (&tools.ffmpeg, "-version"),
+        Tool::Mpv => return crate::video::libmpv_version(),
+    };
+    let mut child = retry_busy(|| {
+        Command::new(bin)
+            .arg(flag)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .process_group(0)
+            .spawn()
+    })
+    .map_err(|e| match e.kind() {
+        std::io::ErrorKind::NotFound => "not found".to_string(),
+        _ => e.to_string(),
+    })?;
+    let pid = child.id();
+    let (tx, rx) = crossbeam_channel::unbounded();
+    if let Some(out) = child.stdout.take() {
+        pump(out, tx.clone(), false);
     }
-}
-
-fn probe_one(bin: &Path, flag: &str) -> Result<String, String> {
-    let out = retry_busy(|| Command::new(bin).arg(flag).stdin(Stdio::null()).output())
-        .map_err(|e| e.to_string())?;
-    if out.status.success() {
-        let text = String::from_utf8_lossy(&out.stdout);
-        Ok(text.lines().next().unwrap_or("").trim().to_string())
-    } else {
-        let text = String::from_utf8_lossy(&out.stderr);
-        let first = text.lines().next().unwrap_or("").trim();
-        Err(format!("exit {}: {first}", out.status))
+    if let Some(err) = child.stderr.take() {
+        pump(err, tx.clone(), true);
     }
+    drop(tx);
+    let started = Instant::now();
+    while !child_exited(pid).map_err(|e| e.to_string())? {
+        if started.elapsed() >= limit {
+            kill_group(pid, libc::SIGKILL);
+            // A process stuck in the kernel must not hold the answer.
+            std::thread::spawn(move || child.wait());
+            return Err(format!("no answer after {limit:?}"));
+        }
+        std::thread::sleep(PROBE_TICK);
+    }
+    // Children of the tool may still hold the pipes.
+    kill_group(pid, libc::SIGKILL);
+    let status = child.wait().map_err(|e| e.to_string())?;
+    let (mut first_out, mut first_err) = (None, None);
+    let deadline = Instant::now() + EXIT_DRAIN;
+    while let Ok((stderr, line)) = rx.recv_deadline(deadline) {
+        let first = if stderr {
+            &mut first_err
+        } else {
+            &mut first_out
+        };
+        first.get_or_insert_with(|| line.trim().to_string());
+    }
+    if !status.success() {
+        return Err(format!("exit {status}: {}", first_err.unwrap_or_default()));
+    }
+    first_out
+        .filter(|v| !v.is_empty())
+        .ok_or_else(|| "no version".to_string())
 }
 
 /// Trimmed URL, or why it cannot be passed to yt-dlp.
@@ -1184,17 +1237,47 @@ mod tests {
     #[test]
     fn probe_tools_reports_both() {
         let base = tdir("probe");
-        let ok = fake(&base, "yt-dlp", "echo 2026.10.26");
-        let st = probe_tools(&Tools {
-            ytdlp: ok,
+        let st = Tools {
+            ytdlp: fake(&base, "yt-dlp", "echo 2026.10.26"),
             ffmpeg: PathBuf::from("/nonexistent/ffmpeg"),
-        });
-        assert_eq!(st.ytdlp, Ok("2026.10.26".into()));
-        assert!(st.ffmpeg.is_err());
-        let bad = fake(&base, "bad", "echo oops >&2; exit 2");
-        let st = probe_tools(&tools(bad));
-        let e = st.ytdlp.unwrap_err();
+        };
+        assert_eq!(
+            probe(Tool::Ytdlp, &st, PROBE_LIMIT),
+            Ok("2026.10.26".into())
+        );
+        assert_eq!(
+            probe(Tool::Ffmpeg, &st, PROBE_LIMIT),
+            Err("not found".into())
+        );
+        let bad = tools(fake(&base, "bad", "echo oops >&2; exit 2"));
+        let e = probe(Tool::Ytdlp, &bad, PROBE_LIMIT).unwrap_err();
         assert!(e.starts_with("exit ") && e.ends_with("oops"), "{e}");
+    }
+
+    #[test]
+    fn probe_gives_up_on_a_hung_tool() {
+        let base = tdir("probe-hung");
+        let soon = Duration::from_secs(2);
+
+        let hung = tools(fake(&base, "hung", "sleep 30 & wait"));
+        let t = Instant::now();
+        assert_eq!(
+            probe(Tool::Ytdlp, &hung, Duration::from_millis(200)),
+            Err("no answer after 200ms".into())
+        );
+        assert!(t.elapsed() < soon, "{:?}", t.elapsed());
+
+        // The child it leaves behind holds the pipes open.
+        let left = tools(fake(&base, "left", "echo 1.2.3; sleep 30 &"));
+        let t = Instant::now();
+        assert_eq!(probe(Tool::Ytdlp, &left, PROBE_LIMIT), Ok("1.2.3".into()));
+        assert!(t.elapsed() < soon, "{:?}", t.elapsed());
+
+        let silent = tools(fake(&base, "silent", "exit 0"));
+        assert_eq!(
+            probe(Tool::Ytdlp, &silent, PROBE_LIMIT),
+            Err("no version".into())
+        );
     }
 
     #[test]

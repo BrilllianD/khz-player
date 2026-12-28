@@ -22,6 +22,8 @@ pub struct Modals {
     pub settings_open: bool,
     /// The downloads dialog.
     pub jobs_open: bool,
+    /// The About dialog.
+    pub about_open: bool,
 }
 
 impl Modals {
@@ -35,6 +37,7 @@ impl Modals {
             info,
             settings_open,
             jobs_open,
+            about_open,
         } = self;
         prompt.is_some()
             || confirm.is_some()
@@ -42,6 +45,7 @@ impl Modals {
             || info.is_some()
             || *settings_open
             || *jobs_open
+            || *about_open
     }
 }
 
@@ -188,6 +192,7 @@ mod tests {
         assert!(ui.library_search.is_empty());
         assert!(!ui.modals.settings_open);
         assert!(!ui.modals.jobs_open);
+        assert!(!ui.modals.about_open);
         assert!(!ui.prompt_keep_video);
         assert!(!ui.playlist_focus);
         assert!(!ui.library_focus);
@@ -227,6 +232,10 @@ mod tests {
             },
             Modals {
                 jobs_open: true,
+                ..d()
+            },
+            Modals {
+                about_open: true,
                 ..d()
             },
         ];
