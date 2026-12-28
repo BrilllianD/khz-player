@@ -14,6 +14,7 @@ use crate::config::{
 };
 use crate::dialog::Purpose;
 use crate::shortcuts::Action;
+use crate::theme::Theme;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 enum Section {
@@ -82,6 +83,7 @@ struct Split {
 /// its section in the same frame.
 fn section_split(
     ui: &mut egui::Ui,
+    theme: &Theme,
     section: &mut Section,
     content: impl FnOnce(&mut egui::Ui, Section),
 ) -> Split {
@@ -106,11 +108,11 @@ fn section_split(
         |ui| {
             let h = body_height(ui);
             ui.set_min_size(egui::vec2(ui.available_width(), h));
-            egui::ScrollArea::both()
+            let area = egui::ScrollArea::both()
                 .id_salt(("settings-body", sel.get()))
                 .auto_shrink([false, false])
-                .max_height(h)
-                .show(ui, |ui| content(ui, sel.get()));
+                .max_height(h);
+            widgets::scroll_body(ui, theme, area, |ui| content(ui, sel.get()));
         },
     );
     *section = sel.get();
@@ -266,13 +268,14 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         .data(|d| d.get_temp::<Section>(section_id))
         .unwrap_or(Section::Library);
     let mut close = false;
+    let theme = app.theme.clone();
 
     let resp = Modal::new(Id::new("settings")).show(ctx, |ui| {
         ui.set_width(560f32.min(ui.ctx().content_rect().width() - 32.0));
         super::widgets::title(ui, "Settings");
         ui.separator();
 
-        section_split(ui, &mut section, |ui, s| match s {
+        section_split(ui, &theme, &mut section, |ui, s| match s {
             Section::Library => library(app, ui),
             Section::Playback => playback(app, ui),
             Section::Audio => audio(app, ui),
@@ -1273,7 +1276,7 @@ mod tests {
                 ui.separator();
                 let mut right = Rect::NOTHING;
                 let mut shown = Section::Library;
-                let split = section_split(ui, section, |ui, s| {
+                let split = section_split(ui, &Theme::winamp(), section, |ui, s| {
                     shown = s;
                     right = body(ui, s).rect;
                 });

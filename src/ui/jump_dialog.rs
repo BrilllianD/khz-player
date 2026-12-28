@@ -109,31 +109,30 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         if te.changed() {
             jump.cursor = 0;
         }
-        egui::ScrollArea::vertical()
+        let area = egui::ScrollArea::vertical()
             .max_height(list_h)
             .min_scrolled_height(list_h)
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                for (n, &i) in hits.iter().enumerate() {
-                    let t = &pl.tracks[i];
-                    let sel = n == jump.cursor;
-                    let tag = queue_pos[n]
-                        .map(|k| format!(" [{}]", k + 1))
-                        .unwrap_or_default();
-                    let r = widgets::steady_selectable(
-                        ui,
-                        sel,
-                        RichText::new(format!("{}. {}{}", i + 1, t.display_name(), tag))
-                            .monospace(),
-                    );
-                    if sel && moved {
-                        r.scroll_to_me(None);
-                    }
-                    if r.clicked() {
-                        chosen = Some(i);
-                    }
+            .auto_shrink([false, false]);
+        widgets::scroll_body(ui, &theme, area, |ui| {
+            for (n, &i) in hits.iter().enumerate() {
+                let t = &pl.tracks[i];
+                let sel = n == jump.cursor;
+                let tag = queue_pos[n]
+                    .map(|k| format!(" [{}]", k + 1))
+                    .unwrap_or_default();
+                let r = widgets::steady_selectable(
+                    ui,
+                    sel,
+                    RichText::new(format!("{}. {}{}", i + 1, t.display_name(), tag)).monospace(),
+                );
+                if sel && moved {
+                    r.scroll_to_me(None);
                 }
-            });
+                if r.clicked() {
+                    chosen = Some(i);
+                }
+            }
+        });
         if ui.button("Enqueue").clicked() {
             queued = highlighted;
             te.request_focus();

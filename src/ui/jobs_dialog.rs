@@ -8,7 +8,7 @@ use egui::{Id, Modal, RichText};
 use crate::app::{App, DownloadRow, DownloadState};
 use crate::download::ToolStatus;
 use crate::library::format_duration;
-use crate::ui::settings;
+use crate::ui::{settings, widgets};
 
 const TITLE_W: f32 = 280.0;
 const STATE_W: f32 = 130.0;
@@ -28,28 +28,28 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     let resp = Modal::new(Id::new("jobs")).show(ctx, |ui| {
         let room = settings::room(ui.ctx());
         ui.set_width(520f32.min(room.x));
-        super::widgets::title(ui, "Downloads");
+        widgets::title(ui, "Downloads");
         let body_h = BODY_H.min(room.y);
-        egui::ScrollArea::vertical()
+        let area = egui::ScrollArea::vertical()
             .auto_shrink([false, true])
             .max_height(body_h)
             // Without it the body gets the height of the last frame and grows line by line.
-            .min_scrolled_height(body_h)
-            .show(ui, |ui| {
-                tools_ui(ui, &tools[..2], &theme);
-                ui.separator();
-                if rows.is_empty() {
-                    ui.label(RichText::new("No downloads this session.").color(theme.text_dim));
+            .min_scrolled_height(body_h);
+        widgets::scroll_body(ui, &theme, area, |ui| {
+            tools_ui(ui, &tools[..2], &theme);
+            ui.separator();
+            if rows.is_empty() {
+                ui.label(RichText::new("No downloads this session.").color(theme.text_dim));
+            }
+            for (i, r) in rows.iter().enumerate() {
+                if i > 0 {
+                    ui.separator();
                 }
-                for (i, r) in rows.iter().enumerate() {
-                    if i > 0 {
-                        ui.separator();
-                    }
-                    if let Some(button) = row_ui(ui, r, &theme) {
-                        action = Some((r.id, button));
-                    }
+                if let Some(button) = row_ui(ui, r, &theme) {
+                    action = Some((r.id, button));
                 }
-            });
+            }
+        });
         if ui.button("Close").clicked() {
             close = true;
         }

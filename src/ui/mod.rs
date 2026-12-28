@@ -2208,6 +2208,9 @@ mod tests {
         area
     }
 
+    /// Frames after which a scrolled dialog has stopped moving: the room of its bar is animated.
+    const SETTLED: usize = 20;
+
     #[test]
     fn dialogs_fit_every_window() {
         let large = vec2(1000.0, 900.0);
@@ -2238,17 +2241,17 @@ mod tests {
 
                 // Opened in a large window, then shrunk; then closed and opened again.
                 open(&mut app, large);
-                let found = settle(&mut app, &ctx, large, Vec::new(), 5);
+                let found = settle(&mut app, &ctx, large, Vec::new(), SETTLED);
                 let area = check_dialog(&ctx, large, case, &found, &format!("large, {state}"));
                 let frame = egui::Frame::popup(&ctx.global_style()).total_margin();
                 assert_eq!(area.width(), case.width + frame.sum().x, "{state}");
 
-                let found = settle(&mut app, &ctx, size, Vec::new(), 5);
+                let found = settle(&mut app, &ctx, size, Vec::new(), SETTLED);
                 let shrunk = check_dialog(&ctx, size, case, &found, &state);
                 app.ui.modals = Default::default();
                 settle(&mut app, &ctx, size, Vec::new(), 2);
                 open(&mut app, size);
-                let found = settle(&mut app, &ctx, size, Vec::new(), 5);
+                let found = settle(&mut app, &ctx, size, Vec::new(), SETTLED);
                 let again = check_dialog(&ctx, size, case, &found, &format!("reopened, {state}"));
                 assert!(
                     (again.size() - shrunk.size()).length() <= 0.5,
@@ -2318,6 +2321,381 @@ mod tests {
         }
         let full = height(&mut app);
         assert!(full > one && full < 450.0, "{one} then {full}");
+    }
+
+    /// The shapes of the dialog titled `title`: the dialog is painted last, from its title on.
+    #[track_caller]
+    fn dialog_shapes<'a>(out: &'a egui::FullOutput, title: &str) -> Vec<(&'a egui::Shape, Rect)> {
+        let mut shapes = leaf_shapes(out);
+        let from = shapes
+            .iter()
+            .rposition(|(s, _)| matches!(s, egui::Shape::Text(t) if t.galley.text() == title))
+            .unwrap_or_else(|| panic!("no dialog {title:?}"));
+        shapes.split_off(from)
+    }
+
+    /// The track and the handle of every scroll bar across `axis` (1: a vertical bar, 0: a
+    /// horizontal one): filled rects 6 points thick that start at the same place, first the
+    /// track, last the handle.
+    fn bars(
+        shapes: &[(&egui::Shape, Rect)],
+        axis: usize,
+    ) -> Vec<(egui::epaint::RectShape, egui::epaint::RectShape)> {
+        let across = 1 - axis;
+        let thin: Vec<&egui::epaint::RectShape> = shapes
+            .iter()
+            .filter_map(|(s, _)| match s {
+                egui::Shape::Rect(r)
+                    if r.fill != egui::Color32::TRANSPARENT
+                        && (r.rect.size()[across] - 6.0).abs() < 0.01 =>
+                {
+                    Some(r)
+                }
+                _ => None,
+            })
+            .collect();
+        let mut found = Vec::new();
+        for (i, track) in thin.iter().enumerate() {
+            let same = |r: &&&egui::epaint::RectShape| {
+                (r.rect.min[across] - track.rect.min[across]).abs() < 0.01
+            };
+            if thin[..i].iter().any(|r| same(&r)) {
+                continue;
+            }
+            if let Some(handle) = thin[i + 1..].iter().rfind(same) {
+                found.push(((*track).clone(), (*handle).clone()));
+            }
+        }
+        found
+    }
+
+    /// The one vertical bar of the dialog, its handle shorter than its track.
+    #[track_caller]
+    fn bar(
+        out: &egui::FullOutput,
+        title: &str,
+        what: &str,
+    ) -> (egui::epaint::RectShape, egui::epaint::RectShape) {
+        let mut found = bars(&dialog_shapes(out, title), 1);
+        assert_eq!(found.len(), 1, "{what}: {found:?}");
+        let (track, handle) = found.remove(0);
+        assert!(
+            handle.rect.height() < track.rect.height(),
+            "{what}: {track:?}, {handle:?}"
+        );
+        (track, handle)
+    }
+
+    /// The shapes of one more frame, for `check`.
+    fn with_output<R>(
+        app: &mut App,
+        ctx: &egui::Context,
+        size: Vec2,
+        check: impl FnOnce(&egui::FullOutput) -> R,
+    ) -> R {
+        let out = output(app, ctx, size);
+        let r = check(&out);
+        out.drop_without_applying_deltas();
+        r
+    }
+
+    /// The handle of the dialog's bar stands out from its track and from the dialog.
+    #[track_caller]
+    fn handle_stands_out(
+        app: &mut App,
+        ctx: &egui::Context,
+        size: Vec2,
+        title: &str,
+        what: &str,
+    ) -> Rect {
+        with_output(app, ctx, size, |out| {
+            let (track, handle) = bar(out, title, what);
+            stands_out(handle.fill, track.fill, &format!("{what}, on the track"));
+            let beside = pos2(track.rect.left() - 2.0, handle.rect.center().y);
+            stands_out(
+                handle.fill,
+                ground_at(out, beside),
+                &format!("{what}, on the dialog"),
+            );
+            handle.rect
+        })
+    }
+
+    fn some_tracks(n: usize) -> impl Iterator<Item = Track> {
+        (0..n).map(|i| Track::from_path(format!("/nonexistent/khz/{i}.mp3").into()))
+    }
+
+    /// A dialog's title and what opens it.
+    type Opened = (&'static str, fn(&mut App));
+
+    /// The five dialogs with a scroll area, each with more in it than a low window holds.
+    fn scroll_dialogs() -> [Opened; 5] {
+        [
+            ("About kHz player", |a| a.open_about()),
+            ("File info", |a| a.open_info(long_track())),
+            ("Downloads", |a| {
+                for i in 0..3 {
+                    a.start_download(&format!("https://e/{i}"), false);
+                }
+                open_downloads(a);
+            }),
+            ("Jump to file", |a| {
+                a.playlists[a.active].add(some_tracks(100));
+                a.open_jump();
+            }),
+            ("Settings", |a| a.ui.modals.settings_open = true),
+        ]
+    }
+
+    #[test]
+    fn dialog_scroll_bars_are_visible() {
+        let size = vec2(MAIN_W, MAIN_H);
+        for theme in crate::theme::Theme::test_palettes() {
+            for (title, open) in scroll_dialogs() {
+                let at = format!("{}, {title}", theme.name);
+                let (mut app, _ports) = strip_app(false, false, "window-dialog-bars-dl");
+                app.theme = theme.clone();
+                let ctx = themed(&mut app, size, 1.0);
+                open(&mut app);
+                settle(&mut app, &ctx, size, vec![Event::PointerGone], 20);
+                let handle = handle_stands_out(&mut app, &ctx, size, title, &at);
+
+                let over = handle.center();
+                let button = |pos, pressed| Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                };
+                settle(&mut app, &ctx, size, vec![Event::PointerMoved(over)], 5);
+                handle_stands_out(&mut app, &ctx, size, title, &format!("{at}, hovered"));
+                settle(&mut app, &ctx, size, vec![button(over, true)], 3);
+                handle_stands_out(&mut app, &ctx, size, title, &format!("{at}, pressed"));
+                let to = over + vec2(0.0, 5.0);
+                settle(&mut app, &ctx, size, vec![Event::PointerMoved(to)], 5);
+                let dragged =
+                    handle_stands_out(&mut app, &ctx, size, title, &format!("{at}, dragged"));
+                assert!(
+                    dragged.top() > handle.top(),
+                    "{at}: {handle:?}, {dragged:?}"
+                );
+                settle(&mut app, &ctx, size, vec![button(to, false)], 2);
+            }
+        }
+    }
+
+    /// The texts of the dialog titled `title`.
+    fn dialog_texts(found: Vec<(String, Rect)>, title: &str) -> Vec<(String, Rect)> {
+        let from = found
+            .iter()
+            .rposition(|(t, _)| t == title)
+            .unwrap_or_else(|| panic!("no dialog {title:?}: {found:?}"));
+        found[from..].to_vec()
+    }
+
+    fn has_bar(app: &mut App, ctx: &egui::Context, size: Vec2, title: &str) -> bool {
+        with_output(app, ctx, size, |out| {
+            !bars(&dialog_shapes(out, title), 1).is_empty()
+        })
+    }
+
+    #[test]
+    fn dialog_scroll_bars_take_their_own_room() {
+        let large = vec2(1000.0, 900.0);
+        let low = vec2(MAIN_W, MAIN_H);
+        let thin_rects = |out: &egui::FullOutput, title: &str| {
+            dialog_shapes(out, title)
+                .iter()
+                .filter(|(s, _)| {
+                    matches!(s, egui::Shape::Rect(r)
+                        if r.fill != egui::Color32::TRANSPARENT
+                            && (r.rect.width() - 6.0).abs() < 0.01)
+                })
+                .count()
+        };
+
+        // (a) Nothing to scroll: no bar.
+        let fits: [Opened; 4] = [
+            ("About kHz player", |a| a.open_about()),
+            ("File info", |a| a.open_info(long_track())),
+            ("Downloads", |a| {
+                a.start_download("https://e/0", false);
+                open_downloads(a);
+            }),
+            ("Jump to file", |a| {
+                a.playlists[a.active].add(some_tracks(3));
+                a.open_jump();
+            }),
+        ];
+        for (title, open) in fits {
+            let (mut app, _ports) = strip_app(false, false, "window-dialog-nobar-dl");
+            let ctx = themed(&mut app, large, 1.0);
+            open(&mut app);
+            settle(&mut app, &ctx, large, vec![Event::PointerGone], 20);
+            let n = with_output(&mut app, &ctx, large, |out| thin_rects(out, title));
+            assert_eq!(n, 0, "{title}");
+        }
+        // A section of Settings has a bar only if there is something to scroll.
+        for section in ["Library", "Playback", "Audio", "Appearance", "Downloads"] {
+            let (mut app, _ports) = strip_app(false, false, "window-dialog-nobar-settings-dl");
+            let ctx = themed(&mut app, large, 1.0);
+            app.ui.modals.settings_open = true;
+            let found = dialog_texts(settle(&mut app, &ctx, large, Vec::new(), 20), "Settings");
+            click(&mut app, &ctx, large, rect_of(&found, section).center());
+            let rest = dialog_texts(settle(&mut app, &ctx, large, Vec::new(), 20), "Settings");
+            let bar = has_bar(&mut app, &ctx, large, "Settings");
+            let scrolled = dialog_texts(wheel_down(&mut app, &ctx, large), "Settings");
+            let places =
+                |f: &[(String, Rect)]| f.iter().map(|(_, r)| r.min.round()).collect::<Vec<_>>();
+            assert_eq!(bar, places(&rest) != places(&scrolled), "{section}");
+        }
+
+        // (b) With a bar, no text lies under it.
+        for (title, open) in scroll_dialogs() {
+            let (mut app, _ports) = strip_app(false, false, "window-dialog-under-dl");
+            let ctx = themed(&mut app, low, 1.0);
+            open(&mut app);
+            settle(&mut app, &ctx, low, vec![Event::PointerGone], 20);
+            with_output(&mut app, &ctx, low, |out| {
+                let track = bar(out, title, title).0.rect;
+                for (s, clip) in dialog_shapes(out, title) {
+                    let egui::Shape::Text(t) = s else { continue };
+                    let seen = t.visual_bounding_rect().intersect(clip);
+                    assert!(
+                        !seen.intersect(track).is_positive(),
+                        "{title}: {:?} at {seen:?} under {track:?}",
+                        t.galley.text()
+                    );
+                }
+            });
+        }
+
+        // (c) The bar comes and goes while the dialog is open.
+        let (mut app, _ports) = strip_app(false, false, "window-dialog-comes-dl");
+        let ctx = themed(&mut app, large, 1.0);
+        for i in 0..3 {
+            app.start_download(&format!("https://e/{i}"), false);
+        }
+        open_downloads(&mut app);
+        let texts_of = |app: &mut App, size: Vec2| {
+            dialog_texts(settle(app, &ctx, size, Vec::new(), 1), "Downloads")
+        };
+        // The width of the body: that of its first horizontal line.
+        let line = |app: &mut App, size: Vec2| {
+            with_output(app, &ctx, size, |out| {
+                dialog_shapes(out, "Downloads")
+                    .iter()
+                    .find_map(|(s, _)| match s {
+                        egui::Shape::LineSegment { points, .. } if points[0].y == points[1].y => {
+                            Some(points[1].x - points[0].x)
+                        }
+                        _ => None,
+                    })
+                    .expect("a separator")
+            })
+        };
+        settle(&mut app, &ctx, large, vec![Event::PointerGone], 20);
+        assert!(!has_bar(&mut app, &ctx, large, "Downloads"));
+        let first = texts_of(&mut app, large);
+        let wide = line(&mut app, large);
+
+        settle(&mut app, &ctx, low, Vec::new(), 20);
+        assert!(has_bar(&mut app, &ctx, low, "Downloads"));
+        let a = texts_of(&mut app, low);
+        let b = texts_of(&mut app, low);
+        assert_eq!(a, b, "the bar's room flickers");
+
+        settle(&mut app, &ctx, large, Vec::new(), 20);
+        assert!(!has_bar(&mut app, &ctx, large, "Downloads"));
+        assert_eq!(texts_of(&mut app, large), first);
+
+        for i in 3..20 {
+            app.start_download(&format!("https://e/{i}"), false);
+        }
+        settle(&mut app, &ctx, large, Vec::new(), 20);
+        assert!(has_bar(&mut app, &ctx, large, "Downloads"));
+        let narrow = line(&mut app, large);
+        assert!((wide - narrow - 10.0).abs() < 0.01, "{wide} then {narrow}");
+        let a = texts_of(&mut app, large);
+        assert_eq!(a, texts_of(&mut app, large), "the bar's room flickers");
+    }
+
+    #[test]
+    fn settings_scrolls_down_only_at_560() {
+        let open = |size: Vec2, section: &str, dir: &str| {
+            let (mut app, ports) = strip_app(false, false, dir);
+            let ctx = themed(&mut app, size, 1.0);
+            app.ui.modals.settings_open = true;
+            let found = dialog_texts(settle(&mut app, &ctx, size, Vec::new(), 20), "Settings");
+            click(&mut app, &ctx, size, rect_of(&found, section).center());
+            settle(&mut app, &ctx, size, Vec::new(), 20);
+            (app, ports, ctx)
+        };
+        for section in ["Library", "Playback", "Audio", "Appearance", "Downloads"] {
+            for size in [vec2(MAIN_W, 400.0), vec2(MAIN_W, MAIN_H)] {
+                let (mut app, _ports, ctx) = open(size, section, "window-settings-axis-dl");
+                let across = with_output(&mut app, &ctx, size, |out| {
+                    bars(&dialog_shapes(out, "Settings"), 0)
+                });
+                assert!(across.is_empty(), "{section}, {size:?}: {across:?}");
+            }
+        }
+
+        // Narrower, it scrolls both ways and the end is reached.
+        let size = vec2(280.0, MAIN_H);
+        let (mut app, _ports, ctx) = open(size, "Appearance", "window-settings-both-dl");
+        let both = |out: &egui::FullOutput| {
+            let shapes = dialog_shapes(out, "Settings");
+            (bars(&shapes, 0).len(), bars(&shapes, 1).len())
+        };
+        assert_eq!(with_output(&mut app, &ctx, size, both), (1, 1));
+        let over = pos2(200.0, size.y / 2.0);
+        texts(&mut app, &ctx, size, vec![Event::PointerMoved(over)]);
+        let wheel = |delta| Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta,
+            phase: egui::TouchPhase::Move,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let events = vec![wheel(vec2(0.0, -5000.0))];
+        settle(&mut app, &ctx, size, events, 40);
+        let events = vec![wheel(vec2(-5000.0, 0.0))];
+        let found = dialog_texts(settle(&mut app, &ctx, size, events, 40), "Settings");
+        let last = rect_of(
+            &found,
+            "Empty = automatic Nerd Font. Applies after restart.",
+        );
+        let close = rect_of(&found, "Close");
+        assert!(last.bottom() <= close.top(), "{last:?} under {close:?}");
+        assert!(
+            Rect::from_min_size(Pos2::ZERO, size).contains_rect(close),
+            "{close:?}"
+        );
+        with_output(&mut app, &ctx, size, |out| {
+            let shapes = dialog_shapes(out, "Settings");
+            let (across, down) = (bars(&shapes, 0), bars(&shapes, 1));
+            let (h_track, h_handle) = &across[0];
+            let (v_track, v_handle) = &down[0];
+            assert!((h_handle.rect.right() - h_track.rect.right()).abs() < 1.0);
+            assert!((v_handle.rect.bottom() - v_track.rect.bottom()).abs() < 1.0);
+            assert!(last.right() <= v_track.rect.left(), "{last:?}, {v_track:?}");
+        });
+
+        // The bar of About is inside the window at every zoom.
+        let size = vec2(MAIN_W, MAIN_H);
+        for zoom in [0.75, 2.0] {
+            let (mut app, _ports) = strip_app(false, false, "window-about-bar-dl");
+            let ctx = themed(&mut app, size, zoom);
+            app.open_about();
+            settle(&mut app, &ctx, size, vec![Event::PointerGone], 20);
+            let at = format!("zoom {zoom}");
+            handle_stands_out(&mut app, &ctx, size, "About kHz player", &at);
+            let track = with_output(&mut app, &ctx, size, |out| {
+                bar(out, "About kHz player", &at).0.rect
+            });
+            let window = Rect::from_min_size(Pos2::ZERO, size);
+            assert!(window.contains_rect(track), "{at}: {track:?}");
+        }
     }
 
     /// A smallest window of `controls_stay_inside_the_smallest_window`, at text sizes up to 15.

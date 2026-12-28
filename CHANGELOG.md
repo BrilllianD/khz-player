@@ -13,6 +13,8 @@
   almost invisible. A slider's knob has the text colour, so it stands out from its rail.
 - In light themes the text of a pressed or keyboard-focused button is readable, and the + button
   beside the playlist tabs and the lit play and pause symbols are clearer.
+- About, File info, Downloads, Jump to file and Settings show a thin scroll bar at once when there
+  is more than fits. Before, the bar appeared only near the mouse.
 
 ## 0.7.1 — 2026-12-28
 

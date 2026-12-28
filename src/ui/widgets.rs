@@ -93,6 +93,34 @@ pub fn slider(ui: &mut Ui, theme: &Theme, enabled: bool, slider: egui::Slider<'_
     r
 }
 
+/// Shows `area` with a thin bar that is visible without the mouse and takes its own room.
+/// Only the bar is styled: the content keeps the style `ui` had.
+pub(super) fn scroll_body<R>(
+    ui: &mut Ui,
+    theme: &Theme,
+    area: egui::ScrollArea,
+    add: impl FnOnce(&mut Ui) -> R,
+) -> egui::scroll_area::ScrollAreaOutput<R> {
+    let kept = ui.style().clone();
+    ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
+    let widgets = &mut ui.visuals_mut().widgets;
+    // The handle takes these fills.
+    for state in [
+        &mut widgets.inactive,
+        &mut widgets.hovered,
+        &mut widgets.active,
+    ] {
+        state.bg_fill = theme.control;
+    }
+    let content = kept.clone();
+    let out = area.show(ui, |ui| {
+        ui.set_style(content);
+        add(ui)
+    });
+    ui.set_style(kept);
+    out
+}
+
 /// Paints the one fill of a list row, if its state has one, over the list background `base`,
 /// and returns the opaque ground the row's text then lies on, for `Theme::readable`.
 pub fn row_ground(
@@ -575,6 +603,19 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    #[test]
+    fn scroll_body_styles_only_the_bar() {
+        for theme in Theme::test_palettes() {
+            painted_shapes(&theme, vec![Vec::new()], |ui| {
+                let before = ui.style().clone();
+                let area = egui::ScrollArea::vertical().max_height(40.0);
+                let out = scroll_body(ui, &theme, area, |ui| ui.style().clone());
+                assert_eq!(out.inner, before, "{}: inside", theme.name);
+                assert_eq!(*ui.style(), before, "{}: after", theme.name);
+            });
+        }
     }
 
     #[test]
