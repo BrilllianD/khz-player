@@ -14,6 +14,8 @@
 - The Omarchy plugin always goes to `~/.config`, where Omarchy looks for it, also when
   `XDG_CONFIG_HOME` points elsewhere. Its `install.sh` takes `--uninstall` and refuses to run as
   root.
+- The plugin's `install.sh` no longer writes or removes files through a link inside the plugin
+  directory.
 
 ## 0.7.0 — 2026-12-28
 

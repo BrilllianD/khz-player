@@ -38,7 +38,7 @@ chmod +x "$root/bin/docker" "$root/bin/makepkg"
 # Install scripts run with only these tools, a stub `id` and stub Omarchy
 # commands, so that they can never reach the real home or the real shell.
 mkdir -p "$root/tools" "$root/omarchy-bin"
-for t in bash env dirname install find sort rm rmdir mkdir cat sed ln readlink; do
+for t in bash env dirname install find sort rm rmdir mkdir cat sed ln readlink mv; do
     ln -s "$(type -P "$t")" "$root/tools/$t"
 done
 cat > "$root/tools/id" <<'EOF'
@@ -526,8 +526,8 @@ h="$root/h-remove"
 run_clean "$h" 0 "$out" -- bash "$checkout/install.sh"
 run_clean "$h" 0 "$out" -- bash "$checkout/install.sh" --uninstall
 [ ! -e "$h/$plugin_dir" ] || fail "copy left"
-disable_at=$(grep -nF "setPluginEnabled $id_plugin false" "$OMARCHY_LOG" | cut -d: -f1)
-rescan_at=$(grep -nF "rescanPlugins" "$OMARCHY_LOG" | cut -d: -f1)
+disable_at=$(grep -nF "setPluginEnabled $id_plugin false" "$OMARCHY_LOG" | cut -d: -f1) || true
+rescan_at=$(grep -nF "rescanPlugins" "$OMARCHY_LOG" | cut -d: -f1) || true
 [ -n "$disable_at" ] && [ -n "$rescan_at" ] && [ "$disable_at" -lt "$rescan_at" ] ||
     fail "disable does not come before the rescan"
 not_said "warning"
@@ -560,6 +560,101 @@ old_copy "$h"
 before=$(snap "$h")
 run_clean "$h" 1 "$out" FAKE_UID=0 -- bash "$checkout/install.sh" --uninstall
 [ "$(snap "$h")" = "$before" ] || fail "uninstall as root changed the home"
+
+# Links inside the plugin directory: nothing is written or removed through them.
+# linked_i18n HOME: an old copy whose i18n is a link to HOME.target.
+linked_i18n() {
+    old_copy "$1"
+    mv "$1/$plugin_dir/i18n" "$1.target"
+    ln -s "$1.target" "$1/$plugin_dir/i18n"
+}
+
+h="$root/l-remove"
+linked_i18n "$h"
+target=$(snap "$h.target")
+run_clean "$h" 0 "$out" -- bash "$checkout/install.sh" --uninstall
+[ "$(snap "$h.target")" = "$target" ] || fail "uninstall changed the target of a linked i18n"
+is_link "$h/$plugin_dir/i18n" "$h.target"
+said "Kept the link $h/$plugin_dir/i18n"
+[ "$(cd "$h/$plugin_dir" && find . -mindepth 1)" = ./i18n ] || fail "uninstall left more than the link"
+
+h="$root/l-copy"
+linked_i18n "$h"
+before=$(snap "$h"; snap "$h.target")
+run_clean "$h" 1 "$out" -- bash "$checkout/install.sh"
+said "$h/$plugin_dir/i18n is a link to $h.target"
+[ "$(snap "$h"; snap "$h.target")" = "$before" ] || fail "a copy over a linked i18n wrote something"
+
+# A single file of the five as a link, to a file or to a directory.
+for kind in file dir; do
+    h="$root/l-single-$kind"
+    old_copy "$h"
+    mkdir -p "$h.target"
+    echo theirs > "$h.target/theirs"
+    to="$h.target"
+    [ "$kind" = dir ] || to="$h.target/theirs"
+    ln -sfn "$to" "$h/$plugin_dir/Model.js"
+    target=$(snap "$h.target"; cat "$h.target/theirs")
+    run_clean "$h" 0 "$out" -- bash "$checkout/install.sh"
+    [ "$(snap "$h.target"; cat "$h.target/theirs")" = "$target" ] ||
+        fail "install wrote through a linked Model.js ($kind)"
+    is_copy "$h/$plugin_dir" "$checkout"
+    ln -sfn "$to" "$h/$plugin_dir/Model.js"
+    run_clean "$h" 0 "$out" -- bash "$checkout/install.sh" --uninstall
+    [ "$(snap "$h.target"; cat "$h.target/theirs")" = "$target" ] ||
+        fail "uninstall changed the target of a linked Model.js ($kind)"
+    [ ! -e "$h/$plugin_dir" ] || fail "copy left with a linked Model.js ($kind)"
+done
+
+# A failing step, faked with a tool that refuses arguments ending in $FAIL_ON.
+mkdir -p "$root/fail-bin"
+for t in ln mv rm; do
+    cat > "$root/fail-bin/$t" <<EOF
+#!/bin/sh
+for a in "\$@"; do
+    case "\$a" in *"\$FAIL_ON") echo "stub: $t refused \$a" >&2; exit 1 ;; esac
+done
+# Without this folder: a wrapper called rm would find the stub again.
+PATH="$root/omarchy-bin:$root/tools" exec "$root/tools/$t" "\$@"
+EOF
+    chmod +x "$root/fail-bin/$t"
+done
+failing="PATH=$root/fail-bin:$root/omarchy-bin:$root/tools"
+# Entries beside the plugin directory, hidden ones included.
+beside() { (cd "$1/${plugin_dir%/*}" && find . -mindepth 1 -maxdepth 1 | LC_ALL=C sort); }
+
+# A link that cannot be made leaves the copy as it was.
+h="$root/c-noln"
+old_copy "$h"
+before=$(cd "$h" && find . -type f -exec sha256sum {} + | LC_ALL=C sort)
+run_clean "$h" 1 "$out" "$failing" FAIL_ON="$sys" -- bash "$sys/install.sh"
+[ "$(cd "$h" && find . -type f -exec sha256sum {} + | LC_ALL=C sort)" = "$before" ] ||
+    fail "a failed link deleted the copy"
+
+# A later failure leaves no temporary link, and the same script repairs it.
+for broken in "mv:$plugin_dir" "rm:Panel.qml"; do
+    h="$root/c-${broken%%:*}"
+    old_copy "$h"
+    run_clean "$h" 1 "$out" "$failing" FAIL_ON="${broken#*:}" -- bash "$sys/install.sh"
+    said "Run this script again to repair it."
+    case "$(beside "$h")" in "" | "./$id_plugin") ;; *) fail "left beside the plugin: $(beside "$h")" ;; esac
+    run_clean "$h" 0 "$out" -- bash "$sys/install.sh"
+    is_link "$h/$plugin_dir" "$sys"
+    [ "$(beside "$h")" = "./$id_plugin" ] || fail "left beside the plugin: $(beside "$h")"
+done
+
+# The manifest goes last, so that an interrupted removal still counts as our
+# copy and a second run finishes it.
+for run in uninstall convert; do
+    h="$root/m-$run"
+    old_copy "$h"
+    if [ "$run" = uninstall ]; then
+        run_clean "$h" 1 "$out" "$failing" FAIL_ON=Panel.qml -- bash "$checkout/install.sh" --uninstall
+    else
+        run_clean "$h" 1 "$out" "$failing" FAIL_ON=Panel.qml -- bash "$sys/install.sh"
+    fi
+    [ -f "$h/$plugin_dir/manifest.json" ] || fail "$run removed the manifest before the other files"
+done
 
 # The archive's install.sh.
 archive_plugin="$stage/share/khz-player/omarchy-plugin"
@@ -619,8 +714,27 @@ archive "$h" 0 --
 archive "$h" 0 -- --uninstall
 said "$sys"
 said "omarchy plugin remove $id_plugin"
+disable_at=$(grep -nF "omarchy plugin disable $id_plugin" "$out" | cut -d: -f1) || true
+remove_at=$(grep -nF "omarchy plugin remove $id_plugin" "$out" | cut -d: -f1) || true
+[ -n "$disable_at" ] && [ "$disable_at" -lt "$remove_at" ] ||
+    fail "the note does not name disable before remove"
 [ ! -s "$OMARCHY_LOG" ] || fail "uninstall over a link called Omarchy"
 [ "$(snap "$h")" = "$before" ] || fail "the archive changed a link"
+
+h="$root/a-linked-i18n"
+linked_i18n "$h"
+target=$(snap "$h.target")
+archive "$h" 0 --
+has_player "$h"
+said "warning: the player is installed"
+archive "$h" 0 -- --uninstall
+no_player "$h"
+said "Kept the link $h/$plugin_dir/i18n"
+[ "$(snap "$h.target")" = "$target" ] || fail "the archive changed the target of a linked i18n"
+
+# The interrupted uninstall above left our copy, and the archive finishes it.
+archive "$root/m-uninstall" 0 -- --uninstall
+[ ! -e "$root/m-uninstall/$plugin_dir" ] || fail "a second archive uninstall left files"
 
 h="$root/a-root"
 old_copy "$h"

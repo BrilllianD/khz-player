@@ -49,7 +49,11 @@ rescan() {
 # Removes the plugin's own files from $dest by name, never anything else.
 remove_files() {
   local file
-  for file in "${files[@]}"; do
+  # The manifest, first in the list, goes last: while it is there the copy still
+  # counts as ours, and a second run finishes an interrupted removal.
+  for file in "${files[@]:1}" "${files[0]}"; do
+    # Through a linked i18n the file would be in the link's target.
+    if [ "$file" = i18n/en.json ] && [ -L "$dest/i18n" ]; then continue; fi
     rm -f -- "${dest:?}/${file:?}"
   done
 }
@@ -80,7 +84,9 @@ uninstall_plugin() {
     rm -f -- "${dest:?}"
   else
     remove_files
-    if [ -d "$dest/i18n" ] && [ ! -L "$dest/i18n" ]; then
+    if [ -L "$dest/i18n" ]; then
+      printf 'Kept the link %s; nothing in its target was removed.\n' "$dest/i18n"
+    elif [ -d "$dest/i18n" ]; then
       rmdir --ignore-fail-on-non-empty -- "$dest/i18n"
     fi
     rmdir --ignore-fail-on-non-empty -- "$dest"
@@ -113,6 +119,10 @@ if [ -L "$dest" ]; then
     printf 'error: %s is a link to %s; remove the link and run again\n' "$dest" "$(readlink -- "$dest")" >&2
     exit 1
   fi
+elif [ "$link" -eq 0 ] && [ -L "$dest/i18n" ]; then
+  # Copying would write into the link's target.
+  printf 'error: %s is a link to %s; remove the link and run again\n' "$dest/i18n" "$(readlink -- "$dest/i18n")" >&2
+  exit 1
 elif [ "$link" -eq 1 ] && [ -e "$dest" ]; then
   # The copy becomes a link, so it must hold nothing but our files.
   extras=()
@@ -149,16 +159,23 @@ fi
 if [ "$link" -eq 0 ]; then
   mkdir -p "$dest/i18n"
   for file in "${files[@]}"; do
-    install -m 0644 "$src/$file" "$dest/$file"
+    # -T: a link to a directory in the place of a file is replaced, not entered.
+    install -T -m 0644 "$src/$file" "$dest/$file"
   done
 elif [ "$keep" -eq 0 ]; then
+  # The link is made first, under a name the shell's scan skips (a leading dot),
+  # so that a parent that cannot be written fails before anything is removed.
+  staged="${dest%/*}/.$id.$$.link"
+  mkdir -p "${dest%/*}"
+  ln -sT -- "$system_dir" "$staged"
+  trap 'rm -f -- "${staged:?}"; printf "Run this script again to repair it.\n" >&2' EXIT
   if [ -d "$dest" ]; then
     remove_files
     if [ -d "$dest/i18n" ]; then rmdir -- "$dest/i18n"; fi
     rmdir -- "$dest"
   fi
-  mkdir -p "${dest%/*}"
-  ln -s "$system_dir" "$dest"
+  mv -T -- "$staged" "$dest"
+  trap - EXIT
 fi
 
 bar_manual() {

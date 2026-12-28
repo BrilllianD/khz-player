@@ -71,7 +71,9 @@ elif ((uninstall)); then
         bash "$plugin" --uninstall
     elif [[ -L "$dest" ]]; then
         echo "note: $dest is a link to $(readlink -- "$dest"), which this archive did not make;"
-        echo "remove it with: omarchy plugin remove $id"
+        echo "remove it with these two commands, in this order:"
+        echo "  omarchy plugin disable $id"
+        echo "  omarchy plugin remove $id"
     fi
 elif ((omarchy)); then
     bash "$plugin"
