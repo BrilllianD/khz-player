@@ -1,6 +1,6 @@
 # In progress
-0.7.0 release gate at fe02c60. All slices are closed, every ci.yml command and the plugin tests are green, the test package is ~/pkgs/khz-player-0.6.2.r44.gfe02c60-1-x86_64.pkg.tar.zst.
+0.7.0 is released (v0.7.0, 37cad97) before its hand checks, by the user's decision. The user runs them on the release: yman 267.
 # Next
-After the user's hand checks (/mem/projects/khz-player/runs/khz-0.7.0-hand-checks.md): fix what fails, then the `release` skill for 0.7.0. Then 0.7.1 (slices 10, 13, 14, small bugs 245 244 239, 15). Nothing of 0.7.1 lands on main before the tag.
+0.7.1 per the approved plan: slices 10 (224, 230), 13 (188), 14 (191), small bugs 245 244 239, 15 (225, 226). Failures found in 267 go into 0.7.1 first.
 # Blockers
-Hand checks need the user.
+None for code. 267 and 189 need the user.
