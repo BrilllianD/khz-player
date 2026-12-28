@@ -13,15 +13,21 @@ const LIST_H: f32 = 360.0;
 const HINT: &str =
     "Enter play · Ctrl+Enter enqueue · Esc close · ↑↓ PgUp PgDn Ctrl+Home/End select";
 
-fn hits(tracks: &[Track], query: &str) -> Vec<usize> {
+/// The first `MAX_SHOWN` rows matching `query`, and how many match in all.
+fn hits(tracks: &[Track], query: &str) -> (Vec<usize>, usize) {
     let terms = search::terms(query);
-    tracks
+    // Every row matches: no name has to be read.
+    if terms.is_empty() {
+        return ((0..tracks.len().min(MAX_SHOWN)).collect(), tracks.len());
+    }
+    let mut found = tracks
         .iter()
         .enumerate()
         .filter(|(_, t)| search::matches(&terms, &t.display_name().to_lowercase()))
-        .map(|(i, _)| i)
-        .take(MAX_SHOWN)
-        .collect()
+        .map(|(i, _)| i);
+    let shown: Vec<usize> = found.by_ref().take(MAX_SHOWN).collect();
+    let total = shown.len() + found.count();
+    (shown, total)
 }
 
 /// Recompute `jump.hits` only when the active playlist, its length or the query changed.
@@ -31,7 +37,7 @@ fn refresh_hits(jump: &mut JumpState, active: usize, tracks: &[Track]) {
         .as_ref()
         .is_some_and(|(a, n, q)| *a == active && *n == tracks.len() && *q == jump.query);
     if !fresh {
-        jump.hits = hits(tracks, &jump.query);
+        (jump.hits, jump.total) = hits(tracks, &jump.query);
         jump.hits_key = Some((active, tracks.len(), jump.query.clone()));
     }
 }
@@ -81,6 +87,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     let pl = &app.playlists[app.active];
     refresh_hits(jump, app.active, &pl.tracks);
     let hits = jump.hits.clone();
+    let total = jump.total;
 
     let width = 480f32.min(settings::room(ctx).x);
     let (list_h, pitch) = list_heights(ctx, width);
@@ -173,10 +180,17 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 }
             }
         });
-        if ui.button("Enqueue").clicked() {
-            queued = highlighted;
-            te.request_focus();
-        }
+        ui.horizontal(|ui| {
+            if ui.button("Enqueue").clicked() {
+                queued = highlighted;
+                te.request_focus();
+            }
+            if total > hits.len() {
+                let count = format!("{} of {total} shown", hits.len());
+                let count = RichText::new(count).color(theme.text_dim);
+                ui.add(egui::Label::new(count).truncate());
+            }
+        });
         ui.label(RichText::new(HINT).color(theme.text_dim));
     });
     let close = resp.should_close();
@@ -213,18 +227,19 @@ mod tests {
             track(1, "КИНО", "Группа крови"),
             track(2, "Аквариум", "Город золотой"),
         ];
-        assert_eq!(hits(&tracks, "КИНО звез"), [0]);
-        assert_eq!(hits(&tracks, "кино"), [0, 1]);
-        assert_eq!(hits(&tracks, ""), [0, 1, 2]);
+        assert_eq!(hits(&tracks, "КИНО звез"), (vec![0], 1));
+        assert_eq!(hits(&tracks, "кино"), (vec![0, 1], 2));
+        assert_eq!(hits(&tracks, ""), (vec![0, 1, 2], 3));
     }
 
     #[test]
     fn hits_cap_at_max_shown() {
         let tracks: Vec<Track> = (0..201).map(|n| track(n, "a", "t")).collect();
-        let h = hits(&tracks, "t");
-        assert_eq!(h.len(), MAX_SHOWN);
-        assert_eq!(h.last(), Some(&199));
-        assert_eq!(hits(&tracks, "").len(), MAX_SHOWN);
+        for query in ["t", ""] {
+            let (h, total) = hits(&tracks, query);
+            assert_eq!((h.len(), total), (MAX_SHOWN, 201), "{query:?}");
+            assert_eq!(h.last(), Some(&199), "{query:?}");
+        }
     }
 
     #[test]
@@ -265,14 +280,14 @@ mod tests {
             ..Default::default()
         };
         refresh_hits(&mut jump, 0, &tracks);
-        assert_eq!(jump.hits, [0, 1]);
+        assert_eq!((&jump.hits[..], jump.total), (&[0, 1][..], 2));
         tracks[1].title = Some("B".into());
         tracks[1].artist = Some("Other".into());
         refresh_hits(&mut jump, 0, &tracks);
-        assert_eq!(jump.hits, [0, 1]);
+        assert_eq!((&jump.hits[..], jump.total), (&[0, 1][..], 2));
         jump.invalidate();
         refresh_hits(&mut jump, 0, &tracks);
-        assert_eq!(jump.hits, [0]);
+        assert_eq!((&jump.hits[..], jump.total), (&[0][..], 1));
     }
 
     fn playlist(tracks: Vec<Track>) -> crate::playlist::Playlist {

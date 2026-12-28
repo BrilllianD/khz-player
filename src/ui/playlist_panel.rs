@@ -4,8 +4,8 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 
 use egui::{
-    Align2, Color32, FontId, Rect, Response, RichText, Sense, TextStyle, TextWrapMode, Ui, Vec2,
-    WidgetText, pos2, vec2,
+    Align, Align2, Color32, FontId, Layout, Rect, Response, RichText, Sense, TextStyle,
+    TextWrapMode, Ui, Vec2, WidgetText, pos2, vec2,
 };
 
 use super::row_motion::{self, Fade, View};
@@ -233,6 +233,8 @@ fn tabs(app: &mut App, ui: &mut Ui) {
     let mut switch = None;
     let mut action: Option<PromptKind> = None;
     let mut delete = None;
+    let mut jump = false;
+    let search = crate::ui::icons(app.nerd_font).search;
     let size = app.cfg.playlist_text_size;
     let k = size / PLAYLIST_TEXT_DEFAULT;
     let size_id = egui::Id::new("pl-tabs-size");
@@ -241,57 +243,76 @@ fn tabs(app: &mut App, ui: &mut Ui) {
         .data(|d| d.get_temp::<f32>(size_id))
         .is_some_and(|old| old != size);
     ui.ctx().data_mut(|d| d.insert_temp(size_id, size));
-    egui::ScrollArea::horizontal()
-        .id_salt("pl-tabs")
-        .max_height(22.0 * k)
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 2.0 * k;
-                for (i, p) in app.playlists.iter().enumerate() {
-                    let playing = i == app.playing_list && app.state != PlayerState::Stopped;
-                    let text = if playing {
-                        RichText::new(format!("▸ {}", p.name))
-                    } else {
-                        RichText::new(&p.name)
-                    };
-                    let resp = widgets::steady_selectable(ui, i == app.active, text.monospace());
-                    if resized && i == app.active {
-                        resp.scroll_to_me(None);
-                    }
-                    if resp.clicked() {
-                        switch = Some(i);
-                    }
-                    if resp.double_clicked() {
-                        action = Some(PromptKind::RenamePlaylist(i));
-                    }
-                    resp.context_menu(|ui| {
-                        scaled_menu(ui, k, |ui| {
-                            if ui.button("Rename…").clicked() {
-                                action = Some(PromptKind::RenamePlaylist(i));
-                                ui.close();
+    // The button is laid out first, so the tabs scroll in what is left of it.
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0 * k;
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let button = ui.button(RichText::new(search).monospace());
+            jump = scaled_hover(button, k, hint("Jump to file", Action::Jump)).clicked();
+            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                egui::ScrollArea::horizontal()
+                    .id_salt("pl-tabs")
+                    .max_height(22.0 * k)
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 2.0 * k;
+                            for (i, p) in app.playlists.iter().enumerate() {
+                                let playing =
+                                    i == app.playing_list && app.state != PlayerState::Stopped;
+                                let text = if playing {
+                                    RichText::new(format!("▸ {}", p.name))
+                                } else {
+                                    RichText::new(&p.name)
+                                };
+                                let resp = widgets::steady_selectable(
+                                    ui,
+                                    i == app.active,
+                                    text.monospace(),
+                                );
+                                if resized && i == app.active {
+                                    resp.scroll_to_me(None);
+                                }
+                                if resp.clicked() {
+                                    switch = Some(i);
+                                }
+                                if resp.double_clicked() {
+                                    action = Some(PromptKind::RenamePlaylist(i));
+                                }
+                                resp.context_menu(|ui| {
+                                    scaled_menu(ui, k, |ui| {
+                                        if ui.button("Rename…").clicked() {
+                                            action = Some(PromptKind::RenamePlaylist(i));
+                                            ui.close();
+                                        }
+                                        if ui.button("Delete").clicked() {
+                                            delete = Some(i);
+                                            ui.close();
+                                        }
+                                    });
+                                });
                             }
-                            if ui.button("Delete").clicked() {
-                                delete = Some(i);
-                                ui.close();
+                            // Not `RichText::color`, which would also paint the hovered "+" in the
+                            // accent.
+                            ui.visuals_mut().widgets.inactive.fg_stroke.color =
+                                Theme::readable(theme.accent, theme.panel, Theme::MARK_CONTRAST);
+                            let new = ui.button(RichText::new("+").monospace());
+                            if scaled_hover(new, k, "New playlist").clicked() {
+                                action = Some(PromptKind::NewPlaylist);
                             }
                         });
                     });
-                }
-                // Not `RichText::color`, which would also paint the hovered "+" in the accent.
-                ui.visuals_mut().widgets.inactive.fg_stroke.color =
-                    Theme::readable(theme.accent, theme.panel, Theme::MARK_CONTRAST);
-                let new = ui.button(RichText::new("+").monospace());
-                if scaled_hover(new, k, "New playlist").clicked() {
-                    action = Some(PromptKind::NewPlaylist);
-                }
             });
         });
+    });
     if let Some(i) = switch {
         app.active = i;
         app.mark_cfg();
     }
     if let Some(i) = delete {
         app.request_confirm(Confirm::DeletePlaylist(i));
+    }
+    if jump {
+        app.open_jump();
     }
     if let Some(kind) = action {
         let text = match &kind {

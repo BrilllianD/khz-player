@@ -82,7 +82,7 @@ src/
   ui/library_select.rs library row selection: stable keys, anchor, cursor, double-click snapshot
   ui/jobs_dialog.rs  Downloads modal: rows, Cancel, tool versions
   ui/about_dialog.rs About modal: version, licence, project link, tool versions, main keys
-  ui/jump_dialog.rs  J: filter current playlist, Enter plays
+  ui/jump_dialog.rs  J or the search button by the tabs: filter current playlist, count all hits, show the first 200; Enter plays
   ui/search.rs       search terms shared by the jump dialog and the library panel
   ui/prompt_dialog.rs text prompt modal, one dialog for every `PromptKind`
   ui/settings.rs     Ctrl+P Modal: section list (Library + clear cover cache, Playback + video toggle, Audio + output device, Appearance + show cover + visualization + interface scale + double size, Downloads), one fn per section
@@ -173,7 +173,7 @@ Main 560×206 (always)
   [seek 540×12]
   [|<][>][||][■][>|] [open]   [shuffle][repeat] [EQ][PL]
 EQ 560×200 (toggle Alt+G / EQ): [ON][AUTO] preamp vslider | 10 vsliders | Presets ComboBox
-Playlist 560×fill min 200, more at large playlist text (toggle Alt+E / PL): tabs [Default][Rock][+]; ScrollArea rows
+Playlist 560×fill min 200, more at large playlist text (toggle Alt+E / PL): tabs [Default][Rock][+] scrolling left of the search button (jump dialog) at the right end; ScrollArea rows
   "1. Artist - Title   3:45"; [ADD v][REM v][SEL v][MISC v][LIST v]  total
 Library SidePanel::right 420 (Alt+L): search, rescan + ProgressBar, Artist > Album > Track tree
 ```

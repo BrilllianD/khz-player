@@ -18,6 +18,8 @@
 - In Jump to file the marked row spans the whole list, a title too long for it ends in "…" and
   shows in full on hover, and the line of keys has the size of the other text. PgDn and PgUp move by
   the rows in view, and a new query brings its first hit into view.
+- A search button at the right of the playlist tabs opens Jump to file. When a search has more than
+  the 200 hits the dialog lists, it says so, as in "200 of 1340 shown".
 
 ## 0.7.1 — 2026-12-28
 

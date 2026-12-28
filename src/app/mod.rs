@@ -88,6 +88,8 @@ pub struct JumpState {
     pub focus: bool,
     /// Rows of the active playlist matching `query`, valid for `hits_key`.
     pub hits: Vec<usize>,
+    /// How many rows match `query` in all, those not in `hits` too; valid for `hits_key`.
+    pub total: usize,
     /// (active playlist, its length, query) `hits` were computed for; `None` forces a recompute.
     pub hits_key: Option<(usize, usize, String)>,
 }

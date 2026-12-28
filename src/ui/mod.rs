@@ -41,6 +41,7 @@ pub struct Icons {
     pub repeat: &'static str,
     pub music: &'static str,
     pub settings: &'static str,
+    pub search: &'static str,
 }
 
 pub fn icons(nerd: bool) -> Icons {
@@ -56,6 +57,7 @@ pub fn icons(nerd: bool) -> Icons {
             repeat: "\u{f01e}",
             music: "\u{f001}",
             settings: "\u{f013}",
+            search: "\u{f002}",
         }
     } else {
         Icons {
@@ -69,6 +71,7 @@ pub fn icons(nerd: bool) -> Icons {
             repeat: "⟳",
             music: "♪",
             settings: "⚙",
+            search: "🔍",
         }
     }
 }
@@ -2880,7 +2883,8 @@ mod tests {
         }
         if window.playlist {
             let playlist = Rect::from_min_max(pos2(0.0, top), pos2(main_w, size.y));
-            let tabs = around(controls(playlist, &[&app.playlists[0].name, "+"], 1));
+            let row = [&app.playlists[0].name, "+", icons.search];
+            let tabs = around(controls(playlist, &row, 1));
             let menus = ["ADD", "REM", "SEL", "MISC", "LIST"];
             let mut footer = controls(playlist, &menus, 1);
             // The list's background: painted before its rows, from margin to margin.
@@ -3069,6 +3073,121 @@ mod tests {
         let found = dialog_texts(found, "Jump to file");
         assert!(!has(&found, "0"), "{found:?}");
         assert!(!has(&found, &long), "{found:?}");
+    }
+
+    #[test]
+    fn jump_says_how_many_hits_are_hidden() {
+        for size in [vec2(MAIN_W, MAIN_H), vec2(280.0, MAIN_H)] {
+            let (mut app, _ports) = strip_app(false, false, "window-jump-count-dl");
+            app.playlists[app.active].add(some_tracks(1340).enumerate().map(|(i, mut t)| {
+                t.title = Some(if i < 200 {
+                    format!("zz {i}")
+                } else {
+                    format!("{i}")
+                });
+                t
+            }));
+            let ctx = themed(&mut app, size, 1.0);
+            app.open_jump();
+            let area = || {
+                ctx.memory(|m| m.area_rect(Id::new("jump")))
+                    .expect("the dialog has an area")
+            };
+
+            settle(&mut app, &ctx, size, Vec::new(), SETTLED);
+            let (all, _, text) = galley(&mut app, &ctx, size, "200 of 1340 shown");
+            let color = text.galley.job.sections[0].format.color;
+            assert_eq!(color, app.theme.text_dim);
+            let (enqueue, ..) = galley(&mut app, &ctx, size, "Enqueue");
+            assert!(enqueue.right() < all.left(), "{enqueue:?} and {all:?}");
+            assert!(
+                (enqueue.center().y - all.center().y).abs() <= 2.0,
+                "{all:?}"
+            );
+            let with_count = area();
+            assert!(with_count.contains_rect(all), "{all:?} in {with_count:?}");
+
+            // Exactly as many hits as are shown.
+            let typed = vec![Event::Text("zz".into())];
+            let found = settle(&mut app, &ctx, size, typed, SETTLED);
+            let found = dialog_texts(found, "Jump to file");
+            assert!(has(&found, "1. zz 0"), "{found:?}");
+            assert!(
+                !found.iter().any(|(t, _)| t.contains(" shown")),
+                "{found:?}"
+            );
+            assert_eq!(area().height(), with_count.height(), "{size:?}");
+
+            let typed = vec![Event::Text("zzz".into())];
+            let found = settle(&mut app, &ctx, size, typed, SETTLED);
+            let found = dialog_texts(found, "Jump to file");
+            assert!(
+                !found.iter().any(|(t, _)| t.contains(" shown")),
+                "{found:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn search_button_stays_beside_the_tabs() {
+        let size = vec2(MAIN_W, 700.0);
+        for lists in [1, 30] {
+            let mut right = None;
+            for text_size in [9.0, 12.0, 24.0] {
+                let at = format!("{lists} lists, text {text_size}");
+                let (mut app, _ports) = strip_app(false, false, "window-search-button-dl");
+                app.playlists = (0..lists)
+                    .map(|i| Playlist::new(format!("list {i:02}")))
+                    .collect();
+                app.active = 0;
+                app.update_cfg(|c| c.playlist_text_size = text_size);
+                let ctx = themed(&mut app, size, 1.0);
+                settle(&mut app, &ctx, size, Vec::new(), SETTLED);
+                let icon = icons(app.nerd_font).search;
+
+                let out = output(&mut app, &ctx, size);
+                let found = painted_texts(&out);
+                let button = box_of(&painted_rects(&out), rect_of(&found, icon));
+                let tab = box_of(&painted_rects(&out), rect_of(&found, "list 00"));
+                let clips: Vec<Rect> = leaf_shapes(&out)
+                    .into_iter()
+                    .filter_map(|(s, clip)| match s {
+                        egui::Shape::Text(t) if t.galley.text().starts_with("list ") => Some(clip),
+                        _ => None,
+                    })
+                    .collect();
+                out.drop_without_applying_deltas();
+
+                assert!(!clips.is_empty(), "{at}");
+                for clip in clips {
+                    assert!(
+                        clip.right() <= button.left(),
+                        "{clip:?} under {button:?}, {at}"
+                    );
+                }
+                assert!(button.right() <= size.x - 8.0, "{button:?}, {at}");
+                let right = *right.get_or_insert(button.right());
+                assert!((button.right() - right).abs() <= 0.5, "{button:?}, {at}");
+                assert!(button.height() <= tab.height() + 0.5, "{button:?}, {at}");
+
+                let hover = vec![Event::PointerMoved(button.center())];
+                let found = settle(&mut app, &ctx, size, hover, 60);
+                assert!(has(&found, "Jump to file (J)"), "{found:?}, {at}");
+
+                assert!(app.ui.modals.jump.is_none(), "{at}");
+                click(&mut app, &ctx, size, button.center());
+                settle(&mut app, &ctx, size, vec![Event::Text("ab".into())], 2);
+                let jump = app.ui.modals.jump.as_ref().expect("the dialog opened");
+                assert_eq!(jump.query, "ab", "{at}");
+            }
+        }
+        let ctx = egui::Context::default();
+        let (app, _ports) = strip_app(false, false, "window-search-glyph-dl");
+        app.theme.apply(&ctx);
+        ctx.run_ui(Default::default(), |_| {})
+            .drop_without_applying_deltas();
+        let font = egui::FontId::monospace(12.0);
+        assert!(ctx.fonts_mut(|f| f.has_glyphs(&font, icons(false).search)));
     }
 
     #[test]

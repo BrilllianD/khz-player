@@ -161,7 +161,7 @@ only the Arch package, with no Docker, from a dirty or untagged tree.
 | `Backspace` | Normal speed (1x) |
 | `Shift+Backspace` | Switch the speed mode: varispeed (pitch follows) or tempo (keeps pitch) |
 | `Tab` `Shift+Tab` | Move keyboard focus through the buttons, EQ sliders and presets; `↑` `↓` move a focused slider, `Space` `Enter` press a focused button; `Esc` or a click returns the keys to the player |
-| `J` | Jump to a track by name |
+| `J` | Jump to a track by name (also the search button at the right of the playlist tabs) |
 | `↑` `↓` `PgUp` `PgDn` `Ctrl+Home` `Ctrl+End` (jump dialog) | Select a track, move by a page, go to the first / last hit |
 | `Q` (playlist or library focused) | Queue / unqueue the selected tracks, or the cursor track when none is selected (played next, in order; Ctrl+Enter in the jump dialog); in the library tree, enqueue the selection |
 | `↑` `↓` (playlist or library focused) | Move the cursor (in the library tree, through the visible lines) |
