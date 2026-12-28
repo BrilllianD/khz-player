@@ -1,11 +1,11 @@
-status: todo
+status: done
 tags:
 - user-request
 - needs-agent
 - ui
 assignee: null
 created: 2026-12-23T14:26:00Z
-updated: 2026-12-28T13:42:34Z
+updated: 2026-12-28T13:42:43Z
 attachments:
 - path: f/slice-15-ux-review.md
   name: slice-15-ux-review.md
@@ -15,3 +15,4 @@ links: []
 related:
 - '225'
 type: feature
+closed: 2026-12-28T13:42:43Z
