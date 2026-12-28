@@ -85,6 +85,8 @@ pub struct UiState {
     pub key_nav: bool,
     /// Rows that fit in the playlist view; written by the panel each frame.
     pub playlist_page_rows: usize,
+    /// The effect on the playlist rows after a removal.
+    pub row_motion: crate::ui::row_motion::Motion,
 }
 
 impl Default for UiState {
@@ -110,6 +112,7 @@ impl Default for UiState {
             library_search_focus: false,
             key_nav: false,
             playlist_page_rows: 1,
+            row_motion: Default::default(),
         }
     }
 }

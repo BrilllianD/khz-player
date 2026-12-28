@@ -633,6 +633,11 @@ fn appearance(app: &mut App, ui: &mut egui::Ui) {
             app.update_cfg(|c| c.double_size = double);
         }
         playlist_text_row(app, ui);
+        let mut effects = app.cfg.row_effects;
+        if row_check(ui, "Playlist row effects", &mut effects) {
+            app.update_cfg(|c| c.row_effects = effects);
+        }
+        hint(ui, "Removed rows fade out and the rest slide up.", dim);
         row(ui, "Frame rate", |ui| {
             let mut fps = app.cfg.animation_fps;
             if ui.add(egui::Slider::new(&mut fps, 10..=60)).changed() {
@@ -966,6 +971,24 @@ mod tests {
             .find(|(t, r)| t == text && (r.center().y - y).abs() < 6.0)
             .unwrap_or_else(|| panic!("no {text} beside {label}: {found:?}"))
             .1
+    }
+
+    #[test]
+    fn row_effects_switch() {
+        let (mut app, _ports) = App::for_test(crate::config::Config::default(), None);
+        let ctx = ctx();
+        appearance_settings(&mut app, &ctx, SCREEN);
+        assert!(app.cfg.row_effects);
+        for on in [false, true] {
+            let found = settings_frame(&mut app, &ctx, SCREEN, Vec::new());
+            let label = find(&found, "Playlist row effects").expect("the row label");
+            // The box starts the control column, where the hint below it starts too.
+            let hint =
+                find(&found, "Removed rows fade out and the rest slide up.").expect("the hint");
+            let at = Pos2::new(hint.left() + 6.0, label.center().y);
+            click(&mut app, &ctx, at);
+            assert_eq!(app.cfg.row_effects, on);
+        }
     }
 
     #[test]

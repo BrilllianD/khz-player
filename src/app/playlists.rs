@@ -1,5 +1,6 @@
 use super::*;
 use crate::job::{self, Terminal};
+use crate::ui::row_motion::Motion;
 
 /// Where the tracks of an add request go.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -154,7 +155,7 @@ impl App {
         self.dead_checks.push(DeadCheck { job, target });
     }
 
-    pub(super) fn handle_dead_events(&mut self) {
+    pub(crate) fn handle_dead_events(&mut self) {
         let mut results = Vec::new();
         let mut lost = 0;
         self.dead_checks.retain_mut(|c| {
@@ -172,8 +173,7 @@ impl App {
             {
                 let removed = pl.remove_paths(&dead);
                 if !removed.is_empty() {
-                    self.record_removal(i, removed);
-                    self.after_playlist_edit();
+                    self.finish_removal(i, removed);
                 }
             }
         }
@@ -424,6 +424,8 @@ impl App {
         if let Some(j) = &mut self.ui.modals.jump {
             j.invalidate();
         }
+        // The rows it was made from are no longer the shown ones.
+        self.ui.row_motion = Motion::default();
         self.mark_cfg();
         self.refresh_prefetch();
     }
@@ -443,8 +445,16 @@ impl App {
             return;
         };
         let removed = f(p);
+        self.finish_removal(i, removed);
+    }
+
+    /// Follows the removal of `removed` from list `i`: undo, the edit, and the effect when the
+    /// rows are on screen.
+    fn finish_removal(&mut self, i: usize, removed: Removed) {
+        let due = !removed.is_empty() && i == self.active && self.cfg.show_playlist;
         self.record_removal(i, removed);
         self.after_playlist_edit();
+        self.ui.row_motion.due = due;
     }
 
     fn record_removal(&mut self, i: usize, removed: Removed) {
@@ -458,6 +468,12 @@ impl App {
         if self.removals.len() > UNDO_DEPTH {
             self.removals.pop_front();
         }
+    }
+
+    /// The removal that undo would take back next, if it was from list `list`.
+    pub fn last_removed(&self, list: usize) -> Option<&Removed> {
+        let last = self.removals.back()?;
+        (last.target == AddTarget::List(list)).then_some(&last.removed)
     }
 
     /// Puts the rows of the last removal back and shows their list. Playback does not change.
@@ -1474,6 +1490,88 @@ mod tests {
 
         app.undo_removal();
         assert_eq!(names(&app, 0), ["dead0.mp3", "live.mp3", "dead2.mp3"]);
+    }
+
+    #[test]
+    fn a_removal_in_the_shown_list_asks_for_the_effect() {
+        let dir = crate::config::test_dir("app-remove-effect");
+        std::fs::write(dir.join("live.mp3"), b"").unwrap();
+        let track = |name: &str| Track::from_path(dir.join(name));
+        // Two lists of three rows, the first with a missing file and a duplicate.
+        let setup = |show: bool| {
+            let mut cfg = Config::default();
+            cfg.video.enabled = false;
+            cfg.show_playlist = show;
+            let (mut app, _ports) = App::for_test(cfg, None);
+            app.playlists = vec![Playlist::new("A"), Playlist::new("B")];
+            for pl in &mut app.playlists {
+                pl.add([track("dead.mp3"), track("live.mp3"), track("live.mp3")]);
+            }
+            app.playlists[0].selected = [0].into();
+            app.playlists[1].selected = [0].into();
+            app
+        };
+        let commands: [fn(&mut App); 6] = [
+            App::remove_selected,
+            |a| a.remove_rows(a.active, Playlist::crop_selected),
+            |a| a.clear_playlist(a.active),
+            |a| a.remove_rows(a.active, Playlist::remove_duplicates),
+            |a| a.remove_rows(a.active, Playlist::remove_duplicate_songs),
+            |a| {
+                a.remove_missing_files(a.active);
+                wait_dead(a);
+            },
+        ];
+        for (i, command) in commands.iter().enumerate() {
+            let mut app = setup(true);
+            // The same tags make the two live rows duplicate songs.
+            for t in &mut app.playlists[0].tracks {
+                t.artist = Some("a".into());
+                t.title = Some(t.path.display().to_string());
+                t.duration_ms = Some(1000);
+            }
+            command(&mut app);
+            assert!(app.playlists[0].len() < 3, "command {i} removed nothing");
+            assert!(app.ui.row_motion.due, "command {i}");
+        }
+
+        // Nothing removed: no effect, though the older undo entry is still there.
+        let mut app = setup(true);
+        app.remove_selected();
+        app.playlists[0].selected.clear();
+        app.remove_selected();
+        assert!(app.last_removed(0).is_some());
+        assert!(!app.ui.row_motion.due);
+
+        let mut app = setup(true);
+        app.remove_rows(1, Playlist::remove_selected);
+        assert!(!app.ui.row_motion.due);
+        app.active = 1;
+        assert!(!app.ui.row_motion.due);
+
+        let mut app = setup(true);
+        app.remove_missing_files(1);
+        wait_dead(&mut app);
+        assert_eq!(app.playlists[1].len(), 2);
+        assert!(!app.ui.row_motion.due);
+
+        let mut app = setup(true);
+        app.remove_selected();
+        app.undo_removal();
+        assert!(!app.ui.row_motion.due);
+
+        let mut app = setup(false);
+        app.remove_selected();
+        assert!(!app.ui.row_motion.due);
+
+        // A report that finds nothing is no edit.
+        let mut app = setup(true);
+        app.remove_missing_files(0);
+        wait_dead(&mut app);
+        app.ui.row_motion.due = true;
+        app.remove_missing_files(0);
+        wait_dead(&mut app);
+        assert!(app.ui.row_motion.due);
     }
 
     #[test]

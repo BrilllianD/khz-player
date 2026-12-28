@@ -8,6 +8,7 @@ use egui::{
     WidgetText, pos2, vec2,
 };
 
+use super::row_motion::{Fade, View};
 use super::widgets;
 use crate::app::{App, Confirm, PromptKind, ScrollMode};
 use crate::audio::PlayerState;
@@ -16,6 +17,9 @@ use crate::dialog::Purpose;
 use crate::library::{Meta, Track, format_duration};
 use crate::playlist::{ClickMods, Playlist, SortKey};
 use crate::theme::{RowState, Theme};
+
+/// Repaint delay while something in the list moves.
+const FRAME: std::time::Duration = std::time::Duration::from_millis(16);
 
 /// Sizes of a playlist row at one text size, all in points.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -322,6 +326,143 @@ fn take_scroll(slot: &mut Option<(usize, ScrollMode)>, n: usize) -> Option<(usiz
     slot.take().filter(|&(row, _)| row < n)
 }
 
+/// What one painted row shows.
+struct RowView<'a> {
+    /// The number before the name, from 1.
+    number: usize,
+    track: &'a Track,
+    state: RowState,
+    cursor: bool,
+    /// The file is missing or failed.
+    muted: bool,
+    /// Place in the queue, from 0.
+    queue: Option<usize>,
+}
+
+/// Paints one row into `rect`; `num_w` is the width of the number column.
+fn paint_row(
+    p: &egui::Painter,
+    rect: Rect,
+    theme: &Theme,
+    m: RowMetrics,
+    num_w: f32,
+    player: PlayerState,
+    row: &RowView,
+) {
+    let font = FontId::monospace(m.font);
+    let current = row.state.current;
+    let ground = widgets::row_ground(p, rect, theme.bg_darker, theme, row.state);
+    let mark = |color| Theme::readable(color, ground, Theme::MARK_CONTRAST);
+    if current {
+        let bar = vec2(m.bar_width(), m.height);
+        let bar = Rect::from_min_size(rect.min, bar);
+        p.rect_filled(bar, 0.0, mark(theme.accent));
+    }
+    if row.cursor {
+        p.rect_stroke(
+            rect,
+            0.0,
+            egui::Stroke::new(1.0, mark(theme.text_dim)),
+            egui::StrokeKind::Inside,
+        );
+    }
+    // A missing or failed file is greyed even when it is the current one.
+    let (color, floor) = if row.muted {
+        (theme.muted, Theme::MARK_CONTRAST)
+    } else if current {
+        (theme.text_bright, Theme::TEXT_CONTRAST)
+    } else {
+        (theme.text, Theme::TEXT_CONTRAST)
+    };
+    let color = Theme::readable(color, ground, floor);
+    let painter = p.with_clip_rect(rect);
+    // Where the number ends; the current row has its mark there instead.
+    let num_end = pos2(rect.left() + num_w - m.font / 2.0, rect.center().y);
+    if current {
+        let side = m.mark_side();
+        let center = num_end - vec2(side / 2.0, 0.0);
+        let square = Rect::from_center_size(center, Vec2::splat(side));
+        play_mark(&painter, square, player, mark(theme.accent));
+    } else {
+        painter.text(
+            num_end,
+            Align2::RIGHT_CENTER,
+            format!("{}.", row.number),
+            font.clone(),
+            mark(theme.text_dim),
+        );
+    }
+    let dur = row
+        .track
+        .duration()
+        .map(format_duration)
+        .unwrap_or_default();
+    let dur_rect = painter.text(
+        pos2(rect.right() - 6.0, rect.center().y),
+        Align2::RIGHT_CENTER,
+        &dur,
+        font.clone(),
+        color,
+    );
+    let mut name_right = dur_rect.left();
+    if let Some(k) = row.queue {
+        let q_rect = painter.text(
+            pos2(dur_rect.left() - 8.0, rect.center().y),
+            Align2::RIGHT_CENTER,
+            format!("[{}]", k + 1),
+            font.clone(),
+            mark(theme.accent),
+        );
+        name_right = q_rect.left();
+    }
+    let name_clip = Rect::from_min_max(
+        pos2(rect.left() + num_w, rect.top()),
+        pos2(name_right - 8.0, rect.bottom()),
+    );
+    painter.with_clip_rect(name_clip).text(
+        pos2(name_clip.left(), rect.center().y),
+        Align2::LEFT_CENTER,
+        row.track.display_name(),
+        font,
+        color,
+    );
+}
+
+/// Paints the ghosts of `fade` into the list content that starts at height `origin`.
+#[expect(clippy::too_many_arguments)]
+fn paint_ghosts(
+    p: &egui::Painter,
+    (x, origin): (egui::Rangef, f32),
+    (fade, left): (&Fade, f32),
+    theme: &Theme,
+    m: RowMetrics,
+    num_w: f32,
+    player: PlayerState,
+    failed: &HashSet<PathBuf>,
+) {
+    for (ghost, y, height) in fade.ghosts(left) {
+        let y = origin + y;
+        let rect = Rect::from_x_y_ranges(x, y..=y + m.height);
+        // The text keeps its size; the closing row cuts it off.
+        let mut p = p.with_clip_rect(Rect::from_x_y_ranges(x, y..=y + height));
+        p.multiply_opacity(left);
+        let row = RowView {
+            number: ghost.old + 1,
+            track: &ghost.track,
+            state: RowState {
+                selected: true,
+                hovered: false,
+                current: false,
+                odd: ghost.old % 2 == 1,
+            },
+            cursor: false,
+            muted: row_muted(&ghost.track, failed),
+            queue: None,
+        };
+        paint_row(&p, rect, theme, m, num_w, player, &row);
+    }
+}
+
 fn rows(app: &mut App, ui: &mut Ui) {
     let theme = app.theme.clone();
     let m = RowMetrics::new(app.cfg.playlist_text_size);
@@ -332,8 +473,71 @@ fn rows(app: &mut App, ui: &mut Ui) {
     let n = app.playlists[active].len();
     let list = list_id(app.playlists[active].id, active);
     let scroll = take_scroll(&mut app.ui.scroll_to, n);
+    // Scroll offset, height and row height of the list as last shown.
+    let view_id = list.with("view");
+    let shown = ui.ctx().data(|d| d.get_temp::<(f32, f32, f32)>(view_id));
+    // The rows of the list as last shown.
+    let count_id = list.with("count");
+    let was = ui.ctx().data(|d| d.get_temp::<usize>(count_id));
+    ui.ctx().data_mut(|d| d.insert_temp(count_id, n));
+    let now = ui.input(|i| i.time);
+    let due = std::mem::take(&mut app.ui.row_motion.due);
+    // Taken out of `app` while painting; put back before the actions, which may end it.
+    let mut fade = app.ui.row_motion.fade.take();
+    let mut starting = false;
+    if !app.cfg.row_effects {
+        fade = None;
+    } else if due
+        && let Some((top, height, row_h)) = shown
+        && let Some(removed) = app.last_removed(active)
+        // Another edit before this frame leaves rows that were never painted.
+        && was == Some(n + removed.rows.len())
+    {
+        let before = View {
+            list,
+            top,
+            height,
+            row_h,
+        };
+        fade = Fade::new(now, before, n, &removed.rows);
+        starting = fade.is_some();
+    }
+    let left = fade.as_ref().and_then(|f| {
+        let top = if starting || n == 0 {
+            f.top()
+        } else {
+            shown.map_or(0.0, |(top, ..)| top)
+        };
+        let view = View {
+            list,
+            top,
+            height: ui.available_height(),
+            row_h: m.height,
+        };
+        f.left(now, view)
+    });
+    if left.is_none() {
+        fade = None;
+    }
     if n == 0 {
         let area = ui.max_rect();
+        if let Some(motion) = fade.as_ref().zip(left) {
+            // All rows left in one removal, so its size is the old row count.
+            let old = app.last_removed(active).map_or(0, |r| r.rows.len());
+            paint_ghosts(
+                &ui.painter().with_clip_rect(area),
+                (area.x_range(), area.top()),
+                motion,
+                &theme,
+                m,
+                m.num_width(old),
+                app.state,
+                &app.failed,
+            );
+            ui.ctx().request_repaint_after(FRAME);
+            app.ui.row_motion.fade = fade;
+            return;
+        }
         let galley = ui.painter().layout(
             "Empty — drop files, press L, or add from the library (Alt+L)".to_owned(),
             FontId::monospace(11.0 * k),
@@ -348,7 +552,6 @@ fn rows(app: &mut App, ui: &mut Ui) {
         return;
     }
     let num_w = m.num_width(n);
-    let font = FontId::monospace(m.font);
     let mut clicked: Option<(usize, egui::Modifiers)> = None;
     let mut play: Option<usize> = None;
     let mut remove_ctx = false;
@@ -380,9 +583,6 @@ fn rows(app: &mut App, ui: &mut Ui) {
         .auto_shrink([false, false])
         // egui's default of 64 points would run the rows over the footer of a low window.
         .min_scrolled_height(0.0);
-    // Scroll offset, height and row height of the list as last shown.
-    let view_id = list.with("view");
-    let shown = ui.ctx().data(|d| d.get_temp::<(f32, f32, f32)>(view_id));
     let mut view = shown.map(|(top, height, _)| (top, height));
     let mut offset = None;
     // After a text size change the window may take its new height frames later (X11). Until
@@ -424,6 +624,19 @@ fn rows(app: &mut App, ui: &mut Ui) {
             keep = Some(row);
         }
     }
+    if let Some(f) = &fade {
+        if offset.is_some() {
+            // A scroll or a rescale shows other rows than the effect was made for.
+            fade = None;
+        } else if starting && shown.is_some_and(|(top, ..)| top != f.top()) {
+            // egui would clamp the offset to the shorter list only after painting.
+            offset = Some(f.top());
+        }
+    }
+    if fade.is_some() {
+        ui.ctx().request_repaint_after(FRAME);
+    }
+    let motion = fade.as_ref().zip(left);
     // The offset the list starts this frame with: any other one at its end is the user's.
     let start = offset.or(shown.map(|(top, ..)| top));
     if let Some(y) = offset {
@@ -434,90 +647,20 @@ fn rows(app: &mut App, ui: &mut Ui) {
     ui.spacing_mut().item_spacing.y = 0.0;
     let out = area.show_rows(ui, m.height, n, |ui, range| {
         let pl = &app.playlists[active];
-        for i in range {
+        // The content starts this far above the first row laid out.
+        let origin = ui.max_rect().top() - range.start as f32 * m.height;
+        let x = ui.max_rect().x_range();
+        let mut hovered: Option<usize> = None;
+        let mut drop_line: Option<f32> = None;
+        // Layout and hit tests, on the resting rows.
+        for i in range.clone() {
             let t = &pl.tracks[i];
             let (_, rect) = ui.allocate_space(vec2(ui.available_width(), m.height));
             let resp = ui.interact(rect, row_id(list, i), Sense::click_and_drag());
             let selected = pl.selected.contains(&i);
-            let current = is_playing_list && pl.current == Some(i);
-            let p = ui.painter();
-            let state = RowState {
-                selected,
-                hovered: resp.hovered(),
-                current,
-                odd: i % 2 == 1,
-            };
-            let ground = widgets::row_ground(p, rect, theme.bg_darker, &theme, state);
-            let mark = |color| Theme::readable(color, ground, Theme::MARK_CONTRAST);
-            if current {
-                let bar = vec2(m.bar_width(), m.height);
-                let bar = Rect::from_min_size(rect.min, bar);
-                p.rect_filled(bar, 0.0, mark(theme.accent));
+            if resp.hovered() {
+                hovered = Some(i);
             }
-            if pl.cursor == Some(i) {
-                p.rect_stroke(
-                    rect,
-                    0.0,
-                    egui::Stroke::new(1.0, mark(theme.text_dim)),
-                    egui::StrokeKind::Inside,
-                );
-            }
-            // A missing or failed file is greyed even when it is the current one.
-            let (color, floor) = if row_muted(t, &app.failed) {
-                (theme.muted, Theme::MARK_CONTRAST)
-            } else if current {
-                (theme.text_bright, Theme::TEXT_CONTRAST)
-            } else {
-                (theme.text, Theme::TEXT_CONTRAST)
-            };
-            let color = Theme::readable(color, ground, floor);
-            let painter = p.with_clip_rect(rect);
-            // Where the number ends; the current row has its mark there instead.
-            let num_end = pos2(rect.left() + num_w - m.font / 2.0, rect.center().y);
-            if current {
-                let side = m.mark_side();
-                let center = num_end - vec2(side / 2.0, 0.0);
-                let square = Rect::from_center_size(center, Vec2::splat(side));
-                play_mark(&painter, square, app.state, mark(theme.accent));
-            } else {
-                painter.text(
-                    num_end,
-                    Align2::RIGHT_CENTER,
-                    format!("{}.", i + 1),
-                    font.clone(),
-                    mark(theme.text_dim),
-                );
-            }
-            let dur = t.duration().map(format_duration).unwrap_or_default();
-            let dur_rect = painter.text(
-                pos2(rect.right() - 6.0, rect.center().y),
-                Align2::RIGHT_CENTER,
-                &dur,
-                font.clone(),
-                color,
-            );
-            let mut name_right = dur_rect.left();
-            if let Some(k) = pl.queue_pos(i) {
-                let q_rect = painter.text(
-                    pos2(dur_rect.left() - 8.0, rect.center().y),
-                    Align2::RIGHT_CENTER,
-                    format!("[{}]", k + 1),
-                    font.clone(),
-                    mark(theme.accent),
-                );
-                name_right = q_rect.left();
-            }
-            let name_clip = Rect::from_min_max(
-                pos2(rect.left() + num_w, rect.top()),
-                pos2(name_right - 8.0, rect.bottom()),
-            );
-            painter.with_clip_rect(name_clip).text(
-                pos2(name_clip.left(), rect.center().y),
-                Align2::LEFT_CENTER,
-                t.display_name(),
-                font.clone(),
-                color,
-            );
             if resp.drag_started() {
                 drag_start = Some(i);
             }
@@ -525,8 +668,7 @@ fn rows(app: &mut App, ui: &mut Ui) {
                 && let Some(pos) = pointer
                 && let Some(gap) = drop_gap_at(pos, i, n, rect, ui.clip_rect())
             {
-                let y = if gap == i { rect.top() } else { rect.bottom() };
-                p.hline(rect.x_range(), y, egui::Stroke::new(2.0, theme.accent));
+                drop_line = Some(if gap == i { rect.top() } else { rect.bottom() });
                 drop_gap = Some(gap);
             }
             if resp.double_clicked() {
@@ -579,6 +721,51 @@ fn rows(app: &mut App, ui: &mut Ui) {
                 });
             });
         }
+        // The painting, from the places the rows are shown at.
+        let mut painter = ui.painter().clone();
+        let mut shown_rows = range;
+        if let Some((f, left)) = motion {
+            paint_ghosts(
+                &painter,
+                (x, origin),
+                (f, left),
+                &theme,
+                m,
+                num_w,
+                app.state,
+                &app.failed,
+            );
+            painter.multiply_opacity(f.opacity(left));
+            shown_rows = f.rows(left);
+        }
+        for i in shown_rows {
+            let t = &pl.tracks[i];
+            let shift = motion.map_or(0.0, |(f, left)| f.shift(i, left));
+            let y = origin + i as f32 * m.height + shift;
+            let rect = Rect::from_x_y_ranges(x, y..=y + m.height);
+            if !rect.intersects(ui.clip_rect()) {
+                continue;
+            }
+            let row = RowView {
+                number: i + 1,
+                track: t,
+                state: RowState {
+                    selected: pl.selected.contains(&i),
+                    hovered: hovered == Some(i),
+                    current: is_playing_list && pl.current == Some(i),
+                    odd: i % 2 == 1,
+                },
+                cursor: pl.cursor == Some(i),
+                muted: row_muted(t, &app.failed),
+                queue: pl.queue_pos(i),
+            };
+            paint_row(&painter, rect, &theme, m, num_w, app.state, &row);
+        }
+        // Last, or a row fill would cover it.
+        if let Some(y) = drop_line {
+            ui.painter()
+                .hline(x, y, egui::Stroke::new(2.0, theme.accent));
+        }
         // Scroll while dragging near the top or bottom edge.
         if dragging && let Some(pos) = pointer {
             let clip = ui.clip_rect();
@@ -599,6 +786,7 @@ fn rows(app: &mut App, ui: &mut Ui) {
         }
         _ => ui.ctx().data_mut(|d| d.remove::<(usize, u64)>(keep_id)),
     }
+    app.ui.row_motion.fade = fade;
 
     if let Some(i) = drag_start {
         let pl = &mut app.playlists[active];
@@ -613,8 +801,7 @@ fn rows(app: &mut App, ui: &mut Ui) {
     if dragging {
         ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
         // Keeps edge scrolling going while the pointer holds still.
-        ui.ctx()
-            .request_repaint_after(std::time::Duration::from_millis(16));
+        ui.ctx().request_repaint_after(FRAME);
         if ui.input(|i| i.pointer.any_released()) {
             ui.ctx().data_mut(|d| d.remove::<bool>(drag_id));
             if let Some(gap) = drop_gap
@@ -1572,6 +1759,8 @@ mod tests {
         shapes: Vec<egui::epaint::ClippedShape>,
         /// Window commands of every frame so far.
         commands: Vec<egui::ViewportCommand>,
+        /// When the last frame asked to be painted again.
+        delay: std::time::Duration,
     }
 
     impl Rig {
@@ -1592,6 +1781,7 @@ mod tests {
                 panel: 400.0,
                 shapes: Vec::new(),
                 commands: Vec::new(),
+                delay: std::time::Duration::MAX,
             };
             rig.settle();
             rig
@@ -1613,6 +1803,7 @@ mod tests {
             let texts = line_boxes(&out);
             self.ink = crate::ui::painted_texts(&out);
             self.shapes = out.shapes.clone();
+            self.delay = out.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
             let sent = out.viewport_output.values().flat_map(|v| &v.commands);
             self.commands.extend(sent.cloned());
             out.drop_without_applying_deltas();
@@ -1775,6 +1966,14 @@ mod tests {
         fn release(&mut self, y: f32) {
             self.frame(vec![button(pos2(212.0, y), false)]);
             self.settle();
+        }
+
+        /// Selects `rows` of the active list and removes them, as Del does.
+        fn remove(&mut self, rows: impl IntoIterator<Item = usize>) {
+            let i = self.app.active;
+            self.app.playlists[i].selected = rows.into_iter().collect();
+            let ctx = self.ctx.clone();
+            self.app.dispatch(&ctx, Action::RemoveSelected);
         }
 
         fn order(&self) -> Vec<usize> {
@@ -3489,6 +3688,309 @@ mod tests {
                 };
                 assert_eq!(two_rows, expected, "{at}");
             }
+        }
+    }
+
+    /// The painted track names of one frame and the height of their centres.
+    fn names(texts: &[(String, Rect)]) -> Vec<(String, f32)> {
+        let name = |t: &str| {
+            t.strip_prefix('t')
+                .is_some_and(|d| d.starts_with(|c: char| c.is_ascii_digit()))
+        };
+        texts
+            .iter()
+            .filter(|(t, _)| name(t))
+            .map(|(t, r)| (t.clone(), r.center().y))
+            .collect()
+    }
+
+    /// The height of the name `name` in one frame.
+    #[track_caller]
+    fn y_of(found: &[(String, f32)], name: &str) -> f32 {
+        let at = found.iter().find(|n| n.0 == name);
+        at.unwrap_or_else(|| panic!("no {name}: {found:?}")).1
+    }
+
+    /// The painted names that no row of the list has: ghosts.
+    fn gone(rig: &Rig, found: &[(String, f32)]) -> Vec<String> {
+        let tracks = &rig.app.playlists[rig.app.active].tracks;
+        let kept: HashSet<String> = tracks.iter().map(Track::display_name).collect();
+        found
+            .iter()
+            .filter(|n| !kept.contains(&n.0))
+            .map(|n| n.0.clone())
+            .collect()
+    }
+
+    /// One frame: every row is on its resting place and no ghost is left.
+    #[track_caller]
+    fn assert_at_rest(rig: &mut Rig, case: &str) {
+        let found = names(&rig.frame(Vec::new()));
+        let (top, offset, h) = (rig.list().0, rig.offset(), band(rig.size()));
+        let tracks = &rig.app.playlists[rig.app.active].tracks;
+        assert!(found.len() > 3, "{case}: {found:?}");
+        for (name, y) in &found {
+            let row = tracks.iter().position(|t| t.display_name() == *name);
+            let row = row.unwrap_or_else(|| panic!("{case}: ghost {name}"));
+            let want = top + (row as f32 + 0.5) * h - offset;
+            assert!(near(*y, want), "{case}: {name} at {y}, not {want}");
+        }
+    }
+
+    /// How opaque the name `name` is painted.
+    #[track_caller]
+    fn alpha(rig: &Rig, name: &str) -> f32 {
+        rig.shapes
+            .iter()
+            .find_map(|c| match &c.shape {
+                egui::Shape::Text(t) if t.galley.text() == name => {
+                    // A painter's opacity is in the glyph colours, not in the text's format.
+                    let color = t.galley.rows[0].visuals.mesh.vertices[0].color;
+                    Some(f32::from(color.a()) / 255.0 * t.opacity_factor)
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("no text {name}"))
+    }
+
+    /// Frames for longer than an effect runs.
+    fn run_out(rig: &mut Rig) {
+        for _ in 0..12 {
+            rig.frame(Vec::new());
+        }
+    }
+
+    #[test]
+    fn removed_rows_fade_and_the_rest_slide() {
+        for size in SIZES {
+            let h = band(size);
+            let mut rig = Rig::new(200, size, 1.0);
+            let before = names(&rig.frame(Vec::new()));
+            rig.remove([3]);
+            let first = names(&rig.frame(Vec::new()));
+            for (name, y) in &before {
+                assert!(near(y_of(&first, name), *y), "{size}: {name} moved");
+            }
+            assert!(rig.delay <= FRAME, "{size}: {:?}", rig.delay);
+            let opaque = alpha(&rig, "t00003");
+            rig.frame(Vec::new());
+            rig.frame(Vec::new());
+            let middle = names(&rig.frame(Vec::new()));
+            for name in ["t00000", "t00001", "t00002"] {
+                assert!(near(y_of(&middle, name), y_of(&before, name)), "{size}");
+            }
+            let (now, old) = (y_of(&middle, "t00004"), y_of(&before, "t00004"));
+            assert!(
+                now < old - 1.0 && now > old - h + 1.0,
+                "{size}: {now} {old}"
+            );
+            assert!(alpha(&rig, "t00003") < opaque * 0.8, "{size}");
+
+            run_out(&mut rig);
+            let mut fresh = Rig::new(200, size, 1.0);
+            fresh.app.playlists[0].tracks.remove(3);
+            fresh.settle();
+            assert_eq!(rig.bands(), fresh.bands(), "size {size}");
+            assert_eq!(rig.delay, std::time::Duration::MAX, "size {size}");
+        }
+    }
+
+    #[test]
+    fn every_command_starts_unmoved() {
+        const ROWS: usize = 200;
+        let dir = crate::config::test_dir("row-motion-missing");
+        for size in SIZES {
+            let h = band(size);
+            for command in ["crop", "duplicates", "songs", "missing", "end"] {
+                let case = format!("{command}, size {size}");
+                let mut rig = Rig::new(ROWS, size, 1.0);
+                if command == "end" {
+                    rig.scroll(ROWS - 1, ScrollMode::Nearest);
+                } else {
+                    rig.wheel(40.4 * h);
+                }
+                let first = rig.full_range().0;
+                // Three above the view and two inside it.
+                let out = match command {
+                    "end" => vec![ROWS - 2, ROWS - 1],
+                    _ => vec![5, 6, 7, first + 1, first + 3],
+                };
+                let tracks = &mut rig.app.playlists[0].tracks;
+                match command {
+                    "duplicates" => {
+                        for &i in &out {
+                            tracks[i].path = tracks[0].path.clone();
+                        }
+                    }
+                    "songs" => {
+                        for t in tracks.iter_mut() {
+                            t.artist = Some(String::new());
+                        }
+                        for &i in &out {
+                            // The same title with a space, a name no kept row has.
+                            tracks[i].title = Some("t00000 ".into());
+                        }
+                    }
+                    "missing" => {
+                        for (i, t) in tracks.iter_mut().enumerate() {
+                            t.path = dir.join(format!("{i}.mp3"));
+                            if out.contains(&i) {
+                                let _ = std::fs::remove_file(&t.path);
+                            } else {
+                                std::fs::write(&t.path, b"").unwrap();
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                let before = names(&rig.frame(Vec::new()));
+                match command {
+                    "crop" => {
+                        rig.app.playlists[0].selected =
+                            (0..ROWS).filter(|i| !out.contains(i)).collect();
+                        rig.app.remove_rows(0, Playlist::crop_selected);
+                    }
+                    "duplicates" => rig.app.remove_rows(0, Playlist::remove_duplicates),
+                    "songs" => rig.app.remove_rows(0, Playlist::remove_duplicate_songs),
+                    "missing" => {
+                        rig.app.remove_missing_files(0);
+                        let start = std::time::Instant::now();
+                        while rig.app.playlists[0].len() == ROWS {
+                            assert!(start.elapsed().as_secs() < 5, "{case}: no report");
+                            std::thread::sleep(std::time::Duration::from_millis(5));
+                            rig.app.handle_dead_events();
+                        }
+                    }
+                    _ => rig.remove(out.clone()),
+                }
+                assert_eq!(rig.app.playlists[0].len(), ROWS - out.len(), "{case}");
+                let started = names(&rig.frame(Vec::new()));
+                // By name and place: the duplicate songs share one name.
+                for (name, y) in &before {
+                    let kept = started.iter().any(|n| n.0 == *name && near(n.1, *y));
+                    assert!(kept, "{case}: {name} moved from {y}: {started:?}");
+                }
+                run_out(&mut rig);
+                assert_at_rest(&mut rig, &case);
+            }
+
+            let mut rig = Rig::new(ROWS, size, 1.0);
+            let before = names(&rig.frame(Vec::new()));
+            rig.app.clear_playlist(0);
+            let started = rig.frame(Vec::new());
+            let empty = |texts: &[(String, Rect)]| texts.iter().any(|t| t.0.starts_with("Empty"));
+            assert!(!empty(&started), "size {size}: the hint over the ghosts");
+            let started = names(&started);
+            for (name, y) in &before {
+                assert!(near(y_of(&started, name), *y), "size {size}: {name}");
+            }
+            run_out(&mut rig);
+            let after = rig.frame(Vec::new());
+            assert!(empty(&after), "size {size}: {after:?}");
+            assert_eq!(names(&after), [], "size {size}");
+        }
+    }
+
+    #[test]
+    fn far_removal_brightens_in_place() {
+        for size in SIZES {
+            let mut rig = Rig::new(1000, size, 1.0);
+            rig.scroll(500, ScrollMode::Nearest);
+            rig.remove(0..300);
+            assert_at_rest(&mut rig, &format!("far, size {size}"));
+            let shown = names(&rig.ink);
+            let name = shown[shown.len() / 2].0.clone();
+            let pale = alpha(&rig, &name);
+            run_out(&mut rig);
+            assert!(pale < alpha(&rig, &name) * 0.5, "size {size}: {pale}");
+        }
+    }
+
+    #[test]
+    fn the_effect_ends_when_the_view_changes() {
+        for size in SIZES {
+            for change in ["undo", "tab", "text", "height", "wheel", "scroll", "sort"] {
+                let case = format!("{change}, size {size}");
+                let mut rig = Rig::new(200, size, 1.0);
+                let mut second = Playlist::new("Second");
+                second.tracks = numbered(200);
+                rig.app.playlists.push(second);
+                rig.settle();
+                rig.remove([3]);
+                let started = names(&rig.frame(Vec::new()));
+                assert_eq!(gone(&rig, &started), ["t00003"], "{case}");
+                match change {
+                    "undo" => rig.app.undo_removal(),
+                    "tab" => {
+                        rig.app.active = 1;
+                        rig.frame(Vec::new());
+                        rig.app.active = 0;
+                    }
+                    "text" => {
+                        let ctx = rig.ctx.clone();
+                        let other = if size == 12.0 { 9.0 } else { 12.0 };
+                        rig.app.set_playlist_text_size(&ctx, other);
+                    }
+                    "height" => rig.panel = 460.0,
+                    "wheel" => {
+                        let pos = pos2(200.0, rig.list().1 - 40.0);
+                        rig.frame(vec![egui::Event::PointerMoved(pos)]);
+                        rig.frame(vec![egui::Event::MouseWheel {
+                            unit: egui::MouseWheelUnit::Point,
+                            delta: vec2(0.0, -100.0),
+                            phase: egui::TouchPhase::Move,
+                            modifiers: egui::Modifiers::NONE,
+                        }]);
+                    }
+                    "scroll" => rig.app.ui.scroll_to = Some((150, ScrollMode::Nearest)),
+                    _ => rig.app.edit_playlist(0, |p| p.sort(SortKey::Path)),
+                }
+                rig.frame(Vec::new());
+                if change == "wheel" {
+                    // Away from the rows: a hover is no part of this test.
+                    rig.frame(vec![egui::Event::PointerGone]);
+                }
+                assert_at_rest(&mut rig, &case);
+                assert!(rig.app.ui.row_motion.fade.is_none(), "{case}");
+            }
+
+            // A second removal in the middle of a first starts from the resting rows.
+            let mut rig = Rig::new(200, size, 1.0);
+            rig.remove([3]);
+            rig.frame(Vec::new());
+            rig.frame(Vec::new());
+            rig.remove([4]);
+            let second = names(&rig.frame(Vec::new()));
+            assert_eq!(gone(&rig, &second), ["t00005"], "size {size}");
+
+            let mut rig = Rig::new(200, size, 1.0);
+            rig.remove([3]);
+            rig.remove([4]);
+            assert_at_rest(&mut rig, &format!("two removals, size {size}"));
+        }
+    }
+
+    #[test]
+    fn row_effects_off() {
+        for size in SIZES {
+            let off = |rig: &mut Rig, case: &str| {
+                assert_at_rest(rig, case);
+                assert_eq!(rig.delay, std::time::Duration::MAX, "{case}");
+            };
+            let mut rig = Rig::new(200, size, 1.0);
+            rig.app.update_cfg(|c| c.row_effects = false);
+            rig.settle();
+            rig.remove([3]);
+            off(&mut rig, &format!("off, size {size}"));
+
+            rig.app.update_cfg(|c| c.row_effects = true);
+            rig.remove([3]);
+            let started = names(&rig.frame(Vec::new()));
+            assert_eq!(gone(&rig, &started), ["t00004"], "size {size}");
+            rig.app.update_cfg(|c| c.row_effects = false);
+            off(&mut rig, &format!("turned off, size {size}"));
+            rig.app.update_cfg(|c| c.row_effects = true);
+            off(&mut rig, &format!("turned on again, size {size}"));
         }
     }
 }

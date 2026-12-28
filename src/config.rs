@@ -235,6 +235,8 @@ pub struct Config {
     pub ui_scale: f32,
     /// Playlist text size in points, before the interface scale.
     pub playlist_text_size: f32,
+    /// Short effects on playlist rows (Settings, Appearance).
+    pub row_effects: bool,
     /// The interface at twice `ui_scale` (Ctrl+D).
     pub double_size: bool,
     /// Output device as a cpal `DeviceId` string (`pulseaudio:<sink>`); None = system default.
@@ -282,6 +284,7 @@ impl Default for Config {
             library_sort_desc: false,
             ui_scale: 1.0,
             playlist_text_size: PLAYLIST_TEXT_DEFAULT,
+            row_effects: true,
             double_size: false,
             output_device: None,
             eq: EqConfig::default(),
@@ -1056,6 +1059,7 @@ mod tests {
             "replaygain.mode",
             "replaygain.preamp_db",
             "replaygain.untagged_db",
+            "row_effects",
             "show_cover",
             "show_eq",
             "show_library",
@@ -1126,6 +1130,7 @@ mod tests {
             library_sort_desc: true,
             ui_scale: 1.15,
             playlist_text_size: 15.0,
+            row_effects: false,
             double_size: true,
             output_device: Some("pulseaudio:x".into()),
             eq: EqConfig {

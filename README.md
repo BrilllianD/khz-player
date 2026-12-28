@@ -272,6 +272,8 @@ Useful keys in `config.toml`:
 - `playlist_text_size`: text size of the playlist (rows, tabs, footer, and the menus, tooltips and
   name, path and download prompts) in points, `9` to `24` (default `12`); also in Settings >
   Appearance, where `Reset` returns to `12`. The interface scale multiplies it. Above `15` the playlist's least height grows, up to `312` points at `24`.
+- `row_effects`: `true` (default) fades removed playlist rows out while the rest slide up;
+  `false` removes them at once. Also in Settings > Appearance.
 - `speed`: playback speed, `0.5` to `2.0` in steps of `0.05` (default `1.0`); kept
   across tracks and restarts.
 - `speed_mode`: `"varispeed"` (default) resamples, so the pitch follows the speed;

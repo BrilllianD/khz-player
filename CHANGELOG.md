@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Rows removed from a playlist (Del, crop, clear, missing files, duplicates) fade out while the
+  rest slide up. "Playlist row effects" in Settings, Appearance turns this off (`row_effects` in
+  `config.toml`).
+
 ## 0.7.0 — 2026-12-28
 
 - `F1` or a click on the version in the title bar opens an About window with the version, the

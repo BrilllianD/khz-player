@@ -10,6 +10,7 @@ pub mod library_select;
 pub mod main_panel;
 pub mod playlist_panel;
 pub mod prompt_dialog;
+pub mod row_motion;
 pub mod search;
 pub mod settings;
 pub mod widgets;
