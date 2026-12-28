@@ -8,7 +8,7 @@ use egui::{
     WidgetText, pos2, vec2,
 };
 
-use super::row_motion::{Fade, View};
+use super::row_motion::{self, Fade, View};
 use super::widgets;
 use crate::app::{App, Confirm, PromptKind, ScrollMode};
 use crate::audio::PlayerState;
@@ -20,6 +20,10 @@ use crate::theme::{RowState, Theme};
 
 /// Repaint delay while something in the list moves.
 const FRAME: std::time::Duration = std::time::Duration::from_millis(16);
+/// How much larger the cursor row is painted after a key moved the cursor.
+const LENS_SCALE: f32 = 1.25;
+/// Seconds the row stays that large after the last move.
+const LENS_HOLD: f64 = 0.4;
 
 /// Sizes of a playlist row at one text size, all in points.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -519,6 +523,48 @@ fn rows(app: &mut App, ui: &mut Ui) {
     if left.is_none() {
         fade = None;
     }
+    // The magnified cursor row, kept as `(row, rows, start, pass)`; `lens` is its row and
+    // the font size it has now.
+    let lens_id = list.with("lens");
+    let pass = ui.ctx().cumulative_pass_nr();
+    let held = match app.ui.cursor_moved.take() {
+        Some(row) => Some((row, n, now)),
+        // A list that was not painted in the last pass has lost its lens.
+        None => ui
+            .ctx()
+            .data(|d| d.get_temp::<(usize, usize, f64, u64)>(lens_id))
+            .filter(|&(.., last)| last + 1 == pass)
+            .map(|(row, rows, start, _)| (row, rows, start)),
+    };
+    let cursor = app.playlists[active].cursor;
+    let pressed = ui.input(|i| i.pointer.any_pressed());
+    let lens = held
+        .filter(|&(row, rows, _)| {
+            app.cfg.row_effects && rows == n && cursor == Some(row) && !pressed
+        })
+        .and_then(|(row, _, start)| {
+            let age = now - start;
+            let grown = (LENS_SCALE - 1.0) * row_motion::left(age - LENS_HOLD);
+            let size = (m.font * (1.0 + grown)).round();
+            (size > m.font.round()).then_some((row, start, age, size))
+        });
+    match lens {
+        Some((row, start, age, _)) => {
+            ui.ctx()
+                .data_mut(|d| d.insert_temp(lens_id, (row, n, start, pass)));
+            // One wake-up ends the pause; only the return is animated.
+            let wait = if age < LENS_HOLD {
+                std::time::Duration::from_secs_f64(LENS_HOLD - age)
+            } else {
+                FRAME
+            };
+            ui.ctx().request_repaint_after(wait);
+        }
+        None => ui
+            .ctx()
+            .data_mut(|d| d.remove::<(usize, usize, f64, u64)>(lens_id)),
+    }
+    let lens = lens.map(|(row, .., size)| (row, size));
     if n == 0 {
         let area = ui.max_rect();
         if let Some(motion) = fade.as_ref().zip(left) {
@@ -588,7 +634,6 @@ fn rows(app: &mut App, ui: &mut Ui) {
     // After a text size change the window may take its new height frames later (X11). Until
     // it has, keep `(row, pass)`: the row to show again when the list height changes.
     let keep_id = list.with("keep");
-    let pass = ui.ctx().cumulative_pass_nr();
     let mut keep = ui
         .ctx()
         .data(|d| d.get_temp::<(usize, u64)>(keep_id))
@@ -738,6 +783,8 @@ fn rows(app: &mut App, ui: &mut Ui) {
             painter.multiply_opacity(f.opacity(left));
             shown_rows = f.rows(left);
         }
+        // Where the row to magnify was painted, and what it showed.
+        let mut magnified = None;
         for i in shown_rows {
             let t = &pl.tracks[i];
             let shift = motion.map_or(0.0, |(f, left)| f.shift(i, left));
@@ -760,6 +807,25 @@ fn rows(app: &mut App, ui: &mut Ui) {
                 queue: pl.queue_pos(i),
             };
             paint_row(&painter, rect, &theme, m, num_w, app.state, &row);
+            if let Some((_, size)) = lens.filter(|&(at, _)| at == i) {
+                magnified = Some((rect, row, size));
+            }
+        }
+        // Over its neighbours, and only painted: hits stay with the resting rows.
+        if let Some((rect, row, size)) = magnified {
+            let large = RowMetrics::new(size);
+            let clip = ui.clip_rect();
+            let seen = rect.bottom() > clip.top() && rect.top() < clip.bottom();
+            if seen && clip.height() >= large.height {
+                let top = (rect.center().y - large.height / 2.0)
+                    .min(clip.bottom() - large.height)
+                    .max(clip.top());
+                let rect = Rect::from_x_y_ranges(x, top..=top + large.height);
+                // The row fills are translucent: the neighbours would show through.
+                ui.painter().rect_filled(rect, 0.0, theme.bg_darker);
+                let num_w = large.num_width(n);
+                paint_row(&painter, rect, &theme, large, num_w, app.state, &row);
+            }
         }
         // Last, or a row fill would cover it.
         if let Some(y) = drop_line {
@@ -3991,6 +4057,239 @@ mod tests {
             off(&mut rig, &format!("turned off, size {size}"));
             rig.app.update_cfg(|c| c.row_effects = true);
             off(&mut rig, &format!("turned on again, size {size}"));
+        }
+    }
+
+    /// Font size at a magnified text size, and the height of such a row, written out.
+    fn large(size: f32) -> (f32, f32) {
+        match size as u32 {
+            9 => (11.0, 16.0),
+            12 => (15.0, 21.0),
+            24 => (30.0, 43.0),
+            _ => panic!("no literal lens for {size}"),
+        }
+    }
+
+    /// Font sizes the text `name` was painted with in the last frame, in paint order.
+    fn fonts(rig: &Rig, name: &str) -> Vec<f32> {
+        rig.shapes
+            .iter()
+            .filter_map(|c| match &c.shape {
+                egui::Shape::Text(t) if t.galley.text() == name => {
+                    Some(t.galley.job.sections[0].format.font_id.size)
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The fills of magnified rows in the last frame.
+    fn lenses(rig: &Rig) -> Vec<Rect> {
+        let list = rig.background();
+        rig.shapes
+            .iter()
+            .filter_map(|c| match &c.shape {
+                egui::Shape::Rect(r)
+                    if r.fill == rig.app.theme.bg_darker
+                        && r.rect.width() > 0.8 * list.width()
+                        && (r.rect.height() - large(rig.size()).1).abs() < 0.5 =>
+                {
+                    Some(r.rect)
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn press_key(rig: &mut Rig, mv: Move) {
+        let ctx = rig.ctx.clone();
+        rig.app.dispatch(&ctx, Action::Cursor(mv, false));
+    }
+
+    /// A list at rest with the cursor on `row`.
+    fn with_cursor(size: f32, row: usize) -> Rig {
+        let mut rig = Rig::new(200, size, 1.0);
+        rig.app.playlists[0].cursor = Some(row);
+        rig.settle();
+        rig
+    }
+
+    /// Frames for 0.6 s: past the pause and the return.
+    fn lens_over(rig: &mut Rig) {
+        for _ in 0..36 {
+            rig.frame(Vec::new());
+        }
+    }
+
+    #[test]
+    fn cursor_row_is_magnified_after_a_key() {
+        let others = |rig: &mut Rig| {
+            let mut rows = rig.bands();
+            rows.retain(|r| r.0 != 4);
+            rows
+        };
+        for size in SIZES {
+            let big = large(size).0;
+            let mut rig = with_cursor(size, 3);
+            let before = others(&mut rig);
+            press_key(&mut rig, Move::By(1));
+            assert_eq!(others(&mut rig), before, "size {size}");
+            assert_eq!(fonts(&rig, "t00004"), [size, big], "size {size}");
+            assert_eq!(fonts(&rig, "t00003"), [size], "size {size}");
+            assert_eq!(lenses(&rig).len(), 1, "size {size}");
+            lens_over(&mut rig);
+            assert_eq!(fonts(&rig, "t00004"), [size], "size {size}");
+            assert!(lenses(&rig).is_empty(), "size {size}");
+
+            // A held key: each move starts the pause again.
+            for _ in 0..10 {
+                press_key(&mut rig, Move::By(1));
+                for _ in 0..5 {
+                    rig.frame(Vec::new());
+                }
+            }
+            assert_eq!(lenses(&rig).len(), 1, "held, size {size}");
+            assert_eq!(fonts(&rig, "t00014"), [size, big], "held, size {size}");
+            assert_eq!(fonts(&rig, "t00013"), [size], "held, size {size}");
+
+            // While removed rows close above it, the lens moves with its row.
+            let mut rig = with_cursor(size, 3);
+            rig.remove([1]);
+            rig.frame(Vec::new());
+            rig.frame(Vec::new());
+            // Index 3 holds `t00004` now, and the key goes on to `t00005`.
+            rig.app.playlists[0].cursor = Some(3);
+            press_key(&mut rig, Move::By(1));
+            let found = names(&rig.frame(Vec::new()));
+            let at: Vec<f32> = found
+                .iter()
+                .filter(|n| n.0 == "t00005")
+                .map(|n| n.1)
+                .collect();
+            let rest = rig.list().0 + 4.5 * band(size);
+            assert!(at.len() == 2 && near(at[0], at[1]), "size {size}: {at:?}");
+            assert!(at[0] > rest + 1.0, "size {size}: {at:?} {rest}");
+
+            let mut rig = with_cursor(size, 3);
+            rig.app.update_cfg(|c| c.row_effects = false);
+            rig.settle();
+            press_key(&mut rig, Move::By(1));
+            rig.frame(Vec::new());
+            assert_eq!(fonts(&rig, "t00004"), [size], "off, size {size}");
+            assert!(lenses(&rig).is_empty(), "off, size {size}");
+            assert_eq!(rig.delay, std::time::Duration::MAX, "off, size {size}");
+        }
+    }
+
+    #[test]
+    fn magnifier_stays_in_the_list() {
+        for size in SIZES {
+            for scrolled in [false, true] {
+                let mut rig = Rig::new(200, size, 1.0);
+                if scrolled {
+                    rig.wheel(10.4 * band(size));
+                }
+                let (first, last) = rig.full_range();
+                // Onto the first and the last row in view, without a scroll.
+                for (from, mv, to) in [(first + 1, -1, first), (last - 1, 1, last)] {
+                    let case = format!("row {to}, size {size}, scrolled {scrolled}");
+                    rig.app.playlists[0].cursor = Some(from);
+                    press_key(&mut rig, Move::By(mv));
+                    rig.frame(Vec::new());
+                    let found = lenses(&rig);
+                    assert_eq!(found.len(), 1, "{case}");
+                    let (lens, back, list) = (found[0], rig.background(), rig.list());
+                    assert!(back.expand(0.5).contains_rect(lens), "{case}: {lens:?}");
+                    assert!(
+                        lens.top() >= list.0 - 0.5 && lens.bottom() <= list.1 + 0.5,
+                        "{case}: {lens:?} {list:?}"
+                    );
+                }
+                // The move scrolls: the row at the edge is enlarged inward.
+                let (_, last) = rig.full_range();
+                rig.app.playlists[0].cursor = Some(last);
+                press_key(&mut rig, Move::By(1));
+                rig.frame(Vec::new());
+                rig.frame(Vec::new());
+                let (lens, list) = (lenses(&rig), rig.list());
+                assert_eq!(lens.len(), 1, "scrolls, size {size}");
+                assert!(
+                    near(lens[0].bottom(), list.1),
+                    "size {size}: {lens:?} {list:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn magnifier_takes_no_clicks() {
+        for size in SIZES {
+            for (above, row) in [(true, 3), (false, 5)] {
+                let mut rig = with_cursor(size, 3);
+                let (top, bottom) = rig.inside(4);
+                press_key(&mut rig, Move::By(1));
+                rig.frame(Vec::new());
+                let y = if above { top - 1.0 } else { bottom + 1.0 };
+                let pos = pos2(200.0, y);
+                assert!(lenses(&rig)[0].contains(pos), "size {size}: {y}");
+                rig.frame(vec![egui::Event::PointerMoved(pos)]);
+                rig.frame(vec![button(pos, true)]);
+                assert!(lenses(&rig).is_empty(), "size {size}: at the press");
+                rig.frame(vec![button(pos, false)]);
+                assert_eq!(rig.app.playlists[0].cursor, Some(row), "size {size}");
+                rig.frame(Vec::new());
+                assert!(lenses(&rig).is_empty(), "size {size}: after the click");
+            }
+        }
+    }
+
+    #[test]
+    fn magnifier_goes_with_its_reason() {
+        for size in SIZES {
+            for reason in ["removal", "added track", "tab switch", "switch off"] {
+                let case = format!("{reason}, size {size}");
+                let mut rig = with_cursor(size, 3);
+                rig.app.playlists.push(Playlist::new("Other"));
+                press_key(&mut rig, Move::By(1));
+                rig.frame(Vec::new());
+                assert_eq!(lenses(&rig).len(), 1, "{case}");
+                match reason {
+                    "removal" => rig.remove([10]),
+                    "added track" => rig.app.edit_playlist(0, |p| p.add(numbered(1))),
+                    "tab switch" => rig.app.active = 1,
+                    _ => rig.app.update_cfg(|c| c.row_effects = false),
+                }
+                rig.frame(Vec::new());
+                assert!(lenses(&rig).is_empty(), "{case}");
+                if reason == "tab switch" {
+                    rig.app.active = 0;
+                    rig.frame(Vec::new());
+                    assert!(lenses(&rig).is_empty(), "back, {case}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn magnifier_lets_the_window_sleep() {
+        for size in SIZES {
+            let mut rig = with_cursor(size, 3);
+            press_key(&mut rig, Move::By(1));
+            rig.frame(Vec::new());
+            rig.frame(Vec::new());
+            rig.frame(Vec::new());
+            let held = rig.delay;
+            assert!(
+                held > std::time::Duration::from_millis(200) && held.as_secs() == 0,
+                "size {size}: {held:?}"
+            );
+            // 0.45 s after the key: on the way back.
+            for _ in 0..25 {
+                rig.frame(Vec::new());
+            }
+            assert!(rig.delay <= FRAME, "size {size}: {:?}", rig.delay);
+            lens_over(&mut rig);
+            assert_eq!(rig.delay, std::time::Duration::MAX, "size {size}");
         }
     }
 }

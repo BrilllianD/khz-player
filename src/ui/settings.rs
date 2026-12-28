@@ -637,7 +637,12 @@ fn appearance(app: &mut App, ui: &mut egui::Ui) {
         if row_check(ui, "Playlist row effects", &mut effects) {
             app.update_cfg(|c| c.row_effects = effects);
         }
-        hint(ui, "Removed rows fade out and the rest slide up.", dim);
+        hint(
+            ui,
+            "Removed rows fade out and the rest slide up. \
+             A keyboard move enlarges the row under the cursor.",
+            dim,
+        );
         row(ui, "Frame rate", |ui| {
             let mut fps = app.cfg.animation_fps;
             if ui.add(egui::Slider::new(&mut fps, 10..=60)).changed() {
@@ -983,8 +988,12 @@ mod tests {
             let found = settings_frame(&mut app, &ctx, SCREEN, Vec::new());
             let label = find(&found, "Playlist row effects").expect("the row label");
             // The box starts the control column, where the hint below it starts too.
-            let hint =
-                find(&found, "Removed rows fade out and the rest slide up.").expect("the hint");
+            let hint = find(
+                &found,
+                "Removed rows fade out and the rest slide up. \
+                 A keyboard move enlarges the row under the cursor.",
+            )
+            .expect("the hint");
             let at = Pos2::new(hint.left() + 6.0, label.center().y);
             click(&mut app, &ctx, at);
             assert_eq!(app.cfg.row_effects, on);

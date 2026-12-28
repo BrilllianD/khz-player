@@ -5,6 +5,7 @@
 - Rows removed from a playlist (Del, crop, clear, missing files, duplicates) fade out while the
   rest slide up. "Playlist row effects" in Settings, Appearance turns this off (`row_effects` in
   `config.toml`).
+- Moving through the playlist with the keyboard briefly enlarges the row under the cursor.
 
 ## 0.7.0 — 2026-12-28
 

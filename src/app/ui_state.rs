@@ -87,6 +87,8 @@ pub struct UiState {
     pub playlist_page_rows: usize,
     /// The effect on the playlist rows after a removal.
     pub row_motion: crate::ui::row_motion::Motion,
+    /// A key just moved the playlist cursor to this row.
+    pub cursor_moved: Option<usize>,
 }
 
 impl Default for UiState {
@@ -113,6 +115,7 @@ impl Default for UiState {
             key_nav: false,
             playlist_page_rows: 1,
             row_motion: Default::default(),
+            cursor_moved: None,
         }
     }
 }

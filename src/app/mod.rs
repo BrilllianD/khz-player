@@ -766,8 +766,14 @@ impl App {
             }
             Action::Cursor(mv, extend) => {
                 let rows = self.ui.playlist_page_rows;
-                if let Some(c) = self.playlists[self.active].move_cursor(mv, rows, extend) {
+                let pl = &mut self.playlists[self.active];
+                let from = pl.cursor;
+                if let Some(c) = pl.move_cursor(mv, rows, extend) {
                     self.ui.scroll_to = Some((c, ScrollMode::Nearest));
+                    // A hidden list would magnify the row only when it is shown again.
+                    if from != Some(c) && self.cfg.show_playlist {
+                        self.ui.cursor_moved = Some(c);
+                    }
                 }
             }
             Action::MoveSelected(dir) => {
@@ -1417,6 +1423,38 @@ mod tests {
         assert_eq!(app.playlists[app.active].cursor, Some(0));
         assert_eq!(app.ui.scroll_to, Some((0, ScrollMode::Nearest)));
         assert_eq!(app.ui.library_cache.sel.tracks(&app.ui.library_cache), [2]);
+    }
+
+    #[test]
+    fn only_a_key_that_moves_the_cursor_magnifies() {
+        let (mut app, _ports) = App::for_test(Config::default(), None);
+        app.playlists[app.active].add(vec![lib_track("A"), lib_track("B"), lib_track("C")]);
+        let ctx = app.ctx.clone();
+        let down = Action::Cursor(Move::By(1), false);
+
+        app.dispatch(&ctx, down);
+        assert_eq!(app.ui.cursor_moved.take(), Some(0), "from no cursor");
+        app.dispatch(&ctx, down);
+        assert_eq!(app.ui.cursor_moved.take(), Some(1), "from row 0");
+        app.dispatch(&ctx, down);
+        app.ui.cursor_moved = None;
+        app.dispatch(&ctx, down);
+        assert_eq!(app.ui.cursor_moved, None, "Down on the last row");
+
+        app.dispatch(&ctx, Action::MoveSelected(-1));
+        assert_eq!(app.ui.cursor_moved, None, "rows moved");
+        app.dispatch(&ctx, Action::RemoveSelected);
+        assert_eq!(app.ui.cursor_moved, None, "removal");
+        app.dispatch(&ctx, Action::UndoRemove);
+        assert_eq!(app.ui.cursor_moved, None, "undo");
+
+        app.ui.library_focus = true;
+        app.route_key(&ctx, Action::Cursor(Move::First, false));
+        assert_eq!(app.ui.cursor_moved, None, "the tree took the key");
+
+        app.cfg.show_playlist = false;
+        app.dispatch(&ctx, Action::Cursor(Move::Last, false));
+        assert_eq!(app.ui.cursor_moved, None, "hidden list");
     }
 
     #[test]
