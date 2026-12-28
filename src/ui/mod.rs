@@ -65,7 +65,7 @@ pub fn icons(nerd: bool) -> Icons {
             stop: "⏹",
             next: "⏭",
             eject: "⏏",
-            shuffle: "⤨",
+            shuffle: "🔀",
             repeat: "⟳",
             music: "♪",
             settings: "⚙",
@@ -808,6 +808,166 @@ mod tests {
         frame(&mut app, 0.1, vec![button(pos, true)]);
         frame(&mut app, 0.1, vec![button(pos, false)]);
         assert_ne!(app.cfg.volume, before);
+    }
+
+    /// One frame of a main panel `width` points wide: the rectangle of every control below the
+    /// title strip and of each info label, named by the text it shows.
+    fn main_controls(app: &mut App, ctx: &egui::Context, width: f32) -> Vec<(String, Rect)> {
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, MAIN_H))),
+            ..Default::default()
+        };
+        let mut widgets = Vec::new();
+        let out = ctx.run_ui(input, |ui| {
+            main_panel::show(app, ui);
+            ui.ctx().viewport(|v| {
+                for layer in v.this_pass.widgets.layer_ids() {
+                    for w in v.this_pass.widgets.get_layer(layer) {
+                        if (w.sense.senses_click() || w.sense.senses_drag())
+                            && w.rect.center().y > main_panel::TITLE_H
+                        {
+                            widgets.push(w.rect);
+                        }
+                    }
+                }
+            });
+        });
+        let texts = painted_texts(&out);
+        out.drop_without_applying_deltas();
+        let mut found: Vec<(String, Rect)> = widgets
+            .into_iter()
+            .map(|w| {
+                // The LCD also shows the glyph of the state: its own box is wider than a button.
+                let off = |r: &Rect| (r.center() - w.center()).length();
+                let name = texts
+                    .iter()
+                    .filter(|(_, r)| w.width() <= 120.0 && w.contains(r.center()))
+                    .min_by(|(_, a), (_, b)| off(a).total_cmp(&off(b)));
+                (name.map_or(String::new(), |(t, _)| t.clone()), w)
+            })
+            .collect();
+        for (t, r) in &texts {
+            let info = t.ends_with(" kbps") || t.ends_with(" kHz") || t == "stereo" || t == "mono";
+            if info && r.center().y > main_panel::TITLE_H {
+                found.push((t.clone(), *r));
+            }
+        }
+        found
+    }
+
+    #[test]
+    fn no_control_covers_another() {
+        use crate::playlist::Repeat;
+
+        let mut widths: Vec<f32> = (280..=560).step_by(5).map(|w| w as f32).collect();
+        widths.push(386.0);
+        for nerd in [false, true] {
+            let mut cfg = Config::default();
+            cfg.video.enabled = false;
+            let (mut app, _ports) = App::for_test(cfg, None);
+            app.nerd_font = nerd;
+            let i = icons(nerd);
+            let one = format!("{} 1", i.repeat);
+            let shuffles = [format!("{} SHUF", i.shuffle), i.shuffle.to_owned()];
+            let repeats = [
+                format!("{} REP", i.repeat),
+                format!("{} REP ALL", i.repeat),
+                format!("{} REP 1", i.repeat),
+                i.repeat.to_owned(),
+                one,
+            ];
+            for zoom in [0.75, 1.0, 2.0] {
+                let ctx = themed(&mut app, vec2(MAIN_W, MAIN_H), zoom);
+                for &width in &widths {
+                    let panel = Rect::from_min_size(Pos2::ZERO, vec2(width, MAIN_H));
+                    let mut anchors: Option<(f32, f32)> = None;
+                    for repeat in [Repeat::Off, Repeat::All, Repeat::One] {
+                        for shuffle in [false, true] {
+                            app.update_cfg(|c| c.repeat = repeat);
+                            app.update_cfg(|c| c.shuffle = shuffle);
+                            let found = main_controls(&mut app, &ctx, width);
+                            let state = format!(
+                                "width {width}, zoom {zoom}, nerd {nerd}, {repeat:?}, \
+                                 shuffle {shuffle}"
+                            );
+                            for (n, (a_name, a)) in found.iter().enumerate() {
+                                assert!(
+                                    panel.contains_rect(*a),
+                                    "{a_name:?} at {a:?} leaves the panel, {state}"
+                                );
+                                for (b_name, b) in &found[n + 1..] {
+                                    assert!(
+                                        !a.shrink(0.5).intersects(b.shrink(0.5)),
+                                        "{a_name:?} at {a:?} and {b_name:?} at {b:?} meet, {state}"
+                                    );
+                                }
+                            }
+                            let one_of = |names: &[String]| -> Rect {
+                                let hits: Vec<_> =
+                                    found.iter().filter(|(t, _)| names.contains(t)).collect();
+                                assert_eq!(hits.len(), 1, "{names:?} at {state}: {found:?}");
+                                hits[0].1
+                            };
+                            let glyphs = [i.prev, i.play, i.pause, i.stop, i.next, i.eject];
+                            for glyph in glyphs {
+                                one_of(&[glyph.to_owned()]);
+                            }
+                            one_of(&repeats);
+                            let next = one_of(&[i.next.to_owned()]).left();
+                            let shuf = one_of(&shuffles).left();
+                            let first = *anchors.get_or_insert((next, shuf));
+                            assert_eq!((next, shuf), first, "moved, {state}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn next_and_eject_take_their_clicks_in_a_narrow_panel() {
+        let size = vec2(280.0, MAIN_H);
+        let mut cfg = Config::default();
+        cfg.video.enabled = false;
+        let (mut app, _ports) = App::for_test(cfg, None);
+        app.playlists[0].add(
+            ["/nonexistent/khz/a.flac", "/nonexistent/khz/b.flac"]
+                .map(|p| Track::from_path(p.into())),
+        );
+        app.playlists[0].current = Some(0);
+        let ctx = themed(&mut app, size, 1.0);
+        let i = icons(app.nerd_font);
+        let panel = |app: &mut App, events: Vec<Event>| {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+                events,
+                ..Default::default()
+            };
+            let out = ctx.run_ui(input, |ui| main_panel::show(app, ui));
+            let found = painted_texts(&out);
+            out.drop_without_applying_deltas();
+            found
+        };
+        let found = panel(&mut app, Vec::new());
+        let at = |glyph| rect_of(&found, glyph).center();
+        let (next, eject) = (at(i.next), at(i.eject));
+        let click = |app: &mut App, pos: Pos2| {
+            let button = |pressed| Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            panel(app, vec![Event::PointerMoved(pos)]);
+            panel(app, vec![button(true)]);
+            panel(app, vec![button(false)]);
+        };
+
+        click(&mut app, next);
+        assert_eq!(app.playlists[0].current, Some(1));
+        assert!(!app.dialog_open());
+        click(&mut app, eject);
+        assert!(app.dialog_open());
     }
 
     #[test]
@@ -2231,9 +2391,23 @@ mod tests {
         // The stop glyph also shows the state, in the corner of the time readout.
         let stops = controls(main, &[icons.stop], 2);
         transport.extend(stops.into_iter().max_by(|a, b| a.top().total_cmp(&b.top())));
-        let shuffle = format!("{} SHUF", icons.shuffle);
-        let repeat = format!("{} REP", icons.repeat);
-        transport.extend(controls(main, &[&shuffle, &repeat], 1));
+        // Words from 400 points up; in the narrowest panel symbols above the volume row.
+        let words = main_w >= 400.0;
+        let (shuffle, repeat) = if words {
+            (
+                format!("{} SHUF", icons.shuffle),
+                format!("{} REP", icons.repeat),
+            )
+        } else {
+            (icons.shuffle.to_owned(), icons.repeat.to_owned())
+        };
+        let toggles = controls(main, &[&shuffle, &repeat], 1);
+        let mut strip = Vec::new();
+        if words {
+            transport.extend(toggles);
+        } else {
+            strip = toggles;
+        }
 
         // A bar is its groove, six points high, with a knob of fourteen on it.
         let mut grooves: Vec<Rect> = rects
@@ -2254,6 +2428,10 @@ mod tests {
         let readout = controls(main, &[" --- kbps", "-- kHz", "stereo"], 1);
         let mut volume = controls(main, &["VOL", "EQ", "PL", "LIB"], 1);
         volume.extend(sliders);
+        for toggle in strip {
+            let top = around(volume.clone()).top();
+            assert!(toggle.bottom() <= top, "{toggle:?} below {top}, {state}");
+        }
         let rows = [around(readout), around(volume), seek[0], around(transport)];
         for pair in rows.windows(2) {
             assert!(

@@ -6,6 +6,8 @@
   all keys.
 - The new volume is shown over the volume bar while the keys or the wheel change it.
 - A dim note stands in the cover box of the player when the track has no cover.
+- In a narrow player the SHUF and REP buttons no longer cover the next and eject buttons; they
+  shrink to their symbols.
 
 ## 0.7.1 — 2026-12-28
 

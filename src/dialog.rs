@@ -36,6 +36,10 @@ pub fn spawn(
     repaint: egui::Context,
 ) -> Receiver<Picked> {
     let (tx, rx) = crossbeam_channel::bounded(1);
+    // A test never puts a picker on the desktop.
+    if cfg!(test) {
+        return rx;
+    }
     let spawned = std::thread::Builder::new()
         .name("file-dialog".into())
         .spawn(move || {

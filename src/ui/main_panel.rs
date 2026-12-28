@@ -20,6 +20,15 @@ const VALUE_POPUP: Duration = Duration::from_secs(1);
 pub(super) const VERSION: &str = concat!("v", env!("CARGO_PKG_VERSION"));
 /// Between the labels of the title strip, and between them and the gear.
 const TITLE_GAP: f32 = 8.0;
+/// Previous to eject: five buttons of 34, four gaps of 2, then 2 + 6 and eject, 28.
+const TRANSPORT_W: f32 = 214.0;
+/// Least room between eject and the SHUF and REP toggles.
+const TOGGLE_GAP: f32 = 6.0;
+/// Between SHUF and REP.
+const TOGGLE_SPACING: f32 = 3.0;
+/// The strip the toggles take from the bottom of the spectrum, and the room above it.
+const STRIP_H: f32 = 18.0;
+const STRIP_GAP: f32 = 4.0;
 
 pub fn show(app: &mut App, ui: &mut Ui) {
     let r = ui.max_rect();
@@ -258,7 +267,26 @@ pub fn show(app: &mut App, ui: &mut Ui) {
         pos2(right_x, marquee_r.bottom() + 4.0),
         pos2(x1, top + 76.0),
     );
-    let (spec_r, cover_r) = split_cover(spec_r, app.cfg.show_cover);
+    // The cover box is cut from the full height: the strip takes from the spectrum only.
+    let (mut spec_r, cover_r) = split_cover(spec_r, app.cfg.show_cover);
+    // The widest labels, so that the repeat mode never changes the place.
+    let widest_repeat = toggle_w(ui, &format!("{} REP ALL", icons.repeat));
+    let words = toggle_w(ui, &format!("{} SHUF", icons.shuffle)) + TOGGLE_SPACING + widest_repeat;
+    let repeat_one = format!("{} 1", icons.repeat);
+    let symbols_repeat = toggle_w(ui, &repeat_one);
+    let symbols = toggle_w(ui, icons.shuffle) + TOGGLE_SPACING + symbols_repeat;
+    let place = toggle_place(x1 - x0, words, symbols);
+    let repeat_w = match place {
+        TogglePlace::Words => widest_repeat,
+        TogglePlace::Symbols | TogglePlace::Strip => symbols_repeat,
+    };
+    let strip = Rect::from_min_max(
+        pos2(x1 - symbols, top + 76.0 - STRIP_H),
+        pos2(x1, top + 76.0),
+    );
+    if place == TogglePlace::Strip {
+        spec_r.max.y = strip.top() - STRIP_GAP;
+    }
     if ui.allocate_rect(spec_r, Sense::click()).clicked() {
         app.cycle_visualization();
     }
@@ -490,32 +518,56 @@ pub fn show(app: &mut App, ui: &mut Ui) {
             {
                 open_files = true;
             }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.spacing_mut().item_spacing.x = 3.0;
-                let rep = app.cfg.repeat;
-                if widgets::led_toggle(
-                    ui,
-                    rep != crate::playlist::Repeat::Off,
-                    &format!("{} {}", icons.repeat, rep.label()),
-                    &theme,
-                )
+        },
+    );
+
+    // One place in the code wherever they go, after the transport: the Tab order stays.
+    let toggle_area = match place {
+        TogglePlace::Strip => strip,
+        TogglePlace::Words | TogglePlace::Symbols => {
+            Rect::from_min_max(pos2(x0 + TRANSPORT_W + TOGGLE_GAP, tr.top()), tr.max)
+        }
+    };
+    ui.scope_builder(
+        egui::UiBuilder::new()
+            .max_rect(toggle_area)
+            .layout(egui::Layout::right_to_left(egui::Align::Center)),
+        |ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            let spelled = place == TogglePlace::Words;
+            let rep = app.cfg.repeat;
+            let repeat_label = if spelled {
+                format!("{} {}", icons.repeat, rep.label())
+            } else if rep == crate::playlist::Repeat::One {
+                repeat_one.clone()
+            } else {
+                icons.repeat.to_owned()
+            };
+            let repeat = widgets::led_toggle(
+                ui,
+                rep != crate::playlist::Repeat::Off,
+                &repeat_label,
+                &theme,
+            );
+            // SHUF stands left of the widest REP, so it stays put as the mode changes.
+            ui.add_space(repeat_w - repeat.rect.width() + TOGGLE_SPACING);
+            if repeat
                 .on_hover_text(hint("Repeat: off / all / one", Action::CycleRepeat))
                 .clicked()
-                {
-                    actions.push(Action::CycleRepeat);
-                }
-                if widgets::led_toggle(
-                    ui,
-                    app.cfg.shuffle,
-                    &format!("{} SHUF", icons.shuffle),
-                    &theme,
-                )
+            {
+                actions.push(Action::CycleRepeat);
+            }
+            let shuffle_label = if spelled {
+                format!("{} SHUF", icons.shuffle)
+            } else {
+                icons.shuffle.to_owned()
+            };
+            if widgets::led_toggle(ui, app.cfg.shuffle, &shuffle_label, &theme)
                 .on_hover_text(hint("Shuffle", Action::ToggleShuffle))
                 .clicked()
-                {
-                    actions.push(Action::ToggleShuffle);
-                }
-            });
+            {
+                actions.push(Action::ToggleShuffle);
+            }
         },
     );
 
@@ -623,6 +675,38 @@ fn title_labels(
 fn indicator_warn(rows: &[DownloadRow]) -> bool {
     rows.iter()
         .any(|r| matches!(&r.state, DownloadState::Running { retry: Some(_), .. }))
+}
+
+/// Where SHUF and REP go.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TogglePlace {
+    /// Symbols and words, right of eject.
+    Words,
+    /// Symbols only, right of eject.
+    Symbols,
+    /// Symbols only, in a strip cut from the bottom of the spectrum.
+    Strip,
+}
+
+/// `room` is x1 - x0; `words` and `symbols` are the widths of both toggles with their gap.
+fn toggle_place(room: f32, words: f32, symbols: f32) -> TogglePlace {
+    let fits = |w: f32| TRANSPORT_W + TOGGLE_GAP + w <= room;
+    if fits(words) {
+        TogglePlace::Words
+    } else if fits(symbols) {
+        TogglePlace::Symbols
+    } else {
+        TogglePlace::Strip
+    }
+}
+
+/// The width `widgets::led_toggle` gives a button with `label`.
+fn toggle_w(ui: &Ui, label: &str) -> f32 {
+    let font = FontId::monospace(11.0);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), font, Color32::WHITE);
+    galley.size().x + 20.0
 }
 
 const COVER_GAP: f32 = 4.0;
@@ -994,6 +1078,16 @@ mod tests {
         let t = crate::theme::Theme::winamp();
         assert_ne!(t.text_dim, t.digits);
         assert_ne!(t.text_dim, t.accent);
+    }
+
+    #[test]
+    fn toggle_place_borders() {
+        let at = |room| toggle_place(room, 150.0, 77.0);
+        // 214 + 6 + 150 and 214 + 6 + 77.
+        assert_eq!(at(370.0), TogglePlace::Words);
+        assert_eq!(at(369.5), TogglePlace::Symbols);
+        assert_eq!(at(297.0), TogglePlace::Symbols);
+        assert_eq!(at(296.5), TogglePlace::Strip);
     }
 
     #[test]
