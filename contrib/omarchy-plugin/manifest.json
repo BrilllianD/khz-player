@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "brillliand.khz-player",
   "name": "khz-player",
-  "version": "1.0.0",
+  "version": "0.7.0",
   "author": "brillliand",
   "description": "Control khz-player from the bar and a hotkey panel",
   "kinds": ["bar-widget"],

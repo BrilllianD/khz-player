@@ -58,6 +58,7 @@ package() {
     install -Dm644 "$root/khz-player.desktop" "$pkgdir/usr/share/applications/khz-player.desktop"
     install -Dm644 "$root/khz-player.metainfo.xml" "$pkgdir/usr/share/metainfo/io.github.brillliand.khz_player.metainfo.xml"
     bash "$root/scripts/install-icons.sh" "$pkgdir/usr/share/icons/hicolor"
+    bash "$root/scripts/stage-omarchy-plugin.sh" "$pkgdir/usr/share/khz-player/omarchy-plugin"
     install -Dm644 "$root/khz-player.1" "$pkgdir/usr/share/man/man1/khz-player.1"
     install -Dm644 "$root/README.md" "$root/CHANGELOG.md" -t "$pkgdir/usr/share/doc/khz-player"
     install -Dm644 "$root/LICENSE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"

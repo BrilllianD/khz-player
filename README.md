@@ -59,6 +59,12 @@ system-wide install use `PREFIX=/usr/local sudo -E ./install.sh`. To remove it,
 run `./install.sh --uninstall` with the same `PREFIX`. Settings and the library
 in `~/.config/khz-player` and `~/.local/share/khz-player` are kept.
 
+`./install.sh --omarchy`, run without `sudo`, also installs the
+[Omarchy plugin](#omarchy). Later runs of `install.sh` update an installed copy, and
+`--uninstall` removes it with its bar entry. With `PREFIX=/usr/local` and `sudo` the
+plugin is left alone: run `share/khz-player/omarchy-plugin/install.sh` from the
+unpacked directory as your own user.
+
 ## Arch Linux
 
 ```sh
@@ -79,6 +85,8 @@ sudo pacman -U dist/khz-player-<version>-1-x86_64.pkg.tar.zst
 ```
 
 The package `khz-player` conflicts with `khz-player-git`.
+
+Both packages carry the [Omarchy plugin](#omarchy), which is installed on request.
 
 ## Build and run
 
@@ -360,16 +368,37 @@ An Omarchy shell plugin shows play/pause and the current title in the bar and op
 control panel from a hotkey. It only ever talks to the `khz-player` MPRIS player: with
 khz-player not running the widget takes no space and leaves other players alone.
 
-Install it from a checkout, then put the widget on the bar:
+Install it with the command for how you got khz-player:
 
 ```sh
-contrib/omarchy-plugin/install.sh
+./install.sh --omarchy                                # release archive, in the unpacked directory
+/usr/share/khz-player/omarchy-plugin/install.sh       # Arch package
+contrib/omarchy-plugin/install.sh                     # checkout
+```
+
+Then put the widget on the bar:
+
+```sh
 omarchy bar put brillliand.khz-player --section right
 ```
 
-`install.sh --enable` does both steps. The script installs into
-`$XDG_CONFIG_HOME/omarchy/plugins/brillliand.khz-player/` (`$XDG_CONFIG_HOME` defaults to
-`~/.config`) and never edits the Hyprland config.
+The plugin's `install.sh --enable` does both steps. The plugin goes into
+`~/.config/omarchy/plugins/brillliand.khz-player`, and the Hyprland config is never edited.
+
+With an Arch package that directory is a link into the package, so package upgrades reach the
+plugin. A copy from an earlier version needs one run of the script to become the link. After an
+upgrade run `omarchy restart shell`.
+
+To remove the plugin of an Arch package, run
+`/usr/share/khz-player/omarchy-plugin/install.sh --uninstall`, then `pacman -R`. If the package
+is already gone, run these two commands in this order:
+
+```sh
+omarchy plugin disable brillliand.khz-player
+omarchy plugin remove brillliand.khz-player
+```
+
+A copy from a checkout is removed with `contrib/omarchy-plugin/install.sh --uninstall`.
 
 To open the panel from a hotkey, add this line to `~/.config/hypr/bindings.lua`:
 

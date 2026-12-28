@@ -128,6 +128,7 @@ EOF
     install -Dm644 khz-player.desktop "$stage/share/applications/khz-player.desktop"
     install -Dm644 khz-player.metainfo.xml "$stage/share/metainfo/io.github.brillliand.khz_player.metainfo.xml"
     scripts/install-icons.sh "$stage/share/icons/hicolor"
+    scripts/stage-omarchy-plugin.sh "$stage/share/khz-player/omarchy-plugin"
     install -Dm644 khz-player.1 "$stage/share/man/man1/khz-player.1"
     install -Dm755 scripts/install.sh "$stage/install.sh"
     install -Dm644 LICENSE README.md CHANGELOG.md -t "$stage"

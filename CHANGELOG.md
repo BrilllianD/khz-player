@@ -6,6 +6,14 @@
   rest slide up. "Playlist row effects" in Settings, Appearance turns this off (`row_effects` in
   `config.toml`).
 - Moving through the playlist with the keyboard briefly enlarges the row under the cursor.
+- The release archive and the Arch packages carry the Omarchy plugin, installed on request:
+  `./install.sh --omarchy` from the archive, `/usr/share/khz-player/omarchy-plugin/install.sh`
+  from a package. With a package the plugin is a link, so upgrades reach it.
+- The archive's `install.sh` updates a copy of the plugin that is already installed, and
+  `./install.sh --uninstall` now removes that copy and its bar entry.
+- The Omarchy plugin always goes to `~/.config`, where Omarchy looks for it, also when
+  `XDG_CONFIG_HOME` points elsewhere. Its `install.sh` takes `--uninstall` and refuses to run as
+  root.
 
 ## 0.7.0 — 2026-12-28
 
