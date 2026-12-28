@@ -1,6 +1,8 @@
 //! A list row's context menu opened by the keyboard (Shift+F10), and the keys inside it.
 
-use egui::{Context, Event, FocusDirection, Id, Key, Popup, Rect, Response, SetOpenCommand, Ui};
+use egui::{
+    Context, Event, FocusDirection, Id, Key, Popup, Rect, Response, SetOpenCommand, Ui, UiKind,
+};
 
 /// The request for a menu and the menu the keyboard opened. A menu opened with the mouse is
 /// not tracked here.
@@ -128,8 +130,14 @@ impl KeyMenu {
 pub fn entry(ui: &mut Ui, ids: &mut Vec<Id>, text: &str) -> bool {
     let resp = ui.button(text);
     ids.push(resp.id);
-    // A menu higher than the window scrolls.
-    if resp.gained_focus() {
+    // A menu higher than the window scrolls. Without a scroll area of its own the request
+    // would go to the list behind the menu.
+    if resp.gained_focus()
+        && ui
+            .stack()
+            .iter()
+            .any(|s| s.kind() == Some(UiKind::ScrollArea))
+    {
         resp.scroll_to_me(None);
     }
     resp.clicked()
@@ -144,6 +152,7 @@ mod tests {
         vec2,
     };
 
+    use crate::app::ScrollMode;
     use crate::app::{App, TestPorts};
     use crate::config::Config;
     use crate::library::Track;
@@ -1089,5 +1098,147 @@ mod tests {
                 .collect();
             assert_eq!(rig.paths(), want, "line {line}");
         }
+    }
+
+    /// The menu of a row near the bottom of a low list goes above it, over the list's top.
+    #[test]
+    fn menu_above_a_row_of_a_low_list_does_not_scroll_it() {
+        for height in [330.0, 360.0] {
+            let cfg = Config {
+                show_eq: false,
+                ..Config::default()
+            };
+            let mut rig = Rig::new(100, vec2(560.0, height), cfg);
+            rig.cursor(50);
+            rig.app.ui.scroll_to = Some((50, ScrollMode::Nearest));
+            let row = rect_of(&rig.settle(), "t50");
+            let found = rig.shift_f10();
+            assert_eq!(menu_row(&found), Some(50), "height {height}");
+            assert_eq!(rect_of(&found, "t50"), row, "height {height}");
+            assert!(rect_of(&found, "Play").bottom() < row.top());
+        }
+    }
+
+    #[test]
+    fn menu_above_a_line_of_a_low_tree_does_not_scroll_it() {
+        let names: Vec<String> = (0..100).map(|i| format!("t{i:02}")).collect();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        for height in [150.0, 170.0] {
+            let mut rig = Rig::library(album("Aaa", &names));
+            rig.size.y = height;
+            rig.open_all();
+            // Line 52 is the fifty-first track; a move of the cursor brings it into view.
+            rig.click_line(51, one());
+            rig.press(Key::ArrowDown);
+            let row = rect_of(&rig.settle(), "t50");
+            let found = rig.shift_f10();
+            assert!(tree_menu(&found), "height {height}: {found:?}");
+            assert_eq!(rect_of(&found, "t50"), row, "height {height}");
+            assert!(rect_of(&found, "Add to playlist").bottom() < row.top());
+        }
+    }
+
+    /// What "remove missing files" does to the list while a menu is open.
+    fn remove_row(rig: &mut Rig, row: usize) {
+        rig.app.playlists[0].remove(&[row].into());
+    }
+
+    #[test]
+    fn keyboard_menu_closes_when_its_row_leaves_the_selection() {
+        let mut rig = Rig::on(10, 3);
+        assert_eq!(menu_row(&rig.shift_f10()), Some(3));
+        rig.press(Key::End);
+        remove_row(&mut rig, 7);
+        rig.frame(Vec::new());
+        // "Remove selected" had the focus, and would take the row now at 7.
+        rig.keys(&[(Modifiers::NONE, Key::Enter)]);
+        assert_eq!(menu_row(&rig.settle()), None);
+        assert_eq!(rig.len(), 9);
+
+        let mut rig = Rig::on(10, 3);
+        rig.shift_f10();
+        remove_row(&mut rig, 7);
+        rig.frame(Vec::new());
+        rig.keys(&[(Modifiers::NONE, Key::Space)]);
+        assert_eq!(rig.actions, [Action::TogglePlay], "the app has the keys");
+    }
+
+    #[test]
+    fn mouse_menu_closes_when_its_row_leaves_the_selection() {
+        let mut rig = Rig::on(10, 0);
+        let row = rect_of(&rig.settle(), "t03").center();
+        assert_eq!(
+            menu_row(&rig.button(row, PointerButton::Secondary)),
+            Some(3)
+        );
+        remove_row(&mut rig, 7);
+        assert_eq!(menu_row(&rig.settle()), None);
+    }
+
+    #[test]
+    fn menu_closes_when_another_row_is_dragged() {
+        let mut rig = Rig::on(10, 3);
+        let from = rect_of(&rig.settle(), "t01").center();
+        rig.shift_f10();
+        let to = from + vec2(20.0, 0.0);
+        let press = |pos, pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        rig.frame(vec![Event::PointerMoved(from)]);
+        rig.frame(vec![press(from, true)]);
+        rig.frame(vec![Event::PointerMoved(to)]);
+        rig.frame(vec![press(to, false)]);
+        let found = rig.settle();
+        assert_eq!(rig.selected(), [1], "the row was not dragged");
+        assert_eq!(menu_row(&found), None);
+    }
+
+    #[test]
+    fn menu_on_one_of_several_selected_rows_stays_open() {
+        let mut rig = Rig::on(10, 0);
+        rig.app.playlists[0].selected = [3, 5].into();
+        let row = rect_of(&rig.settle(), "t03").center();
+        assert_eq!(
+            menu_row(&rig.button(row, PointerButton::Secondary)),
+            Some(3)
+        );
+        remove_row(&mut rig, 9);
+        rig.app.playlists[0].selected = [3, 5].into();
+        assert_eq!(menu_row(&rig.settle()), Some(3));
+    }
+
+    /// A selected line the search hid comes back while the menu is open: the "selection"
+    /// entries must not take it.
+    #[test]
+    fn tree_menu_does_not_take_a_line_the_search_brings_back() {
+        let mut rig = Rig::library(two_groups());
+        rig.open_all();
+        rig.click_line(2, one());
+        rig.click_line(3, ctrl());
+        rig.click_line(6, ctrl());
+        rig.app.ui.library_search = "Aaa".into();
+        let found = rig.settle();
+        let row = rect_of(&found, "a1").center();
+        let found = rig.button(row, PointerButton::Secondary);
+        assert!(has(&found, "Add selection to playlist"), "{found:?}");
+        rig.keys(&[(Modifiers::CTRL, Key::F)]);
+        rig.settle();
+        rig.keys(&[(Modifiers::COMMAND, Key::A)]);
+        rig.keys(&[(Modifiers::NONE, Key::Backspace)]);
+        let found = rig.settle();
+        assert_eq!(rig.app.ui.library_search, "");
+        if has(&found, "Add selection to playlist") {
+            let entry = rect_of(&found, "Add selection to playlist").center();
+            rig.button(entry, PointerButton::Primary);
+        }
+        assert!(
+            !rig.added().contains(&"b1".to_string()),
+            "{:?}",
+            rig.added()
+        );
+        assert!(!tree_menu(&rig.settle()));
     }
 }

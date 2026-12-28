@@ -756,6 +756,13 @@ fn rows(app: &mut App, ui: &mut Ui) {
                             ui.close();
                             return;
                         };
+                        // "Queue" and "Remove selected" act on the selection, which can move
+                        // elsewhere under an open menu. The opening click or key selects the
+                        // row only after all rows are drawn.
+                        if !secondary && !pl.selected.contains(&row) {
+                            ui.close();
+                            return;
+                        }
                         if entry(ui, ids, "Play") {
                             play = Some(row);
                             ui.close();

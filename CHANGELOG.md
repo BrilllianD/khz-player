@@ -4,6 +4,9 @@
 
 - Shift+F10 opens the context menu of the cursor row, in the playlist and in the library tree;
   arrows, Enter and Esc work in it. The README shows how to make the Menu key send Shift+F10.
+- A row's context menu closes when its row leaves the selection (a removal elsewhere in the list,
+  a drag, the arrow keys), so "Queue / unqueue" and "Remove selected" never act on another row.
+  A library menu closes when the search changes.
 - Rows removed from a playlist (Del, crop, clear, missing files, duplicates) fade out while the
   rest slide up. "Playlist row effects" in Settings, Appearance turns this off (`row_effects` in
   `config.toml`).

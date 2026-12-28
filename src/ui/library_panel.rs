@@ -702,8 +702,14 @@ pub fn tree(
                         },
                     ));
                 }
-                if (resp.secondary_clicked() || keyed == Some(pos)) && !selected {
+                // Shift+F10 on this line acts as a right click on it.
+                let secondary = resp.secondary_clicked() || keyed == Some(pos);
+                if secondary && !selected {
                     click = Some((pos, ClickMods::default()));
+                }
+                if secondary {
+                    let query = built_query(cache);
+                    ui.ctx().data_mut(|d| d.insert_temp(menu_query_id(), query));
                 }
                 match line.row {
                     Row::Group(i) => {
@@ -731,6 +737,9 @@ pub fn tree(
                             toggle = Some(line.row);
                         }
                         key_menu.show(&resp, rect, keyed == Some(pos), |ui, ids| {
+                            if close_on_new_search(ui, cache) {
+                                return;
+                            }
                             selection_menu(ui, ids, cache, line.row, multi, &mut act);
                         });
                     }
@@ -768,6 +777,9 @@ pub fn tree(
                             name(theme.text),
                         );
                         key_menu.show(&resp, rect, keyed == Some(pos), |ui, ids| {
+                            if close_on_new_search(ui, cache) {
+                                return;
+                            }
                             selection_menu(ui, ids, cache, line.row, multi, &mut act);
                             if !multi && entry(ui, ids, "File info (Alt+3)") {
                                 act = Some(Act::Info(i));
@@ -813,6 +825,30 @@ pub fn tree(
         }
     }
     act
+}
+
+/// Where the search that was on when the tree's menu opened is kept.
+fn menu_query_id() -> egui::Id {
+    egui::Id::new("lib-menu-query")
+}
+
+/// The search the tree on screen was built for.
+fn built_query(cache: &Cache) -> String {
+    cache
+        .built
+        .as_ref()
+        .map_or_else(String::new, |b| b.query.clone())
+}
+
+/// Closes a menu opened under another search, and says so: the "selection" entries would
+/// take the selected lines that search hid.
+fn close_on_new_search(ui: &mut Ui, cache: &Cache) -> bool {
+    let opened = ui.ctx().data(|d| d.get_temp::<String>(menu_query_id()));
+    let changed = opened != Some(built_query(cache));
+    if changed {
+        ui.close();
+    }
+    changed
 }
 
 /// The selection-aware context-menu entries shared by group and track rows.
