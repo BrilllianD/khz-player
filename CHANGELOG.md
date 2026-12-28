@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.7.1 — 2026-12-28
+
 - The library no longer squeezes the player: it can be at most as wide as leaves the player 560
   points, and in a narrower window it is 260 wide. A dragged edge stops at that limit, and a wider
   choice returns when the window grows.
