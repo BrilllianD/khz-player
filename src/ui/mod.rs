@@ -124,7 +124,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             ctx.data_mut(|d| d.insert_temp(cap_id, cap));
         }
         let pinned = library_pinned(settling, was_settling) || new_cap;
-        let saved = app.cfg.window.library_w.unwrap_or(LIBRARY_W);
+        let saved = app.cfg.window.library_w.unwrap_or(LIBRARY_W).max(260.0);
         let border = if app.ui.library_focus {
             app.theme.accent
         } else {
@@ -488,7 +488,8 @@ mod tests {
     fn a_drag_of_the_library_edge_stops_at_the_limit() {
         let size = vec2(980.0, 606.0);
         let (mut app, _ports, ctx) = with_library(Some(700.0), size.x, "library-drag");
-        let drag = |app: &mut App, from: f32, to: f32| {
+        // `last` is the pointer's place on the frame that releases the button.
+        let drag_to = |app: &mut App, from: f32, to: f32, last: f32| {
             let at = |x| Pos2::new(x, 400.0);
             let button = |x, pressed| Event::PointerButton {
                 pos: at(x),
@@ -502,17 +503,32 @@ mod tests {
                 vec![Event::PointerMoved(at((from + to) / 2.0))],
                 vec![Event::PointerMoved(at(to))],
                 Vec::new(),
-                vec![button(to, false)],
+                vec![Event::PointerMoved(at(last)), button(last, false)],
                 vec![Event::PointerGone],
             ] {
                 texts(app, &ctx, size, events);
             }
             (library_width(&ctx), app.cfg.window.library_w)
         };
+        let drag = |app: &mut App, from: f32, to: f32| drag_to(app, from, to, to);
         // Outwards from the limit: nothing changes, and the wider choice stays.
         assert_eq!(drag(&mut app, 561.0, 300.0), (420.0, Some(700.0)));
         assert_eq!(drag(&mut app, 561.0, 680.0), (300.0, Some(300.0)));
         assert_eq!(drag(&mut app, 681.0, 300.0), (420.0, Some(420.0)));
+        // The last movement comes with the release: shown and saved alike.
+        assert_eq!(drag_to(&mut app, 561.0, 600.0, 680.0), (300.0, Some(300.0)));
+    }
+
+    #[test]
+    fn a_saved_library_width_under_the_minimum_is_shown_at_the_minimum() {
+        let (mut app, _ports, ctx) = with_library(Some(100.0), 980.0, "library-small");
+        for width in [980.0, 1100.0, 1000.0] {
+            // The first frame at a new width is the pinned one.
+            for _ in 0..3 {
+                texts(&mut app, &ctx, vec2(width, 606.0), Vec::new());
+                assert_eq!(library_width(&ctx), 260.0, "window {width}");
+            }
+        }
     }
 
     /// One frame of the whole window, `size` points large, after `events`: every painted text
