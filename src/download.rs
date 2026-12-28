@@ -19,6 +19,7 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::RecvTimeoutError;
@@ -124,14 +125,67 @@ impl Terminal for DownloadEvent {
     }
 }
 
+/// Process groups of the version probes that still run, so that quitting can kill them.
+#[derive(Clone, Default)]
+pub struct ProbeGroups(Arc<Mutex<Groups>>);
+
+#[derive(Default)]
+struct Groups {
+    /// Leaders that are not reaped yet, so that no id here can have been reused.
+    pids: Vec<u32>,
+    /// Quitting: no probe starts any more.
+    closed: bool,
+}
+
+impl ProbeGroups {
+    fn lock(&self) -> MutexGuard<'_, Groups> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Kills every running probe and refuses new ones.
+    pub fn close(&self) {
+        let mut groups = self.lock();
+        groups.closed = true;
+        for &pid in &groups.pids {
+            kill_group(pid, libc::SIGKILL);
+        }
+    }
+}
+
+/// A listed probe group. Dropping it kills the group and takes it off the list, which has to
+/// happen before the leader is reaped.
+struct Listed<'a> {
+    groups: &'a ProbeGroups,
+    pid: u32,
+}
+
+impl Drop for Listed<'_> {
+    fn drop(&mut self) {
+        let mut groups = self.groups.lock();
+        kill_group(self.pid, libc::SIGKILL);
+        groups.pids.retain(|&p| p != self.pid);
+    }
+}
+
 /// Version of `tool`: the first line that `<ytdlp> --version` or `<ffmpeg> -version` prints,
-/// or that of libmpv. Blocks for up to `limit`; never call on the UI thread.
-pub fn probe(tool: Tool, tools: &Tools, limit: Duration) -> Result<String, String> {
+/// or that of libmpv. The two programs get up to `limit`; libmpv is asked with no limit.
+/// Never call on the UI thread.
+pub fn probe(
+    tool: Tool,
+    tools: &Tools,
+    limit: Duration,
+    groups: &ProbeGroups,
+) -> Result<String, String> {
     let (bin, flag) = match tool {
         Tool::Ytdlp => (&tools.ytdlp, "--version"),
         Tool::Ffmpeg => (&tools.ffmpeg, "-version"),
         Tool::Mpv => return crate::video::libmpv_version(),
     };
+    // Held across the spawn, so that `close` cannot miss the child.
+    let mut list = groups.lock();
+    if list.closed {
+        return Err("quitting".into());
+    }
     let mut child = retry_busy(|| {
         Command::new(bin)
             .arg(flag)
@@ -146,6 +200,9 @@ pub fn probe(tool: Tool, tools: &Tools, limit: Duration) -> Result<String, Strin
         _ => e.to_string(),
     })?;
     let pid = child.id();
+    list.pids.push(pid);
+    drop(list);
+    let listed = Listed { groups, pid };
     let (tx, rx) = crossbeam_channel::unbounded();
     if let Some(out) = child.stdout.take() {
         pump(out, tx.clone(), false);
@@ -157,15 +214,15 @@ pub fn probe(tool: Tool, tools: &Tools, limit: Duration) -> Result<String, Strin
     let started = Instant::now();
     while !child_exited(pid).map_err(|e| e.to_string())? {
         if started.elapsed() >= limit {
-            kill_group(pid, libc::SIGKILL);
+            drop(listed);
             // A process stuck in the kernel must not hold the answer.
             std::thread::spawn(move || child.wait());
             return Err(format!("no answer after {limit:?}"));
         }
         std::thread::sleep(PROBE_TICK);
     }
-    // Children of the tool may still hold the pipes.
-    kill_group(pid, libc::SIGKILL);
+    // Kills the group: children of the tool may still hold the pipes.
+    drop(listed);
     let status = child.wait().map_err(|e| e.to_string())?;
     let (mut first_out, mut first_err) = (None, None);
     let deadline = Instant::now() + EXIT_DRAIN;
@@ -812,6 +869,26 @@ fn run(
     }
 }
 
+/// Fails when the process named in `pid_file` outlives a short wait, and kills it then.
+#[cfg(test)]
+pub(crate) fn assert_dies(pid_file: &Path) {
+    let pid: libc::pid_t = std::fs::read_to_string(pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    // A zombie that waits for its new parent to reap it is dead already.
+    while std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|s| !s.contains(") Z ")) {
+        if Instant::now() >= deadline {
+            // SAFETY: plain syscall; no memory is touched.
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+            panic!("process {pid} of {pid_file:?} is still alive");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1242,15 +1319,15 @@ mod tests {
             ffmpeg: PathBuf::from("/nonexistent/ffmpeg"),
         };
         assert_eq!(
-            probe(Tool::Ytdlp, &st, PROBE_LIMIT),
+            probe(Tool::Ytdlp, &st, PROBE_LIMIT, &ProbeGroups::default()),
             Ok("2026.10.26".into())
         );
         assert_eq!(
-            probe(Tool::Ffmpeg, &st, PROBE_LIMIT),
+            probe(Tool::Ffmpeg, &st, PROBE_LIMIT, &ProbeGroups::default()),
             Err("not found".into())
         );
         let bad = tools(fake(&base, "bad", "echo oops >&2; exit 2"));
-        let e = probe(Tool::Ytdlp, &bad, PROBE_LIMIT).unwrap_err();
+        let e = probe(Tool::Ytdlp, &bad, PROBE_LIMIT, &ProbeGroups::default()).unwrap_err();
         assert!(e.starts_with("exit ") && e.ends_with("oops"), "{e}");
     }
 
@@ -1259,25 +1336,54 @@ mod tests {
         let base = tdir("probe-hung");
         let soon = Duration::from_secs(2);
 
-        let hung = tools(fake(&base, "hung", "sleep 30 & wait"));
+        let pid_file = base.join("hung.pid");
+        let body = format!("sleep 30 & echo $! > {}; wait", pid_file.display());
+        let hung = tools(fake(&base, "hung", &body));
         let t = Instant::now();
+        // Long enough for the script to write the pid on a loaded machine.
         assert_eq!(
-            probe(Tool::Ytdlp, &hung, Duration::from_millis(200)),
-            Err("no answer after 200ms".into())
+            probe(
+                Tool::Ytdlp,
+                &hung,
+                Duration::from_secs(1),
+                &ProbeGroups::default()
+            ),
+            Err("no answer after 1s".into())
         );
         assert!(t.elapsed() < soon, "{:?}", t.elapsed());
+        assert_dies(&pid_file);
 
         // The child it leaves behind holds the pipes open.
-        let left = tools(fake(&base, "left", "echo 1.2.3; sleep 30 &"));
+        let pid_file = base.join("left.pid");
+        let body = format!("echo 1.2.3; sleep 30 & echo $! > {}", pid_file.display());
+        let left = tools(fake(&base, "left", &body));
         let t = Instant::now();
-        assert_eq!(probe(Tool::Ytdlp, &left, PROBE_LIMIT), Ok("1.2.3".into()));
+        assert_eq!(
+            probe(Tool::Ytdlp, &left, PROBE_LIMIT, &ProbeGroups::default()),
+            Ok("1.2.3".into())
+        );
         assert!(t.elapsed() < soon, "{:?}", t.elapsed());
+        assert_dies(&pid_file);
 
         let silent = tools(fake(&base, "silent", "exit 0"));
         assert_eq!(
-            probe(Tool::Ytdlp, &silent, PROBE_LIMIT),
+            probe(Tool::Ytdlp, &silent, PROBE_LIMIT, &ProbeGroups::default()),
             Err("no version".into())
         );
+    }
+
+    #[test]
+    fn no_probe_starts_after_close() {
+        let base = tdir("probe-closed");
+        let ran = base.join("ran");
+        let tool = tools(fake(&base, "yt-dlp", &format!(": > {}", ran.display())));
+        let groups = ProbeGroups::default();
+        groups.close();
+        assert_eq!(
+            probe(Tool::Ytdlp, &tool, PROBE_LIMIT, &groups),
+            Err("quitting".into())
+        );
+        assert!(!ran.exists());
     }
 
     #[test]

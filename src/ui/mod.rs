@@ -1248,12 +1248,36 @@ mod tests {
 
             let over = window.center();
             texts(&mut app, &ctx, size, vec![Event::PointerMoved(over)]);
-            let wheel = Event::MouseWheel {
+            let scroll = |by| Event::MouseWheel {
                 unit: egui::MouseWheelUnit::Point,
-                delta: vec2(0.0, -5000.0),
+                delta: vec2(0.0, by),
                 phase: egui::TouchPhase::Move,
                 modifiers: egui::Modifiers::NONE,
             };
+            // The rows stay close: no cell takes the free height of the body. A low window
+            // shows a pair of them only part of the way down.
+            let mut rows = vec![("License", "Project"), ("Project", "Tools")];
+            let mut found = found;
+            for _ in 0..60 {
+                rows.retain(|&(above, below)| {
+                    let at = |name: &str| found.iter().find(|(t, _)| t == name).map(|(_, r)| *r);
+                    let (Some(a), Some(b), Some(link)) = (at(above), at(below), at(url)) else {
+                        return true;
+                    };
+                    let gap = b.top() - a.bottom();
+                    assert!(
+                        gap <= link.height() + 3.0 * a.height(),
+                        "{above} to {below}: {gap}, {state}"
+                    );
+                    false
+                });
+                if rows.is_empty() {
+                    break;
+                }
+                found = dialog(settle(&mut app, &ctx, size, vec![scroll(-8.0)], 10));
+            }
+            assert!(rows.is_empty(), "never shown together: {rows:?}, {state}");
+            let wheel = scroll(-5000.0);
             let found = dialog(settle(&mut app, &ctx, size, vec![wheel], 40));
             check(&found);
             let (keys, text) = shortcuts::main_keys().pop().expect("a key row");

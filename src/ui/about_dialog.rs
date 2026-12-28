@@ -38,10 +38,9 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                     ui.end_row();
                     ui.label(name("Project"));
                     // `Link` has no wrap of its own, and a grid cell does not wrap by default.
-                    ui.scope(|ui| {
-                        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
-                        link = ui.link(url).clicked();
-                    });
+                    // Set on the grid's `ui`: a scope in a cell takes all the free height.
+                    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
+                    link = ui.link(url).clicked();
                     ui.end_row();
                 });
                 widgets::title(ui, "Tools");

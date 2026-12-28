@@ -4,7 +4,7 @@ use std::collections::{HashMap, VecDeque};
 
 use super::playlists::{self, AddTarget};
 use super::*;
-use crate::download::{self, DownloadEvent, Request, Tool, ToolStatus, Tools};
+use crate::download::{self, DownloadEvent, ProbeGroups, Request, Tool, ToolStatus, Tools};
 use crate::job::{self, Terminal};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -349,6 +349,8 @@ pub(super) struct Downloads {
     pub(super) upserts_started: Vec<FakeUpsert>,
     /// Version probes still running.
     probes: Vec<(Tool, Job<Probed>)>,
+    /// The programs they run, killed on exit.
+    probe_groups: ProbeGroups,
     /// `None` until the probes start, which happens once.
     tools: Option<ToolStatus>,
     #[cfg(test)]
@@ -361,8 +363,9 @@ impl Downloads {
         self.tools = Some(ToolStatus::default());
         for tool in [Tool::Ytdlp, Tool::Ffmpeg, Tool::Mpv] {
             let tools = tools.clone();
+            let groups = self.probe_groups.clone();
             let job = job::spawn("tool-probe", repaint.clone(), move |sink, _| {
-                let answer = download::probe(tool, &tools, download::PROBE_LIMIT);
+                let answer = download::probe(tool, &tools, download::PROBE_LIMIT, &groups);
                 sink.send(Probed(tool, answer));
             });
             self.probes.push((tool, job));
@@ -445,6 +448,11 @@ impl App {
         if let Some(r) = &self.dl.running {
             r.job.cancel();
         }
+    }
+
+    /// Kills the version probes on exit: each runs in its own process group.
+    pub(super) fn kill_running_probes(&self) {
+        self.dl.probe_groups.close();
     }
 
     /// Waits up to `timeout` for the running download to finish; logs when it does not.
@@ -1534,6 +1542,32 @@ mod tests {
             assert!(Instant::now() < deadline, "held up: {st:?}");
             std::thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    #[test]
+    fn exit_kills_a_running_probe() {
+        let dir = crate::config::test_dir("tool-probe-exit");
+        let pid_file = dir.join("sleep.pid");
+        let tools = Tools {
+            ytdlp: script(
+                &dir,
+                "yt-dlp",
+                &format!("sleep 30 & echo $! > {}; wait", pid_file.display()),
+            ),
+            ffmpeg: script(&dir, "ffmpeg", "echo ffmpeg version 1"),
+        };
+        let (mut app, _ports) = App::for_test(Config::default(), None);
+        app.dl.start_probes(tools, &app.ctx);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !std::fs::read_to_string(&pid_file).is_ok_and(|s| s.ends_with('\n')) {
+            assert!(Instant::now() < deadline, "the probe did not start");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        eframe::App::on_exit(&mut app, None);
+
+        // Well under `PROBE_LIMIT`, at which the probe would kill it anyway.
+        download::assert_dies(&pid_file);
     }
 
     #[test]

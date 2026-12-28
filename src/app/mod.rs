@@ -696,11 +696,16 @@ impl App {
             .spawn();
         match opener {
             Ok(mut child) => {
-                std::thread::spawn(move || match child.wait() {
-                    Ok(status) if status.success() => {}
-                    Ok(status) => tracing::warn!("link opener: {status}"),
-                    Err(e) => tracing::warn!("link opener: {e}"),
-                });
+                let reaper = std::thread::Builder::new()
+                    .name("link-opener".into())
+                    .spawn(move || match child.wait() {
+                        Ok(status) if status.success() => {}
+                        Ok(status) => tracing::warn!("link opener: {status}"),
+                        Err(e) => tracing::warn!("link opener: {e}"),
+                    });
+                if let Err(e) = reaper {
+                    tracing::error!("spawn link-opener: {e}");
+                }
             }
             Err(e) => self.toast(format!("Cannot open {url}: {e}")),
         }
@@ -1034,6 +1039,7 @@ impl eframe::App for App {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.cancel_running_download();
+        self.kill_running_probes();
         self.save_now();
         self.wait_running_download(crate::download::QUIT_WAIT);
         self.t_stop();

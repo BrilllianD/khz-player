@@ -104,7 +104,7 @@ src/
 | `remove-dead` | job; checks which files of a list are gone | `DeadPaths` |
 | `download` | job; yt-dlp child in its own process group, two pipe reader threads | `DownloadEvent` via `job::Sink` |
 | `library-upsert` | job; upserts downloaded tracks into the DB and reloads the library | `Upserted` |
-| `tool-probe` | one job per tool; asks `yt-dlp` and `ffmpeg` for their version and mpv through libmpv, 5 s limit | `Probed` |
+| `tool-probe` | one job per tool; asks `yt-dlp` and `ffmpeg` for their version, 5 s limit, and mpv through libmpv, no limit; the two programs are killed on exit | `Probed` |
 | `khz-probe` | job; checks whether a file has video (`tags::has_video`); after the deadline the path plays as audio and the thread is left waiting, at most 5 of them | `Probed` |
 | `cover` | cover lookup for the started track | result channel + repaint |
 | `cover-decode` | decodes the cover image | result channel + repaint |
