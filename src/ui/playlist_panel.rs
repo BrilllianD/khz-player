@@ -4715,4 +4715,80 @@ mod tests {
             assert_eq!(rig.delay, std::time::Duration::MAX, "size {size}");
         }
     }
+
+    /// A lens is still kept, so nothing but its place keeps it from being painted.
+    fn lens_held(rig: &Rig) -> bool {
+        let id = list_id(rig.app.playlists[0].id, 0).with("lens");
+        rig.ctx
+            .data(|d| d.get_temp::<(usize, usize, f64, u64)>(id))
+            .is_some()
+    }
+
+    #[test]
+    fn magnifier_leaves_a_row_wheeled_out_of_view() {
+        for size in SIZES {
+            let mut rig = with_cursor(size, 3);
+            press_key(&mut rig, Move::By(1));
+            rig.frame(Vec::new());
+            assert_eq!(lenses(&rig).len(), 1, "size {size}");
+            let pos = pos2(200.0, rig.list().1 - 40.0);
+            rig.frame(vec![egui::Event::PointerMoved(pos)]);
+            rig.frame(vec![egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: vec2(0.0, -12.0 * band(size)),
+                phase: egui::TouchPhase::Move,
+                modifiers: egui::Modifiers::NONE,
+            }]);
+            for _ in 0..15 {
+                rig.frame(Vec::new());
+            }
+            assert!(rig.offset() > 5.0 * band(size), "size {size}");
+            assert!(lens_held(&rig), "size {size}");
+            assert!(lenses(&rig).is_empty(), "size {size}");
+            assert_eq!(fonts(&rig, "t00004"), [], "size {size}");
+        }
+    }
+
+    // Only at size 24 is the least list, of 40 points, lower than the enlarged row.
+    #[test]
+    fn magnifier_needs_a_list_as_high_as_the_large_row() {
+        let mut rig = with_cursor(24.0, 0);
+        rig.panel = 100.0;
+        rig.settle();
+        press_key(&mut rig, Move::By(1));
+        rig.frame(Vec::new());
+        rig.frame(Vec::new());
+        assert!(rig.view().1 < large(24.0).1, "{:?}", rig.view());
+        assert!(lens_held(&rig));
+        assert!(lenses(&rig).is_empty());
+        assert_eq!(fonts(&rig, "t00001"), [24.0]);
+    }
+
+    #[test]
+    fn magnifier_follows_shift_page_home_and_end() {
+        let moves = [
+            ("shift down", Move::By(1), true),
+            ("shift up", Move::By(-1), true),
+            ("page down", Move::Page(1), false),
+            ("page up", Move::Page(-1), false),
+            ("home", Move::First, false),
+            ("end", Move::Last, false),
+        ];
+        for size in SIZES {
+            for (name, mv, extend) in moves {
+                let case = format!("{name}, size {size}");
+                let mut rig = with_cursor(size, 50);
+                rig.scroll(50, ScrollMode::Nearest);
+                let ctx = rig.ctx.clone();
+                rig.app.dispatch(&ctx, Action::Cursor(mv, extend));
+                rig.frame(Vec::new());
+                rig.frame(Vec::new());
+                let row = rig.app.playlists[0].cursor.expect("a cursor");
+                assert_ne!(row, 50, "{case}");
+                assert_eq!(lenses(&rig).len(), 1, "{case}");
+                let big = large(size).0;
+                assert_eq!(fonts(&rig, &format!("t{row:05}")), [size, big], "{case}");
+            }
+        }
+    }
 }
