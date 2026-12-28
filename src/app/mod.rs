@@ -705,6 +705,7 @@ impl App {
                 self.t_seek_rel(ms);
             }
             Action::VolumeDelta(d) => self.set_volume(self.cfg.volume + d),
+            Action::ToggleSpeedMode => self.toggle_speed_mode(),
             Action::CycleRepeat => self.set_repeat(self.cfg.repeat.cycle()),
             Action::ToggleShuffle => self.set_shuffle(!self.cfg.shuffle),
             Action::ToggleEq => {

@@ -20,6 +20,9 @@ pub(super) fn advance_after_end(
     }
 }
 
+/// Start of the notice of a speed mode switch.
+const SPEED_MODE_NOTICE: &str = "Speed mode: ";
+
 pub const SLEEP_FADE: Duration = Duration::from_secs(10);
 const SLEEP_RESTORE_DELAY: Duration = Duration::from_millis(200);
 const SLEEP_PAUSE_RETRY: Duration = Duration::from_secs(2);
@@ -398,6 +401,20 @@ impl App {
             .send(MprisUpdate::Position(self.mpris_position()));
     }
 
+    /// Switches to the other speed mode and names it in a notice, because at 1x the two
+    /// sound the same. A notice of an earlier switch is removed.
+    pub fn toggle_speed_mode(&mut self) {
+        let (mode, text) = match self.cfg.speed_mode {
+            SpeedMode::Varispeed => (SpeedMode::Tempo, "tempo (keeps pitch)"),
+            SpeedMode::Tempo => (SpeedMode::Varispeed, "varispeed (pitch follows)"),
+        };
+        self.set_speed_mode(mode);
+        self.ui
+            .toasts
+            .retain(|(msg, _, _)| !msg.starts_with(SPEED_MODE_NOTICE));
+        self.notice(format!("{SPEED_MODE_NOTICE}{text}"));
+    }
+
     pub fn set_shuffle(&mut self, on: bool) {
         self.cfg.shuffle = on;
         self.mpris.send(MprisUpdate::Shuffle(on));
@@ -604,6 +621,48 @@ mod tests {
         app.set_speed_mode(SpeedMode::Tempo);
         assert!(ports.commands.try_recv().is_err());
         assert!(drain_mpris(&ports).is_empty());
+    }
+
+    #[test]
+    fn toggle_speed_mode_says_the_new_mode() {
+        let (mut app, ports) = engine_app();
+        let ctx = egui::Context::default();
+        assert_eq!(app.cfg.speed, 1.0);
+        assert_eq!(app.state, PlayerState::Stopped);
+        let toasts = |app: &App| -> Vec<(String, Severity)> {
+            app.ui
+                .toasts
+                .iter()
+                .map(|(msg, _, severity)| (msg.clone(), *severity))
+                .collect()
+        };
+
+        app.dispatch(&ctx, Action::ToggleSpeedMode);
+        assert_eq!(app.cfg.speed_mode, SpeedMode::Tempo);
+        let commands = sent_but_prefetch(&ports);
+        assert!(
+            matches!(commands[..], [Command::SetSpeedMode(SpeedMode::Tempo)]),
+            "{commands:?}"
+        );
+        assert!(app.cfg_changed.is_some());
+        assert_eq!(
+            toasts(&app),
+            [("Speed mode: tempo (keeps pitch)".into(), Severity::Notice)]
+        );
+
+        app.dispatch(&ctx, Action::ToggleSpeedMode);
+        assert_eq!(app.cfg.speed_mode, SpeedMode::Varispeed);
+        assert_eq!(
+            toasts(&app),
+            [(
+                "Speed mode: varispeed (pitch follows)".into(),
+                Severity::Notice
+            )]
+        );
+
+        app.ui.toasts.clear();
+        app.set_speed_mode(SpeedMode::Tempo);
+        assert!(app.ui.toasts.is_empty(), "Settings changes it silently");
     }
 
     #[test]

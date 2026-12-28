@@ -444,9 +444,13 @@ fn playback(app: &mut App, ui: &mut egui::Ui) {
             ui,
             match app.cfg.speed_mode {
                 SpeedMode::Varispeed => {
-                    "] faster, [ slower, Backspace resets. Pitch follows the speed."
+                    "] faster, [ slower, Backspace resets. Pitch follows the speed. \
+                     Shift+Backspace switches the mode."
                 }
-                SpeedMode::Tempo => "] faster, [ slower, Backspace resets. Pitch stays.",
+                SpeedMode::Tempo => {
+                    "] faster, [ slower, Backspace resets. Pitch stays. \
+                     Shift+Backspace switches the mode."
+                }
             },
             dim,
         );

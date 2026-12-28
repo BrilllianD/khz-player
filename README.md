@@ -147,6 +147,7 @@ only the Arch package, with no Docker, from a dirty or untagged tree.
 | `Ctrl+Z` | Bring back the tracks last removed from a playlist (up to 20 removals, until the player is closed) |
 | `]` `[` | Speed up / down by 0.05 (0.5x to 2x); the pitch follows with `speed_mode` `varispeed` (default) and stays with `tempo` |
 | `Backspace` | Normal speed (1x) |
+| `Shift+Backspace` | Switch the speed mode: varispeed (pitch follows) or tempo (keeps pitch) |
 | `Tab` `Shift+Tab` | Move keyboard focus through the buttons, EQ sliders and presets; `↑` `↓` move a focused slider, `Space` `Enter` press a focused button; `Esc` or a click returns the keys to the player |
 | `J` | Jump to a track by name |
 | `↑` `↓` `PgUp` `PgDn` `Ctrl+Home` `Ctrl+End` (jump dialog) | Select a track, move by a page, go to the first / last hit |
@@ -171,7 +172,7 @@ only the Arch package, with no Docker, from a dirty or untagged tree.
 In the video window `]` `[` and Backspace change the speed, and `0` `*`, the wheel up and the
 volume-up key raise the volume, `9` `/`, the wheel down and the volume-down key lower it, with the
 same steps as in the player; the video shows the new value. `{`, `}`, `m` and the mute key do
-nothing there.
+nothing there. `Shift+Backspace` there undoes the last seek, as in mpv.
 
 Clicking the playlist gives it keyboard focus (its border turns the accent
 color); clicking the library gives the tree focus the same way (its border turns

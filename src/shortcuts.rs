@@ -29,6 +29,8 @@ pub enum Action {
     RemoveSelected,
     /// Ctrl+Z: bring back the rows last removed from a playlist.
     UndoRemove,
+    /// Shift+Backspace: switch the speed mode between varispeed and tempo.
+    ToggleSpeedMode,
     /// Q: queue or unqueue the selection.
     EnqueueSelected,
     /// Ctrl+V: stop when the current track ends (toggle).
@@ -119,6 +121,7 @@ const BINDINGS: &[(Modifiers, Key, Action)] = &[
     (Modifiers::NONE, Key::CloseBracket, Action::SpeedDelta(1)),
     (Modifiers::NONE, Key::OpenBracket, Action::SpeedDelta(-1)),
     (Modifiers::NONE, Key::Backspace, Action::SpeedReset),
+    (Modifiers::SHIFT, Key::Backspace, Action::ToggleSpeedMode),
 ];
 
 /// Consumed before BINDINGS while the playlist has focus (set by a click in it): the cursor
@@ -588,6 +591,12 @@ mod tests {
             assert_eq!(press(focus, n, Key::CloseBracket), [Action::SpeedDelta(1)]);
             assert_eq!(press(focus, n, Key::OpenBracket), [Action::SpeedDelta(-1)]);
             assert_eq!(press(focus, n, Key::Backspace), [Action::SpeedReset]);
+            assert_eq!(
+                press(focus, Modifiers::SHIFT, Key::Backspace),
+                [Action::ToggleSpeedMode]
+            );
+            let both = Modifiers::CTRL | Modifiers::SHIFT;
+            assert!(press(focus, both, Key::Backspace).is_empty());
         }
         assert!(press(false, Modifiers::SHIFT, Key::CloseBracket).is_empty());
         // egui marks only the second press of a held key as a repeat, so send both frames.
@@ -1295,6 +1304,7 @@ mod tests {
         };
         let (n, c) = (Modifiers::NONE, Modifiers::CTRL);
         assert!(rep(false, c, Key::D).is_empty());
+        assert!(rep(false, Modifiers::SHIFT, Key::Backspace).is_empty());
         assert!(rep(false, c, Key::Z).is_empty());
         assert!(rep(true, n, Key::Delete).is_empty());
         assert_eq!(rep(false, n, Key::ArrowUp), [Action::VolumeDelta(0.02)]);
@@ -1321,6 +1331,10 @@ mod tests {
             key_event(Key::Z, true, false, c),
             // Released, or egui marks the plain Z below as a repeat.
             key_event(Key::Z, false, false, c),
+            egui::Event::ModifiersChanged(Modifiers::SHIFT),
+            key_event(Key::Backspace, true, false, Modifiers::SHIFT),
+            // Released, or egui marks the plain Backspace below as a repeat.
+            key_event(Key::Backspace, false, false, Modifiers::SHIFT),
             egui::Event::ModifiersChanged(n),
             key_event(Key::Space, true, false, n),
             key_event(Key::Z, true, false, n),
@@ -1361,6 +1375,7 @@ mod tests {
                 Action::SpeedDelta(1),
                 Action::SpeedDelta(-1),
                 Action::SpeedReset,
+                Action::ToggleSpeedMode,
             ],
             "the same presses must fire without focus"
         );

@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- `Shift+Backspace` switches the speed mode between varispeed and tempo.
 - The title bar shows the version, left of the settings button.
 - Dragging the seek bar or seeking with `←` and `→` shows the new time and the track length
   over the bar.
