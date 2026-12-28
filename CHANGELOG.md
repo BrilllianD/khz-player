@@ -10,7 +10,7 @@
   shrink to their symbols.
 - The rails of the sliders, the outlines of switches such as SHUF and AUTO, and the outlines of the
   seek, volume and balance bars stand out from the panel in every theme. In light themes they were
-  almost invisible.
+  almost invisible. A slider's knob has the text colour, so it stands out from its rail.
 - In light themes the text of a pressed or keyboard-focused button is readable, and the + button
   beside the playlist tabs and the lit play and pause symbols are clearer.
 

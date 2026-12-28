@@ -2624,16 +2624,7 @@ mod tests {
     /// The frame of the toast that reads `text`: the smallest stroked rect around it, cut to its
     /// clip rect, and its stroke colour.
     fn frame_of(out: &egui::FullOutput, text: &str) -> Option<(Rect, egui::Color32)> {
-        fn leaves<'a>(s: &'a egui::Shape, clip: Rect, out: &mut Vec<(&'a egui::Shape, Rect)>) {
-            match s {
-                egui::Shape::Vec(v) => v.iter().for_each(|s| leaves(s, clip, out)),
-                _ => out.push((s, clip)),
-            }
-        }
-        let mut shapes = Vec::new();
-        for c in &out.shapes {
-            leaves(&c.shape, c.clip_rect, &mut shapes);
-        }
+        let shapes = leaf_shapes(out);
         let at = shapes.iter().find_map(|(s, _)| match s {
             egui::Shape::Text(t) if t.galley.text() == text => Some(t.visual_bounding_rect()),
             _ => None,
@@ -2774,16 +2765,7 @@ mod tests {
     /// covers.
     #[track_caller]
     fn painted(out: &egui::FullOutput, text: &str) -> (egui::Color32, egui::Color32, Rect) {
-        fn leaves<'a>(s: &'a egui::Shape, clip: Rect, out: &mut Vec<(&'a egui::Shape, Rect)>) {
-            match s {
-                egui::Shape::Vec(v) => v.iter().for_each(|s| leaves(s, clip, out)),
-                _ => out.push((s, clip)),
-            }
-        }
-        let mut shapes = Vec::new();
-        for c in &out.shapes {
-            leaves(&c.shape, c.clip_rect, &mut shapes);
-        }
+        let shapes = leaf_shapes(out);
         let (at, t) = shapes
             .iter()
             .enumerate()
@@ -2801,15 +2783,7 @@ mod tests {
                 });
         let rect = t.visual_bounding_rect();
         let centre = rect.center();
-        let ground = shapes[..at]
-            .iter()
-            .filter_map(|(s, clip)| match s {
-                egui::Shape::Rect(r) if r.rect.contains(centre) && clip.contains(centre) => {
-                    Some(r.fill)
-                }
-                _ => None,
-            })
-            .fold(egui::Color32::BLACK, |ground, fill| ground.blend(fill));
+        let ground = fills_at(&shapes[..at], centre).unwrap_or(egui::Color32::BLACK);
         (color, ground, rect)
     }
 
@@ -2828,15 +2802,46 @@ mod tests {
         shapes
     }
 
-    /// The colour painted at `at`: every rect fill there, in paint order over black.
-    fn ground_at(out: &egui::FullOutput, at: Pos2) -> egui::Color32 {
-        leaf_shapes(out)
-            .into_iter()
+    /// The rect fills of `shapes` at `at`, in paint order over black; `None` when there is none.
+    fn fills_at(shapes: &[(&egui::Shape, Rect)], at: Pos2) -> Option<egui::Color32> {
+        let mut fills = shapes
+            .iter()
             .filter_map(|(s, clip)| match s {
-                egui::Shape::Rect(r) if r.rect.contains(at) && clip.contains(at) => Some(r.fill),
+                egui::Shape::Rect(r)
+                    if r.fill != egui::Color32::TRANSPARENT
+                        && r.rect.contains(at)
+                        && clip.contains(at) =>
+                {
+                    Some(r.fill)
+                }
                 _ => None,
             })
-            .fold(egui::Color32::BLACK, |ground, fill| ground.blend(fill))
+            .peekable();
+        fills.peek()?;
+        Some(fills.fold(egui::Color32::BLACK, |under, fill| under.blend(fill)))
+    }
+
+    /// The colour painted at `at`, from the rect fills only: images, meshes and circles are not
+    /// counted. It includes the control at `at` itself and anything painted later, so sample
+    /// beside a mark such as a scroll handle, not on it. Panics when no rect is filled there.
+    #[track_caller]
+    fn ground_at(out: &egui::FullOutput, at: Pos2) -> egui::Color32 {
+        fills_at(&leaf_shapes(out), at).unwrap_or_else(|| panic!("no fill at {at:?}"))
+    }
+
+    #[test]
+    #[should_panic(expected = "no fill at")]
+    fn ground_at_refuses_a_point_without_a_fill() {
+        let rect = Rect::from_min_size(Pos2::ZERO, vec2(10.0, 10.0));
+        let out = egui::FullOutput {
+            shapes: vec![egui::epaint::ClippedShape {
+                clip_rect: rect,
+                shape: egui::Shape::rect_filled(rect, 0, egui::Color32::WHITE),
+            }],
+            ..Default::default()
+        };
+        assert_eq!(ground_at(&out, pos2(5.0, 5.0)), egui::Color32::WHITE);
+        ground_at(&out, pos2(50.0, 50.0));
     }
 
     /// `color`, painted on `ground`, is a visible mark there.
@@ -2864,19 +2869,42 @@ mod tests {
         (app, ports, ctx)
     }
 
-    /// The slider rails painted inside `area`, each with the ground beside it: equalizer rails
-    /// when `vertical`, else those of Settings.
+    /// A painted slider rail: its fill, the ground beside it and the fill of each knob on it.
+    struct Rail {
+        fill: egui::Color32,
+        ground: egui::Color32,
+        knobs: Vec<egui::Color32>,
+    }
+
+    /// The knob of each rail is told from the rail and from the ground.
+    #[track_caller]
+    fn knobs_stand_out(rail: &Rail, what: &str) {
+        let [knob] = rail.knobs[..] else {
+            panic!("{what}: knobs {:?}", rail.knobs);
+        };
+        let ratio = crate::theme::contrast(knob, rail.fill);
+        assert!(
+            ratio >= 1.5,
+            "{what}: knob {knob:?} on rail {:?} is {ratio}",
+            rail.fill
+        );
+        stands_out(knob, rail.ground, &format!("{what}: knob"));
+    }
+
+    /// The slider rails painted inside `area`: equalizer rails when `vertical`, else those of
+    /// Settings.
     fn rails(
         out: &egui::FullOutput,
         theme: &crate::theme::Theme,
         area: Rect,
         vertical: bool,
-    ) -> Vec<(egui::Color32, egui::Color32)> {
+    ) -> Vec<Rail> {
         // The filled part of the seek and volume bars is as thin as a rail.
         let bar_fill = theme.accent.gamma_multiply(0.7);
-        leaf_shapes(out)
-            .into_iter()
-            .filter_map(|(s, clip)| {
+        let shapes = leaf_shapes(out);
+        shapes
+            .iter()
+            .filter_map(|&(s, clip)| {
                 let egui::Shape::Rect(r) = s else { return None };
                 let size = r.rect.size();
                 let (thick, long) = if vertical {
@@ -2896,7 +2924,25 @@ mod tests {
                 } else {
                     pos2(r.rect.left() + size.x * 0.75, r.rect.top() - 1.5)
                 };
-                rail.then(|| (r.fill, ground_at(out, beside)))
+                rail.then(|| Rail {
+                    fill: r.fill,
+                    ground: ground_at(out, beside),
+                    knobs: shapes
+                        .iter()
+                        .filter_map(|(s, _)| match s {
+                            // Small, so no box around a rail counts.
+                            egui::Shape::Rect(k)
+                                if !k.stroke.is_empty()
+                                    && k.rect.width() < 20.0
+                                    && k.rect.height() < 20.0
+                                    && r.rect.contains(k.rect.center()) =>
+                            {
+                                Some(k.fill)
+                            }
+                            _ => None,
+                        })
+                        .collect(),
+                })
             })
             .collect()
     }
@@ -2916,8 +2962,10 @@ mod tests {
             let found = rails(&out, &theme, Rect::from_min_size(Pos2::ZERO, SIZE), true);
             out.drop_without_applying_deltas();
             assert_eq!(found.len(), 11, "{}: equalizer", theme.name);
-            for (fill, ground) in found {
-                stands_out(fill, ground, &format!("{}: equalizer rail", theme.name));
+            for rail in found {
+                let what = format!("{}: equalizer rail", theme.name);
+                stands_out(rail.fill, rail.ground, &what);
+                knobs_stand_out(&rail, &what);
             }
 
             app.ui.modals.settings_open = true;
@@ -2935,8 +2983,10 @@ mod tests {
                 let found = rails(&out, &theme, dialog, false);
                 out.drop_without_applying_deltas();
                 assert_eq!(found.len(), count, "{}: {section}", theme.name);
-                for (fill, ground) in found {
-                    stands_out(fill, ground, &format!("{}: {section} rail", theme.name));
+                for rail in found {
+                    let what = format!("{}: {section} rail", theme.name);
+                    stands_out(rail.fill, rail.ground, &what);
+                    knobs_stand_out(&rail, &what);
                 }
             }
         }

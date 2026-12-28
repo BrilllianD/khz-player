@@ -26,8 +26,8 @@ pub struct Theme {
     pub peak: Color32,
     pub warn: Color32,
     pub dark: bool,
-    /// Rails of sliders and outlines of switches: `frame`, pushed only as far as `MARK_CONTRAST`
-    /// on every ground they lie on needs.
+    /// Rails of sliders and outlines of switches and of the seek, volume and balance bars:
+    /// `frame`, pushed only as far as `MARK_CONTRAST` on every ground they lie on needs.
     pub control: Color32,
     /// Translucent tints painted over a list background: odd row, hovered row, current track.
     pub row_alt: Color32,
@@ -682,7 +682,11 @@ mod tests {
 
     #[test]
     fn text_on_the_accent_is_readable() {
-        for t in Theme::test_palettes() {
+        // An accent with a low alpha is read as blended over `bg`.
+        let text = ROSE_PINE.replace("#56949f", "#56949f40");
+        let faint = Theme::from_omarchy(&text, "faint accent").unwrap();
+        assert!(faint.accent.a() < 255);
+        for t in Theme::test_palettes().into_iter().chain([faint]) {
             let color = t.visuals().widgets.active.fg_stroke.color;
             let ratio = contrast(color, t.bg.blend(t.accent));
             assert!(

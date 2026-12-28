@@ -63,13 +63,32 @@ pub fn steady_value<'a, V: PartialEq>(
     r
 }
 
-/// A slider with a visible rail; use it instead of adding an `egui::Slider`. egui paints the
-/// rail in the resting fill of widgets, which checkboxes need for themselves, so the fill is
-/// changed only while the slider is added.
+/// A slider with a visible rail and knob; use it instead of adding an `egui::Slider`. egui paints
+/// the rail and the resting knob in the resting fill of widgets, which checkboxes need for
+/// themselves, so the fill is changed only while the slider is added. The resting knob, the one
+/// outlined rect then painted in it (the rail has no outline), is repainted in the text colour.
+/// A disabled slider's colours are faded, so it stays as egui paints it.
 pub fn slider(ui: &mut Ui, theme: &Theme, enabled: bool, slider: egui::Slider<'_>) -> Response {
     let rest = ui.visuals().widgets.inactive.bg_fill;
     ui.visuals_mut().widgets.inactive.bg_fill = theme.control;
+    let layer = ui.layer_id();
+    let next = |g: &mut egui::layers::GraphicLayers| g.entry(layer).next_idx().0;
+    let from = ui.ctx().graphics_mut(next);
     let r = ui.add_enabled(enabled, slider);
+    ui.ctx().graphics_mut(|g| {
+        let to = next(g);
+        for i in from..to {
+            g.entry(layer)
+                .mutate_shape(egui::layers::ShapeIdx(i), |c| match &mut c.shape {
+                    egui::Shape::Rect(knob)
+                        if knob.fill == theme.control && !knob.stroke.is_empty() =>
+                    {
+                        knob.fill = theme.text;
+                    }
+                    _ => {}
+                });
+        }
+    });
     ui.visuals_mut().widgets.inactive.bg_fill = rest;
     r
 }
@@ -520,16 +539,16 @@ mod tests {
         out.unwrap()
     }
 
-    /// The rects painted by the last of the frames that `add` is run in, one frame per entry
+    /// The shapes painted by the last of the frames that `add` is run in, one frame per entry
     /// of `frames`.
-    fn painted_rects(
+    fn painted_shapes(
         theme: &Theme,
         frames: Vec<Vec<egui::Event>>,
         mut add: impl FnMut(&mut Ui),
-    ) -> Vec<egui::epaint::RectShape> {
+    ) -> Vec<egui::Shape> {
         let ctx = egui::Context::default();
         theme.apply(&ctx);
-        let mut rects = Vec::new();
+        let mut shapes = Vec::new();
         for events in frames {
             let input = egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(400.0, 200.0))),
@@ -537,42 +556,95 @@ mod tests {
                 ..Default::default()
             };
             let out = ctx.run_ui(input, &mut add);
-            rects = out
-                .shapes
-                .iter()
-                .filter_map(|c| match &c.shape {
-                    egui::Shape::Rect(r) => Some(r.clone()),
-                    _ => None,
-                })
-                .collect();
+            shapes = out.shapes.iter().map(|c| c.shape.clone()).collect();
             out.drop_without_applying_deltas();
         }
-        rects
+        shapes
+    }
+
+    /// The rects of `painted_shapes`.
+    fn painted_rects(
+        theme: &Theme,
+        frames: Vec<Vec<egui::Event>>,
+        add: impl FnMut(&mut Ui),
+    ) -> Vec<egui::epaint::RectShape> {
+        painted_shapes(theme, frames, add)
+            .into_iter()
+            .filter_map(|s| match s {
+                egui::Shape::Rect(r) => Some(r),
+                _ => None,
+            })
+            .collect()
     }
 
     #[test]
     fn slider_paints_its_rail_only() {
         for theme in Theme::test_palettes() {
-            let mut check = Rect::NOTHING;
-            let rects = painted_rects(&theme, vec![Vec::new()], |ui| {
-                let before = ui.visuals().clone();
+            // The knob of the value 0.5 is in the middle of a slider without a value field.
+            let mut middle = Pos2::ZERO;
+            painted_shapes(&theme, vec![Vec::new()], |ui| {
                 let mut value = 0.5_f32;
-                slider(ui, &theme, true, egui::Slider::new(&mut value, 0.0..=1.0));
-                assert_eq!(*ui.visuals(), before, "{}", theme.name);
-                check = ui.checkbox(&mut true, "").rect;
+                let s = egui::Slider::new(&mut value, 0.0..=1.0).show_value(false);
+                middle = slider(ui, &theme, true, s).rect.center();
             });
-            let rail: Vec<_> = rects
-                .iter()
-                .filter(|r| r.rect.height() == 4.0)
-                .map(|r| r.fill)
-                .collect();
-            assert_eq!(rail, [theme.control], "{}", theme.name);
-            let boxes: Vec<_> = rects
-                .iter()
-                .filter(|r| check.contains_rect(r.rect) && r.fill != Color32::TRANSPARENT)
-                .map(|r| r.fill)
-                .collect();
-            assert_eq!(boxes, [theme.panel], "{}", theme.name);
+            let moved = vec![egui::Event::PointerMoved(middle)];
+            let press = vec![egui::Event::PointerButton {
+                pos: middle,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }];
+            let states = [
+                ("rest", vec![Vec::new()], theme.text),
+                (
+                    "hovered",
+                    vec![Vec::new(), moved.clone(), Vec::new()],
+                    theme.selection,
+                ),
+                (
+                    "pressed",
+                    vec![Vec::new(), moved, press, Vec::new()],
+                    theme.accent,
+                ),
+            ];
+            for (state, frames, knob) in states {
+                let at = format!("{}, {state}", theme.name);
+                let mut check = Rect::NOTHING;
+                let mut pointer = (false, false);
+                let shapes = painted_shapes(&theme, frames, |ui| {
+                    let before = ui.visuals().clone();
+                    let mut value = 0.5_f32;
+                    let s = egui::Slider::new(&mut value, 0.0..=1.0).show_value(false);
+                    let r = slider(ui, &theme, true, s);
+                    pointer = (r.hovered(), r.is_pointer_button_down_on());
+                    assert_eq!(*ui.visuals(), before, "{at}");
+                    check = ui.checkbox(&mut true, "").rect;
+                });
+                assert_eq!(pointer, (state != "rest", state == "pressed"), "{at}");
+                let rects = shapes.iter().filter_map(|s| match s {
+                    egui::Shape::Rect(r) => Some(r),
+                    _ => None,
+                });
+                // The knob is the slider's outlined rect.
+                let knobs: Vec<_> = rects
+                    .clone()
+                    .filter(|r| !r.stroke.is_empty() && !check.contains_rect(r.rect))
+                    .map(|r| r.fill)
+                    .collect();
+                assert_eq!(knobs, [knob], "{at}");
+                let rail: Vec<_> = rects
+                    .clone()
+                    .filter(|r| r.rect.height() == 4.0)
+                    .map(|r| r.fill)
+                    .collect();
+                assert_eq!(rail, [theme.control], "{at}");
+                let boxes: Vec<_> = rects
+                    .filter(|r| check.contains_rect(r.rect) && r.fill != Color32::TRANSPARENT)
+                    .map(|r| r.fill)
+                    .collect();
+                // The pointer is on the slider, so the checkbox rests in every state.
+                assert_eq!(boxes, [theme.panel], "{at}");
+            }
         }
     }
 
