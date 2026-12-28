@@ -22,3 +22,11 @@ why: User chose all removals; a slide over many views in 150 ms is unreadable
 evidence: inferred: user answer 'all removals', relayed by the coordinator; geometry of base > height + row_h, not prototyped
 result: open
 
+## 2026-12-28T10:07:20Z — Bronnikov Aleksandr
+
+phase: design
+decision: Switch row_effects (Settings, Appearance, 'Playlist row effects'), default on, covers row removal and the magnifier; replaces the decision to have no setting
+why: User asked for a setting; one switch read in the panel stays valid if the magnifier is reverted
+evidence: inferred: user answer 'add the setting', relayed by the coordinator
+result: open
+
