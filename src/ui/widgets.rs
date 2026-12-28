@@ -408,11 +408,12 @@ fn paint_button(
 ) {
     let p = ui.painter();
     let (bg, fg) = if resp.is_pointer_button_down_on() {
-        (theme.accent, theme.bg_darker)
+        (theme.accent, ui.visuals().widgets.active.fg_stroke.color)
     } else if resp.hovered() {
         (theme.selection, theme.selection_text)
     } else if active {
-        (theme.panel, theme.accent)
+        let lit = Theme::readable(theme.accent, theme.panel, Theme::MARK_CONTRAST);
+        (theme.panel, lit)
     } else {
         (theme.bg_dark, theme.text)
     };

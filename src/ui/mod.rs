@@ -2814,6 +2814,81 @@ mod tests {
     }
 
     #[test]
+    fn pressed_buttons_are_readable() {
+        use crate::audio::PlayerState;
+        use crate::theme::{Theme, contrast};
+        const SIZE: Vec2 = Vec2::new(900.0, 700.0);
+        for theme in Theme::test_palettes() {
+            let (mut app, _ports) = App::for_test(Config::default(), None);
+            app.update_cfg(|c| c.show_playlist = true);
+            app.playlists = vec![Playlist::new("Default")];
+            app.active = 0;
+            app.theme = theme.clone();
+            let ctx = egui::Context::default();
+            theme.apply(&ctx);
+            texts(&mut app, &ctx, SIZE, vec![]);
+            texts(&mut app, &ctx, SIZE, vec![]);
+            let icons = icons(app.nerd_font);
+            let out = output(&mut app, &ctx, SIZE);
+            let buttons = [icons.stop, "ADD", "+"].map(|t| (t, painted(&out, t).2.center()));
+            out.drop_without_applying_deltas();
+
+            // Each button held down, then released away from it, so nothing opens.
+            for (text, pos) in buttons {
+                let button = |pos, pressed| Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed,
+                    modifiers: Default::default(),
+                };
+                texts(&mut app, &ctx, SIZE, vec![Event::PointerMoved(pos)]);
+                texts(&mut app, &ctx, SIZE, vec![button(pos, true)]);
+                let held = output(&mut app, &ctx, SIZE);
+                let (color, ground, _) = painted(&held, text);
+                held.drop_without_applying_deltas();
+                assert_eq!(
+                    ground,
+                    theme.bg.blend(theme.accent),
+                    "{}: {text} is not pressed",
+                    theme.name
+                );
+                let ratio = contrast(color, ground);
+                assert!(
+                    ratio >= Theme::TEXT_CONTRAST,
+                    "{}: {text} pressed: {color:?} on {ground:?} is {ratio}",
+                    theme.name
+                );
+                let away = pos2(SIZE.x - 2.0, SIZE.y / 2.0);
+                texts(&mut app, &ctx, SIZE, vec![Event::PointerMoved(away)]);
+                let gone = vec![button(away, false), Event::PointerGone];
+                settle(&mut app, &ctx, SIZE, gone, 5);
+            }
+
+            // The lit play and pause buttons, at rest.
+            for (state, text) in [
+                (PlayerState::Playing, icons.play),
+                (PlayerState::Paused, icons.pause),
+            ] {
+                app.state = state;
+                settle(&mut app, &ctx, SIZE, vec![], 2);
+                let out = output(&mut app, &ctx, SIZE);
+                let (color, ground, _) = painted(&out, text);
+                out.drop_without_applying_deltas();
+                assert_eq!(ground, theme.panel, "{}: {text}", theme.name);
+                let ratio = contrast(color, ground);
+                assert!(
+                    ratio >= Theme::MARK_CONTRAST,
+                    "{}: {text} lit: {color:?} on {ground:?} is {ratio}",
+                    theme.name
+                );
+                if theme.dark {
+                    assert_eq!(color, theme.accent, "{}: {text}", theme.name);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn text_on_the_selection_colour_is_readable() {
         use crate::app::PromptKind;
         use crate::theme::{Theme, contrast};
@@ -2853,7 +2928,17 @@ mod tests {
             let out = output(&mut app, &ctx, SIZE);
             reads(&theme, "active tab", painted(&out, "Default"));
             assert_eq!(painted(&out, "ADD").0, theme.text, "{}", theme.name);
-            assert_eq!(painted(&out, "+").0, theme.accent, "{}", theme.name);
+            let (color, ground, _) = painted(&out, "+");
+            assert_eq!(ground, theme.panel, "{}: +", theme.name);
+            assert!(
+                contrast(color, ground) >= Theme::MARK_CONTRAST,
+                "{}: +: {color:?} on {ground:?} is {}",
+                theme.name,
+                contrast(color, ground)
+            );
+            if theme.dark {
+                assert_eq!(color, theme.accent, "{}: +", theme.name);
+            }
 
             // A hovered button of each kind: the transport one, a stock one, the "+" tab.
             for text in [icons(app.nerd_font).stop, "ADD", "+", "Default"] {

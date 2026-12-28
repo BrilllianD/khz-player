@@ -318,7 +318,13 @@ impl Theme {
         w.active.bg_fill = self.accent;
         w.active.weak_bg_fill = self.accent;
         w.active.bg_stroke = Stroke::new(1.0, self.text_bright);
-        w.active.fg_stroke = Stroke::new(1.0, self.bg_darker);
+        // The text of a pressed or focused button, on the accent fill.
+        let on_accent = Self::readable(
+            self.bg_darker,
+            self.bg.blend(self.accent),
+            Self::TEXT_CONTRAST,
+        );
+        w.active.fg_stroke = Stroke::new(1.0, on_accent);
         w.open.bg_fill = self.panel;
         w.open.weak_bg_fill = self.panel;
         w.open.bg_stroke = Stroke::new(1.0, self.accent);
@@ -672,6 +678,22 @@ mod tests {
                 .fold(f32::INFINITY, f32::min)
         };
         assert!(worst(t.control) >= worst(t.frame), "{:?}", t.control);
+    }
+
+    #[test]
+    fn text_on_the_accent_is_readable() {
+        for t in Theme::test_palettes() {
+            let color = t.visuals().widgets.active.fg_stroke.color;
+            let ratio = contrast(color, t.bg.blend(t.accent));
+            assert!(
+                ratio >= Theme::TEXT_CONTRAST,
+                "{}: {color:?} is {ratio}",
+                t.name
+            );
+            if t.dark {
+                assert_eq!(color, t.bg_darker, "{}", t.name);
+            }
+        }
     }
 
     #[test]
