@@ -8,6 +8,9 @@
 - A dim note stands in the cover box of the player when the track has no cover.
 - In a narrow player the SHUF and REP buttons no longer cover the next and eject buttons; they
   shrink to their symbols.
+- The rails of the sliders, the outlines of switches such as SHUF and AUTO, and the outlines of the
+  seek, volume and balance bars stand out from the panel in every theme. In light themes they were
+  almost invisible.
 
 ## 0.7.1 — 2026-12-28
 

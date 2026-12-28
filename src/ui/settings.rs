@@ -394,7 +394,8 @@ pub(crate) fn slider_apply(
 }
 
 fn playback(app: &mut App, ui: &mut egui::Ui) {
-    let dim = app.theme.text_dim;
+    let theme = app.theme.clone();
+    let dim = theme.text_dim;
     let video_hint = match app.video_error() {
         Some(e) => format!("Video unavailable: {e}. Video files play as audio."),
         None => "Alt+V raises the video window.".to_string(),
@@ -408,12 +409,11 @@ fn playback(app: &mut App, ui: &mut egui::Ui) {
         }
         row(ui, "Speed", |ui| {
             let mut s = app.ui.speed_drag.unwrap_or(app.cfg.speed);
-            let resp = ui.add(
-                egui::Slider::new(&mut s, SPEED_MIN..=SPEED_MAX)
-                    .step_by(f64::from(SPEED_STEP))
-                    .fixed_decimals(2)
-                    .suffix("x"),
-            );
+            let slider = egui::Slider::new(&mut s, SPEED_MIN..=SPEED_MAX)
+                .step_by(f64::from(SPEED_STEP))
+                .fixed_decimals(2)
+                .suffix("x");
+            let resp = widgets::slider(ui, &theme, true, slider);
             let (held, apply) = slider_apply(
                 resp.dragged(),
                 resp.drag_stopped(),
@@ -510,7 +510,8 @@ fn playback(app: &mut App, ui: &mut egui::Ui) {
 
 fn audio(app: &mut App, ui: &mut egui::Ui) {
     use crate::config::ReplayGainMode as M;
-    let dim = app.theme.text_dim;
+    let theme = app.theme.clone();
+    let dim = theme.text_dim;
     let mut mode = app.cfg.replaygain.mode;
     let mut preamp = app.cfg.replaygain.preamp_db;
     let mut untagged = app.cfg.replaygain.untagged_db;
@@ -552,14 +553,10 @@ fn audio(app: &mut App, ui: &mut egui::Ui) {
         let enabled = mode != M::Off;
         for (label, v) in [("Preamp", &mut preamp), ("Untagged tracks", &mut untagged)] {
             row_enabled(ui, enabled, label, |ui| {
-                gain_changed |= ui
-                    .add_enabled(
-                        enabled,
-                        egui::Slider::new(v, -15.0..=15.0)
-                            .step_by(0.5)
-                            .suffix(" dB"),
-                    )
-                    .changed();
+                let slider = egui::Slider::new(v, -15.0..=15.0)
+                    .step_by(0.5)
+                    .suffix(" dB");
+                gain_changed |= widgets::slider(ui, &theme, enabled, slider).changed();
             });
         }
         hint(ui, "Peaks are never clipped.", dim);
@@ -605,7 +602,8 @@ fn audio(app: &mut App, ui: &mut egui::Ui) {
 }
 
 fn appearance(app: &mut App, ui: &mut egui::Ui) {
-    let dim = app.theme.text_dim;
+    let theme = app.theme.clone();
+    let dim = theme.text_dim;
     let mut follow = app.cfg.follow_omarchy_theme;
     let mut font_text: String = ui.ctx().data_mut(|d| {
         d.get_temp_mut_or_insert_with(font_id(), || {
@@ -652,7 +650,8 @@ fn appearance(app: &mut App, ui: &mut egui::Ui) {
         );
         row(ui, "Frame rate", |ui| {
             let mut fps = app.cfg.animation_fps;
-            if ui.add(egui::Slider::new(&mut fps, 10..=60)).changed() {
+            let slider = egui::Slider::new(&mut fps, 10..=60);
+            if widgets::slider(ui, &theme, true, slider).changed() {
                 app.update_cfg(|c| c.animation_fps = fps);
             }
         });
@@ -711,15 +710,15 @@ fn appearance(app: &mut App, ui: &mut egui::Ui) {
 fn interface_scale_row(app: &mut App, ui: &mut egui::Ui) {
     // The `f32` step widened as it is would give values such as 1.1500001.
     let step = (f64::from(UI_SCALE_STEP) * 100.0).round() / 100.0;
+    let theme = app.theme.clone();
     row(ui, "Interface scale", |ui| {
         let mut s = app.ui.scale_drag.unwrap_or(app.cfg.ui_scale);
-        let resp = ui.add(
-            egui::Slider::new(&mut s, UI_SCALE_MIN..=UI_SCALE_MAX)
-                .step_by(step)
-                .fixed_decimals(2)
-                .suffix("x")
-                .update_while_editing(false),
-        );
+        let slider = egui::Slider::new(&mut s, UI_SCALE_MIN..=UI_SCALE_MAX)
+            .step_by(step)
+            .fixed_decimals(2)
+            .suffix("x")
+            .update_while_editing(false);
+        let resp = widgets::slider(ui, &theme, true, slider);
         let (held, apply) = slider_apply(
             resp.dragged(),
             resp.drag_stopped(),
@@ -744,13 +743,14 @@ fn interface_scale_row(app: &mut App, ui: &mut egui::Ui) {
 /// The size applies while dragging. A height change also moves the centred dialog, by half of
 /// it, but not sideways, so the drag goes on working.
 fn playlist_text_row(app: &mut App, ui: &mut egui::Ui) {
+    let theme = app.theme.clone();
     row(ui, "Playlist text", |ui| {
         let mut s = app.cfg.playlist_text_size;
         let slider = egui::Slider::new(&mut s, PLAYLIST_TEXT_MIN..=PLAYLIST_TEXT_MAX)
             .step_by(f64::from(PLAYLIST_TEXT_STEP))
             .fixed_decimals(0)
             .update_while_editing(false);
-        if ui.add(slider).changed() {
+        if widgets::slider(ui, &theme, true, slider).changed() {
             app.set_playlist_text_size(ui.ctx(), s);
         }
         let changed = app.cfg.playlist_text_size != PLAYLIST_TEXT_DEFAULT;

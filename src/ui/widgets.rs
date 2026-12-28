@@ -63,6 +63,17 @@ pub fn steady_value<'a, V: PartialEq>(
     r
 }
 
+/// A slider with a visible rail; use it instead of adding an `egui::Slider`. egui paints the
+/// rail in the resting fill of widgets, which checkboxes need for themselves, so the fill is
+/// changed only while the slider is added.
+pub fn slider(ui: &mut Ui, theme: &Theme, enabled: bool, slider: egui::Slider<'_>) -> Response {
+    let rest = ui.visuals().widgets.inactive.bg_fill;
+    ui.visuals_mut().widgets.inactive.bg_fill = theme.control;
+    let r = ui.add_enabled(enabled, slider);
+    ui.visuals_mut().widgets.inactive.bg_fill = rest;
+    r
+}
+
 /// Paints the one fill of a list row, if its state has one, over the list background `base`,
 /// and returns the opaque ground the row's text then lies on, for `Theme::readable`.
 pub fn row_ground(
@@ -336,7 +347,7 @@ pub fn led_toggle(ui: &mut Ui, on: bool, label: &str, theme: &Theme) -> Response
     p.rect_stroke(
         rect,
         CornerRadius::ZERO,
-        Stroke::new(1.0, theme.frame),
+        Stroke::new(1.0, theme.control),
         StrokeKind::Inside,
     );
     let led = Rect::from_center_size(pos2(rect.left() + 8.0, rect.center().y), vec2(5.0, 5.0));
@@ -434,7 +445,7 @@ pub fn bar(
     p.rect_stroke(
         track,
         CornerRadius::ZERO,
-        Stroke::new(1.0, theme.frame),
+        Stroke::new(1.0, theme.control),
         StrokeKind::Inside,
     );
     let f = frac.clamp(0.0, 1.0);
@@ -506,6 +517,110 @@ mod tests {
         })
         .drop_without_applying_deltas();
         out.unwrap()
+    }
+
+    /// The rects painted by the last of the frames that `add` is run in, one frame per entry
+    /// of `frames`.
+    fn painted_rects(
+        theme: &Theme,
+        frames: Vec<Vec<egui::Event>>,
+        mut add: impl FnMut(&mut Ui),
+    ) -> Vec<egui::epaint::RectShape> {
+        let ctx = egui::Context::default();
+        theme.apply(&ctx);
+        let mut rects = Vec::new();
+        for events in frames {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(400.0, 200.0))),
+                events,
+                ..Default::default()
+            };
+            let out = ctx.run_ui(input, &mut add);
+            rects = out
+                .shapes
+                .iter()
+                .filter_map(|c| match &c.shape {
+                    egui::Shape::Rect(r) => Some(r.clone()),
+                    _ => None,
+                })
+                .collect();
+            out.drop_without_applying_deltas();
+        }
+        rects
+    }
+
+    #[test]
+    fn slider_paints_its_rail_only() {
+        for theme in Theme::test_palettes() {
+            let mut check = Rect::NOTHING;
+            let rects = painted_rects(&theme, vec![Vec::new()], |ui| {
+                let before = ui.visuals().clone();
+                let mut value = 0.5_f32;
+                slider(ui, &theme, true, egui::Slider::new(&mut value, 0.0..=1.0));
+                assert_eq!(*ui.visuals(), before, "{}", theme.name);
+                check = ui.checkbox(&mut true, "").rect;
+            });
+            let rail: Vec<_> = rects
+                .iter()
+                .filter(|r| r.rect.height() == 4.0)
+                .map(|r| r.fill)
+                .collect();
+            assert_eq!(rail, [theme.control], "{}", theme.name);
+            let boxes: Vec<_> = rects
+                .iter()
+                .filter(|r| check.contains_rect(r.rect) && r.fill != Color32::TRANSPARENT)
+                .map(|r| r.fill)
+                .collect();
+            assert_eq!(boxes, [theme.panel], "{}", theme.name);
+        }
+    }
+
+    /// Stroke colours of the rects painted in `rect`'s exact place.
+    fn outlines(rects: &[egui::epaint::RectShape], rect: Rect) -> Vec<Color32> {
+        rects
+            .iter()
+            .filter(|r| r.rect == rect && !r.stroke.is_empty())
+            .map(|r| r.stroke.color)
+            .collect()
+    }
+
+    #[test]
+    fn switch_outline_uses_the_control_colour() {
+        for theme in Theme::test_palettes() {
+            for (on, hover) in [(false, false), (false, true), (true, false), (true, true)] {
+                let mut rect = Rect::NOTHING;
+                let mut hovered = false;
+                let pointer = vec![egui::Event::PointerMoved(pos2(20.0, 15.0))];
+                let frames = if hover {
+                    vec![Vec::new(), pointer, Vec::new()]
+                } else {
+                    vec![Vec::new()]
+                };
+                let rects = painted_rects(&theme, frames, |ui| {
+                    let r = led_toggle(ui, on, "SHUF", &theme);
+                    rect = r.rect;
+                    hovered = r.hovered();
+                });
+                let at = format!("{} on={on} hover={hover}", theme.name);
+                assert_eq!(hovered, hover, "{at}");
+                assert_eq!(outlines(&rects, rect), [theme.control], "{at}");
+            }
+        }
+    }
+
+    #[test]
+    fn track_outline_uses_the_control_colour() {
+        let place = Rect::from_min_size(pos2(20.0, 20.0), vec2(100.0, 12.0));
+        let track = Rect::from_center_size(place.center(), vec2(place.width(), 6.0));
+        for theme in Theme::test_palettes() {
+            for centred in [false, true] {
+                let rects = painted_rects(&theme, vec![Vec::new()], |ui| {
+                    bar(ui, place, 0.3, centred, &theme);
+                });
+                let at = format!("{} centred={centred}", theme.name);
+                assert_eq!(outlines(&rects, track), [theme.control], "{at}");
+            }
+        }
     }
 
     #[test]

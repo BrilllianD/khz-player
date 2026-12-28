@@ -152,12 +152,11 @@ pub fn show(app: &mut App, ui: &mut Ui) {
             |ui| {
                 ui.spacing_mut().slider_width = slider_h - 8.0;
                 ui.spacing_mut().item_spacing.y = 2.0;
-                let resp = ui.add(
-                    Slider::new(value, -MAX_DB..=MAX_DB)
-                        .vertical()
-                        .show_value(false)
-                        .trailing_fill(false),
-                );
+                let slider = Slider::new(value, -MAX_DB..=MAX_DB)
+                    .vertical()
+                    .show_value(false)
+                    .trailing_fill(false);
+                let resp = widgets::slider(ui, &theme, true, slider);
                 changed |= resp.changed();
                 // The slider senses drags only, and egui reports no double click without a
                 // click sense.

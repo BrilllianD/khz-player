@@ -26,6 +26,9 @@ pub struct Theme {
     pub peak: Color32,
     pub warn: Color32,
     pub dark: bool,
+    /// Rails of sliders and outlines of switches: `frame`, pushed only as far as `MARK_CONTRAST`
+    /// on every ground they lie on needs.
+    pub control: Color32,
     /// Translucent tints painted over a list background: odd row, hovered row, current track.
     pub row_alt: Color32,
     pub row_hover: Color32,
@@ -79,6 +82,7 @@ impl Theme {
             peak: hex(0xc0c0c0),
             warn: hex(0xff4040),
             dark: true,
+            control: Color32::TRANSPARENT,
             row_alt: Color32::TRANSPARENT,
             row_hover: Color32::TRANSPARENT,
             row_current: Color32::TRANSPARENT,
@@ -134,7 +138,8 @@ impl Theme {
     }
 
     /// Computes the row tints from the palette, then moves a `selection` that is too close to
-    /// another row ground toward `text`, and picks the text colour for it.
+    /// another row ground toward `text`, picks the text colour for it, and derives `control`
+    /// from `frame`.
     fn finish_rows(&mut self) {
         let bgs = [self.bg, self.bg_darker];
         // Just opaque enough to move the closer background by `target`, at most half opaque.
@@ -176,6 +181,11 @@ impl Theme {
             self.bg.blend(self.selection),
             Self::TEXT_CONTRAST,
         );
+        self.control = Self::readable_on(
+            self.frame,
+            &[self.bg, self.bg_dark, self.panel, self.bg_darker],
+            Self::MARK_CONTRAST,
+        );
     }
 
     /// The one fill of a list row, painted over the list background.
@@ -195,15 +205,30 @@ impl Theme {
 
     /// `fg`, pushed toward white or black only as far as `min` contrast on `ground` needs.
     pub fn readable(fg: Color32, ground: Color32, min: f32) -> Color32 {
-        let pole = if contrast(Color32::WHITE, ground) > contrast(Color32::BLACK, ground) {
-            Color32::WHITE
-        } else {
-            Color32::BLACK
+        Self::readable_on(fg, &[ground], min)
+    }
+
+    /// `readable` for a colour used on several grounds. When none passes on all of them, the tried
+    /// colour whose worst contrast is best.
+    fn readable_on(fg: Color32, grounds: &[Color32], min: f32) -> Color32 {
+        let worst = |c: Color32| {
+            grounds
+                .iter()
+                .map(|&g| contrast(g.blend(c), g))
+                .fold(f32::INFINITY, f32::min)
         };
-        (0..=16)
-            .map(|i| fg.lerp_to_gamma(pole, i as f32 / 16.0))
-            .find(|&c| contrast(ground.blend(c), ground) >= min)
-            .unwrap_or(pole)
+        let mut poles = [Color32::BLACK, Color32::WHITE];
+        if worst(Color32::WHITE) > worst(Color32::BLACK) {
+            poles.reverse();
+        }
+        let tried = poles
+            .into_iter()
+            .flat_map(|pole| (0..=16).map(move |i| fg.lerp_to_gamma(pole, i as f32 / 16.0)));
+        tried
+            .clone()
+            .find(|&c| worst(c) >= min)
+            .or_else(|| tried.max_by(|&a, &b| worst(a).total_cmp(&worst(b))))
+            .unwrap_or(fg)
     }
 
     /// Winamp, a dark and a light Omarchy theme.
@@ -594,6 +619,59 @@ mod tests {
             };
             assert_eq!(t.row_fill(s), fill, "{s:?}");
         }
+    }
+
+    /// Contrast of `c`, blended over each ground that sliders and switches lie on.
+    fn on_control_grounds(t: &Theme, c: Color32) -> [f32; 4] {
+        [t.bg, t.bg_dark, t.panel, t.bg_darker].map(|g| contrast(g.blend(c), g))
+    }
+
+    fn assert_stands_out(t: &Theme) {
+        let ratios = on_control_grounds(t, t.control);
+        assert!(
+            ratios.iter().all(|&r| r >= Theme::MARK_CONTRAST),
+            "{}: {:?} has {ratios:.2?}",
+            t.name,
+            t.control
+        );
+    }
+
+    #[test]
+    fn control_stands_out_on_every_ground() {
+        let expected = [
+            (hex(0x3b4b6b), hex(0x6c7890)),
+            (hex(0x53685b), hex(0x73847a)),
+            (hex(0xcecacd), hex(0x747273)),
+        ];
+        for (t, (frame, control)) in Theme::test_palettes().iter().zip(expected) {
+            assert_stands_out(t);
+            assert_eq!(t.control, control, "{}", t.name);
+            assert_eq!(t.frame, frame, "{}", t.name);
+        }
+
+        let muted = |m: &str| {
+            let text = OSAKA.replace("#53685B", m);
+            Theme::from_omarchy(&text, m).unwrap()
+        };
+        let passing = muted("#8e8e93");
+        assert_eq!(passing.control, passing.frame);
+        assert_stands_out(&muted("#8e8e93f0"));
+    }
+
+    #[test]
+    fn control_copes_with_a_mixed_palette() {
+        let white = Theme::from_omarchy("background = \"#ffffff\"\n", "white").unwrap();
+        assert_stands_out(&white);
+
+        let text = "background = \"#ffffff\"\ndark_background = \"#000000\"\n\
+                    darker_background = \"#808080\"\n";
+        let t = Theme::from_omarchy(text, "mixed").unwrap();
+        let worst = |c| {
+            on_control_grounds(&t, c)
+                .into_iter()
+                .fold(f32::INFINITY, f32::min)
+        };
+        assert!(worst(t.control) >= worst(t.frame), "{:?}", t.control);
     }
 
     #[test]
