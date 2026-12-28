@@ -1026,7 +1026,8 @@ mod tests {
         assert!(small(need - egui::vec2(0.0, 3.0), 1.5));
     }
 
-    /// A library saved at 600 points in a tiled window at scale 2, settled: 475 points wide.
+    /// A library saved at 600 points in a tiled window of 950 points at scale 2, settled: shown 390
+    /// wide, which leaves the main panel 560.
     fn squeezed_library() -> (App, FakeWindow, egui::Context, Instant) {
         let mut cfg = Config {
             ui_scale: 2.0,
@@ -1036,7 +1037,7 @@ mod tests {
         cfg.window.library_w = Some(600.0);
         let (mut app, _ports) = App::for_test(cfg, None);
         let monitor = Some(egui::vec2(1920.0, 1080.0));
-        let tile = Some(egui::vec2(950.0, 1040.0));
+        let tile = Some(egui::vec2(1900.0, 1040.0));
         let (mut window, ctx) = FakeWindow::start(&mut app, monitor, tile);
         let mut now = Instant::now();
         window.run(&mut app, &ctx, now);
@@ -1049,14 +1050,16 @@ mod tests {
 
     #[test]
     fn a_squeezed_library_keeps_its_saved_width() {
-        let (app, ..) = squeezed_library();
+        let (app, _, ctx, _) = squeezed_library();
         assert_eq!(app.cfg.window.library_w, Some(600.0));
+        let shown = egui::PanelState::load(&ctx, egui::Id::new("library")).expect("the library");
+        assert_eq!(shown.size().x.round(), 390.0);
     }
 
     #[test]
     fn a_drag_of_the_library_edge_is_saved_while_the_width_is_held() {
         let (mut app, mut window, ctx, now) = squeezed_library();
-        // The squeezed library fills the window, so its edge is at the left.
+        // The library's edge is 390 points from the right.
         let at = |x| egui::pos2(x, 400.0);
         let button = |x, pressed| egui::Event::PointerButton {
             pos: at(x),
@@ -1065,12 +1068,12 @@ mod tests {
             modifiers: egui::Modifiers::NONE,
         };
         for events in [
-            vec![egui::Event::PointerMoved(at(1.0))],
-            vec![button(1.0, true)],
-            vec![egui::Event::PointerMoved(at(60.0))],
-            vec![egui::Event::PointerMoved(at(150.0))],
+            vec![egui::Event::PointerMoved(at(561.0))],
+            vec![button(561.0, true)],
+            vec![egui::Event::PointerMoved(at(590.0))],
+            vec![egui::Event::PointerMoved(at(625.0))],
             Vec::new(),
-            vec![button(150.0, false)],
+            vec![button(625.0, false)],
         ] {
             window.frame(&mut app, &ctx, now, events);
         }

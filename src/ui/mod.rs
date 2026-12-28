@@ -86,9 +86,11 @@ fn library_pinned(settling: bool, was_settling: bool) -> bool {
     settling || was_settling
 }
 
-/// Width to write to cfg.window.library_w, if any.
-fn library_w_to_save(w: f32, saved: Option<f32>, pinned: bool) -> Option<f32> {
-    (!pinned && w >= 260.0 && Some(w) != saved).then_some(w)
+/// Width to write to cfg.window.library_w, if any. `cap` is the widest the window allows: a
+/// library held there while the chosen width is larger is not the user's choice.
+fn library_w_to_save(w: f32, saved: Option<f32>, pinned: bool, cap: f32) -> Option<f32> {
+    let capped = (w - cap).abs() <= 0.5 && saved.unwrap_or(LIBRARY_W) > cap;
+    (!pinned && !capped && w >= 260.0 && Some(w) != saved).then_some(w)
 }
 
 /// Applies the saved width: exact while pinned, default otherwise.
@@ -104,6 +106,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     let ctx = ui.ctx().clone();
 
     let mut library_rect = None;
+    let cap_id = Id::new("khz.library.cap");
     if app.cfg.show_library {
         let settling_id = Id::new("khz.library.settling");
         let was_settling = ctx
@@ -111,7 +114,16 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             .unwrap_or(false);
         let settling = app.window_settling();
         ctx.data_mut(|d| d.insert_temp(settling_id, settling));
-        let pinned = library_pinned(settling, was_settling);
+        // The widest library that leaves the main panel `MAIN_W`.
+        let cap = (ui.available_width() - MAIN_W).max(260.0);
+        // egui keeps a width it had to clamp, so a new cap pins the panel for a frame. The cap
+        // is stored only then: a window resized in small steps adds up to a new one.
+        let last_cap = ctx.data(|d| d.get_temp::<f32>(cap_id));
+        let new_cap = last_cap.is_none_or(|last| (last - cap).abs() > 0.5);
+        if new_cap {
+            ctx.data_mut(|d| d.insert_temp(cap_id, cap));
+        }
+        let pinned = library_pinned(settling, was_settling) || new_cap;
         let saved = app.cfg.window.library_w.unwrap_or(LIBRARY_W);
         let border = if app.ui.library_focus {
             app.theme.accent
@@ -121,12 +133,14 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         let panel = Panel::right("library")
             .resizable(true)
             .min_size(260.0)
+            .max_size(cap)
             .frame(
                 section_frame(app)
                     .inner_margin(Margin::same(4))
                     .stroke(egui::Stroke::new(1.0, border)),
             );
-        let resp = library_size(panel, saved, pinned).show(ui, |ui| library_panel::show(app, ui));
+        let resp =
+            library_size(panel, saved.min(cap), pinned).show(ui, |ui| library_panel::show(app, ui));
         library_rect = Some(resp.response.rect);
         let w = resp.response.rect.width().round();
         // egui registers a panel's resize handle under this id (`resize_widget_id`).
@@ -136,9 +150,11 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         }
         // A library squeezed into a held width is not the user's choice either.
         let squeezed = pinned || app.width_held();
-        if let Some(w) = library_w_to_save(w, app.cfg.window.library_w, squeezed) {
+        if let Some(w) = library_w_to_save(w, app.cfg.window.library_w, squeezed, cap) {
             app.update_cfg(|c| c.window.library_w = Some(w));
         }
+    } else {
+        ctx.data_mut(|d| d.remove::<f32>(cap_id));
     }
 
     Panel::top("main")
@@ -306,10 +322,18 @@ mod tests {
 
     #[test]
     fn library_width_not_saved_while_pinned() {
-        assert_eq!(library_w_to_save(350.0, Some(700.0), true), None);
-        assert_eq!(library_w_to_save(700.0, Some(700.0), false), None);
-        assert_eq!(library_w_to_save(520.0, Some(700.0), false), Some(520.0));
-        assert_eq!(library_w_to_save(200.0, Some(700.0), false), None);
+        let save = |w, saved, pinned| library_w_to_save(w, saved, pinned, 1000.0);
+        assert_eq!(save(350.0, Some(700.0), true), None);
+        assert_eq!(save(700.0, Some(700.0), false), None);
+        assert_eq!(save(520.0, Some(700.0), false), Some(520.0));
+        assert_eq!(save(200.0, Some(700.0), false), None);
+        // At the limit the window set.
+        assert_eq!(library_w_to_save(420.0, Some(700.0), false, 420.4), None);
+        assert_eq!(library_w_to_save(260.0, None, false, 260.0), None);
+        assert_eq!(
+            library_w_to_save(420.0, Some(300.0), false, 420.0),
+            Some(420.0)
+        );
         assert!(library_pinned(false, true));
         assert!(library_pinned(true, false));
         assert!(!library_pinned(false, false));
@@ -351,6 +375,117 @@ mod tests {
         frame(&ctx, 1600.0, false);
         frame(&ctx, 500.0, false);
         assert!(frame(&ctx, 1600.0, false) < 700.0);
+    }
+
+    fn library_width(ctx: &egui::Context) -> f32 {
+        let state = egui::PanelState::load(ctx, Id::new("library")).expect("the library");
+        state.size().x.round()
+    }
+
+    /// Frames of a window `width` points wide, each followed by the app's own look at the window,
+    /// so that the start-up settle ends and a held width is released as in the app.
+    fn resize(app: &mut App, ctx: &egui::Context, width: f32, frames: usize) {
+        let later = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        for _ in 0..frames {
+            texts(app, ctx, vec2(width, 606.0), Vec::new());
+            app.sync_zoom(ctx, later);
+        }
+    }
+
+    /// A window `width` points wide with the library saved at `saved`, settled.
+    fn with_library(
+        saved: Option<f32>,
+        width: f32,
+        dir: &str,
+    ) -> (App, impl Sized + use<>, egui::Context) {
+        let (mut app, ports) = strip_app(true, false, dir);
+        app.update_cfg(|c| c.window.library_w = saved);
+        let ctx = themed(&mut app, vec2(width, 606.0), 1.0);
+        resize(&mut app, &ctx, width, 3);
+        assert!(!app.window_settling());
+        (app, ports, ctx)
+    }
+
+    #[test]
+    fn library_leaves_the_main_panel_its_width() {
+        for saved in [Some(420.0), None] {
+            for (width, library) in [(560.0, 260.0), (820.0, 260.0), (980.0, 420.0)] {
+                let (app, _ports, ctx) = with_library(saved, width, "library-cap");
+                assert_eq!(library_width(&ctx), library, "{saved:?}, window {width}");
+                assert_eq!(app.cfg.window.library_w, saved, "window {width}");
+            }
+        }
+        let (_app, _ports, ctx) = with_library(Some(420.0), 1200.0, "library-cap");
+        assert_eq!(library_width(&ctx), 420.0);
+        // A wider choice from an earlier version is shown at the limit and kept.
+        let (app, _ports, ctx) = with_library(Some(700.0), 980.0, "library-cap");
+        assert_eq!(library_width(&ctx), 420.0);
+        assert_eq!(app.cfg.window.library_w, Some(700.0));
+    }
+
+    #[test]
+    fn library_width_returns_when_the_window_grows() {
+        for saved in [Some(420.0), Some(700.0), None] {
+            let (mut app, _ports, ctx) = with_library(saved, 1400.0, "library-grow");
+            let chosen = saved.unwrap_or(LIBRARY_W);
+            let at = |app: &mut App, width: f32| {
+                resize(app, &ctx, width, 3);
+                library_width(&ctx)
+            };
+            assert_eq!(at(&mut app, 1400.0), chosen);
+            assert_eq!(at(&mut app, 560.0), 260.0);
+            assert_eq!(at(&mut app, 1400.0), chosen);
+
+            // Half a point a frame, as a drag of the window's edge at scale 2.
+            let steps = (0..=1680).map(|i| 1400.0 - i as f32 * 0.5);
+            for width in steps.clone().chain(steps.rev()) {
+                resize(&mut app, &ctx, width, 1);
+            }
+            assert!((library_width(&ctx) - chosen).abs() <= 1.0, "{saved:?}");
+
+            // Hidden at one size and shown at another: right from the first frame.
+            for (hidden_at, shown_at, library) in [(1400.0, 560.0, 260.0), (560.0, 1400.0, chosen)]
+            {
+                at(&mut app, hidden_at);
+                app.update_cfg(|c| c.show_library = false);
+                at(&mut app, shown_at);
+                app.update_cfg(|c| c.show_library = true);
+                texts(&mut app, &ctx, vec2(shown_at, 606.0), Vec::new());
+                assert_eq!(library_width(&ctx), library, "{saved:?}, at {shown_at}");
+            }
+            assert_eq!(app.cfg.window.library_w.unwrap_or(LIBRARY_W), chosen);
+        }
+    }
+
+    #[test]
+    fn a_drag_of_the_library_edge_stops_at_the_limit() {
+        let size = vec2(980.0, 606.0);
+        let (mut app, _ports, ctx) = with_library(Some(700.0), size.x, "library-drag");
+        let drag = |app: &mut App, from: f32, to: f32| {
+            let at = |x| Pos2::new(x, 400.0);
+            let button = |x, pressed| Event::PointerButton {
+                pos: at(x),
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            for events in [
+                vec![Event::PointerMoved(at(from))],
+                vec![button(from, true)],
+                vec![Event::PointerMoved(at((from + to) / 2.0))],
+                vec![Event::PointerMoved(at(to))],
+                Vec::new(),
+                vec![button(to, false)],
+                vec![Event::PointerGone],
+            ] {
+                texts(app, &ctx, size, events);
+            }
+            (library_width(&ctx), app.cfg.window.library_w)
+        };
+        // Outwards from the limit: nothing changes, and the wider choice stays.
+        assert_eq!(drag(&mut app, 561.0, 300.0), (420.0, Some(700.0)));
+        assert_eq!(drag(&mut app, 561.0, 680.0), (300.0, Some(300.0)));
+        assert_eq!(drag(&mut app, 681.0, 300.0), (420.0, Some(420.0)));
     }
 
     /// One frame of the whole window, `size` points large, after `events`: every painted text

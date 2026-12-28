@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- The library no longer squeezes the player: it can be at most as wide as leaves the player 560
+  points, and in a narrower window it is 260 wide. A dragged edge stops at that limit, and a wider
+  choice returns when the window grows.
 - The margins of the player, equalizer and playlist are even, and the close button ends on the same
   line. The download label stands apart from the totals, and labels and values in Settings, About,
   File info and Downloads share their columns.
