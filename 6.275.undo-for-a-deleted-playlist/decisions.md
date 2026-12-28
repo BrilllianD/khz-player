@@ -6,3 +6,11 @@ why: The row was deleted at once, so a crash in the debounce second would lose t
 evidence: inferred: delete_playlist deletes the row immediately, list_id in playlist_panel.rs changes when an id arrives
 result: open
 
+## 2026-12-28T20:26:45Z — Bronnikov Aleksandr
+
+phase: -
+decision: The stand-in Default gives way at undo only while it is empty, still named Default and no running add or download is aimed at it
+why: Otherwise tracks meant for Default would land in the restored list
+evidence: inferred: add_job, add_queue and dl.queue hold list numbers
+result: open
+
