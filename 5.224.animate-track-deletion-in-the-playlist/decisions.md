@@ -14,3 +14,11 @@ why: No such setting exists in the app and a new one needs a reason; the magnifi
 evidence: inferred: no reduced-motion hit in src/
 result: open
 
+## 2026-12-28T10:07:20Z — Bronnikov Aleksandr
+
+phase: design
+decision: All removals from the shown list animate (Del, crop, clear, missing files, duplicates); replaces the decision that only Del does. Many rows removed above the view: new rows brighten in place instead of sliding
+why: User chose all removals; a slide over many views in 150 ms is unreadable
+evidence: inferred: user answer 'all removals', relayed by the coordinator; geometry of base > height + row_h, not prototyped
+result: open
+
