@@ -140,6 +140,7 @@ impl App {
     }
 
     /// True while the window width is one it took by itself, not one the user chose.
+    #[cfg(test)]
     pub(crate) fn width_held(&self) -> bool {
         self.held[0].is_some()
     }

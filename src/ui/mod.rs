@@ -145,13 +145,17 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         let w = resp.response.rect.width().round();
         // egui registers a panel's resize handle under this id (`resize_widget_id`).
         let edge = Id::new("library").with("__resize");
-        if ctx.read_response(edge).is_some_and(|r| r.dragged()) {
+        // Only a drag of the edge is a choice. Any other width is one the window forced, and
+        // egui can keep it for frames after the limit has moved on. The panel takes the
+        // released pointer's width on the `drag_stopped` frame.
+        if ctx
+            .read_response(edge)
+            .is_some_and(|r| r.dragged() || r.drag_stopped())
+        {
             app.release_held_width();
-        }
-        // A library squeezed into a held width is not the user's choice either.
-        let squeezed = pinned || app.width_held();
-        if let Some(w) = library_w_to_save(w, app.cfg.window.library_w, squeezed, cap) {
-            app.update_cfg(|c| c.window.library_w = Some(w));
+            if let Some(w) = library_w_to_save(w, app.cfg.window.library_w, pinned, cap) {
+                app.update_cfg(|c| c.window.library_w = Some(w));
+            }
         }
     } else {
         ctx.data_mut(|d| d.remove::<f32>(cap_id));
@@ -454,6 +458,29 @@ mod tests {
                 assert_eq!(library_width(&ctx), library, "{saved:?}, at {shown_at}");
             }
             assert_eq!(app.cfg.window.library_w.unwrap_or(LIBRARY_W), chosen);
+        }
+    }
+
+    #[test]
+    fn a_width_forced_by_the_window_is_never_saved() {
+        // Window widths, in points, after a much wider one.
+        let pixel_by_pixel: Vec<f32> = (0..1400).map(|i| 861.2 + i as f32 * 0.4).collect();
+        let back_and_forth = vec![860.5, 860.0, 861.0, 1400.0];
+        for (zoom, widths) in [(2.5, pixel_by_pixel), (2.0, back_and_forth)] {
+            for saved in [Some(420.0), Some(700.0), None] {
+                let (mut app, _ports, ctx) = with_library(saved, 1400.0, "library-forced");
+                ctx.set_zoom_factor(zoom);
+                texts(&mut app, &ctx, vec2(1400.0, 606.0), Vec::new());
+                assert_eq!(ctx.pixels_per_point(), zoom);
+                // A floating window: the width is the user's, only the library's is forced.
+                app.release_held_width();
+                for &width in &widths {
+                    texts(&mut app, &ctx, vec2(width, 606.0), Vec::new());
+                    assert_eq!(app.cfg.window.library_w, saved, "window {width}");
+                }
+                let chosen = saved.unwrap_or(LIBRARY_W);
+                assert!((library_width(&ctx) - chosen).abs() <= 1.0, "{saved:?}");
+            }
         }
     }
 
