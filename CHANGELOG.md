@@ -20,6 +20,7 @@
   the rows in view, and a new query brings its first hit into view.
 - A search button at the right of the playlist tabs opens Jump to file. When a search has more than
   the 200 hits the dialog lists, it says so, as in "200 of 1340 shown".
+- In a narrow window the list of equalizer presets no longer covers AUTO.
 
 ## 0.7.1 — 2026-12-28
 

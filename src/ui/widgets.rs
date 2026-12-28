@@ -373,16 +373,29 @@ fn scope_points(inner: Rect, samples: &[f32]) -> Vec<Pos2> {
         .collect()
 }
 
+fn led_font() -> FontId {
+    FontId::monospace(11.0)
+}
+
+/// The width `led_toggle` takes with `label`.
+pub fn led_toggle_width(ui: &Ui, label: &str) -> f32 {
+    let g = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), led_font(), egui::Color32::PLACEHOLDER);
+    g.size().x + 20.0
+}
+
 /// Small LED-style toggle button.
 pub fn led_toggle(ui: &mut Ui, on: bool, label: &str, theme: &Theme) -> Response {
-    let font = FontId::monospace(11.0);
     let color = if on {
         theme.text_bright
     } else {
         theme.text_dim
     };
-    let g = ui.painter().layout_no_wrap(label.to_string(), font, color);
-    let size = vec2(g.size().x + 20.0, 18.0);
+    let g = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), led_font(), color);
+    let size = vec2(led_toggle_width(ui, label), 18.0);
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
     let p = ui.painter();
     let bg = if resp.hovered() {

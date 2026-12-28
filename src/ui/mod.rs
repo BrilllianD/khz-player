@@ -3238,14 +3238,38 @@ mod tests {
             while ports.commands.try_recv().is_ok() {}
 
             settle(&mut app, &ctx, size, vec![press(true)], 1);
+            // Held until it repeats.
+            let repeat = Event::Key {
+                key: opener,
+                physical_key: Some(opener),
+                pressed: true,
+                repeat: true,
+                modifiers,
+            };
+            for _ in 0..5 {
+                settle(&mut app, &ctx, size, vec![repeat.clone()], 1);
+            }
             settle(&mut app, &ctx, size, vec![press(false)], 2);
             assert!(app.ui.modals.jump.is_some(), "the dialog is open, {at}");
             assert!(ports.commands.try_recv().is_err(), "{at}");
             assert_eq!(app.playlists[app.active].current, Some(2), "{at}");
             assert_eq!(app.playlists[app.active].queue_pos(0), None, "{at}");
 
-            let enter = vec![key(egui::Key::Enter, true, false)];
-            settle(&mut app, &ctx, size, enter, 2);
+            let enter = |pressed, modifiers| Event::Key {
+                key: Key::Enter,
+                physical_key: Some(Key::Enter),
+                pressed,
+                repeat: false,
+                modifiers,
+            };
+            let queue = vec![enter(true, Modifiers::CTRL)];
+            settle(&mut app, &ctx, size, queue, 2);
+            assert_eq!(app.playlists[app.active].queue_pos(0), Some(0), "{at}");
+            let release = vec![enter(false, Modifiers::CTRL)];
+            settle(&mut app, &ctx, size, release, 1);
+
+            let choose = vec![enter(true, Modifiers::NONE)];
+            settle(&mut app, &ctx, size, choose, 2);
             assert!(app.ui.modals.jump.is_none(), "a later Enter chooses, {at}");
             assert_eq!(app.playlists[app.active].current, Some(0), "{at}");
         }

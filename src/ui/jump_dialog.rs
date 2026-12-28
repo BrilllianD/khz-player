@@ -1,6 +1,6 @@
 //! "Jump to file" (J): filter the visible playlist and play the chosen track.
 
-use egui::{Id, Key, Modal, RichText, TextStyle, TextWrapMode, vec2};
+use egui::{Event, Id, InputState, Key, Modal, Modifiers, RichText, TextStyle, TextWrapMode, vec2};
 
 use crate::app::{App, JumpState, ScrollMode};
 use crate::library::Track;
@@ -57,6 +57,16 @@ fn step_cursor(cursor: usize, len: usize, mv: Move, page: usize) -> usize {
     mv.target(Some(cursor), len, page).unwrap_or(0)
 }
 
+/// Take every Enter with `modifiers` out of the input. True when one of them is a press of its
+/// own: a held key that repeats is consumed and does nothing.
+fn take_enter(i: &mut InputState, modifiers: Modifiers) -> bool {
+    let fresh = i.events.iter().any(|e| {
+        matches!(e, Event::Key { key: Key::Enter, pressed: true, repeat: false, modifiers: m, .. }
+            if m.matches_logically(modifiers))
+    });
+    i.consume_key(modifiers, Key::Enter) && fresh
+}
+
 /// Height of the hit list and of one row with its gap, for a dialog `width` wide.
 fn list_heights(ctx: &egui::Context, width: f32) -> (f32, f32) {
     let s = ctx.global_style();
@@ -108,8 +118,8 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
             i.consume_key(egui::Modifiers::NONE, Key::PageDown),
             i.consume_key(egui::Modifiers::CTRL, Key::Home),
             i.consume_key(egui::Modifiers::CTRL, Key::End),
-            i.consume_key(egui::Modifiers::CTRL, Key::Enter),
-            i.consume_key(egui::Modifiers::NONE, Key::Enter),
+            take_enter(i, Modifiers::CTRL),
+            take_enter(i, Modifiers::NONE),
         )
     });
     let moves = [

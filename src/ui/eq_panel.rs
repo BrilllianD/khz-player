@@ -11,6 +11,34 @@ use crate::eq_presets::{MAX_DB, Preset};
 /// Width of the preamp's column; the ten bands share what is right of the dB scale.
 const PRE_W: f32 = 40.0;
 
+/// Gap between the controls of the top row, and the side padding of the presets box, when the
+/// row is too narrow for a box with text.
+const NARROW_GAP: f32 = 2.0;
+const NARROW_PAD: f32 = 2.0;
+
+/// Whether the top row holds every control and a presets box wide enough for "…" and its arrow.
+fn row_has_room_for_preset_name(ui: &Ui) -> bool {
+    let font = TextStyle::Button.resolve(ui.style());
+    let text = |s: &str| {
+        ui.painter()
+            .layout_no_wrap(s.to_owned(), font.clone(), egui::Color32::PLACEHOLDER)
+            .size()
+            .x
+    };
+    let sp = ui.spacing();
+    let pad = 2.0 * sp.button_padding.x;
+    let toggles: f32 = ["ON", "AUTO"]
+        .map(|s| widgets::led_toggle_width(ui, s))
+        .iter()
+        .sum();
+    let buttons: f32 = ["Reset", "Save…", "Delete"]
+        .map(|s| text(s) + pad)
+        .iter()
+        .sum();
+    let preset_box = text("…") + sp.icon_spacing + sp.icon_width + pad;
+    toggles + buttons + preset_box + 5.0 * sp.item_spacing.x <= ui.available_width()
+}
+
 pub fn show(app: &mut App, ui: &mut Ui) {
     let theme = app.theme.clone();
     let r = ui.max_rect().shrink(8.0);
@@ -22,6 +50,10 @@ pub fn show(app: &mut App, ui: &mut Ui) {
             .max_rect(header)
             .layout(egui::Layout::left_to_right(egui::Align::Center)),
         |ui| {
+            let narrow = !row_has_room_for_preset_name(ui);
+            if narrow {
+                ui.spacing_mut().item_spacing.x = NARROW_GAP;
+            }
             if widgets::led_toggle(ui, app.cfg.eq.enabled, "ON", &theme).clicked() {
                 app.update_cfg(|c| c.eq.enabled = !c.eq.enabled);
                 app.push_eq();
@@ -58,9 +90,17 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                 } else {
                     app.cfg.eq.preset.clone()
                 };
-                egui::ComboBox::from_id_salt("eq-presets")
-                    .selected_text(label)
-                    .width(ui.available_width().min(170.0))
+                // Without room for text the box is its arrow, and the tooltip names the preset.
+                let (shown, width) = if narrow {
+                    ui.spacing_mut().button_padding.x = NARROW_PAD;
+                    ui.spacing_mut().icon_spacing = 0.0;
+                    (String::new(), 0.0)
+                } else {
+                    (label.clone(), ui.available_width().min(170.0))
+                };
+                let combo = egui::ComboBox::from_id_salt("eq-presets")
+                    .selected_text(shown)
+                    .width(width)
                     .truncate()
                     .height(400.0)
                     .show_ui(ui, |ui| {
@@ -91,6 +131,9 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                             }
                         }
                     });
+                if narrow {
+                    combo.response.on_hover_text(label);
+                }
                 if let Some(p) = chosen {
                     app.apply_preset(&p);
                 }
@@ -244,6 +287,7 @@ mod tests {
     struct Painted {
         texts: Vec<(String, Rect)>,
         rails: Vec<Rect>,
+        rects: Vec<Rect>,
     }
 
     impl Painted {
@@ -300,8 +344,33 @@ mod tests {
                     _ => None,
                 })
                 .collect();
+            let rects = out
+                .shapes
+                .iter()
+                .filter_map(|c| match &c.shape {
+                    Shape::Rect(r) => Some(r.rect),
+                    _ => None,
+                })
+                .collect();
             out.drop_without_applying_deltas();
-            Painted { texts, rails }
+            Painted {
+                texts,
+                rails,
+                rects,
+            }
+        }
+
+        fn painted_rects(&mut self) -> Vec<Rect> {
+            self.frame(Vec::new()).rects
+        }
+
+        /// The interface text in egui's monospace font, as the app has it in the system's.
+        fn use_mono_font(&mut self) {
+            let mut fonts = egui::FontDefinitions::default();
+            let mono = fonts.families[&egui::FontFamily::Monospace].clone();
+            fonts.families.insert(egui::FontFamily::Proportional, mono);
+            self.ctx.set_fonts(fonts);
+            self.frame(Vec::new());
         }
 
         /// A click at `pos`, long enough after the last one not to make a double click.
@@ -391,29 +460,96 @@ mod tests {
         }
     }
 
+    /// The frames of the top row's controls, left to right: the rects painted there that are as
+    /// high as a control.
+    fn row_controls(panel: &mut Panel) -> Vec<Rect> {
+        let mut found: Vec<Rect> = Vec::new();
+        for r in panel.painted_rects() {
+            if r.top() < 28.0 && (16.0..=20.0).contains(&r.height()) && !found.contains(&r) {
+                found.push(r);
+            }
+        }
+        found.sort_by(|a, b| a.left().total_cmp(&b.left()));
+        found
+    }
+
     #[test]
     fn preset_box_stays_clear_of_auto() {
         let name = "a very long preset name ".repeat(3)[..60].to_owned();
-        for width in WIDTHS {
-            for preset in ["", name.as_str()] {
-                let mut panel = Panel::new(width);
-                panel.app.update_cfg(|c| c.eq.preset = preset.to_owned());
-                panel.frame(Vec::new());
-                let painted = panel.frame(Vec::new());
-                // AUTO's toggle ends 6 points after its text, the box starts its padding before.
-                let auto = painted.text("AUTO").right() + 6.0;
-                let padding = panel.ctx.global_style().spacing.button_padding.x;
-                let (text, rect) = painted
+        // 278 is the inside of a window 280 wide, between the section's 1 point borders.
+        for width in [278.0, 300.0, 560.0, 860.0] {
+            // The app's interface font is the system's monospace one, wider than egui's own.
+            for mono in [false, true] {
+                for preset in ["", name.as_str()] {
+                    let at = format!("{width}, mono {mono}, preset {preset:?}");
+                    let mut panel = Panel::new(width);
+                    if mono {
+                        panel.use_mono_font();
+                    }
+                    panel.app.update_cfg(|c| c.eq.preset = preset.to_owned());
+                    panel.frame(Vec::new());
+                    // ON, AUTO, the box, Reset, Save…, Delete.
+                    let controls = row_controls(&mut panel);
+                    assert_eq!(controls.len(), 6, "{at}: {controls:?}");
+                    for pair in controls.windows(2) {
+                        assert!(
+                            pair[0].right() <= pair[1].left(),
+                            "{at}: {:?} covers {:?}",
+                            pair[1],
+                            pair[0]
+                        );
+                    }
+                    assert!(controls[0].left() >= 8.0, "{at}: {controls:?}");
+                    assert!(controls[5].right() <= width - 8.0, "{at}: {controls:?}");
+
+                    let auto = controls[1];
+                    for x in [auto.left() + 0.5, auto.right() - 0.5] {
+                        let was = panel.app.cfg.eq.auto;
+                        panel.click(pos2(x, auto.center().y));
+                        assert_eq!(panel.app.cfg.eq.auto, !was, "{at}: click at {x}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_box_without_room_for_text_names_the_preset_on_hover() {
+        for (width, shown) in [(278.0, false), (560.0, true)] {
+            let mut panel = Panel::new(width);
+            panel.use_mono_font();
+            panel.app.update_cfg(|c| c.eq.preset = "Rock".to_owned());
+            panel.frame(Vec::new());
+            let painted = panel.frame(Vec::new());
+            let in_row = |painted: &Painted, text: &str| {
+                painted
                     .texts
                     .iter()
-                    .find(|(t, _)| t == "Presets" || t.starts_with("a very"))
-                    .expect("the preset box shows its text");
-                assert!(
-                    rect.left() - padding >= auto,
-                    "{width}: {text:?} at {rect:?} covers AUTO, which ends at {auto}"
-                );
-                assert!(rect.height() < 18.0, "{width}: {text:?} wraps: {rect:?}");
+                    .any(|(t, r)| t == text && r.top() < 28.0)
+            };
+            assert_eq!(in_row(&painted, "Rock"), shown, "{width}");
+            if shown {
+                continue;
             }
+            let preset_box = row_controls(&mut panel)[2];
+            panel.time += 1.0;
+            panel.frame(vec![Event::PointerMoved(preset_box.center())]);
+            panel.time += 1.0;
+            panel.frame(Vec::new());
+            let painted = panel.frame(Vec::new());
+            assert!(
+                painted.texts.iter().any(|(t, _)| t == "Rock"),
+                "{width}: {:?}",
+                painted.texts
+            );
+            // The box still opens the list.
+            panel.click(preset_box.center());
+            let painted = panel.frame(Vec::new());
+            assert!(
+                painted.texts.iter().any(|(t, _)| t == "Flat"),
+                "{width}: {:?}",
+                painted.texts
+            );
         }
     }
 
