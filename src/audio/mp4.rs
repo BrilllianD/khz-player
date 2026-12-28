@@ -5,7 +5,7 @@
 //! total size and length of their samples, in a fragmented file from its `moof` boxes too.
 
 use std::io::{Cursor, Read, Seek, SeekFrom};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use symphonia::core::io::MediaSource;
 
@@ -19,6 +19,9 @@ const SCAN_BUDGET: u64 = 64 * 1024 * 1024;
 const MIN_CHARGE: u64 = 4096;
 /// Most `moof` boxes of a fragmented file that are read.
 const MAX_FRAGMENTS: usize = 2048;
+/// Longest walk over the fragments: opening a file must not wait on a slow disk
+/// past the engine's deadline.
+const FRAGMENT_TIME: Duration = Duration::from_secs(2);
 /// Largest `moof` box that is read.
 const MAX_MOOF: u64 = 8 * 1024 * 1024;
 
@@ -166,23 +169,37 @@ pub(crate) struct AudioTrak {
 
 /// Every `soun` trak of a non-fragmented mp4, in file order; of a fragmented one the first
 /// alone, without an edit. Empty when the file is not an mp4, its box tree is invalid or the
-/// fragments cannot all be read. Stops reading at `SCAN_BUDGET`.
+/// fragments cannot all be read. Stops reading at `SCAN_BUDGET`, and walking the fragments
+/// after `FRAGMENT_TIME`.
 pub(crate) fn audio_traks<R: Read + Seek>(r: &mut R, len: u64) -> Vec<AudioTrak> {
+    audio_traks_at(r, len, &Instant::now)
+}
+
+/// `audio_traks` with the clock injected, so tests can drive a slow disk.
+fn audio_traks_at<R: Read + Seek>(
+    r: &mut R,
+    len: u64,
+    now: &dyn Fn() -> Instant,
+) -> Vec<AudioTrak> {
     let mut r = Budget {
         inner: r,
         left: SCAN_BUDGET,
     };
-    scan_audio_traks(&mut r, len).unwrap_or_default()
+    scan_audio_traks(&mut r, len, now).unwrap_or_default()
 }
 
-fn scan_audio_traks<R: Read + Seek>(r: &mut R, len: u64) -> Option<Vec<AudioTrak>> {
+fn scan_audio_traks<R: Read + Seek>(
+    r: &mut R,
+    len: u64,
+    now: &dyn Fn() -> Instant,
+) -> Option<Vec<AudioTrak>> {
     if head(r, 0, len)?.kind != *b"ftyp" {
         return None;
     }
     let moov = find(r, 0, len, b"moov").ok()??;
     let (start, end) = (moov.start + moov.header, moov.end);
     if let Some(mvex) = find(r, start, end, b"mvex").ok()? {
-        return Some(vec![scan_fragments(r, len, &moov, &mvex)?]);
+        return Some(vec![scan_fragments(r, len, &moov, &mvex, now)?]);
     }
     let movie_scale = descend(r, &moov, &[b"mvhd"]).and_then(|b| timescale(r, &b));
     let mut traks = Vec::new();
@@ -235,6 +252,7 @@ fn scan_fragments<R: Read + Seek>(
     len: u64,
     moov: &BoxHead,
     mvex: &BoxHead,
+    now: &dyn Fn() -> Instant,
 ) -> Option<AudioTrak> {
     let (start, end) = (moov.start + moov.header, moov.end);
     let mut pos = start;
@@ -265,7 +283,11 @@ fn scan_fragments<R: Read + Seek>(
         end: ticks,
     };
     let (mut pos, mut fragments) = (0, 0);
+    let started = now();
     while len - pos >= 8 {
+        if now().duration_since(started) >= FRAGMENT_TIME {
+            return None;
+        }
         let b = head(r, pos, len)?;
         pos = b.end;
         if b.kind != *b"moof" {
@@ -675,6 +697,7 @@ impl<R: Read + Seek + Send + Sync> MediaSource for HideTraks<R> {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
     use std::io::Cursor;
 
     use super::*;
@@ -1360,6 +1383,55 @@ mod tests {
         let len = f.len;
         assert_eq!(audio_traks(&mut f, len), []);
         assert!(f.largest <= 64 * 1024, "read of {} bytes", f.largest);
+    }
+
+    /// A disk on which every read takes `per_read` of the clock `spent`.
+    struct Slow<'a> {
+        inner: Cursor<Vec<u8>>,
+        per_read: Duration,
+        spent: &'a Cell<Duration>,
+    }
+
+    impl Read for Slow<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.spent.set(self.spent.get() + self.per_read);
+            self.inner.read(buf)
+        }
+    }
+
+    impl Seek for Slow<'_> {
+        fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+            self.inner.seek(pos)
+        }
+    }
+
+    #[test]
+    fn slow_fragment_walk_gives_nothing() {
+        let fragments: Vec<_> = (0..300)
+            .map(|i| fragment(i * 1024, &[(1024, 100)]))
+            .collect();
+        let file = empty_moov(&fragments);
+        let len = file.len() as u64;
+        let scan = |per_read| {
+            let spent = Cell::new(Duration::ZERO);
+            let started = Instant::now();
+            let mut disk = Slow {
+                inner: Cursor::new(file.clone()),
+                per_read,
+                spent: &spent,
+            };
+            let traks = audio_traks_at(&mut disk, len, &|| started + spent.get());
+            (traks, spent.get())
+        };
+
+        let (traks, took) = scan(Duration::from_millis(1));
+        assert!(took < FRAGMENT_TIME, "{took:?}");
+        assert_eq!(traks, counted(300 * 100, 300 * 1024));
+
+        // 20 ms a read, as a network mount: the walk stops soon after the limit.
+        let (traks, took) = scan(Duration::from_millis(20));
+        assert_eq!(traks, []);
+        assert!(took < 2 * FRAGMENT_TIME, "{took:?}");
     }
 
     #[test]

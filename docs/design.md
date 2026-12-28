@@ -99,8 +99,8 @@ src/
 | cpal callback | `rtrb::Consumer` -> DSP -> out; spectrum tap `rtrb::Producer` (cap 8192, drop if full) | reads `Arc<Shared>` atomics only; no locks/alloc/log |
 | `audio-close` | drops an old stream, bounded wait | none |
 | `sink-watch` | polls the pulse server's default sink every second while active | sends the name over crossbeam + repaint; the UI reads it (`SinkWatch::latest`) and calls `AudioHandle::follow_sink`, which reopens the output on the UI thread and queues the notice that `AudioHandle::tick` returns |
-| `sink-watch-deadline` | watchdog per connect handshake: shuts the socket down when it overruns | expiry flag returned through `join` |
-| `sink-pin` | one per named PulseAudio output: subscribes to server and sink-input events and moves our stream back to its sink until it stays; leaves a mixer move alone; ends on any pulse error or when the output is dropped | none; `MoveSinkInput` to the server |
+| `sink-watch-deadline` | watchdog per connect handshake, those of `sink-watch` and `sink-pin`: shuts the socket down when it overruns | expiry flag returned through `join` |
+| `sink-pin` | one per named PulseAudio output: subscribes to server and sink-input events and moves our stream back to its sink until it stays; leaves a mixer move alone; ends on any pulse error or when the output is dropped, and closes its connections then | two server connections of its own, one for events and one for requests (`MoveSinkInput`) |
 | `library-scan` | job; own rusqlite Connection, WAL, 200-row transactions | `ScanEvent::{Progress, Done(Vec<Track>, walk errors), Error}` |
 | `playlist-add` | job; expands files, folders and M3U lists | `AddEvent` |
 | `remove-dead` | job; checks which files of a list are gone | `DeadPaths` |

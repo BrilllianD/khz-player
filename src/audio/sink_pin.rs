@@ -9,7 +9,7 @@ use std::io::{self, BufRead, BufReader};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use pulseaudio::protocol::{
     self, Command, CommandReply, Prop, Props, ProtocolError, SubscriptionMask,
@@ -20,8 +20,9 @@ use super::sink_watch::{
     CONNECT_TIMEOUT, Closer, INFO_TIMEOUT, connect_nonblocking, with_deadline,
 };
 
-/// How long without an event before the server counts as settled.
-const QUIET: Duration = Duration::from_millis(500);
+/// How long our stream has to keep its sink, under the same default, before
+/// that counts as settled. Events about anything else do not restart it.
+const SETTLE: Duration = Duration::from_millis(500);
 
 /// Moves per default change before the pin gives up.
 const MAX_MOVES: u8 = 5;
@@ -41,7 +42,7 @@ struct Pin {
 enum Next {
     /// Wait for the next event.
     Wait,
-    /// Wait for the next event or for `QUIET`.
+    /// Wait for the next event or until settled.
     Settle,
     /// Move the stream to `want`.
     Move,
@@ -59,8 +60,8 @@ impl Pin {
     }
 
     /// `sink` carries our stream and `default` is the default sink, None when
-    /// unknown. `quiet`: `QUIET` passed without an event.
-    fn step(&mut self, sink: Option<&str>, default: Option<&str>, quiet: bool) -> Next {
+    /// unknown. `settled`: neither changed for `SETTLE`.
+    fn step(&mut self, sink: Option<&str>, default: Option<&str>, settled: bool) -> Next {
         let want = Some(self.want.as_str());
         let on_want = sink == want;
         if on_want {
@@ -71,14 +72,14 @@ impl Pin {
             if on_want || !self.home {
                 return Next::Wait;
             }
-            return self.gone(quiet);
+            return self.gone(settled);
         }
         if on_want {
             // A move while another sink is the default is what pins the stream.
             return if self.moves == 0 {
                 self.moves = 1;
                 Next::Move
-            } else if quiet {
+            } else if settled {
                 Next::Done
             } else {
                 Next::Settle
@@ -95,13 +96,13 @@ impl Pin {
                 Next::Done
             };
         }
-        self.gone(quiet)
+        self.gone(settled)
     }
 
     /// The stream is somewhere the default did not take it: it counts as moved
     /// by the user once that has lasted.
-    fn gone(&mut self, quiet: bool) -> Next {
-        if quiet {
+    fn gone(&mut self, settled: bool) -> Next {
+        if settled {
             self.home = false;
             Next::Wait
         } else {
@@ -202,8 +203,8 @@ impl Raw {
             .and_then(|name| name.into_string().ok()))
     }
 
-    /// Waits for an event, up to `limit`; false when none came.
-    fn wait_event(&mut self, limit: Option<Duration>) -> anyhow::Result<bool> {
+    /// Waits for an event, up to `limit`, and reads it.
+    fn wait_event(&mut self, limit: Option<Duration>) -> anyhow::Result<()> {
         self.socket.get_ref().set_read_timeout(limit)?;
         loop {
             match self.socket.fill_buf() {
@@ -216,14 +217,14 @@ impl Raw {
                         io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
                     ) =>
                 {
-                    return Ok(false);
+                    return Ok(());
                 }
                 Err(e) => return Err(e.into()),
             }
         }
         self.socket.get_ref().set_read_timeout(Some(INFO_TIMEOUT))?;
         protocol::read_command_message(&mut self.socket, self.version)?;
-        Ok(true)
+        Ok(())
     }
 }
 
@@ -256,9 +257,13 @@ impl SinkPin {
         let events = connect_nonblocking(path)?;
         let ask = connect_nonblocking(path)?;
         let closers = [Closer(events.try_clone()?), Closer(ask.try_clone()?)];
+        // The thread's own pair: its end, for any reason, closes both
+        // connections while the output still holds the other pair.
+        let own = [Closer(events.try_clone()?), Closer(ask.try_clone()?)];
         let thread = thread::Builder::new()
             .name("sink-pin".into())
             .spawn(move || {
+                let _own = own;
                 if let Err(e) = run(sink, events, ask, cookie, limit) {
                     tracing::debug!("sink pin ended: {e:#}");
                 }
@@ -306,15 +311,27 @@ fn run(
         return Ok(());
     };
     let mut pin = Pin::new(want);
-    let mut quiet = false;
+    // Sink and default of the last look, and since when they are those.
+    let mut seen = (None, None);
+    let mut since = Instant::now();
     loop {
         let Some(sink) = ask.sink_of(index)? else {
             return Ok(());
         };
         let default = ask.default_sink()?;
-        let limit = match pin.step(sink.as_deref(), default.as_deref(), quiet) {
+        if (&sink, &default) != (&seen.0, &seen.1) {
+            seen = (sink.clone(), default.clone());
+            since = Instant::now();
+        }
+        let settled = since.elapsed() >= SETTLE;
+        let limit = match pin.step(sink.as_deref(), default.as_deref(), settled) {
             Next::Wait => None,
-            Next::Settle => Some(QUIET),
+            // What is left of it; a read timeout of zero is an error.
+            Next::Settle => Some(
+                SETTLE
+                    .saturating_sub(since.elapsed())
+                    .max(Duration::from_millis(1)),
+            ),
             Next::Done => return Ok(()),
             Next::Move => {
                 let moved = ask.ack(&Command::MoveSinkInput(protocol::MoveStreamParams {
@@ -323,7 +340,7 @@ fn run(
                     device_name: Some(device_name.clone()),
                 }));
                 match moved {
-                    Ok(()) => Some(QUIET),
+                    Ok(()) => Some(SETTLE),
                     Err(ProtocolError::ServerError(e)) => {
                         tracing::debug!("sink pin: move: {e}");
                         pin.move_failed();
@@ -333,7 +350,7 @@ fn run(
                 }
             }
         };
-        quiet = !events.wait_event(limit)?;
+        events.wait_event(limit)?;
     }
 }
 
@@ -342,13 +359,12 @@ mod tests {
     use super::*;
     use std::os::unix::net::UnixListener;
     use std::process;
-    use std::sync::Arc;
-    use std::time::Instant;
+    use std::sync::{Arc, Mutex};
 
     use crate::audio::output::{self, OutputParts};
     use crate::audio::shared::Shared;
 
-    /// One look: sink, default, quiet, and the expected answer.
+    /// One look: sink, default, settled, and the expected answer.
     type Look = (Option<&'static str>, Option<&'static str>, bool, Next);
 
     const A: Option<&str> = Some("A");
@@ -360,8 +376,8 @@ mod tests {
         use Next::{Done, Move, Settle, Wait};
 
         let run = |name: &str, pin: &mut Pin, looks: &[Look]| {
-            for (i, &(sink, default, quiet, want)) in looks.iter().enumerate() {
-                assert_eq!(pin.step(sink, default, quiet), want, "{name}, look {i}");
+            for (i, &(sink, default, settled, want)) in looks.iter().enumerate() {
+                assert_eq!(pin.step(sink, default, settled), want, "{name}, look {i}");
             }
         };
         // (row, home before, moves before, look, home after, moves after)
@@ -370,19 +386,19 @@ mod tests {
             ("at home", false, 0, (A, A, false, Wait), true, 0),
             ("default unknown", true, 3, (A, None, false, Wait), true, 0),
             ("never home", false, 2, (C, A, false, Wait), false, 0),
-            ("away, not quiet", true, 1, (C, A, false, Settle), true, 0),
-            ("away, quiet", true, 1, (C, A, true, Wait), false, 0),
-            ("no sink, not quiet", true, 1, (None, None, false, Settle), true, 0),
+            ("away, not settled", true, 1, (C, A, false, Settle), true, 0),
+            ("away, settled", true, 1, (C, A, true, Wait), false, 0),
+            ("no sink, not settled", true, 1, (None, None, false, Settle), true, 0),
             ("first move", false, 0, (A, B, false, Move), true, 1),
-            ("moved, not quiet", true, 1, (A, B, false, Settle), true, 1),
-            ("moved, quiet", true, 1, (A, B, true, Done), true, 1),
+            ("moved, not settled", true, 1, (A, B, false, Settle), true, 1),
+            ("moved, settled", true, 1, (A, B, true, Done), true, 1),
             ("never on it", false, 0, (B, B, true, Wait), false, 0),
             ("taken along", true, 0, (B, B, false, Move), true, 1),
             ("fifth move", true, 4, (B, B, false, Move), true, 5),
             ("no sixth move", true, 5, (B, B, false, Done), true, 5),
-            ("third sink, not quiet", true, 1, (C, B, false, Settle), true, 1),
-            ("third sink, quiet", true, 1, (C, B, true, Wait), false, 1),
-            ("unknown sink, quiet", true, 1, (None, B, true, Wait), false, 1),
+            ("third sink, not settled", true, 1, (C, B, false, Settle), true, 1),
+            ("third sink, settled", true, 1, (C, B, true, Wait), false, 1),
+            ("unknown sink, settled", true, 1, (None, B, true, Wait), false, 1),
         ];
         for (name, home, moves, look, home_after, moves_after) in rows {
             let mut pin = Pin::new("A".into());
@@ -476,6 +492,199 @@ mod tests {
             SinkPin::start("A".into(), &path, Vec::new(), Duration::from_secs(60)).expect("start");
         drop(pin);
         assert_ends(&thread, Duration::from_secs(5));
+    }
+
+    /// What the fake server says about our stream.
+    struct World {
+        /// 1 is sink A, 2 sink B, 3 sink C.
+        sink: u32,
+        default: u32,
+        /// `GetServerInfo` requests answered: one per look of the pin.
+        looks: usize,
+        moves: usize,
+    }
+
+    fn sink_name(index: u32) -> CString {
+        CString::new(["A", "B", "C"][index as usize - 1]).expect("name")
+    }
+
+    /// A pulse server with one stream, ours, on both connections of a pin.
+    /// `closed` hears from each connection the client ends.
+    struct Fake {
+        path: std::path::PathBuf,
+        world: Arc<Mutex<World>>,
+        /// The first connection, which the pin subscribes on.
+        events: crossbeam_channel::Receiver<UnixStream>,
+        closed: crossbeam_channel::Receiver<()>,
+    }
+
+    impl Fake {
+        fn new(name: &str, sink: u32, default: u32) -> Fake {
+            let (path, listener) = silent(name);
+            let world = Arc::new(Mutex::new(World {
+                sink,
+                default,
+                looks: 0,
+                moves: 0,
+            }));
+            let (events_tx, events) = crossbeam_channel::bounded(1);
+            let (closed_tx, closed) = crossbeam_channel::unbounded();
+            let shared = Arc::clone(&world);
+            thread::spawn(move || {
+                for n in 0..2 {
+                    let (peer, _) = listener.accept().expect("accept");
+                    if n == 0 {
+                        events_tx
+                            .send(peer.try_clone().expect("clone"))
+                            .expect("send");
+                    }
+                    let (world, closed) = (Arc::clone(&shared), closed_tx.clone());
+                    thread::spawn(move || {
+                        serve(peer, &world);
+                        let _ = closed.send(());
+                    });
+                }
+            });
+            Fake {
+                path,
+                world,
+                events,
+                closed,
+            }
+        }
+
+        fn wait_for(&self, what: &str, done: impl Fn(&World) -> bool) {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !done(&self.world.lock().expect("world")) {
+                assert!(Instant::now() < deadline, "no {what}");
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+    }
+
+    /// Answers one connection until the client ends it.
+    fn serve(peer: UnixStream, world: &Mutex<World>) {
+        let version = protocol::MAX_VERSION;
+        let mut reader = BufReader::new(peer);
+        while let Ok((seq, command)) = protocol::read_command_message(&mut reader, version) {
+            let w = reader.get_mut();
+            let sent = match command {
+                Command::Auth(_) => protocol::write_reply_message(
+                    w,
+                    seq,
+                    &protocol::AuthReply {
+                        version,
+                        ..Default::default()
+                    },
+                    version,
+                ),
+                Command::SetClientName(_) => protocol::write_reply_message(
+                    w,
+                    seq,
+                    &protocol::SetClientNameReply { client_id: 1 },
+                    version,
+                ),
+                Command::GetSinkInputInfoList => {
+                    let mut props = Props::new();
+                    let name =
+                        CString::new(format!("cpal-pulseaudio-{}", process::id())).expect("name");
+                    props.set(Prop::ApplicationName, name.as_c_str());
+                    let input = protocol::SinkInputInfo {
+                        index: 7,
+                        sink_index: world.lock().expect("world").sink,
+                        props,
+                        ..Default::default()
+                    };
+                    protocol::write_reply_message(w, seq, &vec![input], version)
+                }
+                Command::GetSinkInfo(ask) => {
+                    let index = ask.index.expect("index");
+                    let info = protocol::SinkInfo {
+                        index,
+                        name: sink_name(index),
+                        ..Default::default()
+                    };
+                    protocol::write_reply_message(w, seq, &info, version)
+                }
+                Command::GetServerInfo => {
+                    let mut world = world.lock().expect("world");
+                    world.looks += 1;
+                    let info = protocol::ServerInfo {
+                        default_sink_name: Some(sink_name(world.default)),
+                        ..Default::default()
+                    };
+                    protocol::write_reply_message(w, seq, &info, version)
+                }
+                Command::MoveSinkInput(_) => {
+                    world.lock().expect("world").moves += 1;
+                    protocol::write_ack_message(w, seq)
+                }
+                _ => protocol::write_ack_message(w, seq),
+            };
+            if sent.is_err() {
+                return;
+            }
+        }
+    }
+
+    fn event(to: &mut UnixStream) {
+        let event = protocol::SubscriptionEvent {
+            event_facility: protocol::SubscriptionEventFacility::SinkInput,
+            event_type: protocol::SubscriptionEventType::Changed,
+            index: Some(99),
+        };
+        protocol::write_command_message(
+            to,
+            u32::MAX,
+            &Command::SubscribeEvent(event),
+            protocol::MAX_VERSION,
+        )
+        .expect("event");
+    }
+
+    #[test]
+    fn a_finished_pin_closes_both_connections() {
+        // The default is B from the start: one move, then the pin is done.
+        let fake = Fake::new("pin-done", 1, 2);
+        let (_pin, thread) =
+            SinkPin::start("A".into(), &fake.path, Vec::new(), Duration::from_secs(5))
+                .expect("start");
+        assert_ends(&thread, Duration::from_secs(5));
+        assert_eq!(fake.world.lock().expect("world").moves, 1);
+        for n in 0..2 {
+            let closed = fake.closed.recv_timeout(Duration::from_secs(2));
+            assert!(closed.is_ok(), "{n} of 2 connections closed");
+        }
+    }
+
+    #[test]
+    fn other_events_do_not_delay_a_mixer_move() {
+        let fake = Fake::new("pin-mixer", 1, 1);
+        let (_pin, _thread) =
+            SinkPin::start("A".into(), &fake.path, Vec::new(), Duration::from_secs(5))
+                .expect("start");
+        let mut events = fake
+            .events
+            .recv_timeout(Duration::from_secs(5))
+            .expect("no connection");
+        fake.wait_for("first look", |w| w.looks > 0);
+
+        // The mixer moves us to C, then other programs keep the server busy.
+        fake.world.lock().expect("world").sink = 3;
+        for _ in 0..16 {
+            event(&mut events);
+            thread::sleep(Duration::from_millis(50));
+        }
+        // C becomes the default: the stream is where the user put it.
+        let looks = {
+            let mut world = fake.world.lock().expect("world");
+            world.default = 3;
+            world.looks
+        };
+        event(&mut events);
+        fake.wait_for("look at default C", |w| w.looks > looks);
+        thread::sleep(Duration::from_millis(100));
+        assert_eq!(fake.world.lock().expect("world").moves, 0, "pulled back");
     }
 
     fn pactl(args: &[&str]) -> String {
