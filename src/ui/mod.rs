@@ -857,6 +857,7 @@ mod tests {
 
     #[test]
     fn no_control_covers_another() {
+        use crate::config::Visualization;
         use crate::playlist::Repeat;
 
         let mut widths: Vec<f32> = (280..=560).step_by(5).map(|w| w as f32).collect();
@@ -880,15 +881,29 @@ mod tests {
                 let ctx = themed(&mut app, vec2(MAIN_W, MAIN_H), zoom);
                 for &width in &widths {
                     let panel = Rect::from_min_size(Pos2::ZERO, vec2(width, MAIN_H));
-                    let mut anchors: Option<(f32, f32)> = None;
-                    for repeat in [Repeat::Off, Repeat::All, Repeat::One] {
+                    let mut anchors = None;
+                    // The visualization changes what is above the strip, so one width has all.
+                    let visuals: &[Visualization] = if width == 280.0 {
+                        &[
+                            Visualization::Bars,
+                            Visualization::Scope,
+                            Visualization::Off,
+                        ]
+                    } else {
+                        &[Visualization::Bars]
+                    };
+                    for (&visual, repeat) in visuals
+                        .iter()
+                        .flat_map(|v| [Repeat::Off, Repeat::All, Repeat::One].map(|r| (v, r)))
+                    {
                         for shuffle in [false, true] {
+                            app.update_cfg(|c| c.visualization = visual);
                             app.update_cfg(|c| c.repeat = repeat);
                             app.update_cfg(|c| c.shuffle = shuffle);
                             let found = main_controls(&mut app, &ctx, width);
                             let state = format!(
                                 "width {width}, zoom {zoom}, nerd {nerd}, {repeat:?}, \
-                                 shuffle {shuffle}"
+                                 shuffle {shuffle}, {visual:?}"
                             );
                             for (n, (a_name, a)) in found.iter().enumerate() {
                                 assert!(
@@ -913,10 +928,22 @@ mod tests {
                                 one_of(&[glyph.to_owned()]);
                             }
                             one_of(&repeats);
+                            for suffix in [" kbps", " kHz"] {
+                                let n = found.iter().filter(|(t, _)| t.ends_with(suffix)).count();
+                                assert_eq!(n, 1, "{suffix} at {state}: {found:?}");
+                            }
+                            one_of(&["stereo".to_owned(), "mono".to_owned()]);
                             let next = one_of(&[i.next.to_owned()]).left();
-                            let shuf = one_of(&shuffles).left();
-                            let first = *anchors.get_or_insert((next, shuf));
-                            assert_eq!((next, shuf), first, "moved, {state}");
+                            let shuf = one_of(&shuffles);
+                            // With words SHUF stays beside REP; symbols keep their place.
+                            let spelled = found.iter().any(|(t, _)| *t == shuffles[0]);
+                            if spelled {
+                                let gap = one_of(&repeats).left() - shuf.right();
+                                assert!((gap - 3.0).abs() < 0.5, "gap {gap}, {state}");
+                            }
+                            let place = (next, spelled, (!spelled).then(|| shuf.left()));
+                            let first = *anchors.get_or_insert(place);
+                            assert_eq!(place, first, "moved, {state}");
                         }
                     }
                 }
@@ -1172,7 +1199,6 @@ mod tests {
         use std::time::Duration;
 
         let (mut app, _ports, ctx, size) = playing_200s();
-        app.state = PlayerState::Stopped;
         let delay = |app: &mut App| {
             // Past the fade-in of the window's area, which asks for frames of its own.
             settle(app, &ctx, size, Vec::new(), 30);
@@ -1181,15 +1207,26 @@ mod tests {
             out.drop_without_applying_deltas();
             d
         };
-        for loaded in [true, false] {
+        for (state, loaded) in [
+            (PlayerState::Stopped, true),
+            (PlayerState::Paused, true),
+            (PlayerState::Stopped, false),
+        ] {
+            app.state = state;
             if !loaded {
                 app.now = None;
             }
             let idle = delay(&mut app);
-            assert!(idle > Duration::from_secs(1), "{loaded}: {idle:?}");
+            // The paused clock blinks, so it asks for frames of its own.
+            if state == PlayerState::Stopped {
+                assert!(
+                    idle > Duration::from_secs(1),
+                    "{state:?} {loaded}: {idle:?}"
+                );
+            }
             app.dispatch(&ctx, Action::VolumeDelta(-0.02));
             let d = delay(&mut app);
-            assert!(d <= Duration::from_secs(1), "{loaded}: {d:?}");
+            assert!(d <= Duration::from_secs(1), "{state:?} {loaded}: {d:?}");
             let found = settle(&mut app, &ctx, size, Vec::new(), 1);
             assert_eq!(volume_texts(&found).len(), 1, "{found:?}");
             app.ui.volume_key_at = millis_ago(1000);
@@ -1264,7 +1301,7 @@ mod tests {
             phase: egui::TouchPhase::Move,
             modifiers: egui::Modifiers::NONE,
         };
-        let turned = frame(&mut app, 0.1, vec![wheel]);
+        let turned = frame(&mut app, 0.1, vec![wheel.clone()]);
         assert_eq!(volume_texts(&turned), ["Volume 52%"], "{turned:?}");
         assert!(app.ui.volume_key_at.is_some());
         for _ in 0..3 {
@@ -1280,6 +1317,12 @@ mod tests {
                 let to = on_bar + vec2(30.0, 0.0);
                 frame(&mut app, 0.1, vec![Event::PointerMoved(to)]);
                 assert_eq!(app.ui.volume_key_at, None, "drag");
+                // The wheel does nothing while the hand is on the bar.
+                let held = app.cfg.volume;
+                let turned = frame(&mut app, 0.1, vec![wheel.clone()]);
+                assert_eq!(app.cfg.volume, held, "wheel during a drag");
+                assert_eq!(app.ui.volume_key_at, None, "wheel during a drag");
+                assert!(volume_texts(&turned).len() <= 1, "{turned:?}");
                 frame(&mut app, 0.1, vec![button(to, false)]);
             } else {
                 frame(&mut app, 0.1, vec![button(on_bar, false)]);

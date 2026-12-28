@@ -316,9 +316,11 @@ impl App {
         self.handle_cover_events();
     }
 
-    /// The cover lookup of the now-playing track has not answered yet.
+    /// The cover of the named track is not known yet: its lookup has not answered, or none
+    /// was made, as during an open and after a pick stopped before it started.
     pub(crate) fn cover_pending(&self) -> bool {
         self.cover_gens.now_done != self.cover_gens.now
+            || (self.now.is_none() && (self.opening.is_some() || self.now_track.is_some()))
     }
 
     pub(super) fn handle_cover_events(&mut self) {
@@ -998,7 +1000,10 @@ mod routing_tests {
         );
 
         let before = app.cfg.volume;
+        assert_eq!(app.ui.volume_key_at, None);
         let calls = press(&mut app, Action::VolumeDelta(-0.02));
+        // The player shows its volume box for a key of the video window too.
+        assert!(app.ui.volume_key_at.is_some());
         assert!((before - app.cfg.volume - 0.02).abs() < 1e-6);
         assert!(
             matches!(&calls[..], [MpvCall::SetVolume { volume, .. }, t]

@@ -633,6 +633,20 @@ mod tests {
     }
 
     #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "no key is bound to")]
+    fn key_of_an_unbound_action_panics_in_a_debug_build() {
+        key_of(Action::SetVolume(0.5));
+    }
+
+    #[test]
+    #[cfg(not(debug_assertions))]
+    fn hint_of_an_unbound_action_is_the_text_alone() {
+        assert_eq!(key_of(Action::SetVolume(0.5)), "");
+        assert_eq!(hint("Volume", Action::SetVolume(0.5)), "Volume");
+    }
+
+    #[test]
     fn alt_v_shows_video() {
         assert_eq!(press(false, Modifiers::ALT, Key::V), [Action::ShowVideo]);
         assert_eq!(press(true, Modifiers::ALT, Key::V), [Action::ShowVideo]);

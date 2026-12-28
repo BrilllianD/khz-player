@@ -23,7 +23,7 @@ const TITLE_GAP: f32 = 8.0;
 /// Previous to eject: five buttons of 34, four gaps of 2, then 2 + 6 and eject, 28.
 const TRANSPORT_W: f32 = 214.0;
 /// Least room between eject and the SHUF and REP toggles.
-const TOGGLE_GAP: f32 = 6.0;
+const TOGGLE_GAP: f32 = 5.0;
 /// Between SHUF and REP.
 const TOGGLE_SPACING: f32 = 3.0;
 /// The strip the toggles take from the bottom of the spectrum, and the room above it.
@@ -276,10 +276,6 @@ pub fn show(app: &mut App, ui: &mut Ui) {
     let symbols_repeat = toggle_w(ui, &repeat_one);
     let symbols = toggle_w(ui, icons.shuffle) + TOGGLE_SPACING + symbols_repeat;
     let place = toggle_place(x1 - x0, words, symbols);
-    let repeat_w = match place {
-        TogglePlace::Words => widest_repeat,
-        TogglePlace::Symbols | TogglePlace::Strip => symbols_repeat,
-    };
     let strip = Rect::from_min_max(
         pos2(x1 - symbols, top + 76.0 - STRIP_H),
         pos2(x1, top + 76.0),
@@ -340,7 +336,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
     }
     // 2 % per wheel notch. Read the raw events: the smoothed scroll delta
     // spreads one notch over several frames.
-    let notches = if vresp.hovered() {
+    let notches = if vresp.hovered() && !vresp.dragged() {
         ui.input(wheel_notches)
     } else {
         0.0
@@ -549,8 +545,14 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                 &repeat_label,
                 &theme,
             );
-            // SHUF stands left of the widest REP, so it stays put as the mode changes.
-            ui.add_space(repeat_w - repeat.rect.width() + TOGGLE_SPACING);
+            // A symbol SHUF stands left of the widest REP, so it stays put as the mode changes;
+            // with words it stays beside REP.
+            let reserved = if spelled {
+                0.0
+            } else {
+                symbols_repeat - repeat.rect.width()
+            };
+            ui.add_space(reserved + TOGGLE_SPACING);
             if repeat
                 .on_hover_text(hint("Repeat: off / all / one", Action::CycleRepeat))
                 .clicked()
@@ -982,7 +984,25 @@ mod tests {
             };
 
             assert!(noted(&mut app), "nothing loaded");
-            app.request_now_cover("/nonexistent/khz/a.flac".into());
+
+            // The restored track of a launch, and a first pick: named, no lookup made yet.
+            let [a, b] = ["a", "b"].map(|n| {
+                crate::library::Track::from_path(format!("/nonexistent/khz/{n}.flac").into())
+            });
+            app.t_load(a.path.clone(), false, Default::default());
+            assert!(app.opening_track().is_none());
+            assert!(!noted(&mut app), "first frames of an open");
+
+            app.now = Some(crate::audio::TrackInfo {
+                path: a.path.clone(),
+                sample_rate: 48_000,
+                channels: 2,
+                duration: None,
+                kbps: None,
+                codec: String::new(),
+            });
+            app.now_track = Some(a.clone());
+            app.request_now_cover(a.path);
             assert!(!noted(&mut app), "lookup running");
             app.answer_covers();
             assert!(noted(&mut app), "answered: no cover");
@@ -990,9 +1010,20 @@ mod tests {
             assert!(!noted(&mut app), "cover known, texture not ready");
             app.cover = None;
 
-            app.playlists[0].add([crate::library::Track::from_path(
-                "/nonexistent/khz/b.flac".into(),
-            )]);
+            // Nothing named, as after a failed load.
+            app.t_stop();
+            app.now = None;
+            app.now_track = None;
+            assert!(noted(&mut app), "no track named");
+
+            app.playlists[0].add([b]);
+            app.play_index(0, 0);
+            assert!(!noted(&mut app), "first pick");
+            app.t_stop();
+            assert!(app.now.is_none() && app.now_track.is_some());
+            assert!(app.opening_track().is_none());
+            assert!(!noted(&mut app), "stopped during a pick: never looked up");
+
             app.play_index(0, 0);
             app.tick_opening(Instant::now() + Duration::from_secs(1));
             assert!(app.opening_track().is_some());
@@ -1011,6 +1042,14 @@ mod tests {
         app.now_track = Some(crate::library::Track::from_path(
             "/nonexistent/khz/a.flac".into(),
         ));
+        app.now = Some(crate::audio::TrackInfo {
+            path: "/nonexistent/khz/a.flac".into(),
+            sample_rate: 48_000,
+            channels: 2,
+            duration: None,
+            kbps: None,
+            codec: String::new(),
+        });
         let title = marquee_text(&app);
         let title_rect = |texts: &[(String, Rect)]| {
             let found = texts.iter().find(|(t, _)| *t == title);
@@ -1083,11 +1122,11 @@ mod tests {
     #[test]
     fn toggle_place_borders() {
         let at = |room| toggle_place(room, 150.0, 77.0);
-        // 214 + 6 + 150 and 214 + 6 + 77.
-        assert_eq!(at(370.0), TogglePlace::Words);
-        assert_eq!(at(369.5), TogglePlace::Symbols);
-        assert_eq!(at(297.0), TogglePlace::Symbols);
-        assert_eq!(at(296.5), TogglePlace::Strip);
+        // 214 + 5 + 150 and 214 + 5 + 77.
+        assert_eq!(at(369.0), TogglePlace::Words);
+        assert_eq!(at(368.5), TogglePlace::Symbols);
+        assert_eq!(at(296.0), TogglePlace::Symbols);
+        assert_eq!(at(295.5), TogglePlace::Strip);
     }
 
     #[test]
