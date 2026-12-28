@@ -147,8 +147,9 @@ mod tests {
     use crate::app::{App, TestPorts};
     use crate::config::Config;
     use crate::library::Track;
-    use crate::playlist::Playlist;
+    use crate::playlist::{ClickMods, Playlist};
     use crate::shortcuts::Action;
+    use crate::ui::library_panel::Row;
     use crate::ui::painted_texts;
 
     const SIZE: Vec2 = vec2(560.0, 620.0);
@@ -204,6 +205,58 @@ mod tests {
             let mut rig = Self::new(n, SIZE, Config::default());
             rig.cursor(row);
             rig
+        }
+
+        /// A focused library tree of `library`, all groups closed, and an empty playlist.
+        fn library(library: Vec<Track>) -> Self {
+            let cfg = Config {
+                show_library: true,
+                ..Config::default()
+            };
+            let mut rig = Self::new(0, vec2(1000.0, 620.0), cfg);
+            rig.app.ui.playlist_focus = false;
+            rig.app.ui.library_focus = true;
+            rig.rescan(library);
+            rig
+        }
+
+        fn rescan(&mut self, library: Vec<Track>) -> Texts {
+            self.app.library = library;
+            self.app.library_gen += 1;
+            self.settle()
+        }
+
+        fn open_all(&mut self) {
+            let cache = &mut self.app.ui.library_cache;
+            for depth in 0..2 {
+                let lines = cache.lines(false).to_vec();
+                for line in lines {
+                    if line.depth == depth && matches!(line.row, Row::Group(_)) {
+                        cache.toggle(line.row, false);
+                    }
+                }
+            }
+            self.settle();
+        }
+
+        /// A click on the tree's visible line, without the pointer.
+        fn click_line(&mut self, line: usize, mods: ClickMods) {
+            let cache = &mut self.app.ui.library_cache;
+            let keys = cache.line_keys(false);
+            cache.sel.click(&keys, line, mods);
+        }
+
+        fn lines(&mut self) -> usize {
+            self.app.ui.library_cache.lines(false).len()
+        }
+
+        /// The file names in the playlist.
+        fn added(&self) -> Vec<String> {
+            let pl = &self.app.playlists[self.app.active];
+            pl.tracks
+                .iter()
+                .map(|t| t.path.file_stem().unwrap().to_string_lossy().into_owned())
+                .collect()
         }
 
         fn cursor(&mut self, row: usize) {
@@ -686,5 +739,198 @@ mod tests {
         rig.keys(&[(Modifiers::NONE, Key::Delete)]);
         assert_eq!(rig.actions, []);
         assert_eq!(rig.len(), 5);
+    }
+
+    fn album(artist: &str, names: &[&str]) -> Vec<Track> {
+        names
+            .iter()
+            .map(|name| Track {
+                path: format!("{DIR}{name}.mp3").into(),
+                artist: Some(artist.into()),
+                album: Some(format!("{artist} album")),
+                ..Default::default()
+            })
+            .collect()
+    }
+
+    /// Two artists with one album each. Open, the lines are: 0 Aaa, 1 its album, 2 a1, 3 a2,
+    /// 4 Bbb, 5 its album, 6 b1, 7 b2.
+    fn two_groups() -> Vec<Track> {
+        [album("Aaa", &["a1", "a2"]), album("Bbb", &["b1", "b2"])].concat()
+    }
+
+    fn one() -> ClickMods {
+        ClickMods::default()
+    }
+
+    fn ctrl() -> ClickMods {
+        ClickMods {
+            ctrl: true,
+            shift: false,
+        }
+    }
+
+    fn has(found: &Texts, text: &str) -> bool {
+        found.iter().any(|(t, _)| t == text)
+    }
+
+    /// Whether a menu of the tree is open.
+    fn tree_menu(found: &Texts) -> bool {
+        has(found, "Add to playlist") || has(found, "Add selection to playlist")
+    }
+
+    #[test]
+    fn tree_group_has_its_menu_and_does_not_toggle() {
+        for open in [false, true] {
+            let mut rig = Rig::library(two_groups());
+            if open {
+                rig.open_all();
+            }
+            let lines = rig.lines();
+            rig.click_line(if open { 4 } else { 1 }, one());
+            let found = rig.shift_f10();
+            assert!(has(&found, "Add to playlist"), "{found:?}");
+            assert!(!has(&found, "File info (Alt+3)"), "{found:?}");
+            assert_eq!(rig.lines(), lines, "open: {open}");
+            rig.press(Key::Enter);
+            assert_eq!(rig.added(), ["b1", "b2"], "open: {open}");
+            assert_eq!(rig.lines(), lines, "open: {open}");
+        }
+    }
+
+    #[test]
+    fn tree_track_menu_has_file_info() {
+        let mut rig = Rig::library(two_groups());
+        rig.open_all();
+        rig.click_line(3, one());
+        let found = rig.shift_f10();
+        assert!(has(&found, "File info (Alt+3)"), "{found:?}");
+        rig.press(Key::End);
+        rig.press(Key::Enter);
+        let info = rig.app.ui.modals.info.as_ref().expect("the dialog is open");
+        assert_eq!(info.path, PathBuf::from(format!("{DIR}a2.mp3")));
+    }
+
+    #[test]
+    fn tree_menu_follows_the_right_click_rule() {
+        // The cursor line is one of several selected.
+        let mut rig = Rig::library(two_groups());
+        rig.open_all();
+        rig.click_line(2, one());
+        rig.click_line(6, ctrl());
+        let found = rig.shift_f10();
+        assert!(has(&found, "Add selection to playlist"), "{found:?}");
+        assert!(!has(&found, "File info (Alt+3)"), "{found:?}");
+        rig.press(Key::Enter);
+        assert_eq!(rig.added(), ["a1", "b1"]);
+
+        // The cursor line was taken out of the selection: it alone becomes selected.
+        let mut rig = Rig::library(two_groups());
+        rig.open_all();
+        rig.click_line(2, one());
+        rig.click_line(6, ctrl());
+        rig.click_line(3, ctrl());
+        rig.click_line(3, ctrl());
+        let found = rig.shift_f10();
+        assert!(has(&found, "Add to playlist"), "{found:?}");
+        assert!(has(&found, "File info (Alt+3)"), "{found:?}");
+        let cache = &rig.app.ui.library_cache;
+        assert_eq!(cache.sel.len(), 1);
+        rig.press(Key::Enter);
+        assert_eq!(rig.added(), ["a2"]);
+    }
+
+    #[test]
+    fn tree_line_out_of_view_is_scrolled_in() {
+        let names: Vec<String> = (0..100).map(|i| format!("t{i:02}")).collect();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        let mut rig = Rig::library(album("Aaa", &names));
+        rig.open_all();
+        rig.click_line(82, one());
+        assert!(!has(&rig.settle(), "t80"), "in view");
+        let found = rig.shift_f10();
+        let row = rect_of(&found, "t80");
+        let last = rect_of(&found, "File info (Alt+3)");
+        let gap = row.top() - last.bottom();
+        assert!((0.0..16.0).contains(&gap), "row {row:?}, menu {last:?}");
+        rig.press(Key::Enter);
+        assert_eq!(rig.added(), ["t80"]);
+    }
+
+    #[test]
+    fn tree_with_no_cursor_line_opens_nothing_also_later() {
+        // An empty library.
+        let mut rig = Rig::library(Vec::new());
+        assert!(!tree_menu(&rig.shift_f10()));
+        assert!(!tree_menu(&rig.rescan(two_groups())), "tracks were found");
+
+        // No cursor.
+        assert!(!tree_menu(&rig.shift_f10()));
+        rig.click_line(0, one());
+        assert!(!tree_menu(&rig.settle()), "a line got the cursor");
+
+        // The cursor line's group is closed.
+        rig.open_all();
+        rig.click_line(2, one());
+        let artist = rig.app.ui.library_cache.lines(false)[0].row;
+        rig.app.ui.library_cache.toggle(artist, false);
+        assert!(!tree_menu(&rig.shift_f10()));
+        rig.app.ui.library_cache.toggle(artist, false);
+        assert!(!tree_menu(&rig.settle()), "the group was opened");
+
+        // The search filters the cursor line out.
+        rig.app.ui.library_search = "b1".into();
+        rig.settle();
+        assert!(!tree_menu(&rig.shift_f10()));
+        rig.app.ui.library_search.clear();
+        assert!(!tree_menu(&rig.settle()), "the search was cleared");
+    }
+
+    #[test]
+    fn library_search_field_keeps_the_key() {
+        let mut rig = Rig::library(two_groups());
+        rig.click_line(0, one());
+        rig.app.ui.library_search_focus = true;
+        rig.settle();
+        rig.keys(&[(Modifiers::SHIFT, Key::F10)]);
+        assert_eq!(rig.actions, []);
+        assert!(!tree_menu(&rig.settle()));
+    }
+
+    #[test]
+    fn focused_playlist_has_its_menu_beside_a_shown_library() {
+        let mut rig = Rig::library(two_groups());
+        rig.click_line(0, one());
+        rig.app.playlists[0].tracks = tracks(3);
+        rig.cursor(1);
+        rig.app.ui.library_focus = false;
+        rig.app.ui.playlist_focus = true;
+        let found = rig.shift_f10();
+        assert_eq!(menu_row(&found), Some(1));
+        assert!(!tree_menu(&found), "{found:?}");
+    }
+
+    #[test]
+    fn rescan_keeps_the_menu_with_its_row() {
+        let mut rig = Rig::library(two_groups());
+        rig.open_all();
+        rig.click_line(6, one());
+        let before = rect_of(&rig.shift_f10(), "Add to playlist");
+
+        // A new artist above pushes the row down by one line.
+        let mut more = two_groups();
+        more.extend(album("0", &["new"]));
+        let found = rig.rescan(more);
+        let after = rect_of(&found, "Add to playlist");
+        assert!(after.top() > before.top(), "{before:?} {after:?}");
+        rig.press(Key::Enter);
+        assert_eq!(rig.added(), ["b1"]);
+
+        rig.click_line(7, one());
+        assert!(tree_menu(&rig.shift_f10()));
+        let found = rig.rescan(album("Aaa", &["a1"]));
+        assert!(!tree_menu(&found), "{found:?}");
+        rig.keys(&[(Modifiers::NONE, Key::Space)]);
+        assert_eq!(rig.actions, [Action::TogglePlay]);
     }
 }

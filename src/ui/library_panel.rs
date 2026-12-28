@@ -12,6 +12,7 @@ use crate::library::views::{self, Node};
 use crate::library::{Track, format_duration};
 use crate::playlist::ClickMods;
 use crate::theme::{RowState, Theme};
+use crate::ui::key_menu::{KeyMenu, entry};
 use crate::ui::library_select::{Key, Selection};
 use crate::ui::search;
 
@@ -291,6 +292,8 @@ pub fn show(app: &mut App, ui: &mut Ui) {
         &Spec::from_cfg(&app.cfg),
     );
     let searching = !app.ui.library_search.trim().is_empty();
+    // The focus first: this panel is drawn before the playlist and must not take its request.
+    let ask = app.ui.library_focus && app.ui.key_menu.take_ask();
     let mut act: Option<Act> = None;
 
     // Fixed-height status row: its height must not depend on the match count.
@@ -358,6 +361,8 @@ pub fn show(app: &mut App, ui: &mut Ui) {
             &app.library,
             searching,
             &theme,
+            &mut app.ui.key_menu,
+            ask,
         ) {
             act = Some(a);
         }
@@ -614,6 +619,8 @@ pub fn tree(
     lib: &[Track],
     searching: bool,
     theme: &Theme,
+    key_menu: &mut KeyMenu,
+    ask: bool,
 ) -> Option<Act> {
     let mut act: Option<Act> = None;
     let mut toggle: Option<Row> = None;
@@ -621,6 +628,16 @@ pub fn tree(
     let mut double: Option<(usize, Row)> = None;
     let count = cache.lines(searching).len();
     cache.page_rows = ((ui.available_height() / ROW_H).floor() as usize).max(1);
+    // The line whose menu Shift+F10 opens; none while the cursor line is not shown.
+    let keyed = if ask {
+        let keys = cache.line_keys(searching);
+        cache.sel.cursor_pos(&keys)
+    } else {
+        None
+    };
+    if keyed.is_some() {
+        cache.scroll_to = keyed;
+    }
     let scroll = cache.scroll_to.take().filter(|&line| line < count);
     let view = cache.view.unwrap_or((f32::NAN, ui.available_height()));
     let scroll_y = scroll.and_then(|line| nearest_offset(line, view));
@@ -685,7 +702,7 @@ pub fn tree(
                         },
                     ));
                 }
-                if resp.secondary_clicked() && !selected {
+                if (resp.secondary_clicked() || keyed == Some(pos)) && !selected {
                     click = Some((pos, ClickMods::default()));
                 }
                 match line.row {
@@ -713,8 +730,8 @@ pub fn tree(
                         if resp.clicked() && !resp.double_clicked() && !mods.ctrl && !mods.shift {
                             toggle = Some(line.row);
                         }
-                        resp.context_menu(|ui| {
-                            selection_menu(ui, cache, line.row, multi, &mut act);
+                        key_menu.show(&resp, rect, keyed == Some(pos), |ui, ids| {
+                            selection_menu(ui, ids, cache, line.row, multi, &mut act);
                         });
                     }
                     Row::Track(i) => {
@@ -750,9 +767,9 @@ pub fn tree(
                             track_font.clone(),
                             name(theme.text),
                         );
-                        resp.context_menu(|ui| {
-                            selection_menu(ui, cache, line.row, multi, &mut act);
-                            if !multi && ui.button("File info (Alt+3)").clicked() {
+                        key_menu.show(&resp, rect, keyed == Some(pos), |ui, ids| {
+                            selection_menu(ui, ids, cache, line.row, multi, &mut act);
+                            if !multi && entry(ui, ids, "File info (Alt+3)") {
                                 act = Some(Act::Info(i));
                                 ui.close();
                             }
@@ -799,7 +816,14 @@ pub fn tree(
 }
 
 /// The selection-aware context-menu entries shared by group and track rows.
-fn selection_menu(ui: &mut Ui, cache: &Cache, row: Row, multi: bool, act: &mut Option<Act>) {
+fn selection_menu(
+    ui: &mut Ui,
+    ids: &mut Vec<egui::Id>,
+    cache: &Cache,
+    row: Row,
+    multi: bool,
+    act: &mut Option<Act>,
+) {
     let tracks = |cache: &Cache| {
         if multi {
             cache.sel.tracks(cache)
@@ -816,15 +840,15 @@ fn selection_menu(ui: &mut Ui, cache: &Cache, row: Row, multi: bool, act: &mut O
     } else {
         ("Add to playlist", "Enqueue", "Play (replace playlist)")
     };
-    if ui.button(add).clicked() {
+    if entry(ui, ids, add) {
         *act = Some(Act::Add(tracks(cache)));
         ui.close();
     }
-    if ui.button(enqueue).clicked() {
+    if entry(ui, ids, enqueue) {
         *act = Some(Act::Enqueue(tracks(cache)));
         ui.close();
     }
-    if ui.button(play).clicked() {
+    if entry(ui, ids, play) {
         *act = Some(Act::Replace(tracks(cache)));
         ui.close();
     }
@@ -1621,7 +1645,7 @@ mod tests {
                     events,
                     ..Default::default()
                 },
-                |ui| act = tree(ui, c, &lib, false, &theme),
+                |ui| act = tree(ui, c, &lib, false, &theme, &mut KeyMenu::default(), false),
             )
             .drop_without_applying_deltas();
             act
@@ -1718,7 +1742,7 @@ mod tests {
                 ..Default::default()
             };
             let out = ctx.run_ui(input, |ui| {
-                tree(ui, c, &lib, false, &theme);
+                tree(ui, c, &lib, false, &theme, &mut KeyMenu::default(), false);
             });
             let shapes = out.shapes.clone();
             out.drop_without_applying_deltas();
@@ -1926,7 +1950,7 @@ mod tests {
                 let out = ctx.run_ui(input, |ui| {
                     // `tree` paints no background; `section_frame` does it in the app.
                     egui::Frame::NONE.fill(theme.bg).show(ui, |ui| {
-                        tree(ui, c, &lib, false, &theme);
+                        tree(ui, c, &lib, false, &theme, &mut KeyMenu::default(), false);
                     });
                 });
                 let shapes = out.shapes.clone();
@@ -2073,7 +2097,7 @@ mod tests {
                     events,
                     ..Default::default()
                 },
-                |ui| act = tree(ui, c, &lib, true, &theme),
+                |ui| act = tree(ui, c, &lib, true, &theme, &mut KeyMenu::default(), false),
             )
             .drop_without_applying_deltas();
             act

@@ -167,7 +167,7 @@ only the Arch package, with no Docker, from a dirty or untagged tree.
 | `Ctrl+↑` `Ctrl+↓` (playlist focused) | Move the selected tracks up / down (nothing in the library tree) |
 | `Enter` (playlist or library focused) | Playlist: play the track under the cursor (or the first selected); library tree: append the selection to the playlist (does not play) |
 | `Del` (playlist focused) | Remove selected tracks (nothing in the library tree) |
-| `Shift+F10` (playlist focused) | Open the context menu of the track under the cursor (or the first selected); `↑` `↓` `Tab` `Shift+Tab` `Home` `End` move in it, `Enter` `Space` choose, `Esc` closes |
+| `Shift+F10` (playlist or library focused) | Open the context menu of the track under the cursor (or the first selected); in the library tree, of the line under the cursor (nothing while a closed group or the search hides it); `↑` `↓` `Tab` `Shift+Tab` `Home` `End` move in it, `Enter` `Space` choose, `Esc` closes |
 | `Ctrl+A` (playlist or library focused) | Select all; in the library tree, every visible line |
 | `Ctrl+T` | Switch elapsed / remaining time |
 | `Ctrl+V` | Stop after the current track (toggle; Ctrl may be released first) |
@@ -178,6 +178,19 @@ only the Arch package, with no Docker, from a dirty or untagged tree.
 | `Alt+V` | Raise the video window |
 | `Alt+3` | File info of the cursor track (or the playing one) |
 | `F1` | About window: version, licence, tool versions and the main keys |
+
+The Menu key does not work by itself: the UI toolkit does not report it. To use it, bind it to
+`Shift+F10` in your desktop. On Omarchy put this in `~/.config/hypr/bindings.lua`; it sends
+`Shift+F10` to the focused window, whichever app that is:
+
+```lua
+o.bind("Menu", "Context menu", function()
+  hl.dispatch(hl.dsp.send_key_state({ mods = "SHIFT", key = "F10", state = "down" }))
+  hl.timer(function()
+    hl.dispatch(hl.dsp.send_key_state({ mods = "SHIFT", key = "F10", state = "up" }))
+  end, { timeout = 50, type = "oneshot" })
+end)
+```
 
 In the video window `]` `[` and Backspace change the speed, and `0` `*`, the wheel up and the
 volume-up key raise the volume, `9` `/`, the wheel down and the volume-down key lower it, with the

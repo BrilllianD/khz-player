@@ -33,5 +33,6 @@ pub use theme::Theme;
 
 /// Library tree items the benches drive.
 pub mod library_panel {
+    pub use crate::ui::key_menu::KeyMenu;
     pub use crate::ui::library_panel::{Cache, Spec, refresh, tree};
 }
