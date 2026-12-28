@@ -318,7 +318,7 @@ mod tests {
     use crate::library::Track;
     use crate::playlist::Playlist;
     use crate::shortcuts::{self, Action};
-    use egui::{Event, PointerButton, Pos2, Rect, Vec2, vec2};
+    use egui::{Event, PointerButton, Pos2, Rect, Vec2, pos2, vec2};
 
     #[test]
     fn library_width_not_saved_while_pinned() {
@@ -1826,6 +1826,243 @@ mod tests {
         }
         let full = height(&mut app);
         assert!(full > one && full < 450.0, "{one} then {full}");
+    }
+
+    /// A smallest window of `controls_stay_inside_the_smallest_window`, at text sizes up to 15.
+    #[derive(Debug, Clone, Copy)]
+    struct SmallWindow {
+        w: f32,
+        h: f32,
+        eq: bool,
+        playlist: bool,
+        library: bool,
+    }
+
+    impl SmallWindow {
+        fn size(self, text_size: f32) -> Vec2 {
+            let more = super::playlist_panel::min_height(text_size) - PLAYLIST_MIN_H;
+            vec2(self.w, self.h + if self.playlist { more } else { 0.0 })
+        }
+
+        /// What the library, here always at its least width, leaves the panels.
+        fn main_w(self) -> f32 {
+            self.w - if self.library { 260.0 } else { 0.0 }
+        }
+
+        fn app(self, text_size: f32) -> (App, impl Sized + use<>) {
+            let (mut app, ports) = strip_app(self.library, true, "window-smallest-dl");
+            app.update_cfg(|c| {
+                c.show_eq = self.eq;
+                c.show_playlist = self.playlist;
+                c.playlist_text_size = text_size;
+            });
+            (app, ports)
+        }
+    }
+
+    fn small_windows() -> [SmallWindow; 7] {
+        let window = |w, h, eq, playlist, library| SmallWindow {
+            w,
+            h,
+            eq,
+            playlist,
+            library,
+        };
+        [
+            window(MAIN_W, MAIN_H, false, false, false),
+            window(MAIN_W, MAIN_H, false, false, true),
+            window(MAIN_W, 406.0, true, false, false),
+            window(MAIN_W, 406.0, false, true, false),
+            window(MAIN_W, 606.0, true, true, false),
+            window(820.0, 606.0, true, true, true),
+            // Narrower than the equalizer is drawn for: a tiled window.
+            window(400.0, 406.0, true, false, false),
+        ]
+    }
+
+    /// The box of the control that shows the text at `text`: the smallest painted rectangle of a
+    /// control's size around it, or the text alone for a bare label.
+    fn box_of(rects: &[Rect], text: Rect) -> Rect {
+        rects
+            .iter()
+            .filter(|r| r.contains_rect(text) && r.height() <= 40.0 && r.width() <= 160.0)
+            .min_by(|a, b| a.area().total_cmp(&b.area()))
+            .map_or(text, |r| *r)
+    }
+
+    /// The smallest rectangle around all of `boxes`.
+    fn around(boxes: impl IntoIterator<Item = Rect>) -> Rect {
+        let all = boxes.into_iter().fold(Rect::NOTHING, Rect::union);
+        assert!(all.is_positive(), "nothing to compare");
+        all
+    }
+
+    /// Every control of the shown panels is inside its panel, and the panels' rows follow each
+    /// other.
+    fn check_panels(
+        app: &mut App,
+        ctx: &egui::Context,
+        window: SmallWindow,
+        size: Vec2,
+        state: &str,
+    ) {
+        settle(app, ctx, size, Vec::new(), 5);
+        let out = output(app, ctx, size);
+        let found = painted_texts(&out);
+        let rects = painted_rects(&out);
+        out.drop_without_applying_deltas();
+
+        let main_w = window.main_w();
+        if window.library {
+            assert_eq!(library_width(ctx), size.x - main_w, "{state}");
+        }
+        let bounds = Rect::from_min_size(Pos2::ZERO, size);
+        let main = Rect::from_min_size(Pos2::ZERO, vec2(main_w, MAIN_H));
+        // The boxes of the controls `names` of `panel`, each painted `times` times in the window.
+        let controls = |panel: Rect, names: &[&str], times: usize| -> Vec<Rect> {
+            let mut boxes = Vec::new();
+            for name in names {
+                let shown: Vec<_> = found.iter().filter(|(t, _)| t == name).collect();
+                assert_eq!(shown.len(), times, "{name:?} at {state}: {found:?}");
+                for (_, r) in shown {
+                    let b = box_of(&rects, *r);
+                    assert!(
+                        bounds.contains_rect(b) && panel.contains_rect(b),
+                        "{name:?} at {b:?} leaves {panel:?}, {state}"
+                    );
+                    boxes.push(b);
+                }
+            }
+            boxes
+        };
+
+        let icons = icons(app.nerd_font);
+        let transport_icons = [icons.prev, icons.play, icons.pause, icons.next, icons.eject];
+        let mut transport = controls(main, &transport_icons, 1);
+        // The stop glyph also shows the state, in the corner of the time readout.
+        let stops = controls(main, &[icons.stop], 2);
+        transport.extend(stops.into_iter().max_by(|a, b| a.top().total_cmp(&b.top())));
+        let shuffle = format!("{} SHUF", icons.shuffle);
+        let repeat = format!("{} REP", icons.repeat);
+        transport.extend(controls(main, &[&shuffle, &repeat], 1));
+
+        // A bar is its groove, six points high, with a knob of fourteen on it.
+        let mut grooves: Vec<Rect> = rects
+            .iter()
+            .filter(|r| (r.height() - 6.0).abs() <= 0.5 && r.width() > 20.0)
+            .filter(|r| r.center().x < main_w && r.center().y < MAIN_H)
+            .map(|r| Rect::from_center_size(r.center(), vec2(r.width(), 14.0)))
+            .collect();
+        // Each is painted twice: the fill and the stroke.
+        grooves.dedup();
+        for bar in &grooves {
+            assert!(main.contains_rect(*bar), "a bar at {bar:?}, {state}");
+        }
+        let (seek, sliders): (Vec<Rect>, Vec<Rect>) =
+            grooves.into_iter().partition(|r| r.width() > main_w - 40.0);
+        assert_eq!((seek.len(), sliders.len()), (1, 2), "bars at {state}");
+
+        let readout = controls(main, &[" --- kbps", "-- kHz", "stereo"], 1);
+        let mut volume = controls(main, &["VOL", "EQ", "PL", "LIB"], 1);
+        volume.extend(sliders);
+        let rows = [around(readout), around(volume), seek[0], around(transport)];
+        for pair in rows.windows(2) {
+            assert!(
+                pair[0].bottom() <= pair[1].top(),
+                "main rows {:?} and {:?} overlap, {state}",
+                pair[0],
+                pair[1]
+            );
+        }
+
+        let mut top = MAIN_H;
+        if window.eq {
+            let eq = Rect::from_min_size(pos2(0.0, top), vec2(main_w, EQ_H));
+            top += EQ_H;
+            let header = ["ON", "AUTO", "Reset", "Save…", "Delete"];
+            let header = around(controls(eq, &header, 1));
+            let mut bands = vec!["PRE"];
+            bands.extend(crate::audio::dsp::BAND_LABELS);
+            controls(eq, &bands, 1);
+            let body = around(controls(eq, &["+12", "0", "-12"], 1));
+            assert!(
+                header.bottom() <= body.top(),
+                "header {header:?}, body {body:?}, {state}"
+            );
+        }
+        if window.playlist {
+            let playlist = Rect::from_min_max(pos2(0.0, top), pos2(main_w, size.y));
+            let tabs = around(controls(playlist, &[&app.playlists[0].name, "+"], 1));
+            let menus = ["ADD", "REM", "SEL", "MISC", "LIST"];
+            let mut footer = controls(playlist, &menus, 1);
+            // The list's background: painted before its rows, from margin to margin.
+            let list = rects
+                .iter()
+                .find(|r| {
+                    r.top() > playlist.top() + 1.0
+                        && r.height() >= 30.0
+                        && (r.left() - 9.0).abs() <= 0.5
+                        && (r.right() - (main_w - 9.0)).abs() <= 0.5
+                })
+                .expect("the list");
+            // The title strip has a download label of its own.
+            let info: Vec<Rect> = found
+                .iter()
+                .filter(|(t, r)| (t.contains("tracks") || t == "DL 1") && r.top() > top)
+                .map(|(_, r)| *r)
+                .collect();
+            assert_eq!(info.len(), 2, "totals and label at {state}: {found:?}");
+            for r in &info {
+                assert!(playlist.contains_rect(*r), "footer text at {r:?}, {state}");
+            }
+            footer.extend(info);
+            let footer = around(footer);
+            assert!(
+                tabs.bottom() <= list.top() && list.bottom() <= footer.top(),
+                "tabs {tabs:?}, list {list:?}, footer {footer:?}, {state}"
+            );
+        }
+        if window.library {
+            let library = Rect::from_min_max(pos2(main_w, 0.0), size.to_pos2());
+            controls(library, &["Rescan"], 1);
+        }
+    }
+
+    #[test]
+    fn controls_stay_inside_the_smallest_window() {
+        for window in small_windows() {
+            for zoom in [0.75, 1.0, 2.0] {
+                let text_sizes: &[f32] = if window.main_w() == MAIN_W {
+                    &[9.0, 12.0, 24.0]
+                } else {
+                    &[9.0, 12.0]
+                };
+                for &text_size in text_sizes {
+                    for tracks in [0, 2000] {
+                        let state =
+                            format!("{window:?}, zoom {zoom}, text {text_size}, {tracks} tracks");
+                        let size = window.size(text_size);
+                        let (mut app, _ports) = window.app(text_size);
+                        app.playlists[app.active].add((0..tracks).map(|i| Track {
+                            title: Some(format!("{i} {}", "long title ".repeat(20))),
+                            ..Track::from_path(format!("/nonexistent/khz/{i}.mp3").into())
+                        }));
+                        let ctx = themed(&mut app, size, zoom);
+                        check_panels(&mut app, &ctx, window, size, &state);
+                    }
+                }
+
+                for case in dialog_cases() {
+                    let state = format!("{} over {window:?}, zoom {zoom}", case.title);
+                    let size = window.size(case.text_size);
+                    let (mut app, _ports) = window.app(case.text_size);
+                    let ctx = themed(&mut app, size, zoom);
+                    (case.open)(&mut app);
+                    let found = settle(&mut app, &ctx, size, Vec::new(), 5);
+                    check_dialog(&ctx, size, &case, &found, &state);
+                }
+            }
+        }
     }
 
     #[test]
