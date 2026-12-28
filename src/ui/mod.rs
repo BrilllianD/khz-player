@@ -1296,6 +1296,270 @@ mod tests {
         }
     }
 
+    /// A dialog of `dialogs_fit_every_window`.
+    struct DialogCase {
+        id: &'static str,
+        title: &'static str,
+        /// Controls that must be inside the window.
+        inside: &'static [&'static str],
+        /// Width of the content in a large window.
+        width: f32,
+        text_size: f32,
+        open: fn(&mut App),
+    }
+
+    fn long_track() -> Track {
+        let long = |c: &str| Some(format!("{c} ").repeat(60));
+        Track {
+            title: long("title"),
+            artist: long("artist"),
+            album: long("album"),
+            ..Track::from_path(format!("/nonexistent/khz/{}.flac", "p".repeat(200)).into())
+        }
+    }
+
+    /// File info of `long_track` with the cover at `art`, once its texture is loaded.
+    fn open_info_with_cover(app: &mut App, ctx: &egui::Context, size: Vec2, art: &std::path::Path) {
+        app.open_info(long_track());
+        app.ui.info_art = Some(art.to_path_buf());
+        for _ in 0..500 {
+            texts(app, ctx, size, Vec::new());
+            if app.ui.info_cover.texture().is_some() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("no cover texture");
+    }
+
+    fn open_downloads(app: &mut App) {
+        app.ui.modals.jobs_open = true;
+    }
+
+    fn open_confirm(app: &mut App) {
+        app.playlists[app.active].add([Track::from_path("/nonexistent/khz/a.mp3".into())]);
+        app.request_confirm(crate::app::Confirm::ClearPlaylist(app.active));
+    }
+
+    const JUMP_HINT: &str =
+        "Enter play · Ctrl+Enter enqueue · Esc close · ↑↓ PgUp PgDn Ctrl+Home/End select";
+
+    fn dialog_cases() -> [DialogCase; 7] {
+        use crate::app::PromptKind;
+
+        let case = |id, title, inside, width, open| DialogCase {
+            id,
+            title,
+            inside,
+            width,
+            text_size: 12.0,
+            open,
+        };
+        let ok: &[&str] = &["OK", "Cancel"];
+        [
+            case(
+                "jump",
+                "Jump to file",
+                &["Enqueue", JUMP_HINT],
+                480.0,
+                |a| a.open_jump(),
+            ),
+            case("info", "File info", &["Close"], 460.0, |a| {
+                a.open_info(long_track())
+            }),
+            case("jobs", "Downloads", &["Close"], 520.0, open_downloads),
+            case(
+                "confirm",
+                "Clear playlist",
+                &["Clear", "Cancel"],
+                380.0,
+                open_confirm,
+            ),
+            case("prompt", "New playlist name", ok, 420.0, |a| {
+                a.open_prompt(PromptKind::NewPlaylist, "")
+            }),
+            case("prompt", "Save EQ preset as", ok, 420.0, |a| {
+                a.open_prompt(PromptKind::SavePreset, "")
+            }),
+            DialogCase {
+                text_size: 24.0,
+                ..case("prompt", "Download URL (yt-dlp)", ok, 840.0, |a| {
+                    a.open_prompt(PromptKind::Download, "")
+                })
+            },
+        ]
+    }
+
+    /// The open dialog of `case`: its title and controls are inside the window, and no text passes
+    /// its right edge. Returns its area.
+    #[track_caller]
+    fn check_dialog(
+        ctx: &egui::Context,
+        size: Vec2,
+        case: &DialogCase,
+        found: &[(String, Rect)],
+        state: &str,
+    ) -> Rect {
+        let window = Rect::from_min_size(Pos2::ZERO, size);
+        // The dialog is painted last: its texts run from its title on.
+        let from = found
+            .iter()
+            .rposition(|(t, _)| t == case.title)
+            .unwrap_or_else(|| panic!("no title at {state}: {found:?}"));
+        let found = &found[from..];
+        for name in [case.title].iter().chain(case.inside) {
+            let r = rect_of(found, name);
+            assert!(window.contains_rect(r), "{name:?} at {r:?}, {state}");
+        }
+        let area = ctx
+            .memory(|m| m.area_rect(Id::new(case.id)))
+            .expect("the dialog has an area");
+        let edge = area.right().min(window.right());
+        for (t, r) in found {
+            assert!(r.right() <= edge, "{t:?} passes {edge}: {r:?}, {state}");
+        }
+        area
+    }
+
+    #[test]
+    fn dialogs_fit_every_window() {
+        let large = vec2(1000.0, 900.0);
+        let sizes = [
+            vec2(MAIN_W, MAIN_H),
+            vec2(MAIN_W, 406.0),
+            vec2(340.0, 406.0),
+            vec2(280.0, MAIN_H),
+            large,
+        ];
+        let art = crate::config::test_dir("window-dialogs-art").join("cover.png");
+        image::RgbaImage::new(256, 256).save(&art).unwrap();
+
+        for (case, cover) in dialog_cases()
+            .iter()
+            .map(|c| (c, false))
+            .chain([(&dialog_cases()[1], true)])
+        {
+            for (size, zoom) in sizes.iter().flat_map(|&s| [0.75, 1.0, 2.0].map(|z| (s, z))) {
+                let state = format!("{} cover {cover}, {size:?}, zoom {zoom}", case.title);
+                let (mut app, _ports) = strip_app(false, false, "window-dialogs-dl");
+                app.update_cfg(|c| c.playlist_text_size = case.text_size);
+                let ctx = themed(&mut app, large, zoom);
+                let open = |app: &mut App, at: Vec2| match cover {
+                    true => open_info_with_cover(app, &ctx, at, &art),
+                    false => (case.open)(app),
+                };
+
+                // Opened in a large window, then shrunk; then closed and opened again.
+                open(&mut app, large);
+                let found = settle(&mut app, &ctx, large, Vec::new(), 5);
+                let area = check_dialog(&ctx, large, case, &found, &format!("large, {state}"));
+                let frame = egui::Frame::popup(&ctx.global_style()).total_margin();
+                assert_eq!(area.width(), case.width + frame.sum().x, "{state}");
+
+                let found = settle(&mut app, &ctx, size, Vec::new(), 5);
+                let shrunk = check_dialog(&ctx, size, case, &found, &state);
+                app.ui.modals = Default::default();
+                settle(&mut app, &ctx, size, Vec::new(), 2);
+                open(&mut app, size);
+                let found = settle(&mut app, &ctx, size, Vec::new(), 5);
+                let again = check_dialog(&ctx, size, case, &found, &format!("reopened, {state}"));
+                assert!(
+                    (again.size() - shrunk.size()).length() <= 0.5,
+                    "{shrunk:?} and {again:?}, {state}"
+                );
+            }
+        }
+    }
+
+    fn wheel_down(app: &mut App, ctx: &egui::Context, size: Vec2) -> Vec<(String, Rect)> {
+        let over = (size / 2.0).to_pos2();
+        texts(app, ctx, size, vec![Event::PointerMoved(over)]);
+        let wheel = Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: vec2(0.0, -5000.0),
+            phase: egui::TouchPhase::Move,
+            modifiers: egui::Modifiers::NONE,
+        };
+        settle(app, ctx, size, vec![wheel], 40)
+    }
+
+    #[test]
+    fn dialog_bodies_scroll_in_a_low_window() {
+        let size = vec2(MAIN_W, MAIN_H);
+        let art = crate::config::test_dir("window-dialog-scroll-art").join("cover.png");
+        image::RgbaImage::new(256, 256).save(&art).unwrap();
+
+        let (mut app, _ports) = strip_app(false, false, "window-dialog-scroll-info-dl");
+        let ctx = themed(&mut app, size, 1.0);
+        open_info_with_cover(&mut app, &ctx, size, &art);
+        let found = settle(&mut app, &ctx, size, Vec::new(), 5);
+        assert!(!has(&found, "ReplayGain"), "{found:?}");
+        let found = wheel_down(&mut app, &ctx, size);
+        let (last, close) = (rect_of(&found, "ReplayGain"), rect_of(&found, "Close"));
+        assert!(last.bottom() <= close.top(), "{last:?} under {close:?}");
+
+        let (mut app, _ports) = strip_app(false, true, "window-dialog-scroll-jobs-dl");
+        let ctx = themed(&mut app, size, 1.0);
+        for i in 0..3 {
+            app.start_download(&format!("https://e/{i}"), false);
+        }
+        open_downloads(&mut app);
+        let found = settle(&mut app, &ctx, size, Vec::new(), 5);
+        assert!(!has(&found, "https://e/2"), "{found:?}");
+        let found = wheel_down(&mut app, &ctx, size);
+        let (last, close) = (rect_of(&found, "https://e/2"), rect_of(&found, "Close"));
+        assert!(last.bottom() <= close.top(), "{last:?} under {close:?}");
+    }
+
+    #[test]
+    fn downloads_body_grows_with_its_rows() {
+        let size = vec2(1000.0, 900.0);
+        let (mut app, _ports) = strip_app(false, false, "window-dialog-grow-dl");
+        let ctx = themed(&mut app, size, 1.0);
+        open_downloads(&mut app);
+        let height = |app: &mut App| {
+            settle(app, &ctx, size, Vec::new(), 5);
+            let area = ctx.memory(|m| m.area_rect(Id::new("jobs")));
+            area.expect("the dialog").height()
+        };
+        let empty = height(&mut app);
+        app.start_download("https://e/0", false);
+        let one = height(&mut app);
+        assert!(one > empty, "{empty} then {one}");
+        for i in 1..20 {
+            app.start_download(&format!("https://e/{i}"), false);
+        }
+        let full = height(&mut app);
+        assert!(full > one && full < 450.0, "{one} then {full}");
+    }
+
+    #[test]
+    fn jump_pages_by_the_visible_rows() {
+        let size = vec2(MAIN_W, MAIN_H);
+        let (mut app, _ports) = strip_app(false, false, "window-jump-page-dl");
+        let tracks = (0..100).map(|i| Track::from_path(format!("/nonexistent/khz/{i}.mp3").into()));
+        app.playlists[app.active].add(tracks);
+        let ctx = themed(&mut app, size, 1.0);
+        app.open_jump();
+        settle(&mut app, &ctx, size, Vec::new(), 5);
+
+        let spacing = ctx.global_style().spacing.clone();
+        let row_h = spacing.interact_size.y + spacing.item_spacing.y;
+        let list_h = super::settings::room(&ctx).y;
+        assert!(list_h < 360.0, "a low window: {list_h}");
+        let page = (list_h / row_h) as usize;
+        settle(
+            &mut app,
+            &ctx,
+            size,
+            vec![key(egui::Key::PageDown, true, false)],
+            2,
+        );
+        let cursor = app.ui.modals.jump.as_ref().expect("still open").cursor;
+        let want = crate::playlist::Move::Page(1).target(Some(0), 100, page);
+        assert_eq!(Some(cursor), want, "page {page}");
+    }
+
     #[test]
     fn about_link_reports_a_failure() {
         let size = vec2(1000.0, 900.0);

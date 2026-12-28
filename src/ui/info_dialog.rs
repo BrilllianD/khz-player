@@ -6,6 +6,7 @@ use egui::{Id, Modal, RichText};
 
 use crate::app::App;
 use crate::library::{Track, format_duration};
+use crate::ui::settings;
 
 pub fn show(app: &mut App, ctx: &egui::Context) {
     let Some(t) = &app.ui.modals.info else {
@@ -29,19 +30,27 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
 
     let mut close = false;
     let resp = Modal::new(Id::new("info")).show(ctx, |ui| {
-        ui.set_width(460.0);
+        let room = settings::room(ui.ctx());
+        ui.set_width(460f32.min(room.x));
         super::widgets::title(ui, "File info");
-        if let Some((id, s)) = tex {
-            let k = (160.0 / s.x).min(160.0 / s.y);
-            ui.image((id, s * k));
-        }
-        egui::Grid::new("info-grid").num_columns(2).show(ui, |ui| {
-            for (k, v) in &rows {
-                ui.label(RichText::new(*k).color(theme.text_dim));
-                ui.add(egui::Label::new(v.as_str()).wrap());
-                ui.end_row();
-            }
-        });
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, true])
+            .max_height(room.y)
+            // Without it the body gets the height of the last frame and grows line by line.
+            .min_scrolled_height(room.y)
+            .show(ui, |ui| {
+                if let Some((id, s)) = tex {
+                    let k = (160.0 / s.x).min(160.0 / s.y);
+                    ui.image((id, s * k));
+                }
+                egui::Grid::new("info-grid").num_columns(2).show(ui, |ui| {
+                    for (k, v) in &rows {
+                        ui.label(RichText::new(*k).color(theme.text_dim));
+                        ui.add(egui::Label::new(v.as_str()).wrap());
+                        ui.end_row();
+                    }
+                });
+            });
         if ui.button("Close").clicked() {
             close = true;
         }

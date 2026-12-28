@@ -5,7 +5,7 @@ use egui::{Id, Key, Modal, RichText};
 use crate::app::{App, JumpState, ScrollMode};
 use crate::library::Track;
 use crate::playlist::Move;
-use crate::ui::{search, widgets};
+use crate::ui::{search, settings, widgets};
 
 const MAX_SHOWN: usize = 200;
 const LIST_H: f32 = 360.0;
@@ -59,7 +59,9 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
 
     let s = ctx.global_style();
     let row_h = s.spacing.interact_size.y + s.spacing.item_spacing.y;
-    let page = ((LIST_H / row_h) as usize).max(1);
+    let room = settings::room(ctx);
+    let list_h = LIST_H.min(room.y);
+    let page = ((list_h / row_h) as usize).max(1);
     let (up, down, page_up, page_down, first, last, ctrl_enter, enter) = ctx.input_mut(|i| {
         (
             i.consume_key(egui::Modifiers::NONE, Key::ArrowUp),
@@ -93,7 +95,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     let mut queued = if ctrl_enter { highlighted } else { None };
     let mut chosen = if enter { highlighted } else { None };
     let resp = Modal::new(Id::new("jump")).show(ctx, |ui| {
-        ui.set_width(480.0);
+        ui.set_width(480f32.min(room.x));
         super::widgets::title(ui, "Jump to file");
         let te = ui.add(
             egui::TextEdit::singleline(&mut jump.query)
@@ -108,8 +110,8 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
             jump.cursor = 0;
         }
         egui::ScrollArea::vertical()
-            .max_height(LIST_H)
-            .min_scrolled_height(LIST_H)
+            .max_height(list_h)
+            .min_scrolled_height(list_h)
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 for (n, &i) in hits.iter().enumerate() {

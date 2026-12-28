@@ -38,8 +38,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     let mut cancel = false;
     let resp = Modal::new(Id::new("prompt")).show(ctx, |ui| {
         scale_style(ui, k);
-        let room = ui.ctx().content_rect().width() - 32.0;
-        ui.set_width((420.0 * k).min(room.max(420.0)));
+        ui.set_width((420.0 * k).min(super::settings::room(ui.ctx()).x));
         super::widgets::title(ui, title);
         let te = ui.add(
             egui::TextEdit::singleline(&mut prompt.text)

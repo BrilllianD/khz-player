@@ -8,9 +8,12 @@ use egui::{Id, Modal, RichText};
 use crate::app::{App, DownloadRow, DownloadState};
 use crate::download::ToolStatus;
 use crate::library::format_duration;
+use crate::ui::settings;
 
 const TITLE_W: f32 = 280.0;
 const STATE_W: f32 = 130.0;
+/// Greatest height of the body: the tool lines and the rows.
+const BODY_H: f32 = 352.0;
 
 pub fn show(app: &mut App, ctx: &egui::Context) {
     if !app.ui.modals.jobs_open {
@@ -23,26 +26,30 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     let mut close = false;
     let mut action: Option<(u64, RowButton)> = None;
     let resp = Modal::new(Id::new("jobs")).show(ctx, |ui| {
-        ui.set_width(520.0);
+        let room = settings::room(ui.ctx());
+        ui.set_width(520f32.min(room.x));
         super::widgets::title(ui, "Downloads");
-        tools_ui(ui, &tools[..2], &theme);
-        ui.separator();
-        if rows.is_empty() {
-            ui.label(RichText::new("No downloads this session.").color(theme.text_dim));
-        } else {
-            egui::ScrollArea::vertical()
-                .max_height(300.0)
-                .show(ui, |ui| {
-                    for (i, r) in rows.iter().enumerate() {
-                        if i > 0 {
-                            ui.separator();
-                        }
-                        if let Some(button) = row_ui(ui, r, &theme) {
-                            action = Some((r.id, button));
-                        }
+        let body_h = BODY_H.min(room.y);
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, true])
+            .max_height(body_h)
+            // Without it the body gets the height of the last frame and grows line by line.
+            .min_scrolled_height(body_h)
+            .show(ui, |ui| {
+                tools_ui(ui, &tools[..2], &theme);
+                ui.separator();
+                if rows.is_empty() {
+                    ui.label(RichText::new("No downloads this session.").color(theme.text_dim));
+                }
+                for (i, r) in rows.iter().enumerate() {
+                    if i > 0 {
+                        ui.separator();
                     }
-                });
-        }
+                    if let Some(button) = row_ui(ui, r, &theme) {
+                        action = Some((r.id, button));
+                    }
+                }
+            });
         if ui.button("Close").clicked() {
             close = true;
         }
@@ -178,8 +185,11 @@ pub(crate) fn details(r: &DownloadRow) -> Vec<(&'static str, String)> {
 /// One row: title, state and button; a progress line while running; a collapsible Details block.
 fn row_ui(ui: &mut egui::Ui, r: &DownloadRow, theme: &crate::theme::Theme) -> Option<RowButton> {
     let mut action = None;
+    // Narrower cells in a narrow dialog; 68 points are left for the button and the gaps.
+    let k = ((ui.available_width() - 68.0) / (TITLE_W + STATE_W)).clamp(0.2, 1.0);
+    let (title_w, state_w) = (TITLE_W * k, STATE_W * k);
     ui.horizontal(|ui| {
-        let title = capped(ui, TITLE_W, egui::Label::new(row_label(r)).truncate());
+        let title = capped(ui, title_w, egui::Label::new(row_label(r)).truncate());
         title.on_hover_text(&r.url);
 
         let state = state_text(&r.state);
@@ -189,7 +199,7 @@ fn row_ui(ui: &mut egui::Ui, r: &DownloadRow, theme: &crate::theme::Theme) -> Op
         if warn {
             text = text.color(theme.warn);
         }
-        capped(ui, STATE_W, egui::Label::new(text).truncate()).on_hover_text(&state);
+        capped(ui, state_w, egui::Label::new(text).truncate()).on_hover_text(&state);
 
         if let Some(button) = row_button(&r.state) {
             let label = match button {
@@ -214,16 +224,16 @@ fn row_ui(ui: &mut egui::Ui, r: &DownloadRow, theme: &crate::theme::Theme) -> Op
         ui.horizontal(|ui| {
             capped(
                 ui,
-                TITLE_W,
+                title_w,
                 egui::ProgressBar::new(bar_fraction(*percent))
-                    .desired_width(TITLE_W)
+                    .desired_width(title_w)
                     .desired_height(14.0)
                     .text(size_text(*downloaded, *total))
                     .animate(percent.is_none()),
             );
             capped(
                 ui,
-                STATE_W,
+                state_w,
                 egui::Label::new(rate_text(*speed, *eta_secs)).truncate(),
             );
         });
@@ -470,12 +480,24 @@ mod tests {
             ..Default::default()
         };
         let theme = crate::theme::Theme::winamp();
+        // The dialog at its full width, and in a 340-point window.
+        for width in [520.0, 308.0] {
+            rows_fit(&ctx, &input, &theme, width);
+        }
+    }
+
+    fn rows_fit(
+        ctx: &egui::Context,
+        input: &egui::RawInput,
+        theme: &crate::theme::Theme,
+        width: f32,
+    ) {
         // Every frame paints in the same ctx; three frames settle sizes.
         let frame = |draw: &mut dyn FnMut(&mut egui::Ui) -> f32| {
             let (mut right, mut container_right) = (0.0, 0.0);
             for _ in 0..3 {
                 ctx.run_ui(input.clone(), |ui| {
-                    ui.set_width(520.0);
+                    ui.set_width(width);
                     container_right = ui.max_rect().right();
                     egui::ScrollArea::vertical().show(ui, |ui| {
                         right = draw(ui);
@@ -491,19 +513,21 @@ mod tests {
         failed.state = DownloadState::Failed("e".repeat(300));
         let mut title_w = 0.0;
         let mut draw = |ui: &mut egui::Ui| {
-            // Measure the title cell exactly as `row_ui` draws it.
-            title_w = capped(ui, TITLE_W, egui::Label::new("t".repeat(500)).truncate())
-                .rect
-                .width();
-            row_ui(ui, &failed, &theme);
+            // Measure the title cell exactly as `row_ui` draws it in the full-width dialog.
+            if width == 520.0 {
+                title_w = capped(ui, TITLE_W, egui::Label::new("t".repeat(500)).truncate())
+                    .rect
+                    .width();
+            }
+            row_ui(ui, &failed, theme);
             ui.min_rect().right()
         };
         let (right, container_right) = frame(&mut draw);
         assert!(
             right <= container_right + 0.5,
-            "failed row: {right} > {container_right}"
+            "failed row at {width}: {right} > {container_right}"
         );
-        assert!(title_w > TITLE_W - 10.0, "{title_w}");
+        assert!(width < 520.0 || title_w > TITLE_W - 10.0, "{title_w}");
 
         // (b) a running row with every field set and a 300-char retry text.
         let mut running_row = row(Some(&"t".repeat(500)));
@@ -517,13 +541,13 @@ mod tests {
             retry: Some("r".repeat(300)),
         };
         let mut draw = |ui: &mut egui::Ui| {
-            row_ui(ui, &running_row, &theme);
+            row_ui(ui, &running_row, theme);
             ui.min_rect().right()
         };
         let (right, container_right) = frame(&mut draw);
         assert!(
             right <= container_right + 0.5,
-            "running row: {right} > {container_right}"
+            "running row at {width}: {right} > {container_right}"
         );
 
         // (c) details with a 300-char URL without spaces and two long file paths.
@@ -534,13 +558,13 @@ mod tests {
             format!("/m/{}", "b".repeat(300)).into(),
         ];
         let mut draw = |ui: &mut egui::Ui| {
-            details_ui(ui, &detailed, &theme);
+            details_ui(ui, &detailed, theme);
             ui.min_rect().right()
         };
         let (right, container_right) = frame(&mut draw);
         assert!(
             right <= container_right + 0.5,
-            "details: {right} > {container_right}"
+            "details at {width}: {right} > {container_right}"
         );
     }
 }

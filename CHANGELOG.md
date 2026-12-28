@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Jump to file, File info, Downloads, the yes/no questions and the text prompts fit a small or
+  tiled window; what does not fit scrolls inside the dialog.
 - Video in Tempo mode at a speed other than 1x stretches the sound with mpv's `rubberband` filter
   where libmpv has it, against choppy music at slow speeds. Moving to or from 1x, or switching the
   speed mode, during playback now makes a very short break in the sound.

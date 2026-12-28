@@ -133,12 +133,19 @@ fn body_height(ui: &egui::Ui) -> f32 {
     (BODY_ROWS * row).min(body_room(ui))
 }
 
-/// Height left for the body of a dialog with a title, two separators and Close: at least three
-/// rows.
+/// The space the window has for a dialog this frame: the width inside 16-point margins, and the
+/// height left for the body under a title, two separators and Close, at least three rows.
+pub(super) fn room(ctx: &egui::Context) -> egui::Vec2 {
+    let s = ctx.global_style();
+    let row = s.spacing.interact_size.y + s.spacing.item_spacing.y;
+    let window = ctx.content_rect().size();
+    let height = window.y - (CHROME_ROWS * row + 32.0);
+    egui::vec2(window.x - 32.0, height.max(3.0 * row))
+}
+
+/// `room(..).y` for a dialog that is being laid out.
 pub(super) fn body_room(ui: &egui::Ui) -> f32 {
-    let row = ui.spacing().interact_size.y + ui.spacing().item_spacing.y;
-    let room = ui.ctx().content_rect().height() - (CHROME_ROWS * row + 32.0);
-    room.max(3.0 * row)
+    room(ui.ctx()).y
 }
 
 /// A two-column grid: labels left, controls in one column.

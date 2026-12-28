@@ -46,7 +46,7 @@ fn answer(ctx: &egui::Context, title: &str, line: &str, verb: &str) -> Option<bo
     let mut yes = false;
     let mut no = false;
     let resp = Modal::new(Id::new("confirm")).show(ctx, |ui| {
-        ui.set_width(380.0);
+        ui.set_width(380f32.min(super::settings::room(ui.ctx()).x));
         super::widgets::title(ui, title);
         ui.label(line);
         ui.horizontal(|ui| {
