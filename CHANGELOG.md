@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Shift+F10 opens the context menu of the playlist's cursor row; arrows, Enter and Esc work in it.
 - Rows removed from a playlist (Del, crop, clear, missing files, duplicates) fade out while the
   rest slide up. "Playlist row effects" in Settings, Appearance turns this off (`row_effects` in
   `config.toml`).

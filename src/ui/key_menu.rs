@@ -1,0 +1,690 @@
+//! A list row's context menu opened by the keyboard (Shift+F10), and the keys inside it.
+
+use egui::{Context, Event, FocusDirection, Id, Key, Popup, Rect, Response, SetOpenCommand, Ui};
+
+/// The request for a menu and the menu the keyboard opened. A menu opened with the mouse is
+/// not tracked here.
+#[derive(Default)]
+pub struct KeyMenu {
+    asked: bool,
+    open: Option<Open>,
+}
+
+struct Open {
+    popup: Id,
+    /// The buttons of the menu as last shown.
+    entries: Vec<Id>,
+    /// The entry that has the focus.
+    at: usize,
+}
+
+impl KeyMenu {
+    /// Shift+F10 was pressed.
+    pub fn ask(&mut self) {
+        self.asked = true;
+    }
+
+    /// Reads and clears the request.
+    pub fn take_ask(&mut self) -> bool {
+        std::mem::take(&mut self.asked)
+    }
+
+    /// True while the keyboard's menu is open: its keys are handled here, no shortcut may fire.
+    pub fn keys(&mut self, ctx: &Context) -> bool {
+        let Some(open) = &mut self.open else {
+            return false;
+        };
+        if !Popup::is_id_open(ctx, open.popup) {
+            self.open = None;
+            return false;
+        }
+        // egui's own arrows and Tab would leave the menu for the rows behind it.
+        ctx.memory_mut(|m| m.move_focus(FocusDirection::None));
+        let n = open.entries.len();
+        let mut escape = false;
+        ctx.input(|i| {
+            for event in &i.events {
+                let Event::Key {
+                    key,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } = event
+                else {
+                    continue;
+                };
+                // How far down the key moves; going up is going all the way round but one.
+                let step = match key {
+                    Key::ArrowDown => Some(1),
+                    Key::Tab if !modifiers.shift => Some(1),
+                    Key::ArrowUp | Key::Tab => Some(n.saturating_sub(1)),
+                    Key::Home | Key::End => None,
+                    Key::Escape => {
+                        escape = true;
+                        break;
+                    }
+                    Key::Enter | Key::Space => break,
+                    _ => continue,
+                };
+                if n == 0 {
+                    continue;
+                }
+                open.at = match step {
+                    Some(step) => (open.at + step) % n,
+                    None if *key == Key::Home => 0,
+                    None => n - 1,
+                };
+            }
+        });
+        if !escape && let Some(&id) = open.entries.get(open.at) {
+            ctx.memory_mut(|m| {
+                if !m.has_focus(id) {
+                    m.request_focus(id);
+                }
+            });
+        }
+        true
+    }
+
+    /// The context menu of the row `resp`. `now`: open it by keyboard, at `rect`.
+    pub fn show(
+        &mut self,
+        resp: &Response,
+        rect: Rect,
+        now: bool,
+        content: impl FnOnce(&mut Ui, &mut Vec<Id>),
+    ) {
+        let popup = Popup::default_response_id(resp);
+        if now {
+            self.open = Some(Open {
+                popup,
+                entries: Vec::new(),
+                at: 0,
+            });
+            // The entries take the focus in the next frame.
+            resp.ctx.request_repaint();
+        } else if resp.secondary_clicked() {
+            self.open = None;
+        }
+        let ours = self.open.as_mut().filter(|o| o.popup == popup);
+        let mut menu = Popup::context_menu(resp);
+        if ours.is_some() {
+            // In every frame, or the menu goes to the pointer.
+            menu = menu.anchor(rect);
+            if now {
+                menu = menu.open_memory(Some(SetOpenCommand::Bool(true)));
+            }
+        }
+        let mut ids = Vec::new();
+        if menu.show(|ui| content(ui, &mut ids)).is_some()
+            && let Some(open) = ours
+        {
+            open.entries = ids;
+        }
+    }
+}
+
+/// A menu button that the keyboard can reach; true when clicked.
+pub fn entry(ui: &mut Ui, ids: &mut Vec<Id>, text: &str) -> bool {
+    let resp = ui.button(text);
+    ids.push(resp.id);
+    // A menu higher than the window scrolls.
+    if resp.gained_focus() {
+        resp.scroll_to_me(None);
+    }
+    resp.clicked()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use egui::{
+        Event, Key, Modifiers, MouseWheelUnit, PointerButton, Pos2, Rect, TouchPhase, Vec2, pos2,
+        vec2,
+    };
+
+    use crate::app::{App, TestPorts};
+    use crate::config::Config;
+    use crate::library::Track;
+    use crate::playlist::Playlist;
+    use crate::shortcuts::Action;
+    use crate::ui::painted_texts;
+
+    const SIZE: Vec2 = vec2(560.0, 620.0);
+    /// What every path of the fixture starts with; only a row menu shows a path.
+    const DIR: &str = "/nonexistent/khz/";
+
+    type Texts = Vec<(String, Rect)>;
+
+    struct Rig {
+        app: App,
+        ctx: egui::Context,
+        size: Vec2,
+        time: f64,
+        /// What `frame_keys` returned in the last frame.
+        actions: Vec<Action>,
+        _ports: TestPorts,
+    }
+
+    fn tracks(n: usize) -> Vec<Track> {
+        (0..n)
+            .map(|i| Track {
+                path: format!("{DIR}t{i:02}.mp3").into(),
+                duration_ms: Some(60_000),
+                ..Default::default()
+            })
+            .collect()
+    }
+
+    impl Rig {
+        /// A focused playlist of `n` tracks with the cursor on no row.
+        fn new(n: usize, size: Vec2, cfg: Config) -> Self {
+            let (mut app, ports) = App::for_test(cfg, None);
+            app.playlists = vec![Playlist::new("A"), Playlist::new("B")];
+            app.playlists[0].tracks = tracks(n);
+            app.active = 0;
+            app.ui.playlist_focus = true;
+            let ctx = egui::Context::default();
+            app.theme.apply(&ctx);
+            let mut rig = Rig {
+                app,
+                ctx,
+                size,
+                time: 0.0,
+                actions: Vec::new(),
+                _ports: ports,
+            };
+            rig.settle();
+            rig
+        }
+
+        /// `n` tracks with the cursor on `row`, which alone is selected.
+        fn on(n: usize, row: usize) -> Self {
+            let mut rig = Self::new(n, SIZE, Config::default());
+            rig.cursor(row);
+            rig
+        }
+
+        fn cursor(&mut self, row: usize) {
+            let pl = &mut self.app.playlists[self.app.active];
+            pl.cursor = Some(row);
+            pl.anchor = Some(row);
+            pl.selected = [row].into();
+        }
+
+        /// One frame as the app runs it: the keys in `logic`, then the panels.
+        fn frame(&mut self, events: Vec<Event>) -> Texts {
+            self.time += 0.05;
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, self.size)),
+                time: Some(self.time),
+                events,
+                ..Default::default()
+            };
+            let (app, actions) = (&mut self.app, &mut self.actions);
+            let out = self.ctx.run_ui(input, |ui| {
+                let ctx = ui.ctx().clone();
+                *actions = app.frame_keys(&ctx);
+                for &a in actions.iter() {
+                    app.route_key(&ctx, a);
+                }
+                crate::ui::show(app, ui);
+            });
+            let found = painted_texts(&out);
+            out.drop_without_applying_deltas();
+            found
+        }
+
+        /// The texts once the menu, the scroll and the effects have come to rest.
+        fn settle(&mut self) -> Texts {
+            for _ in 0..11 {
+                self.frame(Vec::new());
+            }
+            self.frame(Vec::new())
+        }
+
+        /// The keys pressed and released, all in one frame.
+        fn keys(&mut self, keys: &[(Modifiers, Key)]) -> Texts {
+            let events = keys
+                .iter()
+                .flat_map(|&(m, k)| {
+                    let held = Event::ModifiersChanged(m);
+                    [held, key(m, k, true), key(m, k, false)]
+                })
+                .collect();
+            self.frame(events)
+        }
+
+        fn press(&mut self, k: Key) -> Texts {
+            self.keys(&[(Modifiers::NONE, k)]);
+            self.settle()
+        }
+
+        fn shift_f10(&mut self) -> Texts {
+            self.keys(&[(Modifiers::SHIFT, Key::F10)]);
+            self.settle()
+        }
+
+        fn button(&mut self, pos: Pos2, button: PointerButton) -> Texts {
+            let click = |pressed| Event::PointerButton {
+                pos,
+                button,
+                pressed,
+                modifiers: Modifiers::NONE,
+            };
+            self.frame(vec![Event::PointerMoved(pos)]);
+            self.frame(vec![click(true)]);
+            self.frame(vec![click(false)]);
+            self.settle()
+        }
+
+        fn selected(&self) -> Vec<usize> {
+            let pl = &self.app.playlists[self.app.active];
+            pl.selected.iter().copied().collect()
+        }
+
+        fn cursor_row(&self) -> Option<usize> {
+            self.app.playlists[self.app.active].cursor
+        }
+
+        fn queued(&self) -> Vec<usize> {
+            let pl = &self.app.playlists[self.app.active];
+            (0..pl.len())
+                .filter(|&i| pl.queue_pos(i).is_some())
+                .collect()
+        }
+
+        fn len(&self) -> usize {
+            self.app.playlists[self.app.active].len()
+        }
+    }
+
+    fn key(modifiers: Modifiers, key: Key, pressed: bool) -> Event {
+        Event::Key {
+            key,
+            physical_key: Some(key),
+            pressed,
+            repeat: false,
+            modifiers,
+        }
+    }
+
+    /// The row the open menu is for, told by the path at its bottom.
+    fn menu_row(found: &Texts) -> Option<usize> {
+        let path = found.iter().find(|(t, _)| t.starts_with(DIR))?;
+        let stem = PathBuf::from(&path.0);
+        stem.file_stem()?.to_str()?.strip_prefix('t')?.parse().ok()
+    }
+
+    fn rect_of(found: &Texts, text: &str) -> Rect {
+        found
+            .iter()
+            .find(|(t, _)| t == text)
+            .unwrap_or_else(|| panic!("{text} not painted: {found:?}"))
+            .1
+    }
+
+    #[test]
+    fn down_then_enter_activates_the_second_entry() {
+        for together in [false, true] {
+            let mut rig = Rig::on(5, 2);
+            assert_eq!(menu_row(&rig.shift_f10()), Some(2));
+            if together {
+                rig.keys(&[
+                    (Modifiers::NONE, Key::ArrowDown),
+                    (Modifiers::NONE, Key::Enter),
+                ]);
+            } else {
+                rig.press(Key::ArrowDown);
+                rig.keys(&[(Modifiers::NONE, Key::Enter)]);
+            }
+            let found = rig.settle();
+            assert_eq!(rig.queued(), [2], "together: {together}");
+            assert_eq!(menu_row(&found), None, "the entry closes the menu");
+            assert_eq!(rig.cursor_row(), Some(2), "the list did not get Down");
+        }
+    }
+
+    #[test]
+    fn keys_walk_the_entries() {
+        let down = (Modifiers::NONE, Key::ArrowDown);
+        let up = (Modifiers::NONE, Key::ArrowUp);
+        let tab = (Modifiers::NONE, Key::Tab);
+        let back = (Modifiers::SHIFT, Key::Tab);
+        let home = (Modifiers::NONE, Key::Home);
+        let end = (Modifiers::NONE, Key::End);
+        // The entries: Play, Queue, File info, Remove.
+        let cases: [(&[(Modifiers, Key)], usize); 9] = [
+            (&[down], 1),
+            (&[tab], 1),
+            (&[up], 3),
+            (&[back], 3),
+            (&[end], 3),
+            (&[end, home, down], 1),
+            (&[end, down, down], 1),
+            (&[down, down, up], 1),
+            (&[tab, tab, back], 1),
+        ];
+        for (walk, entry) in cases {
+            for together in [false, true] {
+                for activate in [Key::Enter, Key::Space] {
+                    let mut rig = Rig::on(5, 2);
+                    rig.shift_f10();
+                    let mut keys = walk.to_vec();
+                    keys.push((Modifiers::NONE, activate));
+                    if together {
+                        rig.keys(&keys);
+                    } else {
+                        for k in keys {
+                            rig.keys(&[k]);
+                            rig.frame(Vec::new());
+                        }
+                    }
+                    rig.settle();
+                    let did = [
+                        rig.app.playlists[0].current == Some(2),
+                        rig.queued() == [2],
+                        rig.app.ui.modals.info.is_some(),
+                        rig.len() == 4,
+                    ];
+                    let want: [bool; 4] = std::array::from_fn(|i| i == entry);
+                    assert_eq!(did, want, "{walk:?} {activate:?} together: {together}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn open_menu_fires_no_shortcut() {
+        let mut rig = Rig::on(5, 2);
+        rig.shift_f10();
+        for k in [Key::Space, Key::Delete, Key::Q, Key::ArrowDown] {
+            // Space activates an entry, so the menu is opened again for the next key.
+            rig.shift_f10();
+            rig.keys(&[(Modifiers::NONE, k)]);
+            assert_eq!(rig.actions, [], "{k:?}");
+            rig.settle();
+        }
+        assert_eq!(rig.len(), 5);
+        assert_eq!(rig.cursor_row(), Some(2));
+    }
+
+    #[test]
+    fn escape_closes_and_the_list_takes_the_keys_again() {
+        let mut rig = Rig::on(5, 2);
+        rig.shift_f10();
+        rig.keys(&[(Modifiers::NONE, Key::Escape)]);
+        assert_eq!(rig.actions, []);
+        assert_eq!(menu_row(&rig.settle()), None);
+        rig.press(Key::ArrowDown);
+        assert_eq!(rig.cursor_row(), Some(3));
+    }
+
+    #[test]
+    fn row_out_of_view_is_scrolled_in() {
+        let mut rig = Rig::on(100, 80);
+        let found = rig.frame(Vec::new());
+        assert!(!found.iter().any(|(t, _)| t == "t80"), "in view: {found:?}");
+        let found = rig.shift_f10();
+        assert_eq!(menu_row(&found), Some(80));
+        // Scrolled to the bottom edge, so the menu is right above it.
+        let row = rect_of(&found, "t80");
+        let path = rect_of(&found, &format!("{DIR}t80.mp3"));
+        let gap = row.top() - path.bottom();
+        assert!((0.0..16.0).contains(&gap), "row {row:?}, menu {path:?}");
+    }
+
+    #[test]
+    fn selection_follows_the_right_click_rule() {
+        // The cursor row is one of several selected: all of them stay.
+        let mut rig = Rig::on(6, 2);
+        rig.app.playlists[0].selected = [1, 2, 4].into();
+        assert_eq!(menu_row(&rig.shift_f10()), Some(2));
+        assert_eq!(rig.selected(), [1, 2, 4]);
+        rig.keys(&[(Modifiers::NONE, Key::End), (Modifiers::NONE, Key::Enter)]);
+        rig.settle();
+        assert_eq!(rig.len(), 3);
+
+        // The cursor row is not selected: it alone becomes selected.
+        let mut rig = Rig::on(6, 2);
+        rig.app.playlists[0].selected = [1, 4].into();
+        assert_eq!(menu_row(&rig.shift_f10()), Some(2));
+        assert_eq!(rig.selected(), [2]);
+
+        // No cursor: the first selected row.
+        let mut rig = Rig::new(6, SIZE, Config::default());
+        rig.app.playlists[0].selected = [3, 4].into();
+        assert_eq!(menu_row(&rig.shift_f10()), Some(3));
+        assert_eq!(rig.selected(), [3, 4]);
+    }
+
+    #[test]
+    fn nothing_to_open_for_is_forgotten() {
+        // An empty list.
+        let mut rig = Rig::new(0, SIZE, Config::default());
+        assert_eq!(menu_row(&rig.shift_f10()), None);
+        rig.app.playlists[0].add(tracks(1));
+        rig.cursor(0);
+        assert_eq!(menu_row(&rig.settle()), None, "a track was added");
+
+        // Neither a cursor nor a selection.
+        let mut rig = Rig::new(3, SIZE, Config::default());
+        assert_eq!(menu_row(&rig.shift_f10()), None);
+        rig.cursor(1);
+        assert_eq!(menu_row(&rig.settle()), None, "a row got the cursor");
+    }
+
+    #[test]
+    fn hidden_or_unfocused_list_opens_nothing_also_later() {
+        let mut rig = Rig::on(3, 1);
+        rig.app.update_cfg(|c| c.show_playlist = false);
+        rig.settle();
+        // The focus flag of a hidden list is cleared, so this is the request left untaken.
+        rig.app.ui.key_menu.ask();
+        rig.settle();
+        assert_eq!(menu_row(&rig.shift_f10()), None);
+        rig.app.update_cfg(|c| c.show_playlist = true);
+        rig.app.ui.playlist_focus = true;
+        assert_eq!(menu_row(&rig.settle()), None, "shown again");
+
+        let mut rig = Rig::on(3, 1);
+        rig.app.ui.playlist_focus = false;
+        assert_eq!(menu_row(&rig.shift_f10()), None);
+        rig.app.ui.playlist_focus = true;
+        assert_eq!(menu_row(&rig.settle()), None, "focused again");
+    }
+
+    #[test]
+    fn focused_library_opens_no_playlist_menu() {
+        let cfg = Config {
+            show_library: true,
+            ..Config::default()
+        };
+        let mut rig = Rig::new(3, vec2(1000.0, 620.0), cfg);
+        rig.cursor(1);
+        rig.app.ui.playlist_focus = false;
+        rig.app.ui.library_focus = true;
+        assert_eq!(menu_row(&rig.shift_f10()), None);
+        rig.app.ui.library_focus = false;
+        rig.app.ui.playlist_focus = true;
+        assert_eq!(menu_row(&rig.settle()), None);
+    }
+
+    #[test]
+    fn open_dialog_keeps_the_key() {
+        let mut rig = Rig::on(3, 1);
+        rig.app.open_jump();
+        assert_eq!(menu_row(&rig.shift_f10()), None);
+        rig.app.ui.modals.jump = None;
+        assert_eq!(menu_row(&rig.settle()), None);
+    }
+
+    #[test]
+    fn second_press_and_held_press_change_nothing() {
+        let mut rig = Rig::on(5, 2);
+        rig.shift_f10();
+        rig.press(Key::ArrowDown);
+        assert_eq!(menu_row(&rig.shift_f10()), Some(2));
+        let mut held = key(Modifiers::SHIFT, Key::F10, true);
+        rig.frame(vec![
+            Event::ModifiersChanged(Modifiers::SHIFT),
+            held.clone(),
+        ]);
+        if let Event::Key { repeat, .. } = &mut held {
+            *repeat = true;
+        }
+        rig.frame(vec![held]);
+        rig.frame(vec![key(Modifiers::SHIFT, Key::F10, false)]);
+        rig.settle();
+        rig.press(Key::Enter);
+        assert_eq!(rig.queued(), [2], "the focus stayed on the second entry");
+    }
+
+    #[test]
+    fn replaces_a_mouse_menu() {
+        let mut rig = Rig::on(5, 0);
+        let row = rect_of(&rig.settle(), "t01").center();
+        assert_eq!(
+            menu_row(&rig.button(row, PointerButton::Secondary)),
+            Some(1)
+        );
+        // A mouse menu leaves the keys to the list.
+        rig.press(Key::ArrowDown);
+        assert_eq!(rig.cursor_row(), Some(2));
+        let found = rig.shift_f10();
+        assert_eq!(menu_row(&found), Some(2));
+        assert_eq!(found.iter().filter(|(t, _)| t == "Play").count(), 1);
+        rig.press(Key::ArrowDown);
+        assert_eq!(rig.cursor_row(), Some(2), "the menu has the keys");
+    }
+
+    #[test]
+    fn menu_is_for_the_row_the_cursor_ends_on() {
+        let mut rig = Rig::on(5, 1);
+        rig.keys(&[
+            (Modifiers::SHIFT, Key::F10),
+            (Modifiers::NONE, Key::ArrowDown),
+        ]);
+        assert_eq!(menu_row(&rig.settle()), Some(2));
+
+        // Ctrl+Z is routed after Shift+F10 and moves the cursor to the row brought back.
+        let mut rig = Rig::on(5, 3);
+        rig.app.playlists[0].selected = [0].into();
+        rig.app.playlists[0].cursor = Some(0);
+        rig.press(Key::Delete);
+        rig.cursor(2);
+        rig.keys(&[(Modifiers::SHIFT, Key::F10), (Modifiers::CTRL, Key::Z)]);
+        let found = rig.settle();
+        assert_eq!(rig.cursor_row(), Some(0));
+        assert_eq!(menu_row(&found), Some(0));
+    }
+
+    #[test]
+    fn right_click_on_another_row_gives_its_mouse_menu() {
+        let mut rig = Rig::on(12, 8);
+        let row = rect_of(&rig.settle(), "t01");
+        rig.shift_f10();
+        let at = pos2(row.left() + 1.0, row.center().y);
+        assert_eq!(menu_row(&rig.button(at, PointerButton::Secondary)), Some(1));
+        rig.press(Key::ArrowDown);
+        assert_eq!(rig.cursor_row(), Some(2), "the list has the keys");
+    }
+
+    #[test]
+    fn sliding_row_has_its_menu_at_the_resting_place() {
+        let mut rig = Rig::on(10, 0);
+        rig.keys(&[(Modifiers::NONE, Key::Delete)]);
+        rig.cursor(3);
+        rig.keys(&[(Modifiers::SHIFT, Key::F10)]);
+        assert!(rig.app.ui.row_motion.fade.is_some(), "no effect runs");
+        // The second frame of the menu, the first one shown where it stays.
+        let early = rect_of(&rig.frame(Vec::new()), "Play");
+        assert!(rig.app.ui.row_motion.fade.is_some(), "the effect is over");
+        let found = rig.settle();
+        assert_eq!(menu_row(&found), Some(4));
+        assert_eq!(rect_of(&found, "Play"), early);
+    }
+
+    #[test]
+    fn menu_goes_above_a_row_at_the_bottom() {
+        let mut rig = Rig::on(100, 99);
+        let found = rig.shift_f10();
+        assert_eq!(menu_row(&found), Some(99));
+        let row = rect_of(&found, "t99");
+        let path = rect_of(&found, &format!("{DIR}t99.mp3"));
+        assert!(path.bottom() <= row.top(), "row {row:?}, menu {path:?}");
+    }
+
+    #[test]
+    fn menu_higher_than_the_window_scrolls_to_the_focused_entry() {
+        let cfg = Config {
+            playlist_text_size: 24.0,
+            show_eq: false,
+            ..Config::default()
+        };
+        let mut rig = Rig::new(3, vec2(560.0, 140.0), cfg);
+        rig.cursor(0);
+        let found = rig.shift_f10();
+        assert!(found.iter().any(|(t, _)| t == "Play"), "{found:?}");
+        assert!(
+            !found.iter().any(|(t, _)| t == "Remove selected"),
+            "the whole menu fits: {found:?}"
+        );
+        let found = rig.press(Key::End);
+        let last = rect_of(&found, "Remove selected");
+        assert!(last.top() >= 0.0 && last.bottom() <= 140.0, "{last:?}");
+    }
+
+    #[test]
+    fn menu_of_a_row_no_longer_shown_closes() {
+        let closed = |rig: &mut Rig, what: &str| {
+            let found = rig.settle();
+            assert_eq!(menu_row(&found), None, "{what}");
+            rig.keys(&[(Modifiers::NONE, Key::Space)]);
+            assert_eq!(rig.actions, [Action::TogglePlay], "{what}");
+        };
+
+        let mut rig = Rig::on(100, 1);
+        let over = rect_of(&rig.settle(), "t01").left_center();
+        rig.shift_f10();
+        rig.frame(vec![Event::PointerMoved(over)]);
+        rig.frame(vec![Event::MouseWheel {
+            unit: MouseWheelUnit::Point,
+            delta: vec2(0.0, -600.0),
+            phase: TouchPhase::Move,
+            modifiers: Modifiers::NONE,
+        }]);
+        for _ in 0..3 {
+            rig.settle();
+        }
+        closed(&mut rig, "scrolled away");
+
+        let mut rig = Rig::on(5, 1);
+        rig.shift_f10();
+        rig.app.active = 1;
+        closed(&mut rig, "another tab");
+
+        let mut rig = Rig::on(5, 1);
+        rig.shift_f10();
+        rig.app.update_cfg(|c| c.show_playlist = false);
+        closed(&mut rig, "list hidden");
+    }
+
+    #[test]
+    fn file_info_dialog_takes_the_keys() {
+        let mut rig = Rig::on(5, 2);
+        rig.shift_f10();
+        rig.keys(&[
+            (Modifiers::NONE, Key::ArrowDown),
+            (Modifiers::NONE, Key::ArrowDown),
+            (Modifiers::NONE, Key::Enter),
+        ]);
+        rig.settle();
+        let info = rig.app.ui.modals.info.as_ref().expect("the dialog is open");
+        assert_eq!(info.path, PathBuf::from(format!("{DIR}t02.mp3")));
+        rig.keys(&[(Modifiers::NONE, Key::Delete)]);
+        assert_eq!(rig.actions, []);
+        assert_eq!(rig.len(), 5);
+    }
+}

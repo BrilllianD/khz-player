@@ -33,6 +33,8 @@ pub enum Action {
     ToggleSpeedMode,
     /// F1 or a click on the version: the About window.
     About,
+    /// Shift+F10: the context menu of the cursor row in the focused list.
+    ContextMenu,
     /// Q: queue or unqueue the selection.
     EnqueueSelected,
     /// Ctrl+V: stop when the current track ends (toggle).
@@ -189,6 +191,7 @@ const PLAYLIST_BINDINGS: &[(Modifiers, Key, Action)] = &[
     (Modifiers::NONE, Key::Q, Action::EnqueueSelected),
     (Modifiers::NONE, Key::Delete, Action::RemoveSelected),
     (Modifiers::NONE, Key::Enter, Action::PlaySelected),
+    (Modifiers::SHIFT, Key::F10, Action::ContextMenu),
 ];
 
 /// The rows of the About window's key list: what the keys of these actions do.
@@ -224,6 +227,7 @@ const MAIN_KEYS: &[(&[Action], &str)] = &[
     (&[Action::FocusLibrarySearch], "Search the library"),
     (&[Action::RemoveSelected], "Remove (in the playlist)"),
     (&[Action::EnqueueSelected], "Queue (in the playlist)"),
+    (&[Action::ContextMenu], "Context menu (in a list)"),
     (&[Action::UndoRemove], "Undo a removal"),
     (
         &[
@@ -1198,6 +1202,25 @@ mod tests {
                 [Action::About],
                 "held"
             );
+        }
+    }
+
+    #[test]
+    fn shift_f10_asks_for_the_context_menu() {
+        let down = |repeat| {
+            vec![
+                egui::Event::ModifiersChanged(Modifiers::SHIFT),
+                key_event(Key::F10, true, repeat, Modifiers::SHIFT),
+            ]
+        };
+        assert_eq!(
+            frames(true, &[down(false), down(true), down(true)]),
+            [Action::ContextMenu],
+            "held"
+        );
+        assert!(press(false, Modifiers::SHIFT, Key::F10).is_empty());
+        for focus in [false, true] {
+            assert!(press(focus, Modifiers::NONE, Key::F10).is_empty());
         }
     }
 

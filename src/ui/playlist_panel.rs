@@ -17,6 +17,7 @@ use crate::dialog::Purpose;
 use crate::library::{Meta, Track, format_duration};
 use crate::playlist::{ClickMods, Playlist, SortKey};
 use crate::theme::{RowState, Theme};
+use crate::ui::key_menu::entry;
 
 /// Repaint delay while something in the list moves.
 const FRAME: std::time::Duration = std::time::Duration::from_millis(16);
@@ -476,6 +477,16 @@ fn rows(app: &mut App, ui: &mut Ui) {
     let is_playing_list = active == app.playing_list && app.now.is_some();
     let n = app.playlists[active].len();
     let list = list_id(app.playlists[active].id, active);
+    // The row whose menu the keyboard asked for. It is found here and not at the key press,
+    // so every key of the frame has moved the cursor.
+    let keyed = if app.ui.playlist_focus && app.ui.key_menu.take_ask() {
+        app.playlists[active].target_row()
+    } else {
+        None
+    };
+    if let Some(row) = keyed {
+        app.ui.scroll_to = Some((row, ScrollMode::Nearest));
+    }
     let scroll = take_scroll(&mut app.ui.scroll_to, n);
     // Scroll offset, height and row height of the list as last shown.
     let view_id = list.with("view");
@@ -721,10 +732,12 @@ fn rows(app: &mut App, ui: &mut Ui) {
             } else if resp.clicked() {
                 clicked = Some((i, ui.input(|inp| inp.modifiers)));
             }
-            if resp.secondary_clicked() && !selected {
+            // Shift+F10 on this row acts as a right click on it.
+            let secondary = resp.secondary_clicked() || keyed == Some(i);
+            if secondary && !selected {
                 clicked = Some((i, egui::Modifiers::NONE));
             }
-            if resp.secondary_clicked() {
+            if secondary {
                 let target = MenuTarget {
                     row: i,
                     path: t.path.clone(),
@@ -732,39 +745,41 @@ fn rows(app: &mut App, ui: &mut Ui) {
                 ui.ctx()
                     .data_mut(|d| d.insert_temp(list.with("menu"), target));
             }
-            resp.context_menu(|ui| {
-                scaled_menu(ui, k, |ui| {
-                    let target = ui
-                        .ctx()
-                        .data(|d| d.get_temp::<MenuTarget>(list.with("menu")));
-                    let Some(row) = target.and_then(|m| menu_row(&m, &pl.tracks)) else {
-                        ui.close();
-                        return;
-                    };
-                    if ui.button("Play").clicked() {
-                        play = Some(row);
-                        ui.close();
-                    }
-                    if ui.button("Queue / unqueue (Q)").clicked() {
-                        queue_ctx = true;
-                        ui.close();
-                    }
-                    if ui.button("File info (Alt+3)").clicked() {
-                        info_ctx = Some(row);
-                        ui.close();
-                    }
-                    if ui.button("Remove selected").clicked() {
-                        remove_ctx = true;
-                        ui.close();
-                    }
-                    ui.separator();
-                    ui.label(
-                        RichText::new(pl.tracks[row].path.to_string_lossy())
-                            .small()
-                            .color(theme.text_dim),
-                    );
+            app.ui
+                .key_menu
+                .show(&resp, rect, keyed == Some(i), |ui, ids| {
+                    scaled_menu(ui, k, |ui| {
+                        let target = ui
+                            .ctx()
+                            .data(|d| d.get_temp::<MenuTarget>(list.with("menu")));
+                        let Some(row) = target.and_then(|m| menu_row(&m, &pl.tracks)) else {
+                            ui.close();
+                            return;
+                        };
+                        if entry(ui, ids, "Play") {
+                            play = Some(row);
+                            ui.close();
+                        }
+                        if entry(ui, ids, "Queue / unqueue (Q)") {
+                            queue_ctx = true;
+                            ui.close();
+                        }
+                        if entry(ui, ids, "File info (Alt+3)") {
+                            info_ctx = Some(row);
+                            ui.close();
+                        }
+                        if entry(ui, ids, "Remove selected") {
+                            remove_ctx = true;
+                            ui.close();
+                        }
+                        ui.separator();
+                        ui.label(
+                            RichText::new(pl.tracks[row].path.to_string_lossy())
+                                .small()
+                                .color(theme.text_dim),
+                        );
+                    });
                 });
-            });
         }
         // The painting, from the places the rows are shown at.
         let mut painter = ui.painter().clone();

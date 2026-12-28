@@ -167,6 +167,7 @@ only the Arch package, with no Docker, from a dirty or untagged tree.
 | `Ctrl+↑` `Ctrl+↓` (playlist focused) | Move the selected tracks up / down (nothing in the library tree) |
 | `Enter` (playlist or library focused) | Playlist: play the track under the cursor (or the first selected); library tree: append the selection to the playlist (does not play) |
 | `Del` (playlist focused) | Remove selected tracks (nothing in the library tree) |
+| `Shift+F10` (playlist focused) | Open the context menu of the track under the cursor (or the first selected); `↑` `↓` `Tab` `Shift+Tab` `Home` `End` move in it, `Enter` `Space` choose, `Esc` closes |
 | `Ctrl+A` (playlist or library focused) | Select all; in the library tree, every visible line |
 | `Ctrl+T` | Switch elapsed / remaining time |
 | `Ctrl+V` | Stop after the current track (toggle; Ctrl may be released first) |

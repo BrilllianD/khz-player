@@ -5,6 +5,7 @@ pub mod eq_panel;
 pub mod info_dialog;
 pub mod jobs_dialog;
 pub mod jump_dialog;
+pub mod key_menu;
 pub mod library_panel;
 pub mod library_select;
 pub mod main_panel;
@@ -168,6 +169,8 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 playlist_panel::show(app, ui);
             }
         });
+    // No list took the request: it must not open a menu in a later frame.
+    app.ui.key_menu.take_ask();
     let press = ctx.input(|i| {
         i.pointer
             .primary_pressed()

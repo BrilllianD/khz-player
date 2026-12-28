@@ -83,6 +83,8 @@ pub struct UiState {
     pub library_search_focus: bool,
     /// Keyboard focus came from Tab: global keys wait until a click, Esc or focus loss.
     pub key_nav: bool,
+    /// The context menu asked for and opened by the keyboard.
+    pub key_menu: crate::ui::key_menu::KeyMenu,
     /// Rows that fit in the playlist view; written by the panel each frame.
     pub playlist_page_rows: usize,
     /// The effect on the playlist rows after a removal.
@@ -113,6 +115,7 @@ impl Default for UiState {
             library_focus: false,
             library_search_focus: false,
             key_nav: false,
+            key_menu: Default::default(),
             playlist_page_rows: 1,
             row_motion: Default::default(),
             cursor_moved: None,

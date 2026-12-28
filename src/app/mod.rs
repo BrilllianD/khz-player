@@ -791,6 +791,7 @@ impl App {
             Action::Jump => self.open_jump(),
             Action::RemoveSelected => self.remove_selected(),
             Action::UndoRemove => self.undo_removal(),
+            Action::ContextMenu => self.ui.key_menu.ask(),
             Action::EnqueueSelected => self.enqueue_selected(),
             Action::StopAfterCurrent => self.toggle_stop_after(),
             Action::SleepTimer => self.toggle_sleep(),
@@ -867,7 +868,9 @@ impl App {
     pub(crate) fn frame_keys(&mut self, ctx: &egui::Context) -> Vec<Action> {
         let modal = self.ui.modals.any_open();
         let focus = self.ui.rows_focus();
-        shortcuts::frame_actions(ctx, modal, &mut self.ui.key_nav, focus)
+        // A menu opened by the keyboard takes the keys, as a dialog does.
+        let menu = !modal && self.ui.key_menu.keys(ctx);
+        shortcuts::frame_actions(ctx, modal || menu, &mut self.ui.key_nav, focus)
     }
 
     pub fn open_info(&mut self, t: Track) {
@@ -953,7 +956,7 @@ impl App {
     }
 
     /// One key action: to the library tree when it has focus and takes the key, else dispatched.
-    fn route_key(&mut self, ctx: &egui::Context, a: Action) {
+    pub(crate) fn route_key(&mut self, ctx: &egui::Context, a: Action) {
         match tree_key(a, self.ui.library_focus) {
             Some(k) => {
                 if let Some(act) = self.ui.library_cache.key_fresh(
