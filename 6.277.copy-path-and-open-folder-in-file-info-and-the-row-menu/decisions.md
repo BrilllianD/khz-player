@@ -6,3 +6,11 @@ why: A lossy copy would name a file that does not exist
 evidence: inferred: egui copy_text takes a String
 result: open
 
+## 2026-12-28T20:37:48Z — Bronnikov Aleksandr
+
+phase: -
+decision: A failed exit of the opener gives a message only within 10 seconds of its start
+why: xdg-open can run until the file manager closes, and closing it must not raise an error
+evidence: guess: the limit itself is not measured
+result: open
+
