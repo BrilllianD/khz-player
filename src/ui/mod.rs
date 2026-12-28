@@ -587,12 +587,15 @@ mod tests {
         assert!(!has(&held, "1:40"), "{held:?}");
         assert_eq!(seeks(), 0);
 
+        // A key's second still runs: the release ends it, and so does a click below.
+        app.ui.seek_key_at = Some(std::time::Instant::now());
         let released = frame(&mut app, 0.1, vec![button(middle, false)]);
         assert_eq!(popup_texts(&released), [""; 0], "{released:?}");
         assert_eq!(seeks(), 1);
 
         frame(&mut app, 0.1, vec![Event::PointerGone]);
         frame(&mut app, 0.1, vec![Event::PointerMoved(start)]);
+        app.ui.seek_key_at = Some(std::time::Instant::now());
         frame(&mut app, 0.1, vec![button(start, true)]);
         let clicked = frame(&mut app, 0.1, vec![button(start, false)]);
         assert_eq!(popup_texts(&clicked), [""; 0], "{clicked:?}");

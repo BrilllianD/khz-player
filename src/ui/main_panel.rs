@@ -368,6 +368,8 @@ pub fn show(app: &mut App, ui: &mut Ui) {
             && let Some(f) = app.ui.seek_drag.take()
         {
             app.t_seek(d.mul_f32(f));
+            // `pos` is from before this seek: a key's popup would show the old place.
+            app.ui.seek_key_at = None;
         }
         if app.ui.seek_drag.is_none()
             && let Some(p) = sresp.hover_pos()
