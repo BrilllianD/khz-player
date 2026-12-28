@@ -14,3 +14,11 @@ why: Otherwise tracks meant for Default would land in the restored list
 evidence: inferred: add_job, add_queue and dl.queue hold list numbers
 result: open
 
+## 2026-12-28T20:26:45Z — Bronnikov Aleksandr
+
+phase: -
+decision: The question before a delete opens with no button focused; Enter does nothing until Tab
+why: Unchanged behaviour and Enter can then never delete by itself
+evidence: inferred: test modal_stays_open_until_answered in confirm_dialog.rs
+result: open
+
