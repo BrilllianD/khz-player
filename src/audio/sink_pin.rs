@@ -340,7 +340,11 @@ fn run(
                     device_name: Some(device_name.clone()),
                 }));
                 match moved {
-                    Ok(()) => Some(SETTLE),
+                    Ok(()) => {
+                        // The answer can take longer than `SETTLE`.
+                        since = Instant::now();
+                        Some(SETTLE)
+                    }
                     Err(ProtocolError::ServerError(e)) => {
                         tracing::debug!("sink pin: move: {e}");
                         pin.move_failed();
@@ -502,6 +506,8 @@ mod tests {
         /// `GetServerInfo` requests answered: one per look of the pin.
         looks: usize,
         moves: usize,
+        /// How long the answer to a move takes.
+        move_delay: Duration,
     }
 
     fn sink_name(index: u32) -> CString {
@@ -526,6 +532,7 @@ mod tests {
                 default,
                 looks: 0,
                 moves: 0,
+                move_delay: Duration::ZERO,
             }));
             let (events_tx, events) = crossbeam_channel::bounded(1);
             let (closed_tx, closed) = crossbeam_channel::unbounded();
@@ -616,7 +623,12 @@ mod tests {
                     protocol::write_reply_message(w, seq, &info, version)
                 }
                 Command::MoveSinkInput(_) => {
-                    world.lock().expect("world").moves += 1;
+                    let delay = {
+                        let mut world = world.lock().expect("world");
+                        world.moves += 1;
+                        world.move_delay
+                    };
+                    thread::sleep(delay);
                     protocol::write_ack_message(w, seq)
                 }
                 _ => protocol::write_ack_message(w, seq),
@@ -671,7 +683,7 @@ mod tests {
 
         // The mixer moves us to C, then other programs keep the server busy.
         fake.world.lock().expect("world").sink = 3;
-        for _ in 0..16 {
+        for _ in 0..40 {
             event(&mut events);
             thread::sleep(Duration::from_millis(50));
         }
@@ -685,6 +697,28 @@ mod tests {
         fake.wait_for("look at default C", |w| w.looks > looks);
         thread::sleep(Duration::from_millis(100));
         assert_eq!(fake.world.lock().expect("world").moves, 0, "pulled back");
+    }
+
+    #[test]
+    fn a_slow_answer_to_a_move_does_not_end_the_pin() {
+        let fake = Fake::new("pin-slow", 1, 2);
+        fake.world.lock().expect("world").move_delay = SETTLE + Duration::from_millis(100);
+        let (_pin, _thread) =
+            SinkPin::start("A".into(), &fake.path, Vec::new(), Duration::from_secs(5))
+                .expect("start");
+        let mut events = fake
+            .events
+            .recv_timeout(Duration::from_secs(5))
+            .expect("no connection");
+        fake.wait_for("first move", |w| w.moves == 1);
+        // Waits in the socket until the move is answered.
+        event(&mut events);
+        fake.wait_for("look after the move", |w| w.looks > 1);
+
+        // The server takes the stream to the default after all.
+        fake.world.lock().expect("world").sink = 2;
+        event(&mut events);
+        fake.wait_for("second move", |w| w.moves > 1);
     }
 
     fn pactl(args: &[&str]) -> String {
