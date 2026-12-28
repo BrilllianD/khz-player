@@ -1589,7 +1589,7 @@ mod tests {
 
     const FFMPEG_LINE: &str = "ffmpeg version n9.0 Copyright (c) 2000-2026 the FFmpeg developers";
 
-    fn strip_app(library: bool, download: bool, dir: &str) -> (App, impl Sized + use<>) {
+    fn strip_app(library: bool, download: bool, dir: &str) -> (App, crate::app::TestPorts) {
         let mut cfg = Config {
             show_library: library,
             ..Config::default()
@@ -2792,7 +2792,7 @@ mod tests {
             self.w - if self.library { 260.0 } else { 0.0 }
         }
 
-        fn app(self, text_size: f32) -> (App, impl Sized + use<>) {
+        fn app(self, text_size: f32) -> (App, crate::app::TestPorts) {
             let (mut app, ports) = strip_app(self.library, true, "window-smallest-dl");
             app.update_cfg(|c| {
                 c.show_eq = self.eq;
@@ -3782,6 +3782,346 @@ mod tests {
         let before = app.cfg.shuffle;
         click(&mut app, &ctx, size, shuffle);
         assert_ne!(app.cfg.shuffle, before);
+    }
+
+    /// Puts `messages`, oldest first, into the list, each with a time of its own.
+    fn push_messages(app: &mut App, messages: &[(String, Severity)]) {
+        let now = std::time::Instant::now();
+        app.ui.toasts = messages
+            .iter()
+            .zip((0..messages.len() as u64).rev())
+            .map(|((text, severity), age)| {
+                let at = now - std::time::Duration::from_millis(age);
+                (text.clone(), at, *severity)
+            })
+            .collect();
+    }
+
+    /// Four messages of one line each, the newest of `severity` and reaching left of x 44, over
+    /// the transport of the smallest window. The play, pause and stop buttons are under it.
+    fn messages_over_the_transport(zoom: f32, severity: Severity) -> Vec<(String, Severity)> {
+        let (mut app, _ports, ctx, size) = transport_app(zoom, crate::audio::PlayerState::Playing);
+        let found = settle(&mut app, &ctx, size, Vec::new(), 3);
+        let buttons = transport_buttons(&found);
+        for n in 40..200 {
+            let newest = "n".repeat(n);
+            let messages: Vec<(String, Severity)> = ["first", "second", "third", newest.as_str()]
+                .into_iter()
+                .map(|t| (t.to_owned(), severity))
+                .collect();
+            push_messages(&mut app, &messages);
+            let frames = message_frames(&mut app, &ctx, size);
+            let newest = frames[3].expect("the newest is painted");
+            assert!(newest.height() <= 19.0, "more than a line: {newest:?}");
+            if newest.left() < 44.0 {
+                assert!(frames.iter().all(Option::is_some), "{frames:?}");
+                for at in buttons {
+                    assert!(newest.contains(at), "{at:?} is not under {newest:?}");
+                }
+                return messages;
+            }
+        }
+        panic!("no message reaches the play button");
+    }
+
+    /// The smallest window with the player alone, in `state` on a track of 200 s.
+    fn transport_app(
+        zoom: f32,
+        state: crate::audio::PlayerState,
+    ) -> (App, crate::app::TestPorts, egui::Context, Vec2) {
+        let (mut app, ports, _, size) = playing_200s();
+        app.update_cfg(|c| {
+            c.show_eq = false;
+            c.show_playlist = false;
+        });
+        app.playlists[app.active].add(some_tracks(3));
+        app.state = state;
+        let ctx = themed(&mut app, size, zoom);
+        (app, ports, ctx, size)
+    }
+
+    /// The centres of play, pause and stop. The state glyph of the time readout is higher up.
+    fn transport_buttons(found: &[(String, Rect)]) -> [Pos2; 3] {
+        let icons = icons(false);
+        [icons.play, icons.pause, icons.stop].map(|glyph| {
+            found
+                .iter()
+                .filter(|(t, _)| t == glyph)
+                .max_by(|a, b| a.1.top().total_cmp(&b.1.top()))
+                .expect("the button is painted")
+                .1
+                .center()
+        })
+    }
+
+    /// The commands sent to the engine since the last call. The announced next track is left
+    /// out: under shuffle it is a random one.
+    fn sent(ports: &crate::app::TestPorts) -> Vec<String> {
+        ports
+            .commands
+            .try_iter()
+            .filter(|c| !matches!(c, crate::audio::Command::PrefetchNext(_)))
+            .map(|c| format!("{c:?}"))
+            .collect()
+    }
+
+    #[test]
+    fn key_check_messages_let_the_transport_work() {
+        use crate::audio::PlayerState::{Paused, Playing};
+        for zoom in [0.75, 1.0, 2.0] {
+            for severity in [Severity::Notice, Severity::DownloadFailed] {
+                let messages = messages_over_the_transport(zoom, severity);
+                for (button, state) in [Paused, Playing, Playing].into_iter().enumerate() {
+                    // What the clicks send and leave behind, with `messages` over the button or
+                    // without any. `early`: one click in the first frame of the messages.
+                    let run = |messages: &[(String, Severity)], early: bool| {
+                        let (mut app, ports, ctx, size) = transport_app(zoom, state);
+                        let found = settle(&mut app, &ctx, size, Vec::new(), 3);
+                        let at = transport_buttons(&found)[button];
+                        sent(&ports);
+                        push_messages(&mut app, messages);
+                        if early {
+                            let press = |pressed| Event::PointerButton {
+                                pos: at,
+                                button: PointerButton::Primary,
+                                pressed,
+                                modifiers: egui::Modifiers::NONE,
+                            };
+                            let events = vec![Event::PointerMoved(at), press(true), press(false)];
+                            settle(&mut app, &ctx, size, events, 5);
+                        } else {
+                            settle(&mut app, &ctx, size, Vec::new(), 20);
+                            click(&mut app, &ctx, size, at);
+                            click(&mut app, &ctx, size, at);
+                        }
+                        assert!(!app.ui.modals.jobs_open);
+                        (sent(&ports), app.state)
+                    };
+                    for early in [false, true] {
+                        let case =
+                            format!("zoom {zoom}, {severity:?}, button {button}, early {early}");
+                        let bare = run(&[], early);
+                        assert!(!bare.0.is_empty(), "{case}: the click sends nothing");
+                        assert_eq!(run(&messages, early), bare, "{case}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// Four messages about failed downloads.
+    fn four_failures() -> Vec<(String, Severity)> {
+        let text = "Download failed: the server did not answer";
+        vec![(text.to_owned(), Severity::DownloadFailed); 4]
+    }
+
+    /// A window of `small_windows` that plays a track of its playlist, settled.
+    fn playing_window(
+        window: SmallWindow,
+        zoom: f32,
+    ) -> (App, crate::app::TestPorts, egui::Context, Vec2) {
+        let size = window.size(12.0);
+        let (mut app, ports) = window.app(12.0);
+        app.update_cfg(|c| c.video.enabled = false);
+        app.playlists[app.active].add(some_tracks(40));
+        app.now = Some(crate::audio::TrackInfo {
+            path: "/nonexistent/khz/a.flac".into(),
+            sample_rate: 48_000,
+            channels: 2,
+            duration: Some(std::time::Duration::from_secs(200)),
+            kbps: None,
+            codec: String::new(),
+        });
+        app.state = crate::audio::PlayerState::Playing;
+        let ctx = themed(&mut app, size, zoom);
+        settle(&mut app, &ctx, size, Vec::new(), 5);
+        sent(&ports);
+        (app, ports, ctx, size)
+    }
+
+    /// The boxes of the painted "Details" buttons, the highest first.
+    fn details_boxes(app: &mut App, ctx: &egui::Context, size: Vec2) -> Vec<Rect> {
+        let out = output(app, ctx, size);
+        let rects = painted_rects(&out);
+        let mut boxes: Vec<Rect> = painted_texts(&out)
+            .into_iter()
+            .filter(|(t, _)| t == "Details")
+            .map(|(_, text)| {
+                let b = box_of(&rects, text);
+                assert!(
+                    b.width() > text.width() && b.width() < 80.0 && b.height() <= 19.0,
+                    "not the button: {b:?} around {text:?}"
+                );
+                b
+            })
+            .collect();
+        out.drop_without_applying_deltas();
+        boxes.sort_by(|a, b| a.top().total_cmp(&b.top()));
+        boxes
+    }
+
+    /// What a stray click or drag could have changed, the engine commands since the last call
+    /// included.
+    fn untouched(app: &App, ports: &crate::app::TestPorts, ctx: &egui::Context) -> String {
+        let playlist = &app.playlists[app.active];
+        format!(
+            "{:?} {:?} {:?} {:?} {:?} {:?} {} {} {} {}",
+            sent(ports),
+            app.cfg,
+            playlist.current,
+            playlist.selected,
+            app.state,
+            app.ui.seek_drag,
+            app.ui.toasts.len(),
+            app.ui.modals.about_open,
+            app.ui.modals.settings_open,
+            egui::Popup::is_any_open(ctx),
+        )
+    }
+
+    #[test]
+    fn key_check_details_takes_only_its_own_clicks() {
+        let mut reached = Vec::new();
+        for window in small_windows() {
+            for zoom in [0.75, 1.0, 2.0] {
+                let (mut app, ports, ctx, size) = playing_window(window, zoom);
+                push_messages(&mut app, &four_failures());
+                settle(&mut app, &ctx, size, Vec::new(), 20);
+                let boxes = details_boxes(&mut app, &ctx, size);
+                assert_eq!(boxes.len(), 4, "{window:?}, zoom {zoom}");
+                for (i, b) in boxes.iter().enumerate() {
+                    let case = format!("{window:?}, zoom {zoom}, button {i} at {b:?}");
+                    let inner = b.shrink(1.0);
+                    let points = [
+                        b.center(),
+                        inner.left_top(),
+                        inner.right_top(),
+                        inner.left_bottom(),
+                        inner.right_bottom(),
+                    ];
+                    for at in points {
+                        let before = untouched(&app, &ports, &ctx);
+                        press_and_release(&mut app, &ctx, size, at, at);
+                        assert!(app.ui.modals.jobs_open, "{case}: {at:?}");
+                        app.ui.modals.jobs_open = false;
+                        assert_eq!(untouched(&app, &ports, &ctx), before, "{case}: {at:?}");
+                        settle(&mut app, &ctx, size, vec![Event::PointerGone], 5);
+                    }
+
+                    // Drags, also from the corners: deep inside the button egui offers nothing
+                    // below it a drag, near its edge it does.
+                    for from in points {
+                        let before = untouched(&app, &ports, &ctx);
+                        let to = from - vec2(40.0, 0.0);
+                        let commands = press_and_release(&mut app, &ctx, size, from, to);
+                        settle(&mut app, &ctx, size, vec![Event::PointerGone], 5);
+                        let case = format!("{case}: drag from {from:?}");
+                        assert_eq!(commands, [], "{case}");
+                        assert!(!app.ui.modals.jobs_open, "{case}");
+                        assert_eq!(untouched(&app, &ports, &ctx), before, "{case}");
+                    }
+
+                    // Beside the button: the same as without messages, where that does anything.
+                    let beside = pos2(b.left() - 3.0, b.center().y);
+                    let run = |messages: &[(String, Severity)]| {
+                        let (mut app, ports, ctx, size) = playing_window(window, zoom);
+                        let idle = untouched(&app, &ports, &ctx);
+                        push_messages(&mut app, messages);
+                        settle(&mut app, &ctx, size, Vec::new(), 20);
+                        let commands = press_and_release(&mut app, &ctx, size, beside, beside);
+                        app.ui.toasts.clear();
+                        let after = untouched(&app, &ports, &ctx);
+                        let jobs = app.ui.modals.jobs_open;
+                        let acted = after != idle || jobs || !commands.is_empty();
+                        (acted, after, jobs, commands)
+                    };
+                    let bare = run(&[]);
+                    if bare.0 {
+                        assert_eq!(run(&four_failures()), bare, "{case}: beside");
+                        reached.push((size.y == MAIN_H && !window.library, bare.1));
+                    }
+                }
+            }
+        }
+        // The seek bar of the player alone is among the controls reached beside a button.
+        assert!(
+            reached
+                .iter()
+                .any(|(alone, r)| *alone && r.contains("Seek(")),
+            "{} controls",
+            reached.len()
+        );
+    }
+
+    #[test]
+    fn key_check_details_under_a_dialog_or_menu() {
+        // Wider than any dialog, so the button is outside it.
+        let size = vec2(1000.0, 900.0);
+        let new_app = || {
+            let (mut app, ports) = strip_app(false, false, "window-details-dialog-dl");
+            app.playlists[app.active].add(some_tracks(40));
+            let ctx = themed(&mut app, size, 1.0);
+            push_messages(&mut app, &[four_failures().remove(0)]);
+            settle(&mut app, &ctx, size, Vec::new(), 20);
+            sent(&ports);
+            (app, ports, ctx)
+        };
+        let button = |app: &mut App, ctx: &egui::Context| {
+            let boxes = details_boxes(app, ctx, size);
+            assert_eq!(boxes.len(), 1);
+            boxes[0]
+        };
+
+        for downloads in [false, true] {
+            let (mut app, ports, ctx) = new_app();
+            if downloads {
+                app.open_jobs();
+            } else {
+                app.open_about();
+            }
+            settle(&mut app, &ctx, size, Vec::new(), 20);
+            let at = button(&mut app, &ctx).center();
+            click(&mut app, &ctx, size, at);
+            settle(&mut app, &ctx, size, Vec::new(), 5);
+            assert!(!app.ui.modals.jobs_open, "downloads {downloads}");
+            assert!(!app.ui.modals.about_open, "downloads {downloads}");
+            assert_eq!(sent(&ports), Vec::<String>::new(), "downloads {downloads}");
+        }
+
+        // A footer menu that leaves the button free.
+        let (mut app, _ports, ctx) = new_app();
+        let found = settle(&mut app, &ctx, size, Vec::new(), 3);
+        let found = click(&mut app, &ctx, size, rect_of(&found, "ADD").center());
+        assert!(egui::Popup::is_any_open(&ctx));
+        let item = rect_of(&found, "Add files…");
+        let b = button(&mut app, &ctx);
+        assert!(item.right() < b.left(), "{item:?}, {b:?}");
+        click(&mut app, &ctx, size, b.center());
+        assert!(app.ui.modals.jobs_open);
+        assert!(!egui::Popup::is_any_open(&ctx));
+
+        // In a narrow window the menu LIST opens over a button, and wins.
+        let size = vec2(240.0, 406.0);
+        let (mut app, _ports) = strip_app(false, false, "window-details-menu-dl");
+        app.update_cfg(|c| c.show_eq = false);
+        let ctx = themed(&mut app, size, 1.0);
+        push_messages(&mut app, &four_failures());
+        let found = settle(&mut app, &ctx, size, Vec::new(), 20);
+        let list = rect_of(&found, "LIST").center();
+        let boxes = details_boxes(&mut app, &ctx, size);
+        click(&mut app, &ctx, size, list);
+        assert!(egui::Popup::is_any_open(&ctx));
+        let covered = |at: Pos2| {
+            ctx.layer_id_at(at)
+                .is_some_and(|l| l.order == egui::Order::Foreground)
+        };
+        let at = boxes
+            .iter()
+            .map(|b| b.center())
+            .find(|at| covered(*at))
+            .unwrap_or_else(|| panic!("the menu covers none of {boxes:?}"));
+        click(&mut app, &ctx, size, at);
+        assert!(!app.ui.modals.jobs_open);
     }
 
     /// The colour the text `text` of `out` is painted in and the ground under it: the fills
