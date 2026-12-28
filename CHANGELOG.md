@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Video in Tempo mode at a speed other than 1x stretches the sound with mpv's `rubberband` filter
+  where libmpv has it, against choppy music at slow speeds. Moving to or from 1x, or switching the
+  speed mode, during playback now makes a very short break in the sound.
 - A fragmented mp4 shows the bitrate of its sound, no longer a figure that can count the picture.
   Files already in the library show it once they are read again.
 - An output device you picked by name keeps the music when the system default output changes;

@@ -19,6 +19,11 @@ use super::{Closer, MpvPort, hypr};
 
 const WAIT_SECS: f64 = 0.5;
 
+/// Label of the one audio filter the player adds, so that no other filter is touched.
+const TEMPO_LABEL: &str = "@khz-tempo";
+/// The stretcher for Tempo, in place of mpv's default, which sounds choppy at slow speeds.
+const TEMPO_FILTER: &str = "rubberband";
+
 pub struct VideoPlayer {
     /// Taken only by `drop`, which closes it through `closer`.
     mpv: Option<Arc<Mpv>>,
@@ -247,6 +252,12 @@ impl MpvPort for VideoPlayer {
 
     fn set_speed(&self, speed: f32, pitch_correction: bool) {
         if self.alive() {
+            // Callers pass snapped speeds, so normal speed is exactly 1.0.
+            let stretch = pitch_correction && speed != 1.0;
+            // Added before the speed is written and removed after the pitch flag.
+            if stretch {
+                tempo_filter(self.mpv(), true, TEMPO_FILTER);
+            }
             let speed = f64::from(speed);
             let mut levels = self.levels.lock().unwrap();
             levels.speed = Some(speed);
@@ -257,6 +268,9 @@ impl MpvPort for VideoPlayer {
                 self.mpv()
                     .set_property("audio-pitch-correction", pitch_correction),
             );
+            if !stretch {
+                tempo_filter(self.mpv(), false, TEMPO_FILTER);
+            }
         }
     }
 
@@ -329,6 +343,18 @@ impl Drop for VideoPlayer {
             drop(mpv);
         });
     }
+}
+
+/// Adds or removes the Tempo filter. Both may be repeated: mpv replaces a filter of the same
+/// label and accepts the removal of a missing one. A `filter` libmpv does not have changes
+/// nothing, so mpv's default stretches.
+fn tempo_filter(mpv: &Mpv, on: bool, filter: &str) {
+    let r = if on {
+        mpv.command("af", &["add", &format!("{TEMPO_LABEL}:{filter}")])
+    } else {
+        mpv.command("af", &["remove", TEMPO_LABEL])
+    };
+    VideoPlayer::log("af", r);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -985,5 +1011,77 @@ mod tests {
             vp.mpv().get_property::<bool>("audio-pitch-correction"),
             Ok(true)
         );
+    }
+
+    fn filters(vp: &VideoPlayer) -> String {
+        vp.mpv().get_property::<String>("af").unwrap()
+    }
+
+    #[test]
+    fn missing_tempo_filter_changes_nothing() {
+        let Some(p) = fixture("video-mpv-nofilter.mp4") else {
+            return;
+        };
+        let vp = player();
+        vp.load(&p, true, Duration::ZERO);
+        let mut seen = Vec::new();
+        wait_for(&vp, &mut seen, "Started", |e| {
+            matches!(e, VideoEvent::Started(_)).then_some(())
+        });
+        tempo_filter(vp.mpv(), true, "nosuch");
+        assert_eq!(filters(&vp), "");
+        assert_eq!(
+            vp.mpv().get_property::<bool>("audio-pitch-correction"),
+            Ok(true)
+        );
+        wait_for(&vp, &mut seen, "Ended", |e| {
+            (e == &VideoEvent::Ended {
+                path: p.clone(),
+                error: None,
+            })
+                .then_some(())
+        });
+    }
+
+    #[test]
+    fn tempo_filter_follows_speed_and_mode() {
+        let probe = player();
+        if let Err(e) = probe.mpv().command("af", &["add", TEMPO_FILTER]) {
+            eprintln!("skipped: libmpv has no {TEMPO_FILTER}: {}", error_text(&e));
+            return;
+        }
+        drop(probe);
+        let Some(p) = fixture("video-mpv-tempo.mp4") else {
+            return;
+        };
+        for other in [None, Some("lavfi=[volume=1]")] {
+            let vp = player();
+            if let Some(f) = other {
+                vp.mpv().command("af", &["add", f]).expect("af add");
+            }
+            let check = |step: &str, on: bool| {
+                let af = filters(&vp);
+                let want = usize::from(on);
+                assert_eq!(af.matches(TEMPO_FILTER).count(), want, "{step}: {af}");
+                assert_eq!(af.matches(TEMPO_LABEL).count(), want, "{step}: {af}");
+                assert_eq!(af.contains("volume=1"), other.is_some(), "{step}: {af}");
+            };
+            vp.set_speed(0.7, true);
+            check("0.7 tempo", true);
+            vp.set_speed(0.75, true);
+            check("0.75 tempo", true);
+            vp.load(&p, true, Duration::ZERO);
+            let mut seen = Vec::new();
+            wait_for(&vp, &mut seen, "Duration", |e| {
+                matches!(e, VideoEvent::Duration(_)).then_some(())
+            });
+            check("after a load", true);
+            vp.set_speed(0.7, false);
+            check("0.7 varispeed", false);
+            vp.set_speed(0.7, true);
+            check("0.7 tempo again", true);
+            vp.set_speed(1.0, true);
+            check("1.0 tempo", false);
+        }
     }
 }
