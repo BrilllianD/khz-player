@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- A fragmented mp4 shows the bitrate of its sound, no longer a figure that can count the picture.
+  Files already in the library show it once they are read again.
 - An output device you picked by name keeps the music when the system default output changes;
   moving the player's stream in a mixer still works. Video sound is not covered: see the README.
 - Shift+F10 opens the context menu of the cursor row, in the playlist and in the library tree;

@@ -733,7 +733,7 @@ fn average_kbps(bytes: u64, span: Duration) -> Option<u32> {
         .filter(|&k| k > 0)
 }
 
-/// Average kbps of the first audio track of a plain mp4, as `Decoder` reports it. Blocking
+/// Average kbps of the first audio track of an mp4, as `Decoder` reports it. Blocking
 /// file I/O.
 pub(crate) fn mp4_audio_kbps(path: &Path) -> Option<u32> {
     // Checked before the open, which would wait for a writer on a FIFO.

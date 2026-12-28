@@ -2,9 +2,9 @@
 //! each seek and fails the whole seek when a shorter track (chapters, video) has no sample at
 //! the target, so the `trak` boxes of such tracks are served as `free` boxes, which it skips.
 //! Also reads the audio traks' edit lists, which Symphonia parses but does not apply, and the
-//! total size and length of their samples.
+//! total size and length of their samples, in a fragmented file from its `moof` boxes too.
 
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{Cursor, Read, Seek, SeekFrom};
 use std::time::Duration;
 
 use symphonia::core::io::MediaSource;
@@ -17,6 +17,10 @@ const SCAN_BUDGET: u64 = 64 * 1024 * 1024;
 /// The least a read costs: a box walk pays for the number of its reads, not for their bytes,
 /// so a file of tiny boxes must run out of budget as fast as one of large tables.
 const MIN_CHARGE: u64 = 4096;
+/// Most `moof` boxes of a fragmented file that are read.
+const MAX_FRAGMENTS: usize = 2048;
+/// Largest `moof` box that is read.
+const MAX_MOOF: u64 = 8 * 1024 * 1024;
 
 /// `inner`, whose reads fail once they have cost more than `left`.
 struct Budget<R> {
@@ -152,15 +156,17 @@ pub(crate) struct AudioTrak {
     /// `tkhd` track_ID.
     pub id: u32,
     pub edit: Option<Edit>,
-    /// Sum of the `stsz` sample sizes; `None` without a readable non-empty `stsz`.
+    /// Sum of the `stsz` sample sizes; `None` without a readable non-empty `stsz`. In a
+    /// fragmented file the samples of the fragments are added.
     pub sample_bytes: Option<u64>,
     /// Length of all samples: the `stts` sum over the `mdhd` timescale; `None` when unreadable
-    /// or zero.
+    /// or zero. In a fragmented file it runs to the end of the last fragment.
     pub media: Option<Duration>,
 }
 
-/// Every `soun` trak of a non-fragmented mp4, in file order. Empty when the file is not one or
-/// its box tree is invalid. Stops reading at `SCAN_BUDGET`.
+/// Every `soun` trak of a non-fragmented mp4, in file order; of a fragmented one the first
+/// alone, without an edit. Empty when the file is not an mp4, its box tree is invalid or the
+/// fragments cannot all be read. Stops reading at `SCAN_BUDGET`.
 pub(crate) fn audio_traks<R: Read + Seek>(r: &mut R, len: u64) -> Vec<AudioTrak> {
     let mut r = Budget {
         inner: r,
@@ -175,8 +181,8 @@ fn scan_audio_traks<R: Read + Seek>(r: &mut R, len: u64) -> Option<Vec<AudioTrak
     }
     let moov = find(r, 0, len, b"moov").ok()??;
     let (start, end) = (moov.start + moov.header, moov.end);
-    if find(r, start, end, b"mvex").ok()?.is_some() {
-        return None;
+    if let Some(mvex) = find(r, start, end, b"mvex").ok()? {
+        return Some(vec![scan_fragments(r, len, &moov, &mvex)?]);
     }
     let movie_scale = descend(r, &moov, &[b"mvhd"]).and_then(|b| timescale(r, &b));
     let mut traks = Vec::new();
@@ -201,6 +207,224 @@ fn scan_audio_traks<R: Read + Seek>(r: &mut R, len: u64) -> Option<Vec<AudioTrak
         });
     }
     Some(traks)
+}
+
+/// Sample duration and size that `trex` gives the fragments of one track.
+#[derive(Debug, Clone, Copy, Default)]
+struct Defaults {
+    duration: Option<u32>,
+    size: Option<u32>,
+}
+
+/// The samples of one track counted so far, times in `mdhd` ticks.
+struct Samples {
+    bytes: u64,
+    /// Start of the first and of the latest run of samples.
+    first: Option<u64>,
+    last: u64,
+    /// End of the latest run, where one without a `tfdt` starts.
+    running: u64,
+    /// Largest end of any run.
+    end: u64,
+}
+
+/// The first `soun` trak of a fragmented mp4, with the samples of `moov` and of every `moof`.
+/// `None` when any of them cannot be read: a partial sum would give a wrong rate.
+fn scan_fragments<R: Read + Seek>(
+    r: &mut R,
+    len: u64,
+    moov: &BoxHead,
+    mvex: &BoxHead,
+) -> Option<AudioTrak> {
+    let (start, end) = (moov.start + moov.header, moov.end);
+    let mut pos = start;
+    let (trak, id) = loop {
+        if end - pos < 8 {
+            return None;
+        }
+        let b = head(r, pos, end)?;
+        pos = b.end;
+        if b.kind == *b"trak"
+            && &handler(r, &b)? == b"soun"
+            && let Some(id) = track_id(r, &b)
+        {
+            break (b, id);
+        }
+    };
+    let scale = media_scale(r, &trak)?;
+    let (count, bytes) = sample_table(r, &trak)?;
+    let ticks = sample_ticks(r, &trak)?;
+    let defaults = track_defaults(r, mvex, id)?;
+    // The samples of `moov` start at 0; without any, the first fragment sets the start.
+    let in_moov = count != 0 || ticks != 0;
+    let mut sum = Samples {
+        bytes,
+        first: in_moov.then_some(0),
+        last: 0,
+        running: ticks,
+        end: ticks,
+    };
+    let (mut pos, mut fragments) = (0, 0);
+    while len - pos >= 8 {
+        let b = head(r, pos, len)?;
+        pos = b.end;
+        if b.kind != *b"moof" {
+            continue;
+        }
+        fragments += 1;
+        let size = b.end - b.start;
+        if fragments > MAX_FRAGMENTS || size > MAX_MOOF {
+            return None;
+        }
+        let mut moof = vec![0u8; size as usize];
+        r.seek(SeekFrom::Start(b.start)).ok()?;
+        r.read_exact(&mut moof).ok()?;
+        add_fragment(&moof, id, defaults, &mut sum)?;
+    }
+    let ticks = sum.end - sum.first?;
+    (sum.bytes != 0 && ticks != 0).then(|| AudioTrak {
+        id,
+        edit: None,
+        sample_bytes: Some(sum.bytes),
+        media: Some(ticks_duration(ticks, scale)),
+    })
+}
+
+/// The defaults of track `id` from its `trex`; none of them when `mvex` has no `trex` for it.
+fn track_defaults<R: Read + Seek>(r: &mut R, mvex: &BoxHead, id: u32) -> Option<Defaults> {
+    let mut pos = mvex.start + mvex.header;
+    while mvex.end - pos >= 8 {
+        let b = head(r, pos, mvex.end)?;
+        pos = b.end;
+        if b.kind == *b"trex" && u32::from_be_bytes(field(r, &b, 4)?) == id {
+            return Some(Defaults {
+                duration: Some(u32::from_be_bytes(field(r, &b, 12)?)),
+                size: Some(u32::from_be_bytes(field(r, &b, 16)?)),
+            });
+        }
+    }
+    Some(Defaults::default())
+}
+
+/// Adds the samples of track `id` in the whole box `moof` to `sum`.
+fn add_fragment(moof: &[u8], id: u32, trex: Defaults, sum: &mut Samples) -> Option<()> {
+    let r = &mut Cursor::new(moof);
+    let outer = head(r, 0, moof.len() as u64)?;
+    let mut pos = outer.header;
+    while outer.end - pos >= 8 {
+        let traf = head(r, pos, outer.end)?;
+        pos = traf.end;
+        if traf.kind != *b"traf" {
+            continue;
+        }
+        let tfhd = descend(r, &traf, &[b"tfhd"])?;
+        if u32::from_be_bytes(field(r, &tfhd, 4)?) != id {
+            continue;
+        }
+        let defaults = fragment_defaults(r, &tfhd, trex)?;
+        let start = match find(r, traf.start + traf.header, traf.end, b"tfdt").ok()? {
+            Some(tfdt) => decode_time(r, &tfdt)?,
+            None => sum.running,
+        };
+        if start < sum.last {
+            return None;
+        }
+        sum.first.get_or_insert(start);
+        sum.last = start;
+        let mut end = start;
+        let mut at = traf.start + traf.header;
+        while traf.end - at >= 8 {
+            let b = head(r, at, traf.end)?;
+            at = b.end;
+            if b.kind != *b"trun" {
+                continue;
+            }
+            let body = moof.get((b.start + b.header) as usize..b.end as usize)?;
+            let (bytes, ticks) = run(body, defaults)?;
+            sum.bytes = sum.bytes.checked_add(bytes)?;
+            end = end.checked_add(ticks)?;
+        }
+        sum.running = end;
+        sum.end = sum.end.max(end);
+    }
+    Some(())
+}
+
+/// `trex` overridden by the default duration and size of this `tfhd`.
+fn fragment_defaults<R: Read + Seek>(
+    r: &mut R,
+    tfhd: &BoxHead,
+    trex: Defaults,
+) -> Option<Defaults> {
+    let flags = u32::from_be_bytes(field(r, tfhd, 0)?);
+    // After version, flags and the track id: base data offset and sample description index.
+    let mut at = 8;
+    if flags & 0x1 != 0 {
+        at += 8;
+    }
+    if flags & 0x2 != 0 {
+        at += 4;
+    }
+    let mut defaults = trex;
+    if flags & 0x8 != 0 {
+        defaults.duration = Some(u32::from_be_bytes(field(r, tfhd, at)?));
+        at += 4;
+    }
+    if flags & 0x10 != 0 {
+        defaults.size = Some(u32::from_be_bytes(field(r, tfhd, at)?));
+    }
+    Some(defaults)
+}
+
+/// Decode time of the first sample of a `traf`.
+fn decode_time<R: Read + Seek>(r: &mut R, tfdt: &BoxHead) -> Option<u64> {
+    match field::<1, _>(r, tfdt, 0)? {
+        [0] => field(r, tfdt, 4).map(|v| u64::from(u32::from_be_bytes(v))),
+        [1] => field(r, tfdt, 4).map(u64::from_be_bytes),
+        _ => None,
+    }
+}
+
+/// Total size and duration of the samples of the `trun` with payload `body`. `None` when its
+/// table does not fit, or a sample has no size or no duration.
+fn run(body: &[u8], defaults: Defaults) -> Option<(u64, u64)> {
+    let word = |at: usize| Some(u32::from_be_bytes(*body.get(at..)?.first_chunk()?));
+    let flags = word(0)?;
+    let count = word(4)?;
+    // Data offset and the flags of the first sample.
+    let mut at = 8;
+    for flag in [0x1, 0x4] {
+        if flags & flag != 0 {
+            at += 4;
+        }
+    }
+    let has = |flag: u32| flags & flag != 0;
+    // Per sample: duration, size, flags and composition offset, 4 bytes each.
+    let stride = 4 * [0x100, 0x200, 0x400, 0x800]
+        .iter()
+        .filter(|&&f| has(f))
+        .count();
+    let table = body.get(at..)?;
+    let table = table.get(..(count as usize).checked_mul(stride)?)?;
+    // What all samples share is multiplied: the count may claim billions of samples.
+    let shared = |per_sample: bool, default: Option<u32>| match (per_sample, count) {
+        (true, _) | (false, 0) => Some(0),
+        (false, _) => u64::from(default?).checked_mul(u64::from(count)),
+    };
+    let mut bytes = shared(has(0x200), defaults.size)?;
+    let mut ticks = shared(has(0x100), defaults.duration)?;
+    if stride != 0 {
+        for sample in table.chunks_exact(stride) {
+            let mut values = sample.as_chunks::<4>().0.iter();
+            if has(0x100) {
+                ticks = ticks.checked_add(u64::from(u32::from_be_bytes(*values.next()?)))?;
+            }
+            if has(0x200) {
+                bytes = bytes.checked_add(u64::from(u32::from_be_bytes(*values.next()?)))?;
+            }
+        }
+    }
+    Some((bytes, ticks))
 }
 
 /// The box at `path` below `parent`.
@@ -245,46 +469,63 @@ fn track_id<R: Read + Seek>(r: &mut R, trak: &BoxHead) -> Option<u32> {
     after_times(r, &tkhd)
 }
 
-/// Total size of the trak's samples from `stsz`: one common size or a table of them.
+/// Total size of the trak's samples from `stsz`; `None` without samples.
 fn sample_bytes<R: Read + Seek>(r: &mut R, trak: &BoxHead) -> Option<u64> {
+    let (count, bytes) = sample_table(r, trak)?;
+    (count != 0).then_some(bytes)
+}
+
+/// Number and total size of the samples that `stsz` lists: one common size or a table of them.
+/// `None` when it cannot be read.
+fn sample_table<R: Read + Seek>(r: &mut R, trak: &BoxHead) -> Option<(u32, u64)> {
     let stsz = descend(r, trak, &[b"mdia", b"minf", b"stbl", b"stsz"])?;
     if field::<1, _>(r, &stsz, 0)? != [0] {
         return None;
     }
     let size = u32::from_be_bytes(field(r, &stsz, 4)?);
     let count = u32::from_be_bytes(field(r, &stsz, 8)?);
-    if count == 0 {
-        return None;
-    }
     if size != 0 {
-        return Some(u64::from(size) * u64::from(count));
+        return Some((count, u64::from(size) * u64::from(count)));
     }
     table_sum(r, &stsz, 12, count, |e: [u8; 4]| {
         Some(u64::from(u32::from_be_bytes(e)))
     })
+    .map(|bytes| (count, bytes))
 }
 
-/// Length of the trak's samples from `stts`: entries of a sample count and the duration of each
-/// of those, in `mdhd` ticks.
-fn media_length<R: Read + Seek>(r: &mut R, trak: &BoxHead) -> Option<Duration> {
+/// Timescale of the trak's `mdhd`, the unit of its sample durations.
+fn media_scale<R: Read + Seek>(r: &mut R, trak: &BoxHead) -> Option<u64> {
     let mdhd = descend(r, trak, &[b"mdia", b"mdhd"])?;
-    let scale = u64::from(timescale(r, &mdhd)?);
+    timescale(r, &mdhd).map(u64::from)
+}
+
+/// Length of the trak's samples; `None` without samples.
+fn media_length<R: Read + Seek>(r: &mut R, trak: &BoxHead) -> Option<Duration> {
+    let scale = media_scale(r, trak)?;
+    let ticks = sample_ticks(r, trak).filter(|&t| t != 0)?;
+    Some(ticks_duration(ticks, scale))
+}
+
+/// `ticks` of `1 / scale` seconds; `scale` is not 0.
+fn ticks_duration(ticks: u64, scale: u64) -> Duration {
+    // Truncates as Symphonia does.
+    let nanos = (ticks % scale) * 1_000_000_000 / scale;
+    Duration::new(ticks / scale, nanos as u32)
+}
+
+/// Sum of the sample durations in `stts`, in `mdhd` ticks: entries of a sample count and the
+/// duration of each of those. `None` when it cannot be read.
+fn sample_ticks<R: Read + Seek>(r: &mut R, trak: &BoxHead) -> Option<u64> {
     let stts = descend(r, trak, &[b"mdia", b"minf", b"stbl", b"stts"])?;
     if field::<1, _>(r, &stts, 0)? != [0] {
         return None;
     }
     let count = u32::from_be_bytes(field(r, &stts, 4)?);
-    let ticks = table_sum(r, &stts, 8, count, |e: [u8; 8]| {
+    table_sum(r, &stts, 8, count, |e: [u8; 8]| {
         let [a, b, c, d, e, f, g, h] = e;
         let count = u64::from(u32::from_be_bytes([a, b, c, d]));
         count.checked_mul(u64::from(u32::from_be_bytes([e, f, g, h])))
-    })?;
-    if ticks == 0 {
-        return None;
-    }
-    // Truncates as Symphonia does.
-    let nanos = (ticks % scale) * 1_000_000_000 / scale;
-    Some(Duration::new(ticks / scale, nanos as u32))
+    })
 }
 
 /// Sum of `value` over the `count` entries of `N` bytes at payload offset `at` of `b`; `None`
@@ -688,6 +929,14 @@ mod tests {
 
     #[test]
     fn damaged_mp4_never_panics() {
+        let fragmented = fragmented(
+            &[stsz(0, 2, &[100, 200]), stts(&[(2, 1000)])].concat(),
+            &trex(2, 1024, 10),
+            &[
+                fragment(2000, &[(1000, 300)]),
+                moof(&[&[tfhd(2, 0x18, &[5, 5]), trun(0x5, 3, &[0, 0])]]),
+            ],
+        );
         let mut stbl = stsz(0, 3, &[100, 200, 300]);
         stbl.extend(stts(&[(3, 1024), (1, 512)]));
         let list = elst(0, &[(1000, 1024, 1)]);
@@ -699,14 +948,16 @@ mod tests {
             assert!(f.reads <= 16_384, "{what}: {} reads", f.reads);
             assert!(f.largest <= 64 * 1024, "{what}: read of {}", f.largest);
         };
-        for cut in 0..=whole.len() {
-            scan(whole[..cut].to_vec(), &format!("cut at {cut}"));
-        }
-        for at in 0..whole.len() {
-            for value in [0x00, 0x7f, 0xff] {
-                let mut f = whole.clone();
-                f[at] = value;
-                scan(f, &format!("byte {at} set to {value:#x}"));
+        for whole in [whole, fragmented] {
+            for cut in 0..=whole.len() {
+                scan(whole[..cut].to_vec(), &format!("cut at {cut}"));
+            }
+            for at in 0..whole.len() {
+                for value in [0x00, 0x7f, 0xff] {
+                    let mut f = whole.clone();
+                    f[at] = value;
+                    scan(f, &format!("byte {at} set to {value:#x}"));
+                }
             }
         }
     }
@@ -839,6 +1090,276 @@ mod tests {
         let mut f = movie(0, &soun);
         f[4..8].copy_from_slice(b"free");
         assert_eq!(audio(&f), []);
+    }
+
+    /// Box of version and `flags` followed by `words`.
+    fn full(kind: &[u8; 4], version: u8, flags: u32, words: &[u32]) -> Vec<u8> {
+        let mut b = (u32::from(version) << 24 | flags).to_be_bytes().to_vec();
+        for w in words {
+            b.extend_from_slice(&w.to_be_bytes());
+        }
+        bx(kind, &b)
+    }
+
+    /// `trex` of track `id` with a default sample duration and size.
+    fn trex(id: u32, duration: u32, size: u32) -> Vec<u8> {
+        full(b"trex", 0, 0, &[id, 1, duration, size, 0])
+    }
+
+    fn tfhd(id: u32, flags: u32, rest: &[u32]) -> Vec<u8> {
+        full(b"tfhd", 0, flags, &[&[id], rest].concat())
+    }
+
+    fn tfdt(time: u32) -> Vec<u8> {
+        full(b"tfdt", 0, 0, &[time])
+    }
+
+    fn trun(flags: u32, count: u32, words: &[u32]) -> Vec<u8> {
+        full(b"trun", 0, flags, &[&[count], words].concat())
+    }
+
+    /// `trun` with a duration and a size for each sample.
+    fn sized_run(samples: &[(u32, u32)]) -> Vec<u8> {
+        let words: Vec<u32> = samples.iter().flat_map(|&(d, s)| [d, s]).collect();
+        trun(0x300, samples.len() as u32, &words)
+    }
+
+    fn moof(trafs: &[&[Vec<u8>]]) -> Vec<u8> {
+        let mut body = full(b"mfhd", 0, 0, &[1]);
+        for traf in trafs {
+            body.extend(bx(b"traf", &traf.concat()));
+        }
+        bx(b"moof", &body)
+    }
+
+    /// A `moof` of track 2 and its `mdat`: one run of `samples` at `time`.
+    fn fragment(time: u32, samples: &[(u32, u32)]) -> Vec<u8> {
+        let mut f = moof(&[&[tfhd(2, 0, &[]), tfdt(time), sized_run(samples)]]);
+        f.extend(bx(b"mdat", &[7; 8]));
+        f
+    }
+
+    /// Fragmented mp4 with sound track 2 at 48000 ticks a second, `stbl` as its samples in
+    /// `moov` and `mvex` as given.
+    fn fragmented(stbl: &[u8], mvex: &[u8], fragments: &[Vec<u8>]) -> Vec<u8> {
+        let mut traks = sampled_trak(b"soun", 0, &elst(0, &[(1000, 1024, 1)]), stbl);
+        traks.extend(bx(b"mvex", mvex));
+        let mut f = movie(0, &traks);
+        f.extend(fragments.concat());
+        f
+    }
+
+    /// `stbl` of a `moov` that lists no samples.
+    fn no_samples() -> Vec<u8> {
+        [stsz(0, 0, &[]), stts(&[])].concat()
+    }
+
+    fn empty_moov(fragments: &[Vec<u8>]) -> Vec<u8> {
+        fragmented(&no_samples(), &trex(2, 1024, 10), fragments)
+    }
+
+    /// What a fragmented file scans to: `bytes` over `ticks`.
+    fn counted(bytes: u64, ticks: u64) -> Vec<AudioTrak> {
+        vec![AudioTrak {
+            id: 2,
+            edit: None,
+            sample_bytes: Some(bytes),
+            media: Some(ticks_duration(ticks, 48000)),
+        }]
+    }
+
+    /// Scan of one `traf` of track 2 with `boxes`, `trex` giving 1024 ticks and 10 bytes.
+    fn one_traf(boxes: &[Vec<u8>]) -> Vec<AudioTrak> {
+        let traf = [&[tfhd(2, 0, &[])], boxes].concat();
+        audio(&empty_moov(&[moof(&[&traf])]))
+    }
+
+    #[test]
+    fn fragment_samples_are_counted() {
+        let f = empty_moov(&[
+            fragment(0, &[(1000, 100), (1000, 200)]),
+            fragment(2000, &[(500, 300)]),
+        ]);
+        assert_eq!(audio(&f), counted(600, 2500));
+    }
+
+    #[test]
+    fn fragment_defaults_come_from_trex_tfhd_or_the_samples() {
+        assert_eq!(one_traf(&[trun(0, 3, &[])]), counted(30, 3072));
+        // Base data offset and description index are skipped, then duration and size.
+        let all = tfhd(2, 0x1b, &[0, 99, 1, 500, 40]);
+        let f = empty_moov(&[moof(&[&[all, trun(0, 3, &[])]])]);
+        assert_eq!(audio(&f), counted(120, 1500));
+        let duration = tfhd(2, 0x8, &[500]);
+        let f = empty_moov(&[moof(&[&[duration, trun(0, 3, &[])]])]);
+        assert_eq!(audio(&f), counted(30, 1500));
+        let size = tfhd(2, 0x10, &[40]);
+        let f = empty_moov(&[moof(&[&[size, trun(0, 3, &[])]])]);
+        assert_eq!(audio(&f), counted(120, 3072));
+        assert_eq!(one_traf(&[trun(0x100, 2, &[7, 8])]), counted(20, 15));
+        assert_eq!(one_traf(&[trun(0x200, 2, &[7, 8])]), counted(15, 2048));
+        // Data offset, first sample flags, then per-sample flags and composition offset.
+        let words = [9, 9, 100, 7, 9, 9, 200, 8, 9, 9];
+        assert_eq!(one_traf(&[trun(0xf05, 2, &words)]), counted(15, 300));
+        // Every run of a traf counts.
+        let runs = [trun(0x200, 1, &[5]), trun(0x200, 1, &[6])];
+        assert_eq!(one_traf(&runs), counted(11, 2048));
+    }
+
+    #[test]
+    fn a_sample_without_a_size_or_duration_gives_nothing() {
+        let f = fragmented(&no_samples(), &[], &[fragment(0, &[(1000, 100)])]);
+        assert_eq!(audio(&f), counted(100, 1000));
+        for run in [trun(0x100, 1, &[7]), trun(0x200, 1, &[7])] {
+            let f = fragmented(&no_samples(), &[], &[moof(&[&[tfhd(2, 0, &[]), run]])]);
+            assert_eq!(audio(&f), []);
+        }
+    }
+
+    #[test]
+    fn samples_of_moov_and_fragments_are_both_counted() {
+        let stbl = [stsz(0, 2, &[100, 200]), stts(&[(2, 1000)])].concat();
+        let trex = trex(2, 1024, 10);
+        let f = fragmented(&stbl, &trex, &[fragment(2000, &[(1000, 300)])]);
+        assert_eq!(audio(&f), counted(600, 3000));
+        // Without a `tfdt` the fragment follows the samples before it.
+        let next = moof(&[&[tfhd(2, 0, &[]), trun(0, 1, &[])]]);
+        let f = fragmented(&stbl, &trex, &[next.clone(), next]);
+        assert_eq!(audio(&f), counted(320, 4048));
+        assert_eq!(audio(&fragmented(&stbl, &trex, &[])), counted(300, 2000));
+    }
+
+    #[test]
+    fn only_the_first_sound_trak_of_a_fragmented_file_counts() {
+        let list = elst(0, &[(1000, 1024, 1)]);
+        // `sampled_trak` has id 2: make the second trak 3.
+        let mut second = sampled_trak(b"soun", 0, &list, &no_samples());
+        let at = second.windows(4).position(|w| w == b"tkhd").unwrap() + 4 + 12;
+        second[at..at + 4].copy_from_slice(&3u32.to_be_bytes());
+        let mut traks = sampled_trak(b"soun", 0, &list, &no_samples());
+        traks.extend(second);
+        traks.extend(bx(b"mvex", &[trex(3, 7, 7), trex(2, 1024, 10)].concat()));
+        let mut f = movie(0, &traks);
+        let ours = [tfhd(2, 0, &[]), trun(0, 2, &[])];
+        let other = [tfhd(3, 0, &[]), tfdt(90_000), trun(0x200, 1, &[5000])];
+        f.extend(moof(&[&other, &ours]));
+        assert_eq!(audio(&f), counted(20, 2048));
+    }
+
+    #[test]
+    fn mvex_without_fragments_or_samples_is_empty() {
+        assert_eq!(audio(&empty_moov(&[])), []);
+        assert_eq!(audio(&fragmented(&no_samples(), &[], &[])), []);
+        // Nor does an unreadable sample table in `moov`.
+        let f = fragmented(&[], &trex(2, 1024, 10), &[fragment(0, &[(1000, 100)])]);
+        assert_eq!(audio(&f), []);
+    }
+
+    #[test]
+    fn fragment_length_comes_from_tfdt() {
+        // ffmpeg `frag_every_frame` writes no durations to add up.
+        let f = empty_moov(&[
+            fragment(0, &[(0, 100)]),
+            fragment(1024, &[(0, 100)]),
+            fragment(2048, &[(0, 100)]),
+        ]);
+        assert_eq!(audio(&f), counted(300, 2048));
+        // A cut from a live stream starts late.
+        let f = empty_moov(&[
+            fragment(3_000_000_000, &[(1000, 100)]),
+            fragment(3_000_001_000, &[(1000, 100)]),
+        ]);
+        assert_eq!(audio(&f), counted(200, 2000));
+        // Version 1 holds 64 bits.
+        let long = full(b"tfdt", 1, 0, &[1, 0]);
+        assert_eq!(one_traf(&[long, trun(0, 1, &[])]), counted(10, 1024));
+        let unknown = full(b"tfdt", 2, 0, &[0]);
+        assert_eq!(one_traf(&[unknown, trun(0, 1, &[])]), []);
+    }
+
+    #[test]
+    fn tfdt_that_goes_backwards_gives_nothing() {
+        let f = empty_moov(&[fragment(1000, &[(1000, 1)]), fragment(999, &[(1000, 1)])]);
+        assert_eq!(audio(&f), []);
+    }
+
+    #[test]
+    fn cut_fragmented_file_counts_whole_fragments_or_nothing() {
+        let parts = [fragment(0, &[(1000, 100)]), fragment(1000, &[(1000, 300)])];
+        let whole = empty_moov(&parts);
+        let first = whole.len() - parts[1].len();
+        assert_eq!(audio(&whole), counted(400, 2000));
+        for past in [0, 1, 7] {
+            assert_eq!(audio(&whole[..first + past]), counted(100, 1000), "{past}");
+        }
+        // Inside the second `moof` or `mdat`.
+        for cut in first + 8..whole.len() {
+            let moof_end = whole.len() - 16;
+            let want = if cut == moof_end || (moof_end..moof_end + 8).contains(&cut) {
+                counted(400, 2000)
+            } else {
+                vec![]
+            };
+            assert_eq!(audio(&whole[..cut]), want, "cut at {cut}");
+        }
+    }
+
+    #[test]
+    fn hostile_fragments_give_nothing() {
+        let max = u32::MAX;
+        // Counts past the box, and ones that are multiplied, not walked.
+        assert_eq!(one_traf(&[trun(0x300, 2, &[1, 1])]), []);
+        assert_eq!(one_traf(&[trun(0x300, max, &[1, 1])]), []);
+        let billions = one_traf(&[trun(0, max, &[])]);
+        let n = u64::from(max);
+        assert_eq!(billions, counted(10 * n, 1024 * n));
+        // Sums past u64.
+        let huge = tfhd(2, 0x18, &[max, max]);
+        let runs = [huge, trun(0, max, &[]), trun(0, max, &[])];
+        assert_eq!(audio(&empty_moov(&[moof(&[&runs])])), []);
+        let late = full(b"tfdt", 1, 0, &[max, max]);
+        assert_eq!(one_traf(&[late, trun(0, 1, &[])]), []);
+        // Short boxes.
+        assert_eq!(one_traf(&[bx(b"trun", &[0; 7])]), []);
+        assert_eq!(one_traf(&[bx(b"tfdt", &[0; 6])]), []);
+        assert_eq!(audio(&empty_moov(&[moof(&[&[bx(b"tfhd", &[0; 7])]])])), []);
+        assert_eq!(audio(&empty_moov(&[moof(&[&[trun(0, 1, &[])]])])), []);
+        // A box smaller than its header.
+        assert_eq!(
+            audio(&empty_moov(&[vec![0, 0, 0, 4, b'f', b'r', b'e', b'e']])),
+            []
+        );
+    }
+
+    /// The scan of `f` and the reads it took.
+    fn scan_sparse(mut f: Sparse) -> (Vec<AudioTrak>, usize) {
+        let len = f.len;
+        let traks = audio_traks(&mut f, len);
+        (traks, f.reads)
+    }
+
+    #[test]
+    fn fragment_limits_give_nothing() {
+        let many = |n: usize| {
+            let one = moof(&[&[tfhd(2, 0, &[]), trun(0, 1, &[])]]);
+            sparse(empty_moov(&vec![one; n]), &[], 0)
+        };
+        let (traks, reads) = scan_sparse(many(MAX_FRAGMENTS));
+        assert_eq!(traks, counted(20_480, 2_097_152));
+        assert!(reads <= 16_384, "{reads} reads");
+        assert_eq!(scan_sparse(many(MAX_FRAGMENTS + 1)).0, []);
+
+        let f = empty_moov(&[bx(b"free", &[]).repeat(1_000_000)]);
+        let (traks, reads) = scan_sparse(sparse(f, &[], 0));
+        assert_eq!(traks, []);
+        assert!(reads <= 16_384, "{reads} reads");
+
+        let one = moof(&[&[tfhd(2, 0, &[]), trun(0, 1, &[])]]);
+        let tail = (MAX_MOOF as u32) - one.len() as u32 + 1;
+        let mut f = sparse(empty_moov(&[one]), &[b"moof"], tail);
+        let len = f.len;
+        assert_eq!(audio_traks(&mut f, len), []);
+        assert!(f.largest <= 64 * 1024, "read of {} bytes", f.largest);
     }
 
     #[test]

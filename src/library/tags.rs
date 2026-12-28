@@ -591,8 +591,8 @@ mod tests {
 
     #[test]
     fn mp4_bitrate_is_the_decoders() {
+        use crate::audio::decoder::Decoder;
         use crate::audio::decoder::fixtures::{ffmpeg_fixture, mp4_extra_tracks};
-        use crate::audio::decoder::{Decoder, mp4_audio_kbps};
         let same = |p: &Path| {
             let kbps = Decoder::open(p).unwrap().info.kbps;
             assert!(kbps.is_some(), "{}", p.display());
@@ -643,14 +643,36 @@ mod tests {
         let first = same(&tracks);
         assert!(first.is_some_and(|k| k < 100), "{first:?}");
 
-        let mut fragmented = two.to_vec();
-        fragmented.extend(["-movflags", "frag_keyframe+empty_moov"]);
-        let Some(fragmented) = ffmpeg_fixture(&fragmented, "row-kbps-frag.mp4") else {
-            return;
-        };
-        assert_eq!(mp4_audio_kbps(&fragmented), None);
-        read(&fragmented);
-        for p in [video, audio, tracks, fragmented] {
+        let fragmented = [
+            ("row-kbps-frag.mp4", "frag_keyframe+empty_moov"),
+            // The first fragment stays in `moov`.
+            ("row-kbps-keyframe.mp4", "frag_keyframe"),
+            (
+                "row-kbps-base-moof.mp4",
+                "frag_keyframe+empty_moov+default_base_moof",
+            ),
+            ("row-kbps-cmaf.mp4", "cmaf+frag_keyframe"),
+        ];
+        for (name, movflags) in fragmented {
+            let mut args = two.to_vec();
+            args.extend(["-movflags", movflags]);
+            let Some(p) = ffmpeg_fixture(&args, name) else {
+                return;
+            };
+            // The first audio track, as in the plain file of the same streams.
+            let kbps = same(&p);
+            assert!(
+                kbps.zip(first).is_some_and(|(k, f)| k.abs_diff(f) <= 2),
+                "{movflags}: {kbps:?}, plain {first:?}"
+            );
+            assert!(kbps.is_some_and(|k| k < 100), "{movflags}: {kbps:?}");
+            // The scan of the fragments leaves the duration alone.
+            let source = Box::new(std::fs::File::open(&p).unwrap());
+            let without = Decoder::open_source(&p, source).unwrap().info.duration;
+            assert_eq!(Decoder::open(&p).unwrap().info.duration, without);
+            let _ = std::fs::remove_file(p);
+        }
+        for p in [video, audio, tracks] {
             let _ = std::fs::remove_file(p);
         }
     }
