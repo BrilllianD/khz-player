@@ -648,4 +648,156 @@ said "--omarchy"
 d="$root/flag-arch-only-dirty"; make_repo "$d"; (cd "$d" && mkdir -p packaging/arch/khz-player && : > stray.txt)
 run_flags flag-arch-only-dirty "$d" 0 no yes "" -- --arch-only
 
+# Key check: installing, packaging and uninstalling write only where they should.
+
+# tree_state DIR: every entry with type, mode, link target and modification time,
+# then a checksum of each regular file. tree_content leaves the times out.
+checksums() { (cd "$1" && find . -type f -exec sha256sum {} + | LC_ALL=C sort -k2); }
+tree_state() { (cd "$1" && find . -printf '%p %y %m %l %T@\n' | LC_ALL=C sort) && checksums "$1"; }
+tree_content() { (cd "$1" && find . -printf '%p %y %m %l\n' | LC_ALL=C sort) && checksums "$1"; }
+# seed_home DIR: files of the user that our scripts must never change.
+seed_home() {
+    local f
+    for f in .config/omarchy/shell.json .config/omarchy/plugins/other.plugin/manifest.json \
+        .config/hypr/bindings.lua .local/share/rmp/library.db; do
+        mkdir -p "$1/${f%/*}"
+        echo "user data: $f" > "$1/$f"
+    done
+}
+
+h="$root/k-helpers"
+seed_home "$h"
+state=$(tree_state "$h")
+content=$(tree_content "$h")
+touch "$h/.config/omarchy/shell.json"
+[ "$(tree_state "$h")" != "$state" ] || fail "tree_state does not see a touched file"
+[ "$(tree_content "$h")" = "$content" ] || fail "tree_content sees a touched file"
+
+# The stub of make_full_repo stages no icons; the archive under test has the real ones.
+bash "$repo/scripts/install-icons.sh" "$stage/share/icons/hicolor"
+
+# A plain install without our copy changes nothing outside the prefix.
+for case in omarchy bare link root; do
+    h="$root/k-plain-$case"
+    seed_home "$h"
+    vars=()
+    case $case in
+        bare) vars=("$no_omarchy") ;;
+        link) ln -s "$sys" "$h/$plugin_dir" ;;
+        root) old_copy "$h"; vars=(FAKE_UID=0) ;;
+    esac
+    before=$(tree_state "$h")
+    target=$(tree_state "$sys")
+    archive "$h" 0 "${vars[@]}" --
+    has_player "$h"
+    [ "$(tree_state "$h")" = "$before" ] || fail "plain install changed the home ($case)"
+    [ "$(tree_state "$sys")" = "$target" ] || fail "plain install changed the link target ($case)"
+    [ ! -s "$OMARCHY_LOG" ] || fail "plain install called Omarchy ($case)"
+done
+
+# With our copy, only its five files change.
+# others DIR: tree_content without those five.
+others() {
+    local list f
+    list=$(tree_content "$1")
+    for f in $runtime; do
+        list=$(printf '%s\n' "$list" | sed "\\#\./$plugin_dir/$f\\( \\|\$\\)#d")
+    done
+    printf '%s\n' "$list"
+}
+h="$root/k-stale"
+seed_home "$h"
+old_copy "$h"
+echo mine > "$h/$plugin_dir/notes.txt"
+before=$(others "$h")
+archive "$h" 0 --
+is_copy "$h/$plugin_dir" "$archive_plugin"
+[ "$(others "$h")" = "$before" ] || fail "an update changed more than the five files"
+! logged "bar put" && ! logged "setPluginEnabled" || fail "an update changed the bar"
+
+# The default prefix is inside the home: the player's files, and no data
+# directory, which would stop the player from moving the old library.
+h="$root/k-default"
+seed_home "$h"
+files_before=$(cd "$h" && find . ! -type d | LC_ALL=C sort)
+config=$(tree_state "$h/.config")
+library=$(tree_state "$h/.local/share/rmp")
+run_clean "$h" 0 "$out" -- "$stage/install.sh"
+[ -x "$h/.local/bin/khz-player" ] || fail "no player in $h/.local"
+new=$(LC_ALL=C comm -13 <(printf '%s\n' "$files_before") <(cd "$h" && find . ! -type d | LC_ALL=C sort))
+while IFS= read -r f; do
+    case $f in
+        ./.local/bin/* | ./.local/share/applications/* | ./.local/share/icons/* | \
+            ./.local/share/man/* | ./.local/share/metainfo/*) ;;
+        *) fail "plain install added $f" ;;
+    esac
+done <<< "$new"
+[ "$(tree_state "$h/.config")" = "$config" ] || fail "plain install changed .config"
+[ "$(tree_state "$h/.local/share/rmp")" = "$library" ] || fail "plain install changed the old library"
+[ ! -e "$h/.local/share/khz-player" ] || fail "$h/.local/share/khz-player was created"
+
+h="$root/k-data"
+seed_home "$h"
+mkdir -p "$h/.local/share/khz-player"
+echo library > "$h/.local/share/khz-player/library.db"
+data=$(tree_state "$h/.local/share/khz-player")
+seed=$(checksums "$h")
+run_clean "$h" 0 "$out" -- "$stage/install.sh"
+[ "$(tree_state "$h/.local/share/khz-player")" = "$data" ] || fail "install changed the data directory"
+run_clean "$h" 0 "$out" -- "$stage/install.sh" --omarchy
+[ "$(tree_state "$h/.local/share/khz-player")" = "$data" ] || fail "install changed the data directory"
+run_clean "$h" 0 "$out" -- "$stage/install.sh" --uninstall
+[ "$(checksums "$h")" = "$seed" ] || fail "install and uninstall with the default prefix: $(checksums "$h")"
+
+# package() of either Arch package writes to pkgdir only.
+h="$root/k-pkg"
+seed_home "$h"
+before=$(tree_state "$h")
+# check_package_run NAME: the run that filled $root/k-NAME left the home and Omarchy alone.
+check_package_run() {
+    local outside
+    [ "$(tree_state "$h")" = "$before" ] || fail "package() changed the home ($1)"
+    [ ! -s "$OMARCHY_LOG" ] || fail "package() called Omarchy ($1)"
+    outside=$(cd "$root/k-$1" && find . -mindepth 1 ! -path './usr' ! -path './usr/*')
+    [ -z "$outside" ] || fail "package() wrote outside usr ($1): $outside"
+}
+run_clean "$h" 0 "$out" pkgdir="$root/k-pkg-local" BUILDDIR="$root/builddir" \
+    startdir="$repo_pkg_root/packaging/arch/khz-player" -- \
+    bash -euc "$run_package" _ "$repo_pkg_root/packaging/arch/khz-player/PKGBUILD"
+check_package_run pkg-local
+(cd "$root/git-src" && run_clean "$h" 0 "$out" pkgdir="$root/k-pkg-git" -- \
+    bash -euc "$run_package" _ "$repo_pkg_root/packaging/arch/PKGBUILD")
+check_package_run pkg-git
+
+# Uninstall removes everything the archive installed, and nothing else.
+h="$root/k-round"
+seed_home "$h"
+seed=$(tree_content "$h")
+archive "$h" 0 -- --omarchy
+archive "$h" 0 -- --omarchy
+[ -x "$h.prefix/bin/khz-player" ] && [ -f "$h/$plugin_dir/manifest.json" ] ||
+    fail "--omarchy did not install the player and the plugin"
+archive "$h" 0 -- --uninstall
+left=$(find "$h.prefix" ! -type d)
+[ -z "$left" ] || fail "uninstall left in the prefix: $left"
+[ "$(tree_content "$h")" = "$seed" ] || fail "install and uninstall changed the home: $(tree_content "$h")"
+
+for case in link root; do
+    h="$root/k-un-$case"
+    seed_home "$h"
+    vars=()
+    case $case in
+        link) ln -s "$sys" "$h/$plugin_dir"; note="which this archive did not make" ;;
+        root) old_copy "$h"; vars=(FAKE_UID=0); note="without sudo" ;;
+    esac
+    archive "$h" 0 "${vars[@]}" --
+    before=$(tree_state "$h")
+    target=$(tree_state "$sys")
+    archive "$h" 0 "${vars[@]}" -- --uninstall
+    no_player "$h"
+    said "$note"
+    [ "$(tree_state "$h")" = "$before" ] || fail "uninstall changed the home ($case)"
+    [ "$(tree_state "$sys")" = "$target" ] || fail "uninstall changed the link target ($case)"
+done
+
 echo "package-guard-test: all cases passed"
