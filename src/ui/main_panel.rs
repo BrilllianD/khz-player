@@ -48,9 +48,9 @@ pub fn show(app: &mut App, ui: &mut Ui) {
         )
     };
     let bsz = vec2(18.0, 14.0);
-    let close_r = Rect::from_center_size(pos2(title.right() - 14.0, title.center().y), bsz);
-    let min_r = Rect::from_center_size(pos2(title.right() - 36.0, title.center().y), bsz);
-    let gear_r = Rect::from_center_size(pos2(title.right() - 58.0, title.center().y), bsz);
+    let close_r = Rect::from_center_size(pos2(title.right() - 17.0, title.center().y), bsz);
+    let min_r = Rect::from_center_size(pos2(title.right() - 39.0, title.center().y), bsz);
+    let gear_r = Rect::from_center_size(pos2(title.right() - 61.0, title.center().y), bsz);
     let label = app.download_label();
     let color = if indicator_warn(app.downloads()) {
         theme.warn
@@ -281,7 +281,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
     }
 
     // --- volume / balance / panel toggles ----------------------------------
-    let row_y = top + 84.0;
+    let row_y = top + 88.0;
     // Bars shrink when the window is narrower than MAIN_W (tiled), so BAL
     // never runs under the panel toggles on the right.
     let toggles_x = x1 - 140.0;
@@ -355,7 +355,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
     );
 
     // --- seek bar ----------------------------------------------------------
-    let seek_y = row_y + 26.0;
+    let seek_y = row_y + 31.0;
     let seek_r = Rect::from_min_max(pos2(x0, seek_y), pos2(x1, seek_y + 14.0));
     let frac = match (app.ui.seek_drag, dur) {
         (Some(f), _) => f,
@@ -402,7 +402,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
     }
 
     // --- transport ---------------------------------------------------------
-    let tr_y = seek_y + 22.0;
+    let tr_y = seek_y + 29.0;
     let tr = Rect::from_min_max(pos2(x0, tr_y), pos2(x1, tr_y + 24.0));
     let mut actions = Vec::new();
     let mut open_files = false;

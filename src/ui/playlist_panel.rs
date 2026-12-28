@@ -152,6 +152,8 @@ fn row_muted(t: &Track, failed: &HashSet<PathBuf>) -> bool {
 const MENUS: [&str; 5] = ["ADD", "REM", "SEL", "MISC", "LIST"];
 /// Gap between the footer's items at text size 12.
 const FOOTER_GAP: f32 = 3.0;
+/// Gap between the totals and the download label at text size 12.
+const DL_GAP: f32 = 10.0;
 
 /// Width of `s` on one line in `style`.
 fn text_width(ui: &Ui, s: &str, style: TextStyle) -> f32 {
@@ -186,7 +188,7 @@ fn footer_need(ui: &Ui, pl: &Playlist, k: f32, dl: Option<&str>) -> f32 {
     } else {
         format!("{n} sel {total} / {n} tracks {total}")
     };
-    let dl = dl.map_or(0.0, |d| FOOTER_GAP * k + width(d).max(width("DL 100% +99")));
+    let dl = dl.map_or(0.0, |d| DL_GAP * k + width(d).max(width("DL 100% +99")));
     width(&line) + dl
 }
 
@@ -198,7 +200,7 @@ fn footer_rows(k: f32, need: f32, room: f32) -> usize {
 
 pub fn show(app: &mut App, ui: &mut Ui) {
     let theme = app.theme.clone();
-    let full = ui.max_rect().shrink(4.0);
+    let full = ui.max_rect().shrink2(vec2(8.0, 4.0));
     ui.scope_builder(egui::UiBuilder::new().max_rect(full), |ui| {
         let k = app.cfg.playlist_text_size / PLAYLIST_TEXT_DEFAULT;
         scale_style(ui, k);
@@ -1071,7 +1073,7 @@ fn footer_info(app: &App, ui: &mut Ui, dl: Option<&str>) -> bool {
     };
     let adding = if app.adding() { "adding… " } else { "" };
     let totals = format!("{} tracks {}", pl.len(), format_duration(total));
-    let gap = ui.spacing().item_spacing.x;
+    let gap = DL_GAP * k;
     let fit = footer_fit(adding, &sel, &totals, dl, avail, gap, width);
     let info = ui.add(
         egui::Label::new(RichText::new(fit.info).monospace().color(theme.text_dim))
@@ -1082,8 +1084,11 @@ fn footer_info(app: &App, ui: &mut Ui, dl: Option<&str>) -> bool {
     if let Some(full) = fit.full {
         scaled_hover(info, k, full);
     }
-    dl.filter(|_| fit.dl)
-        .is_some_and(|s| download_link(ui, k, theme.accent, s))
+    dl.filter(|_| fit.dl).is_some_and(|s| {
+        // On top of the item spacing, which is there already.
+        ui.add_space(gap - ui.spacing().item_spacing.x);
+        download_link(ui, k, theme.accent, s)
+    })
 }
 
 /// The menus and the info line. With two `rows` the info line is on the second one, and the
@@ -1638,7 +1643,7 @@ mod tests {
         let ctx = egui::Context::default();
         app.theme.apply(&ctx);
         let size = vec2(560.0, 400.0);
-        let panel = Rect::from_min_size(egui::Pos2::ZERO, size).shrink(4.0);
+        let panel = Rect::from_min_size(egui::Pos2::ZERO, size).shrink2(vec2(8.0, 4.0));
         for text_size in [12.0, 24.0] {
             app.update_cfg(|c| c.playlist_text_size = text_size);
             let out = frames(&mut app, &ctx, size, 60);
@@ -3044,8 +3049,8 @@ mod tests {
             rig.inside(n - 1);
             let number = rect_of(&rig.ink, &format!("{n}."));
             let name = rect_of(&rig.ink, &format!("t{:05}", n - 1));
-            // The list starts 4 points into the panel.
-            assert!(number.left() >= 3.5, "{n}, zoom {zoom}: {number:?}");
+            // The list starts 8 points into the panel.
+            assert!(number.left() >= 7.5, "{n}, zoom {zoom}: {number:?}");
             assert!(
                 number.right() < name.left(),
                 "{n}, zoom {zoom}: {number:?} over {name:?}"
@@ -3149,7 +3154,7 @@ mod tests {
             let mut computed = 0.0;
             ctx.run_ui(Default::default(), |ui| {
                 scale_style(ui, k);
-                computed = 4.0 + menus_width(ui, FOOTER_GAP * k) - FOOTER_GAP * k;
+                computed = 8.0 + menus_width(ui, FOOTER_GAP * k) - FOOTER_GAP * k;
             })
             .drop_without_applying_deltas();
             let painted = list.right() + ctx.global_style().spacing.button_padding.x * k;
@@ -3184,7 +3189,7 @@ mod tests {
             let out = frames(&mut app, &ctx, size, 3);
             let texts = line_boxes(&out);
             out.drop_without_applying_deltas();
-            let panel = Rect::from_min_size(egui::Pos2::ZERO, size).shrink(4.0);
+            let panel = Rect::from_min_size(egui::Pos2::ZERO, size).shrink2(vec2(8.0, 4.0));
             let add = rect_of(&texts, "ADD");
             let label = rect_of(&texts, "DL 1");
             let info = texts
@@ -3225,7 +3230,7 @@ mod tests {
             let mut rig = Rig::new(200, 24.0, zoom);
             rig.panel = 144.0;
             let texts = rig.settle();
-            let panel = Rect::from_min_max(pos2(4.0, 4.0), pos2(556.0, 140.0));
+            let panel = Rect::from_min_max(pos2(8.0, 4.0), pos2(552.0, 140.0));
             let add = rect_of(&texts, "ADD");
             let info = texts
                 .iter()
@@ -4443,13 +4448,13 @@ mod tests {
         }
     }
 
-    // At size 16 these 200 tracks of four minutes need two footer rows, and the few that stay
+    // At size 15 these 200 tracks of four minutes need two footer rows, and the few that stay
     // need one: the list is taller from the first frame of the effect on.
     #[test]
     fn a_shrinking_footer_keeps_the_effect() {
         for command in ["del", "crop", "clear"] {
             let case = command.to_string();
-            let mut rig = Rig::new(200, 16.0, 1.0);
+            let mut rig = Rig::new(200, 15.0, 1.0);
             rig.app.playlists[0].tracks = minutes(200);
             rig.settle();
             // The painted list: an emptied one stores no view.

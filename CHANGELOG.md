@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- The margins of the player, equalizer and playlist are even, and the close button ends on the same
+  line. The download label stands apart from the totals, and labels and values in Settings, About,
+  File info and Downloads share their columns.
 - The equalizer's sliders stand on their labels and the curve, the bands fill the panel at every
   width, and the preset box no longer covers AUTO. A double click on a slider sets it to 0 dB.
 - Jump to file, File info, Downloads, the yes/no questions and the text prompts fit a small or

@@ -29,7 +29,12 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
             // Without it the body gets the height of the last frame and grows line by line.
             .min_scrolled_height(room)
             .show(ui, |ui| {
-                egui::Grid::new("about-grid").num_columns(2).show(ui, |ui| {
+                let grid = egui::Grid::new("about-grid")
+                    .num_columns(2)
+                    .spacing([8.0, 4.0])
+                    // The least width of the tool grid below, so the values share one column.
+                    .min_col_width(jobs_dialog::NAME_W);
+                grid.show(ui, |ui| {
                     ui.label(name("Version"));
                     ui.label(env!("CARGO_PKG_VERSION"));
                     ui.end_row();
@@ -46,7 +51,10 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 widgets::title(ui, "Tools");
                 jobs_dialog::tools_ui(ui, &tools, &theme);
                 widgets::title(ui, "Keys");
-                egui::Grid::new("about-keys").num_columns(2).show(ui, |ui| {
+                let keys = egui::Grid::new("about-keys")
+                    .num_columns(2)
+                    .spacing([8.0, 4.0]);
+                keys.show(ui, |ui| {
                     for (keys, text) in shortcuts::main_keys() {
                         ui.label(name(&keys));
                         ui.add(egui::Label::new(text).wrap());

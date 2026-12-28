@@ -76,13 +76,20 @@ fn capped(ui: &mut egui::Ui, w: f32, widget: impl egui::Widget) -> egui::Respons
     .inner
 }
 
+/// Least width of the label column of the tool grid and of About's first grid.
+pub(super) const NAME_W: f32 = 55.0;
+
 /// Tool lines as a grid: name and version, or why there is none.
 pub(crate) fn tools_ui(
     ui: &mut egui::Ui,
     lines: &[(&'static str, String, bool)],
     theme: &crate::theme::Theme,
 ) {
-    egui::Grid::new("tool-grid").num_columns(2).show(ui, |ui| {
+    let grid = egui::Grid::new("tool-grid")
+        .num_columns(2)
+        .spacing([8.0, 4.0])
+        .min_col_width(NAME_W);
+    grid.show(ui, |ui| {
         for (name, text, ok) in lines {
             ui.label(*name);
             let color = if *ok { theme.text_dim } else { theme.warn };

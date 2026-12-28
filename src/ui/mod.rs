@@ -481,7 +481,7 @@ mod tests {
         app.state = crate::audio::PlayerState::Playing;
         let ctx = themed(&mut app, size, 1.0);
         // The middle of the seek bar.
-        let seek = egui::pos2(280.0, 143.0);
+        let seek = egui::pos2(280.0, 152.0);
         let seeks = || {
             ports
                 .commands
@@ -547,7 +547,7 @@ mod tests {
         let (mut app, ports, ctx, size) = playing_200s();
         let found = texts(&mut app, &ctx, size, Vec::new());
         let vol = found.iter().find(|(t, _)| t == "VOL").expect("VOL").1;
-        let y = vol.center().y + 25.0;
+        let y = vol.center().y + 30.0;
         let at = |x: f32| Pos2::new(x, y);
         let button = |pos, pressed| Event::PointerButton {
             pos,
@@ -620,7 +620,7 @@ mod tests {
         let shown = frame(&mut app, 0.1, Vec::new());
         let r = popups(&shown)[0].1;
         // Inside both: the popup's text and the VOL bar, 16 points high around its label.
-        let pos = Pos2::new(r.center().x, r.top() + 1.0);
+        let pos = Pos2::new(r.center().x, r.top());
         assert!(
             pos.y < vol.center().y + 8.0 && pos.x < 36.0 + 170.0,
             "{r:?}"
@@ -1121,6 +1121,166 @@ mod tests {
             .find(|(t, _)| t == text)
             .unwrap_or_else(|| panic!("{text:?} is not painted: {found:?}"))
             .1
+    }
+
+    /// The painted rectangles of a frame: fills, strokes and frames.
+    fn painted_rects(out: &egui::FullOutput) -> Vec<Rect> {
+        fn collect(shape: &egui::Shape, out: &mut Vec<Rect>) {
+            match shape {
+                egui::Shape::Rect(r) => out.push(r.rect),
+                egui::Shape::Vec(v) => v.iter().for_each(|s| collect(s, out)),
+                _ => {}
+            }
+        }
+        let mut found = Vec::new();
+        for c in &out.shapes {
+            collect(&c.shape, &mut found);
+        }
+        found
+    }
+
+    #[test]
+    fn panels_share_their_side_lines_and_margins() {
+        let size = vec2(MAIN_W, 600.0);
+        let mut cfg = Config {
+            show_playlist: true,
+            show_eq: false,
+            show_library: false,
+            ..Config::default()
+        };
+        cfg.video.enabled = false;
+        let (mut app, _ports) = App::for_test(cfg, None);
+        let ctx = themed(&mut app, size, 1.0);
+        settle(&mut app, &ctx, size, Vec::new(), 3);
+        let out = output(&mut app, &ctx, size);
+        let found = painted_texts(&out);
+        let rects = painted_rects(&out);
+        out.drop_without_applying_deltas();
+        let near = |a: f32, b: f32| (a - b).abs() <= 0.5;
+
+        let seek = rects
+            .iter()
+            .find(|r| near(r.height(), 6.0) && r.width() > size.x - 40.0)
+            .expect("the seek bar");
+        // The section frame takes one point, the margin the other eight.
+        assert!(near(seek.left(), 9.0), "{seek:?}");
+        assert!(near(seek.right(), size.x - 9.0), "{seek:?}");
+        let close = ctx
+            .read_response(Id::new(("title-btn", "x")))
+            .expect("the close button")
+            .rect;
+        assert!(near(close.right(), seek.right()), "{close:?}, {seek:?}");
+
+        let prev = rect_of(&found, icons(app.nerd_font).prev);
+        let button = rects
+            .iter()
+            .find(|r| near(r.width(), 34.0) && r.contains(prev.center()))
+            .expect("the previous button");
+        let under = MAIN_H - button.bottom();
+        assert!(near(under, 8.0), "{under} under {button:?}");
+
+        let pad = ctx.global_style().spacing.button_padding.x.round();
+        let vol = rect_of(&found, "VOL");
+        let add = rect_of(&found, "ADD");
+        assert!(near(add.left() - pad, vol.left()), "{add:?}, {vol:?}");
+        let list = rects
+            .iter()
+            .filter(|r| r.top() > MAIN_H && r.width() > size.x - 40.0)
+            .max_by(|a, b| a.height().total_cmp(&b.height()))
+            .expect("the list");
+        assert!(near(list.left(), seek.left()), "{list:?}, {seek:?}");
+        assert!(near(list.right(), seek.right()), "{list:?}, {seek:?}");
+        let totals = found
+            .iter()
+            .find(|(t, _)| t.contains("tracks"))
+            .expect("the totals")
+            .1;
+        // A glyph box ends a side bearing short of its line.
+        assert!(
+            (totals.right() - seek.right()).abs() <= 1.5,
+            "{totals:?}, {seek:?}"
+        );
+    }
+
+    #[test]
+    fn download_label_stands_apart_from_the_totals() {
+        for text_size in [9.0, 12.0, 24.0] {
+            let k = text_size / 12.0;
+            let mut cfg = Config {
+                show_library: false,
+                show_playlist: true,
+                show_eq: false,
+                playlist_text_size: text_size,
+                ..Config::default()
+            };
+            cfg.download.folder = Some(crate::config::test_dir("window-dl-gap-dl"));
+            let (mut app, _ports) = App::for_test(cfg, None);
+            let pl = &mut app.playlists[app.active];
+            pl.tracks = (0..3)
+                .map(|i| Track {
+                    path: format!("/nonexistent/khz/{i}.mp3").into(),
+                    duration_ms: Some(3_600_000),
+                    ..Default::default()
+                })
+                .collect();
+            pl.selected.insert(0);
+            app.start_download("https://e/x", false);
+            let ctx = themed(&mut app, vec2(MAIN_W, 600.0), 1.0);
+            let mut on_one_row = 0;
+            for width in (300..=1600).step_by(2) {
+                let size = vec2(width as f32, 600.0);
+                let found = settle(&mut app, &ctx, size, Vec::new(), 3);
+                // The title strip has a label of its own.
+                let footer = |wanted: &dyn Fn(&str) -> bool| {
+                    found
+                        .iter()
+                        .find(|(t, r)| wanted(t) && r.top() > MAIN_H)
+                        .map(|(_, r)| *r)
+                };
+                let (Some(label), Some(info)) =
+                    (footer(&|t| t == "DL 1"), footer(&|t| t.contains("tracks")))
+                else {
+                    continue;
+                };
+                if (label.center().y - info.center().y).abs() > 6.0 * k {
+                    continue;
+                }
+                on_one_row += 1;
+                let gap = info.left() - label.right();
+                let state = format!("size {text_size}, width {width}: {label:?}, {info:?}");
+                assert!(gap >= 9.0 * k, "{gap} apart at {state}");
+                let pad = ctx.global_style().spacing.button_padding.x * k;
+                let list = footer(&|t| t == "LIST").expect("LIST");
+                assert!(
+                    label.left() >= list.right() + pad - 0.5,
+                    "{list:?}, {state}"
+                );
+            }
+            assert!(on_one_row > 50, "size {text_size}: {on_one_row}");
+        }
+    }
+
+    #[test]
+    fn about_values_share_one_column() {
+        let size = vec2(1000.0, 900.0);
+        let (mut app, _ports) = strip_app(false, false, "window-about-column-dl");
+        let ctx = themed(&mut app, size, 1.0);
+        // As wide as the app's Nerd Font: the two grids' labels differ in width.
+        ctx.all_styles_mut(|st| {
+            let font = egui::FontId::monospace(13.0);
+            st.text_styles.insert(egui::TextStyle::Body, font);
+        });
+        app.open_about();
+        let found = settle(&mut app, &ctx, size, Vec::new(), 5);
+        let version = rect_of(&found, env!("CARGO_PKG_VERSION"));
+        for tool in ["2026.12.12", FFMPEG_LINE, "v0.42.0"] {
+            let r = rect_of(&found, tool);
+            assert!(
+                // Glyph boxes: a side bearing is up to a point.
+                (r.left() - version.left()).abs() <= 1.5,
+                "{tool}: {r:?}, {version:?}"
+            );
+        }
     }
 
     /// One frame as the app runs it: the global keys, their actions, then the window.

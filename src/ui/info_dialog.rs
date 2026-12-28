@@ -43,7 +43,10 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                     let k = (160.0 / s.x).min(160.0 / s.y);
                     ui.image((id, s * k));
                 }
-                egui::Grid::new("info-grid").num_columns(2).show(ui, |ui| {
+                let grid = egui::Grid::new("info-grid")
+                    .num_columns(2)
+                    .spacing([8.0, 4.0]);
+                grid.show(ui, |ui| {
                     for (k, v) in &rows {
                         ui.label(RichText::new(*k).color(theme.text_dim));
                         ui.add(egui::Label::new(v.as_str()).wrap());

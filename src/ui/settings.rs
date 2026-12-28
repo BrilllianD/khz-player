@@ -121,7 +121,7 @@ fn section_split(
 const BODY_ROWS: f32 = 13.0;
 
 /// Minimum width of the label column of a settings grid.
-const LABEL_WIDTH: f32 = 140.0;
+const LABEL_WIDTH: f32 = 156.0;
 
 /// Rows of the window around the body: title, two separators, Close and the modal margins.
 const CHROME_ROWS: f32 = 5.0;
@@ -1603,6 +1603,57 @@ mod tests {
             assert!(
                 (x - first).abs() < 0.5,
                 "{name} control starts at {x}, want {first}: {lefts:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn controls_start_at_one_x_in_every_section() {
+        let size = egui::vec2(798.0, 1048.0);
+        let (mut app, _ports) = App::for_test(crate::config::Config::default(), None);
+        app.set_tool_status(crate::download::ToolStatus {
+            ytdlp: Some(Ok("2026.12.12".into())),
+            ffmpeg: Some(Ok("ffmpeg version n9.0".into())),
+            mpv: Some(Ok("v0.42.0".into())),
+        });
+        let ctx = ctx();
+        // As wide as the app's Nerd Font, so that the longest label is over 140.
+        ctx.all_styles_mut(|st| {
+            for ts in [egui::TextStyle::Button, egui::TextStyle::Body] {
+                st.text_styles.insert(ts, egui::FontId::monospace(13.0));
+            }
+        });
+        app.ui.modals.settings_open = true;
+        let pad = ctx.global_style().spacing.button_padding.x.round();
+        // One text of the control column per section, and how far into that column it starts.
+        let probes = [
+            (Section::Library, "Add folder…", pad),
+            (Section::Playback, "On track change", 0.0),
+            (Section::Audio, "Peaks are never clipped.", 0.0),
+            (Section::Appearance, "Removed rows fade out", 0.0),
+            (Section::Downloads, "Off: a playlist URL", 0.0),
+        ];
+        let lefts = probes.map(|(section, text, inset)| {
+            ctx.data_mut(|d| d.insert_temp(Id::new("settings-section"), section));
+            let mut found = Vec::new();
+            for _ in 0..5 {
+                found = settings_frame(&mut app, &ctx, size, Vec::new());
+            }
+            let (_, r) = found
+                .iter()
+                .find(|(t, _)| t.starts_with(text))
+                .unwrap_or_else(|| panic!("{text:?} is not painted: {found:?}"));
+            if section == Section::Appearance {
+                let label = find(&found, "Playlist row effects").expect("the label");
+                assert!(label.width() > 140.0, "too narrow a font: {label:?}");
+            }
+            (section, r.left() - inset)
+        });
+        for (section, x) in lefts {
+            assert!(
+                // Glyph boxes: a side bearing is up to a point.
+                (x - lefts[0].1).abs() <= 1.5,
+                "{section:?} controls start at {x}: {lefts:?}"
             );
         }
     }
