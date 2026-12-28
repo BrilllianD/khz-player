@@ -16,7 +16,10 @@ pub mod search;
 pub mod settings;
 pub mod widgets;
 
-use egui::{Align2, Frame, Id, Margin, Panel, RichText};
+use std::time::Instant;
+
+use egui::text::LayoutJob;
+use egui::{Button, Frame, Id, Margin, Panel, Pos2, Rect, Sense, pos2, vec2};
 
 use crate::app::{App, Severity};
 
@@ -218,44 +221,111 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     jobs_dialog::show(app, &ctx);
     settings::show(app, &ctx);
     about_dialog::show(app, &ctx);
-    toasts(app, &ctx);
+    if toasts(app, &ctx) {
+        app.open_jobs();
+    }
     resize_grip(&ctx, &app.theme);
 }
 
-fn toasts(app: &App, ctx: &egui::Context) {
+/// The messages, newest lowest, at the bottom right and over the panels. Only the "Details" of a
+/// failed download takes the pointer; true when one of them was clicked.
+fn toasts(app: &App, ctx: &egui::Context) -> bool {
     if app.ui.toasts.is_empty() {
-        return;
+        return false;
     }
-    // Top right, below the title strip. `constrain_to` also keeps tall content off the strip.
-    let mut room = ctx.content_rect();
-    room.min.y += main_panel::TITLE_H;
-    let room = room.shrink(8.0);
+    let screen = ctx.content_rect();
+    let room = Rect::from_min_max(
+        screen.min + vec2(8.0, main_panel::TITLE_H + 8.0),
+        screen.max - vec2(12.0, 8.0),
+    );
     if !room.is_positive() {
-        return;
+        return false;
     }
-    egui::Area::new(Id::new("toasts"))
-        .anchor(Align2::RIGHT_TOP, [0.0, 0.0])
-        .constrain_to(room)
-        .layout(egui::Layout::top_down(egui::Align::Max))
+    // A non-interactable area lets clicks through. A button therefore has an area of its own,
+    // exactly its size, kept above this one.
+    let messages = egui::Area::new(Id::new("toasts"))
+        .fixed_pos(room.min)
         .interactable(false)
-        .show(ctx, |ui| {
-            // A constant width keeps the anchor still, so each frame hugs the right edge.
-            ui.set_width(room.width().min(534.0));
-            for (msg, _, severity) in app.ui.toasts.iter().rev().take(4) {
-                let border = match severity {
-                    Severity::Failure => app.theme.warn,
-                    Severity::Notice => app.theme.frame,
-                };
-                Frame::NONE
-                    .fill(app.theme.bg_darker)
-                    .stroke(egui::Stroke::new(1.0, border))
-                    .inner_margin(Margin::symmetric(6, 3))
-                    .show(ui, |ui| {
-                        let text = RichText::new(msg).color(app.theme.text_bright);
-                        ui.add(egui::Label::new(text).halign(egui::Align::LEFT).wrap());
-                    });
+        .show(ctx, |ui| paint_toasts(app, ui, room));
+    let mut clicked = false;
+    for (at, pos) in messages.inner {
+        let button = egui::Area::new(Id::new(("toast-details", at)))
+            .fixed_pos(pos)
+            .sense(Sense::hover())
+            .movable(false)
+            .show(ctx, |ui| ui.add(details_button()).clicked());
+        ctx.set_sublayer(messages.response.layer_id, button.response.layer_id);
+        clicked |= button.inner;
+    }
+    clicked
+}
+
+fn details_button() -> Button<'static> {
+    Button::new("Details")
+        .small()
+        .sense(Sense::click_and_drag())
+}
+
+/// Paints the newest messages that fit `room`; returns where the buttons go, each with the time
+/// of its message.
+fn paint_toasts(app: &App, ui: &mut egui::Ui, room: Rect) -> Vec<(Instant, Pos2)> {
+    // Between the text and the edge of its frame, the stroke included.
+    const PAD: egui::Vec2 = vec2(7.0, 2.0);
+    const GAP: f32 = 6.0;
+    let font = egui::TextStyle::Body.resolve(ui.style());
+    // Measured in a child that takes no room and shows nothing.
+    let button = ui
+        .new_child(egui::UiBuilder::new().sizing_pass().invisible())
+        .add(details_button())
+        .rect
+        .size();
+    let mut buttons = Vec::new();
+    let mut bottom = room.bottom();
+    for (i, (msg, at, severity)) in app.ui.toasts.iter().rev().take(4).enumerate() {
+        let (border, beside) = match severity {
+            Severity::Failure => (app.theme.warn, 0.0),
+            Severity::Notice => (app.theme.frame, 0.0),
+            Severity::DownloadFailed => (app.theme.warn, GAP + button.x),
+        };
+        let mut job = LayoutJob::simple(
+            msg.clone(),
+            font.clone(),
+            app.theme.text_bright,
+            room.width().min(534.0) - 2.0 * PAD.x - beside,
+        );
+        if job.wrap.max_width <= 0.0 {
+            break;
+        }
+        let mut galley = ui.fonts_mut(|f| f.layout_job(job.clone()));
+        let fits = bottom - room.top() - 2.0 * PAD.y;
+        if galley.size().y > fits {
+            // Older messages are left out; the newest is cut instead.
+            let line = galley.rows.first().map_or(0.0, |r| r.height());
+            if i > 0 || line <= 0.0 || line > fits {
+                break;
             }
-        });
+            job.wrap.max_rows = (fits / line) as usize;
+            galley = ui.fonts_mut(|f| f.layout_job(job));
+        }
+        let size = galley.size() + 2.0 * PAD + vec2(beside, 0.0);
+        let frame = Rect::from_min_size(pos2(room.right() - size.x, bottom - size.y), size);
+        ui.painter().rect(
+            frame,
+            0.0,
+            app.theme.bg_darker,
+            egui::Stroke::new(1.0, border),
+            egui::StrokeKind::Inside,
+        );
+        let text = Rect::from_min_size(frame.min + PAD, galley.size());
+        if *severity == Severity::DownloadFailed {
+            let line = galley.rows.first().map_or(0.0, |r| r.height());
+            let x = frame.right() - PAD.x - button.x;
+            buttons.push((*at, pos2(x, text.top() + (line - button.y) / 2.0)));
+        }
+        ui.put(text, egui::Label::new(galley));
+        bottom = frame.top() - 1.0;
+    }
+    buttons
 }
 
 /// Bottom-right corner handle for resizing the undecorated window.
@@ -3476,73 +3546,208 @@ mod tests {
         ctx.run_ui(input, |ui| show(app, ui))
     }
 
+    /// The frames of those of `texts` that are painted, in the order of `texts`.
+    fn frames_of(out: &egui::FullOutput, texts: &[String]) -> Vec<Option<Rect>> {
+        texts
+            .iter()
+            .map(|t| frame_of(out, t).map(|(r, _)| r))
+            .collect()
+    }
+
+    /// The frames of the messages `app` holds, once settled, oldest first.
+    fn message_frames(app: &mut App, ctx: &egui::Context, size: Vec2) -> Vec<Option<Rect>> {
+        let messages: Vec<String> = app.ui.toasts.iter().map(|t| t.0.clone()).collect();
+        settle(app, ctx, size, Vec::new(), 20);
+        let out = output(app, ctx, size);
+        let frames = frames_of(&out, &messages);
+        out.drop_without_applying_deltas();
+        frames
+    }
+
     #[test]
-    fn toasts_sit_below_the_title_strip() {
+    fn toasts_sit_at_the_bottom() {
         const FAILURE: &str = "Cannot save";
         const NOTICE: &str = "Saved list";
-        let small = vec2(MAIN_W, MAIN_H);
         let top = main_panel::TITLE_H + 8.0;
-        for (size, library) in [(small, false), (vec2(980.0, 736.0), true)] {
-            for zoom in [1.0, 2.0] {
-                let cfg = Config {
-                    show_library: library,
-                    show_eq: library,
-                    show_playlist: library,
-                    ..Config::default()
-                };
-                let (mut app, _ports) = App::for_test(cfg, None);
+        let large = SmallWindow {
+            w: 980.0,
+            h: 736.0,
+            eq: true,
+            playlist: true,
+            library: true,
+        };
+        for window in small_windows().into_iter().chain([large]) {
+            for zoom in [0.75, 1.0, 2.0] {
+                let size = window.size(12.0);
+                let (mut app, _ports) = window.app(12.0);
                 let ctx = themed(&mut app, size, zoom);
                 app.toast(FAILURE);
                 app.notice(NOTICE);
                 settle(&mut app, &ctx, size, Vec::new(), 20);
                 let out = output(&mut app, &ctx, size);
-                let state = format!("{size:?}, zoom {zoom}");
-                for (text, color) in [(FAILURE, app.theme.warn), (NOTICE, app.theme.frame)] {
-                    let (r, stroke) = frame_of(&out, text).expect(text);
-                    assert_eq!(stroke, color, "{state}: {text}");
-                    assert!(
-                        (r.right() - (size.x - 8.0)).abs() <= 1.0 && r.top() >= top,
-                        "{state}: {text} at {r:?}"
-                    );
-                }
+                let state = format!("{window:?}, zoom {zoom}");
+                let corner =
+                    Rect::from_min_max(Pos2::ZERO + size - vec2(12.0, 12.0), Pos2::ZERO + size);
+                let [older, newest] =
+                    [(FAILURE, app.theme.warn), (NOTICE, app.theme.frame)].map(|(text, color)| {
+                        let (r, stroke) = frame_of(&out, text).expect(text);
+                        assert_eq!(stroke, color, "{state}: {text}");
+                        assert!(
+                            (r.right() - (size.x - 12.0)).abs() <= 1.0
+                                && r.top() >= top
+                                && r.left() >= 8.0
+                                && r.height() <= 19.0,
+                            "{state}: {text} at {r:?}"
+                        );
+                        assert!(!r.intersect(corner).is_positive(), "{state}: {r:?}");
+                        r
+                    });
+                assert!(
+                    (newest.bottom() - (size.y - 8.0)).abs() <= 1.0,
+                    "{state}: {newest:?}"
+                );
+                assert!(
+                    older.bottom() <= newest.top(),
+                    "{state}: {older:?} {newest:?}"
+                );
                 let found = painted_texts(&out);
                 assert!(has(&found, "x") && has(&found, "_"), "{state}: {found:?}");
                 out.drop_without_applying_deltas();
             }
         }
 
-        let (mut app, _ports) = App::for_test(Config::default(), None);
-        let ctx = themed(&mut app, small, 1.0);
-        let long: Vec<String> = (0..4)
-            .map(|i| format!("{i} {}", "word ".repeat(60)))
-            .collect();
-        for msg in &long {
-            app.toast(msg.clone());
-        }
-        settle(&mut app, &ctx, small, Vec::new(), 20);
-        let out = output(&mut app, &ctx, small);
-        let frames: Vec<Rect> = long
-            .iter()
-            .filter_map(|m| frame_of(&out, m))
-            .map(|(r, _)| r)
-            .filter(|r| r.is_positive())
-            .collect();
-        out.drop_without_applying_deltas();
-        assert!(!frames.is_empty());
+        let small = vec2(MAIN_W, MAIN_H);
+        let new_app = || {
+            let (mut app, ports) = App::for_test(Config::default(), None);
+            let ctx = themed(&mut app, small, 1.0);
+            (app, ports, ctx)
+        };
+
+        // No message, no area.
+        let (mut app, _ports, ctx) = new_app();
+        settle(&mut app, &ctx, small, Vec::new(), 3);
+        assert_eq!(ctx.memory(|m| m.area_rect(Id::new("toasts"))), None);
+
+        // Two one-line messages leave the title, the time, the volume and the seek bar free.
+        app.download_failed("Network is unreachable");
+        app.notice("Saved list");
+        let frames = message_frames(&mut app, &ctx, small);
         for r in &frames {
+            let r = r.expect("painted");
+            assert!(r.top() >= 159.0 && r.height() <= 19.0, "{r:?}");
+        }
+
+        let (mut app, _ports, ctx) = new_app();
+        for i in 0..6 {
+            app.notice(format!("message {i}"));
+        }
+        let frames = message_frames(&mut app, &ctx, small);
+        assert_eq!(frames[..2], [None, None]);
+        let shown: Vec<Rect> = frames[2..].iter().map(|r| r.expect("painted")).collect();
+        assert!(
+            shown.windows(2).all(|w| w[0].bottom() <= w[1].top()),
+            "{shown:?}"
+        );
+
+        // Too tall together: the newest that fit, none of the older ones.
+        let (mut app, _ports, ctx) = new_app();
+        for i in 0..4 {
+            app.toast(format!("{i} {}", "word ".repeat(60)));
+        }
+        let frames = message_frames(&mut app, &ctx, small);
+        let left_out = frames.iter().take_while(|r| r.is_none()).count();
+        assert!((1..4).contains(&left_out), "{frames:?}");
+        for r in &frames[left_out..] {
+            let r = r.expect("no gap among the shown");
             assert!(
-                r.top() >= top && r.left() >= 0.0 && r.right() <= small.x && r.bottom() <= small.y,
+                r.top() >= top && r.left() >= 8.0 && r.right() <= small.x - 11.0,
                 "{r:?}"
             );
         }
+
+        // The newest alone is too tall.
+        let narrow = vec2(240.0, MAIN_H);
+        let long = "word ".repeat(600);
+        let (mut app, _ports, ctx) = new_app();
+        app.toast("older");
+        app.toast(long.clone());
+        settle(&mut app, &ctx, narrow, Vec::new(), 20);
+        let out = output(&mut app, &ctx, narrow);
+        let (r, _) = frame_of(&out, &long).expect("painted");
+        assert!(r.top() >= top && r.bottom() <= MAIN_H - 7.0, "{r:?}");
+        assert_eq!(frame_of(&out, "older"), None);
+        let last_char = leaf_shapes(&out).iter().find_map(|(s, _)| match s {
+            egui::Shape::Text(t) if t.galley.text() == long => {
+                t.galley.rows.last()?.glyphs.last().map(|g| g.chr)
+            }
+            _ => None,
+        });
+        assert_eq!(last_char, Some('…'));
+        out.drop_without_applying_deltas();
 
         // A minimised window has no room.
         let input = egui::RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::ZERO)),
             ..Default::default()
         };
-        ctx.run_ui(input, |ui| toasts(&app, ui.ctx()))
-            .drop_without_applying_deltas();
+        ctx.run_ui(input, |ui| {
+            toasts(&app, ui.ctx());
+        })
+        .drop_without_applying_deltas();
+    }
+
+    #[test]
+    fn details_opens_downloads() {
+        let size = vec2(MAIN_W, MAIN_H);
+        let (mut app, _ports) = App::for_test(Config::default(), None);
+        let ctx = themed(&mut app, size, 1.0);
+        let buttons = |found: &[(String, Rect)]| -> Vec<Rect> {
+            found
+                .iter()
+                .filter(|(t, _)| t == "Details")
+                .map(|(_, r)| *r)
+                .collect()
+        };
+        app.toast("Cannot save");
+        app.notice("Saved list");
+        let found = settle(&mut app, &ctx, size, Vec::new(), 20);
+        assert_eq!(buttons(&found), []);
+
+        app.ui.toasts.clear();
+        app.download_failed("HTTP Error 502");
+        let found = settle(&mut app, &ctx, size, Vec::new(), 20);
+        assert_eq!(buttons(&found).len(), 1);
+        // The button lies on its message and is painted over it.
+        let out = output(&mut app, &ctx, size);
+        let message = "Download failed: the server did not answer";
+        let (frame, _) = frame_of(&out, message).expect("painted");
+        assert!(frame.contains_rect(buttons(&found)[0]), "{frame:?}");
+        let shapes = leaf_shapes(&out);
+        let under = shapes.iter().position(
+            |(s, _)| matches!(s, egui::Shape::Rect(r) if r.rect == frame && r.stroke.width > 0.0),
+        );
+        let over = shapes
+            .iter()
+            .position(|(s, _)| matches!(s, egui::Shape::Text(t) if t.galley.text() == "Details"));
+        assert!(under.is_some() && under < over, "{under:?} {over:?}");
+        out.drop_without_applying_deltas();
+        click(&mut app, &ctx, size, buttons(&found)[0].center());
+        assert!(app.ui.modals.jobs_open);
+
+        app.ui.modals.jobs_open = false;
+        app.download_failed("Unsupported URL: x");
+        for moved in [false, true] {
+            if moved {
+                app.notice("Saved list");
+            }
+            for k in 0..2 {
+                let found = settle(&mut app, &ctx, size, Vec::new(), 20);
+                assert_eq!(buttons(&found).len(), 2, "moved {moved}: {found:?}");
+                click(&mut app, &ctx, size, buttons(&found)[k].center());
+                assert!(app.ui.modals.jobs_open, "button {k}, moved {moved}");
+                app.ui.modals.jobs_open = false;
+            }
+        }
     }
 
     #[test]
@@ -3563,27 +3768,20 @@ mod tests {
     #[test]
     fn toasts_let_clicks_through() {
         let size = vec2(MAIN_W, MAIN_H);
-        let cfg = Config {
-            show_cover: false,
-            ..Config::default()
-        };
-        let (mut app, _ports) = App::for_test(cfg, None);
+        let (mut app, _ports) = App::for_test(Config::default(), None);
         let ctx = themed(&mut app, size, 1.0);
-        let older = "Saved the playlist to the music folder as an M3U file (one)";
-        app.notice(older);
-        app.notice("Saved the playlist to the music folder as an M3U file (two)");
+        let found = settle(&mut app, &ctx, size, Vec::new(), 3);
+        let shuffle = rect_of(&found, &format!("{} SHUF", icons(false).shuffle)).center();
+        let long = "Saved the playlist to the music folder as an M3U file. ".repeat(3);
+        app.notice(long.clone());
         settle(&mut app, &ctx, size, Vec::new(), 20);
         let out = output(&mut app, &ctx, size);
-        let (r, _) = frame_of(&out, older).expect("the message is painted");
+        let (r, _) = frame_of(&out, &long).expect("the message is painted");
         out.drop_without_applying_deltas();
-        let pos = Pos2::new(r.right() - 60.0, r.center().y);
-        assert!(
-            (55.0..=100.0).contains(&pos.y),
-            "not on the spectrum: {r:?}"
-        );
-        let before = app.cfg.visualization;
-        click(&mut app, &ctx, size, pos);
-        assert_ne!(app.cfg.visualization, before);
+        assert!(r.contains(shuffle), "{shuffle:?} is not under {r:?}");
+        let before = app.cfg.shuffle;
+        click(&mut app, &ctx, size, shuffle);
+        assert_ne!(app.cfg.shuffle, before);
     }
 
     /// The colour the text `text` of `out` is painted in and the ground under it: the fills

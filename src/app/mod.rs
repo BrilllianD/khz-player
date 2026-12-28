@@ -607,6 +607,16 @@ impl App {
             .push((msg, Instant::now(), Severity::Failure));
     }
 
+    /// A failed download: `raw` is logged at warn, the message names its cause in plain words
+    /// and offers Downloads.
+    pub(super) fn download_failed(&mut self, raw: &str) {
+        tracing::warn!("Download failed: {raw}");
+        let msg = format!("Download failed: {}", crate::download::plain_cause(raw));
+        self.ui
+            .toasts
+            .push((msg, Instant::now(), Severity::DownloadFailed));
+    }
+
     /// A non-failure message: shown like a toast, logged at info.
     pub fn notice(&mut self, msg: impl Into<String>) {
         let msg = msg.into();

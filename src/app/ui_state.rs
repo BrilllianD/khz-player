@@ -139,6 +139,8 @@ impl UiState {
 pub enum Severity {
     Failure,
     Notice,
+    /// A failed download: a failure that also offers the way to Downloads.
+    DownloadFailed,
 }
 
 /// Where a scrolled-to row lands in the view.

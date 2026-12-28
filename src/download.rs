@@ -534,6 +534,109 @@ fn cap_cause(s: &str) -> String {
     out
 }
 
+/// Lower-case pieces of a failure cause and the sentence that names it; the first match wins.
+/// The pieces come from yt-dlp 2026.12.12 and from this module's own texts.
+const PLAIN_CAUSES: &[(&[&str], &str)] = &[
+    (
+        &["no space left on device", "disk quota exceeded"],
+        "the disk is full",
+    ),
+    (
+        &["yt-dlp not found", "cannot run yt-dlp"],
+        "yt-dlp is missing or cannot be started",
+    ),
+    (&["ffmpeg not found"], "ffmpeg is missing"),
+    (
+        &[
+            "geo restriction",
+            "in your country",
+            "in your region",
+            "http error 451",
+        ],
+        "not available in your country",
+    ),
+    (
+        &[
+            "sign in to",
+            "private video",
+            "is private",
+            "registered users",
+            "--cookies",
+            "--username",
+            "http error 401",
+        ],
+        "the page is private or needs a sign-in",
+    ),
+    (
+        &[
+            "unsupported url",
+            "is not a valid url",
+            "invalid url",
+            "no suitable extractor",
+        ],
+        "this address is not supported",
+    ),
+    (
+        &[
+            "http error 404",
+            "http error 410",
+            "video unavailable",
+            "does not exist",
+            "has been removed",
+            "this video is not available",
+        ],
+        "the page or video was not found",
+    ),
+    (
+        &[
+            "http error 403",
+            "http error 429",
+            "rate-limited",
+            "try again later",
+        ],
+        "the site refused, try again later",
+    ),
+    (
+        &[
+            "failed to resolve",
+            "name or service not known",
+            "name resolution",
+            "network is unreachable",
+            "no route to host",
+        ],
+        "the site cannot be reached, check the network",
+    ),
+    (
+        &[
+            "http error 5",
+            "timed out",
+            "connection refused",
+            "connection reset",
+            "no progress from yt-dlp",
+        ],
+        "the server did not answer",
+    ),
+    (
+        &[
+            "yt-dlp exited with",
+            "cannot wait for yt-dlp",
+            "stopped unexpectedly",
+        ],
+        "yt-dlp stopped unexpectedly",
+    ),
+];
+
+/// One short sentence, without tool output, for the raw cause of a failed download.
+pub(crate) fn plain_cause(raw: &str) -> &'static str {
+    let raw = raw.to_lowercase();
+    PLAIN_CAUSES
+        .iter()
+        .find(|(pieces, _)| pieces.iter().any(|p| raw.contains(p)))
+        .map_or("something went wrong, see Details", |(_, sentence)| {
+            sentence
+        })
+}
+
 fn prefixed(prefix: &str, path: &Path) -> OsString {
     let mut s = OsString::from(prefix);
     s.push(path.as_os_str());
@@ -1598,6 +1701,87 @@ exit 0"#,
         assert!(capped.ends_with('…'));
         let exact = "ж".repeat(CAUSE_MAX);
         assert_eq!(failure_cause(None, Some(&exact), "x"), exact);
+    }
+
+    #[test]
+    fn plain_cause_table() {
+        const GENERAL: &str = "something went wrong, see Details";
+        const SIGN_IN: &str = "the page is private or needs a sign-in";
+        const COUNTRY: &str = "not available in your country";
+        const NOT_FOUND: &str = "the page or video was not found";
+        const REFUSED: &str = "the site refused, try again later";
+        const NO_ANSWER: &str = "the server did not answer";
+        const STOPPED: &str = "yt-dlp stopped unexpectedly";
+        let http = |status: &str| {
+            format!(
+                "[generic] {code}: Unable to download webpage: HTTP Error {status} \
+                 (caused by <HTTPError {status}>)",
+                code = &status[..3]
+            )
+        };
+        for (status, sentence) in [
+            ("502: Bad Gateway", NO_ANSWER),
+            ("401: Unauthorized", SIGN_IN),
+            ("403: Forbidden", REFUSED),
+            ("404: Not Found", NOT_FOUND),
+            ("410: Gone", NOT_FOUND),
+            ("429: Too Many Requests", REFUSED),
+            ("451: Unavailable For Legal Reasons", COUNTRY),
+        ] {
+            assert_eq!(plain_cause(&http(status)), sentence, "{status}");
+        }
+        for (raw, sentence) in [
+            (
+                "[generic] e: Unable to download webpage: Failed to establish a new connection: \
+                 [Errno 111] Connection refused",
+                NO_ANSWER,
+            ),
+            (
+                "Unsupported URL: http://e/200",
+                "this address is not supported",
+            ),
+            (
+                "Invalid URL 'https://': No host supplied",
+                "this address is not supported",
+            ),
+            (
+                "unable to write data: [Errno 28] No space left on device",
+                "the disk is full",
+            ),
+            ("ffprobe and ffmpeg not found", "ffmpeg is missing"),
+            ("This video is only available for registered users", SIGN_IN),
+            (
+                "yt-dlp not found: yt-dlp",
+                "yt-dlp is missing or cannot be started",
+            ),
+            (
+                "cannot run yt-dlp: Permission denied (os error 13)",
+                "yt-dlp is missing or cannot be started",
+            ),
+            ("no progress from yt-dlp for 120s", NO_ANSWER),
+            ("yt-dlp exited with exit status: 1", STOPPED),
+            ("cannot wait for yt-dlp: No child processes", STOPPED),
+            ("stopped unexpectedly", STOPPED),
+            // A cause that names the video unavailable and says why.
+            (
+                "[youtube] x: Video unavailable. The uploader has not made this video available \
+                 in your country",
+                COUNTRY,
+            ),
+            (
+                "[youtube] x: Video unavailable. This video is private",
+                SIGN_IN,
+            ),
+            // A number in the address is not a status.
+            (
+                "[generic] 404: Unable to download webpage: HTTP Error 502: Bad Gateway",
+                NO_ANSWER,
+            ),
+            ("", GENERAL),
+            ("Requested format is not available", GENERAL),
+        ] {
+            assert_eq!(plain_cause(raw), sentence, "{raw:?}");
+        }
     }
 
     #[test]

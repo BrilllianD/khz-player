@@ -23,6 +23,8 @@
 - In a narrow window the list of equalizer presets no longer covers AUTO.
 - Downloads shows the title of a download first, its address below, and for a failed one the whole
   reason.
+- Messages appear at the bottom of the window and no longer cover the title and the time. A failed
+  download says why in plain words, and Details opens Downloads.
 
 ## 0.7.1 — 2026-12-28
 

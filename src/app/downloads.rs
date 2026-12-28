@@ -505,7 +505,7 @@ impl App {
                 match item {
                     Poll::Event(ev) => {
                         if let DownloadEvent::Failed(m) = &ev {
-                            self.toast(format!("Download failed: {m}"));
+                            self.download_failed(m);
                         }
                         self.dl.queue.apply(id, &ev);
                         if let DownloadEvent::File { path, track } = ev {
@@ -514,7 +514,7 @@ impl App {
                     }
                     Poll::Lost => {
                         self.dl.queue.lost(id);
-                        self.toast("Download stopped unexpectedly");
+                        self.download_failed("stopped unexpectedly");
                     }
                 }
             }
@@ -1217,6 +1217,37 @@ mod tests {
         app.start_download("https://e/2", false);
         send(&mut app, 0, DownloadEvent::Failed("no progress".into()));
         assert_eq!(app.dl.started[1].req.url, "https://e/2");
+    }
+
+    #[test]
+    fn a_failed_download_is_told_in_plain_words() {
+        let dir = crate::config::test_dir("dl-plain-words");
+        let mut app = app_abc(&dir, 0);
+        let messages = |app: &App| -> Vec<(String, Severity)> {
+            let toasts = app.ui.toasts.iter();
+            toasts.map(|(m, _, s)| (m.clone(), *s)).collect()
+        };
+        let told = |sentence: &str| {
+            let text = format!("Download failed: {sentence}");
+            (text, Severity::DownloadFailed)
+        };
+        let raw = "[generic] x: Unable to download webpage: HTTP Error 502: Bad Gateway";
+        app.start_download("https://e/1", false);
+        send(&mut app, 0, DownloadEvent::Failed(raw.into()));
+        assert_eq!(messages(&app), [told("the server did not answer")]);
+        assert_eq!(app.downloads()[0].state, DownloadState::Failed(raw.into()));
+
+        app.ui.toasts.clear();
+        app.start_download("https://e/2", false);
+        // The download thread is lost: its sender is gone without a last event.
+        drop(app.dl.started.pop());
+        app.handle_download_events();
+        assert_eq!(messages(&app), [told("yt-dlp stopped unexpectedly")]);
+
+        app.ui.toasts.clear();
+        app.start_download("https://e/3", false);
+        send(&mut app, 1, DownloadEvent::Cancelled);
+        assert_eq!(messages(&app), []);
     }
 
     #[test]
