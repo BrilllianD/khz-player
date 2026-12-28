@@ -10,3 +10,7 @@ User, 2026-12-28: the magnifier obeys the same switch in Settings, Appearance as
 
 Magnifier landed: 4483394, own revertible commit. Seen in a headless window at 560 points, light theme: the row grows over its neighbours. Waits for the user's judgement (D6).
 
+## 2026-12-28T10:40:26Z — claude
+
+Ready for the user's judgement, build e2abb89. To drop it: git revert e2abb89 4483394.
+
