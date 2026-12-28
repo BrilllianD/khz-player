@@ -2,3 +2,7 @@
 
 User decisions 2026-12-28. (1) The plugin update must be built into the installer, not left to a manual step or a pacman message. Way chosen by the main agent: the release archive's install.sh updates an already installed plugin copy by itself; on Arch the plugin's install.sh, run once by the user, makes ~/.config/omarchy/plugins/brillliand.khz-player a link to /usr/share/khz-player/omarchy-plugin, so pacman upgrades reach it without writing into a home. Read in the Omarchy scripts: the shell scan and 'omarchy plugin remove' accept a linked plugin folder; 'omarchy plugin validate' rejects one when given the link, so validate the target. Not run yet. (2) The archive's plain install.sh --uninstall removes the player and the plugin, with its bar entry.
 
+## 2026-12-28T10:40:26Z — claude
+
+slice 14 starts at e2abb89
+
