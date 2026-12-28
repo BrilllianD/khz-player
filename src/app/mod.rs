@@ -198,7 +198,7 @@ pub struct App {
     add_queue: std::collections::VecDeque<AddRequest>,
     add_job: Option<AddJob>,
     dead_checks: Vec<DeadCheck>,
-    /// Removals that Ctrl+Z reverts, oldest first; in memory only.
+    /// Removed rows and deleted lists that Ctrl+Z brings back, oldest first; in memory only.
     removals: std::collections::VecDeque<Removal>,
     dl: downloads::Downloads,
 

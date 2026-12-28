@@ -156,7 +156,7 @@ only the Arch package, with no Docker, from a dirty or untagged tree.
 | `Ctrl+P` | Open the settings |
 | `Ctrl+F` | Focus the library search (shows the library when hidden) |
 | `Ctrl+PgDn` `Ctrl+PgUp` | Next / previous playlist (wraps around) |
-| `Ctrl+Z` | Bring back the tracks last removed from a playlist (up to 20 removals, until the player is closed) |
+| `Ctrl+Z` | Bring back the tracks last removed from a playlist, or the playlist last deleted (up to 20 removals, until the player is closed) |
 | `]` `[` | Speed up / down by 0.05 (0.5x to 2x); the pitch follows with `speed_mode` `varispeed` (default) and stays with `tempo` |
 | `Backspace` | Normal speed (1x) |
 | `Shift+Backspace` | Switch the speed mode: varispeed (pitch follows) or tempo (keeps pitch) |
@@ -236,8 +236,8 @@ tooltip. Its menus hold the rest: ADD, REM (remove missing files,
 duplicates by path or by tags), SEL, MISC (sort, reverse, randomize) and LIST
 (new, rename, delete, import and export M3U).
 Deleting a playlist (LIST or the tab's right-click menu) or clearing a non-empty one asks first.
-`Ctrl+Z` undoes every REM action, Clear included, but not deleting a playlist or replacing it from
-the library.
+`Ctrl+Z` undoes every REM action, Clear included, and the deletion of a playlist, but not replacing
+a playlist from the library.
 
 ## Download
 
@@ -254,7 +254,7 @@ unchecked, only the audio is downloaded, in the site's own codec (no transcode).
 - Destination: `[download] folder`, else `<first library folder>/Downloads`, else
   `~/Music/Downloads`. A file inside a library folder goes into the library; every file is
   appended to the playlist that was open when the download was requested, never started (to the
-  current playlist if that one was deleted meanwhile). A file outside every library folder goes
+  current playlist if that one was deleted meanwhile, also after the deletion was undone). A file outside every library folder goes
   to the playlist only. The file info dialog shows the "Source" URL.
 - Your yt-dlp config (`/etc/yt-dlp.conf`, `~/.config/yt-dlp/config`) applies. khz-player always
   passes the options it reads progress from, so a config cannot break it, but options that

@@ -25,6 +25,8 @@
   reason.
 - Messages appear at the bottom of the window, away from the title and the time. A failed download
   says why in plain words, and Details opens Downloads.
+- Ctrl+Z also brings back a deleted playlist, in its place and with its tracks, until the player is
+  closed. A message says so after the deletion.
 
 ## 0.7.1 — 2026-12-28
 

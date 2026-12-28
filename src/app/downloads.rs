@@ -103,6 +103,22 @@ impl DownloadQueue {
         }
     }
 
+    /// Shifts every row's target after a list was inserted at `at`.
+    pub(super) fn retarget_back(&mut self, at: usize) {
+        for t in self.targets.values_mut() {
+            *t = playlists::retarget_back(*t, at);
+        }
+    }
+
+    /// Whether a row that can still deliver files (waiting, running or open to a retry) aims
+    /// at list `list`.
+    pub(super) fn aims_at(&self, list: usize) -> bool {
+        let target = Some(AddTarget::List(list));
+        self.rows
+            .iter()
+            .any(|r| r.state != DownloadState::Done && self.target(r.id) == target)
+    }
+
     /// Next waiting request; `None` while one runs. Marks its row running.
     pub(super) fn pop_next(&mut self) -> Option<Queued> {
         if self.running.is_some() {
@@ -1133,6 +1149,16 @@ mod tests {
                 Some(AddTarget::List(1))
             ]
         );
+        q.retarget_back(1);
+        assert_eq!(
+            ids.map(|id| q.target(id)),
+            [
+                Some(AddTarget::List(0)),
+                Some(AddTarget::Dropped),
+                Some(AddTarget::List(2))
+            ]
+        );
+        assert!(q.aims_at(2) && !q.aims_at(1));
     }
 
     /// An App with lists A, B, C and `active` one of them; the download folder is `dir`.
@@ -1621,5 +1647,83 @@ mod tests {
         app.handle_download_events();
         assert_eq!(app.tool_status().ffmpeg, Some(Ok("7".into())));
         assert!(app.dl.probes.is_empty());
+    }
+
+    #[test]
+    fn downloads_follow_an_undone_delete() {
+        let dir = crate::config::test_dir("dl-undone-delete");
+        let file = |n: &str| dir.join(n);
+        let names = ["A", "B", "C"];
+        // Three rows aimed at `target`: one failed and retried, one running, one waiting.
+        let three = |target: usize| {
+            let mut app = app_abc(&dir, target);
+            for url in ["https://e/1", "https://e/2", "https://e/3"] {
+                app.start_download(url, false);
+            }
+            send(&mut app, 0, DownloadEvent::Failed("x".into()));
+            app
+        };
+        // The files of the running, then the waiting, then the retried row.
+        let finish = |app: &mut App| {
+            for (k, name) in [(1, "running"), (2, "waiting"), (3, "retried")] {
+                if k == 3 {
+                    app.retry_download(1);
+                }
+                send(app, k, file_event(&file(name)));
+                send(app, k, DownloadEvent::Done { files: vec![] });
+            }
+        };
+        let all = [file("running"), file("waiting"), file("retried")];
+
+        // Another list: the files land there before and after the undo.
+        for deleted in 0..3 {
+            for target in (0..3).filter(|&t| t != deleted) {
+                let case = format!("deleted {deleted}, target {target}");
+                let mut app = three(target);
+                app.delete_playlist(deleted);
+                send(&mut app, 1, file_event(&file("early")));
+                app.undo_removal();
+                finish(&mut app);
+                let mut want = vec![file("early")];
+                want.extend(all.clone());
+                assert_eq!(paths_in(&app, names[target]), want, "{case}");
+                for other in names.iter().filter(|&&n| n != names[target]) {
+                    assert!(paths_in(&app, other).is_empty(), "{case}: {other}");
+                }
+                assert_eq!(gone_notices(&app), 0, "{case}");
+            }
+        }
+
+        // The deleted list, first file after the undo: the list then shown.
+        for deleted in 0..3 {
+            let case = format!("deleted {deleted}, files after the undo");
+            let mut app = three(deleted);
+            app.delete_playlist(deleted);
+            app.undo_removal();
+            let shown = (deleted + 1) % 3;
+            app.active = shown;
+            finish(&mut app);
+            assert_eq!(paths_in(&app, names[shown]), all, "{case}");
+            assert!(paths_in(&app, names[deleted]).is_empty(), "{case}");
+            assert_eq!(gone_notices(&app), 3, "{case}");
+        }
+
+        // First file before the undo: the shown list, and the row stays on it.
+        for (deleted, gone) in names.iter().enumerate() {
+            for shown in 0..2 {
+                let case = format!("deleted {deleted}, shown {shown} at the first file");
+                let mut app = three(deleted);
+                app.delete_playlist(deleted);
+                app.active = shown;
+                let name = app.playlists[shown].name.clone();
+                send(&mut app, 1, file_event(&file("early")));
+                app.undo_removal();
+                send(&mut app, 1, file_event(&file("late")));
+                let want = [file("early"), file("late")];
+                assert_eq!(paths_in(&app, &name), want, "{case}");
+                assert!(paths_in(&app, gone).is_empty(), "{case}");
+                assert_eq!(gone_notices(&app), 1, "{case}");
+            }
+        }
     }
 }

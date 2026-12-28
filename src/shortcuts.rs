@@ -27,7 +27,7 @@ pub enum Action {
     DownloadUrl,
     Jump,
     RemoveSelected,
-    /// Ctrl+Z: bring back the rows last removed from a playlist.
+    /// Ctrl+Z: bring back the rows last removed from a playlist, or the playlist last deleted.
     UndoRemove,
     /// Shift+Backspace: switch the speed mode between varispeed and tempo.
     ToggleSpeedMode,
@@ -228,7 +228,10 @@ const MAIN_KEYS: &[(&[Action], &str)] = &[
     (&[Action::RemoveSelected], "Remove (in the playlist)"),
     (&[Action::EnqueueSelected], "Queue (in the playlist)"),
     (&[Action::ContextMenu], "Context menu (in a list)"),
-    (&[Action::UndoRemove], "Undo a removal"),
+    (
+        &[Action::UndoRemove],
+        "Undo a removal or a deleted playlist",
+    ),
     (
         &[
             Action::ToggleEq,
