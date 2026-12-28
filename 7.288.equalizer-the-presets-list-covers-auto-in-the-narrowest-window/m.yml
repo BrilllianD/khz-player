@@ -1,11 +1,12 @@
-status: doing
+status: done
 tags:
 - ui
 assignee: claude
 created: 2026-12-28T20:18:45Z
-updated: 2026-12-28T20:25:43Z
+updated: 2026-12-28T20:30:25Z
 attachments: []
 links: []
 related:
 - '270'
 type: bug
+closed: 2026-12-28T20:30:25Z
