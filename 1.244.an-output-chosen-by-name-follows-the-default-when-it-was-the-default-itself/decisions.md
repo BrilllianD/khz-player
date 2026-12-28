@@ -14,3 +14,11 @@ why: pipewire-pulse announces the new default before it applies it, so a single 
 evidence: measured: a one-shot move failed in 12 or more runs under full CPU load and in 2 of 10 idle runs
 result: open
 
+## 2026-12-28T10:54:59Z — Bronnikov Aleksandr
+
+phase: -
+decision: Video sound (mpv's own stream) keeps following the default; the README names the WirePlumber setting
+why: it is another client's stream and needs its own pin; the task's accepted alternative covers it
+evidence: measured: mpv with pulse/A and pipewire/A both moved to B; with linking.follow-default-target false pipewire/A stayed
+result: open
+
