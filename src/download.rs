@@ -576,6 +576,11 @@ const PLAIN_CAUSES: &[(&[&str], &str)] = &[
         ],
         "this address is not supported",
     ),
+    // Before the next row: YouTube's rate limit starts with `Video unavailable`.
+    (
+        &["rate-limited", "try again later"],
+        "the site refused, try again later",
+    ),
     (
         &[
             "http error 404",
@@ -588,12 +593,7 @@ const PLAIN_CAUSES: &[(&[&str], &str)] = &[
         "the page or video was not found",
     ),
     (
-        &[
-            "http error 403",
-            "http error 429",
-            "rate-limited",
-            "try again later",
-        ],
+        &["http error 403", "http error 429"],
         "the site refused, try again later",
     ),
     (
@@ -626,9 +626,46 @@ const PLAIN_CAUSES: &[(&[&str], &str)] = &[
     ),
 ];
 
+/// `raw` without the places where a title or an address stands, which name no cause: the leading
+/// `[extractor] id: ` of yt-dlp, quoted absolute paths and words with an `http(s)://` address.
+fn without_names(raw: &str) -> String {
+    let mut rest = raw;
+    if let Some((extractor, after)) = raw.strip_prefix('[').and_then(|r| r.split_once("] ")) {
+        // `[Errno 28] …` is not a prefix: no extractor has a space in its name.
+        if !extractor.contains(' ') {
+            rest = after.split_once(": ").map_or(after, |(_id, cause)| cause);
+        }
+    }
+    let mut unquoted = String::new();
+    while let Some(start) = ["'/", "\"/"]
+        .iter()
+        .filter_map(|open| rest.find(open))
+        .min()
+    {
+        let (before, quoted) = rest.split_at(start);
+        let (quote, path) = quoted.split_at(1);
+        unquoted.push_str(before);
+        // A quote inside the path is escaped or, as in `don't`, followed by a letter. No closing
+        // quote: the cause was cut inside the path.
+        rest = path
+            .match_indices(quote)
+            .map(|(i, _)| (&path[..i], &path[i + 1..]))
+            .find(|(name, after)| {
+                !name.ends_with('\\') && !after.starts_with(char::is_alphanumeric)
+            })
+            .map_or("", |(_, after)| after);
+    }
+    unquoted.push_str(rest);
+    unquoted
+        .split_whitespace()
+        .filter(|w| !w.contains("http://") && !w.contains("https://"))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 /// One short sentence, without tool output, for the raw cause of a failed download.
 pub(crate) fn plain_cause(raw: &str) -> &'static str {
-    let raw = raw.to_lowercase();
+    let raw = without_names(&raw.to_lowercase());
     PLAIN_CAUSES
         .iter()
         .find(|(pieces, _)| pieces.iter().any(|p| raw.contains(p)))
@@ -1719,6 +1756,7 @@ exit 0"#,
                 code = &status[..3]
             )
         };
+        let mut cases: Vec<(String, &str)> = Vec::new();
         for (status, sentence) in [
             ("502: Bad Gateway", NO_ANSWER),
             ("401: Unauthorized", SIGN_IN),
@@ -1728,7 +1766,7 @@ exit 0"#,
             ("429: Too Many Requests", REFUSED),
             ("451: Unavailable For Legal Reasons", COUNTRY),
         ] {
-            assert_eq!(plain_cause(&http(status)), sentence, "{status}");
+            cases.push((http(status), sentence));
         }
         for (raw, sentence) in [
             (
@@ -1779,9 +1817,68 @@ exit 0"#,
             ),
             ("", GENERAL),
             ("Requested format is not available", GENERAL),
+            // YouTube's rate limit starts like a video that is gone.
+            (
+                "[youtube] x: Video unavailable. This content isn't available, try again later. \
+                 The current session has been rate-limited by YouTube for up to an hour. It is \
+                 recommended to use `-t sleep` to add a delay between video requests to avoid \
+                 exceeding the rate limit. For more information, refer to  \
+                 https://github.com/yt-dlp/yt-dlp/wiki/Extractors#this-content-isnt-available-try-again-later",
+                REFUSED,
+            ),
+            // Titles and addresses name no cause: in a quoted path,
+            (
+                "unable to open for writing: [Errno 13] Permission denied: \
+                 '/m/Private Video [x].webm.part'",
+                GENERAL,
+            ),
+            // with an apostrophe inside, as Python quotes it,
+            (
+                "unable to open for writing: [Errno 13] Permission denied: \
+                 \"/m/Don't Open: Private Video [x].webm.part\"",
+                GENERAL,
+            ),
+            (
+                r#"Unable to rename file: [Errno 13] Permission denied: '/m/Don\'t "Sign in to" [x].part' -> '/m/Private Video [x].webm'"#,
+                GENERAL,
+            ),
+            // cut off with the cause at its longest,
+            (
+                "unable to open for writing: [Errno 13] Permission denied: '/m/Private Video…",
+                GENERAL,
+            ),
+            // in the extractor's prefix,
+            (
+                "[generic] private video: Unable to download webpage: HTTP Error 502: Bad Gateway",
+                NO_ANSWER,
+            ),
+            // and in an address.
+            (
+                "Unsupported URL: https://e/a--cookies",
+                "this address is not supported",
+            ),
+            // What stands around them still counts.
+            ("[youtube:tab] x: This playlist does not exist", NOT_FOUND),
+            ("'x' is not a valid URL", "this address is not supported"),
+            (
+                "[Errno 28] No space left on device: '/m/x.part'",
+                "the disk is full",
+            ),
+            (
+                "unable to write data: [Errno 28] No space left on device: \"/m/Don't.part\"",
+                "the disk is full",
+            ),
         ] {
-            assert_eq!(plain_cause(raw), sentence, "{raw:?}");
+            cases.push((raw.to_string(), sentence));
         }
+        let wrong: Vec<_> = cases
+            .iter()
+            .filter_map(|(raw, sentence)| {
+                let got = plain_cause(raw);
+                (got != *sentence).then(|| format!("{raw:?}: {got:?}, not {sentence:?}"))
+            })
+            .collect();
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
     #[test]
