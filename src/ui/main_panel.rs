@@ -277,7 +277,15 @@ pub fn show(app: &mut App, ui: &mut Ui) {
         Visualization::Off => widgets::lcd(ui, spec_r, &theme),
     }
     if let Some(r) = cover_r {
-        draw_cover(ui, r, app.ui.cover_tex.texture(), &theme);
+        // Only a lookup that answered "no cover": never before one that is still coming.
+        let missing = app.cover.is_none() && !app.cover_pending() && app.opening_track().is_none();
+        draw_cover(
+            ui,
+            r,
+            app.ui.cover_tex.texture(),
+            missing.then_some(icons.music),
+            &theme,
+        );
     }
 
     // --- volume / balance / panel toggles ----------------------------------
@@ -635,7 +643,14 @@ fn split_cover(spec_r: Rect, show: bool) -> (Rect, Option<Rect>) {
     (spec, Some(cover))
 }
 
-fn draw_cover(ui: &Ui, r: Rect, tex: Option<&egui::TextureHandle>, theme: &crate::theme::Theme) {
+/// The cover, or `note` when there is no picture and one is given.
+fn draw_cover(
+    ui: &Ui,
+    r: Rect,
+    tex: Option<&egui::TextureHandle>,
+    note: Option<&str>,
+    theme: &crate::theme::Theme,
+) {
     ui.painter().rect_filled(r, 0.0, theme.bg_darker);
     if let Some(tex) = tex {
         let s = tex.size_vec2();
@@ -645,6 +660,14 @@ fn draw_cover(ui: &Ui, r: Rect, tex: Option<&egui::TextureHandle>, theme: &crate
             Rect::from_center_size(r.center(), s * k),
             Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
             egui::Color32::WHITE,
+        );
+    } else if let Some(note) = note {
+        ui.painter().text(
+            r.center(),
+            Align2::CENTER_CENTER,
+            note,
+            FontId::proportional(r.height() / 2.0),
+            theme.text_dim,
         );
     }
 }
@@ -834,6 +857,111 @@ mod tests {
         assert_eq!(found.len(), 1, "{texts:?}");
         let y = found[0].1.center().y;
         assert!((y - TITLE_H / 2.0).abs() < 3.0, "{y}");
+    }
+
+    /// The texts of a frame of a `width` wide panel, and the cover box: the one square of
+    /// the spectrum's height.
+    fn cover_frame(app: &mut App, width: f32) -> (Vec<(String, Rect)>, Option<Rect>) {
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 206.0))),
+            ..Default::default()
+        };
+        let ctx = egui::Context::default();
+        let out = ctx.run_ui(input, |ui| show(app, ui));
+        let texts = super::super::painted_texts(&out);
+        let cover = out.shapes.iter().find_map(|c| match &c.shape {
+            egui::Shape::Rect(r) if r.rect.size() == vec2(52.0, 52.0) => Some(r.rect),
+            _ => None,
+        });
+        out.drop_without_applying_deltas();
+        (texts, cover)
+    }
+
+    #[test]
+    fn the_cover_box_shows_a_note_for_a_missing_cover() {
+        for nerd in [false, true] {
+            let mut cfg = crate::config::Config::default();
+            cfg.video.enabled = false;
+            cfg.show_cover = true;
+            let (mut app, _ports) = App::for_test(cfg, None);
+            app.nerd_font = nerd;
+            let note = super::super::icons(nerd).music;
+            let noted = |app: &mut App| {
+                let (texts, cover) = cover_frame(app, 560.0);
+                let cover = cover.expect("the cover box");
+                let notes: Vec<_> = texts.iter().filter(|(t, _)| t == note).collect();
+                assert!(notes.len() <= 1, "{notes:?}");
+                if let Some((_, r)) = notes.first() {
+                    assert!(cover.contains_rect(*r), "{r:?} is outside {cover:?}");
+                }
+                !notes.is_empty()
+            };
+
+            assert!(noted(&mut app), "nothing loaded");
+            app.request_now_cover("/nonexistent/khz/a.flac".into());
+            assert!(!noted(&mut app), "lookup running");
+            app.answer_covers();
+            assert!(noted(&mut app), "answered: no cover");
+            app.cover = Some("/nonexistent/khz/a.jpg".into());
+            assert!(!noted(&mut app), "cover known, texture not ready");
+            app.cover = None;
+
+            app.playlists[0].add([crate::library::Track::from_path(
+                "/nonexistent/khz/b.flac".into(),
+            )]);
+            app.play_index(0, 0);
+            app.tick_opening(Instant::now() + Duration::from_secs(1));
+            assert!(app.opening_track().is_some());
+            assert!(!noted(&mut app), "opening shown");
+        }
+    }
+
+    #[test]
+    fn the_cover_note_leaves_the_title_in_place() {
+        let mut cfg = crate::config::Config::default();
+        cfg.video.enabled = false;
+        cfg.show_cover = true;
+        let (mut app, _ports) = App::for_test(cfg, None);
+        let note = super::super::icons(false).music;
+        // Short: a title that scrolls is painted as another text.
+        app.now_track = Some(crate::library::Track::from_path(
+            "/nonexistent/khz/a.flac".into(),
+        ));
+        let title = marquee_text(&app);
+        let title_rect = |texts: &[(String, Rect)]| {
+            let found = texts.iter().find(|(t, _)| *t == title);
+            found.expect("the title").1
+        };
+
+        let (texts, _) = cover_frame(&mut app, 560.0);
+        assert!(texts.iter().any(|(t, _)| t == note));
+        let before = title_rect(&texts);
+
+        let dir = crate::config::test_dir("cover-note");
+        let png = dir.join("c.png");
+        image::RgbaImage::new(4, 4).save(&png).unwrap();
+        app.cover = Some(png.clone());
+        let ctx = egui::Context::default();
+        let start = Instant::now();
+        while app.ui.cover_tex.texture().is_none() {
+            assert!(start.elapsed() < Duration::from_secs(10), "no texture");
+            app.ui.cover_tex.sync(&ctx, Some(&png));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let (texts, _) = cover_frame(&mut app, 560.0);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(!texts.iter().any(|(t, _)| t == note));
+        assert_eq!(title_rect(&texts), before);
+
+        // No box, no note: the setting off, and a panel too narrow for the box.
+        app.cover = None;
+        app.ui.cover_tex.sync(&ctx, None);
+        for (show, width) in [(false, 560.0), (true, 280.0)] {
+            app.update_cfg(|c| c.show_cover = show);
+            let (texts, cover) = cover_frame(&mut app, width);
+            assert_eq!(cover, None, "{show} {width}");
+            assert!(!texts.iter().any(|(t, _)| t == note), "{show} {width}");
+        }
     }
 
     #[test]

@@ -305,11 +305,31 @@ impl App {
         }
     }
 
+    /// A started lookup, for tests of what is painted while it runs.
+    #[cfg(test)]
+    pub(crate) fn request_now_cover(&mut self, path: PathBuf) {
+        self.request_cover(CoverSlot::Now, path);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn answer_covers(&mut self) {
+        self.handle_cover_events();
+    }
+
+    /// The cover lookup of the now-playing track has not answered yet.
+    pub(crate) fn cover_pending(&self) -> bool {
+        self.cover_gens.now_done != self.cover_gens.now
+    }
+
     pub(super) fn handle_cover_events(&mut self) {
         let done = fresh_answers(&self.cover_gens, self.cover_rx.try_iter().collect());
-        for (slot, _gen, path, cover) in done {
+        for (slot, generation, path, cover) in done {
             match slot {
-                CoverSlot::Now => self.on_cover_ready(&path, cover),
+                CoverSlot::Now => {
+                    // Marked here: `on_cover_ready` drops the answer of a failed load.
+                    self.cover_gens.now_done = generation;
+                    self.on_cover_ready(&path, cover);
+                }
                 CoverSlot::Info => {
                     if self.ui.modals.info.as_ref().is_some_and(|t| t.path == path) {
                         self.ui.info_art = cover;
@@ -638,6 +658,8 @@ pub(super) type CoverAnswer = (CoverSlot, u64, PathBuf, Option<PathBuf>);
 pub(super) struct CoverGens {
     now: u64,
     info: u64,
+    /// The generation of the last `Now` answer.
+    now_done: u64,
 }
 
 impl CoverGens {
@@ -1762,6 +1784,32 @@ mod routing_tests {
 mod tests {
     use super::*;
     use std::os::unix::ffi::OsStrExt;
+
+    #[test]
+    fn cover_pending_ends_with_the_newest_answer() {
+        let (mut app, _ports) = App::for_test(Config::default(), None);
+        // A worker that never answers: the test sends each answer itself.
+        let (tx, _requests) = crossbeam_channel::unbounded();
+        app.cover_req = Some(tx);
+        let answer = |app: &mut App, slot, generation| {
+            let path = PathBuf::from("/m/a.mp3");
+            app.cover_tx.send((slot, generation, path, None)).unwrap();
+            app.handle_cover_events();
+        };
+        assert!(!app.cover_pending());
+        app.request_cover(CoverSlot::Now, "/m/a.mp3".into());
+        assert!(app.cover_pending());
+        app.request_cover(CoverSlot::Now, "/m/a.mp3".into());
+        app.request_cover(CoverSlot::Info, "/m/a.mp3".into());
+        answer(&mut app, CoverSlot::Now, 1);
+        assert!(app.cover_pending(), "an older answer");
+        answer(&mut app, CoverSlot::Info, 1);
+        assert!(app.cover_pending(), "an answer for the info window");
+        // As after a failed load: the answer finds no current track.
+        assert!(app.now.is_none());
+        answer(&mut app, CoverSlot::Now, 2);
+        assert!(!app.cover_pending(), "the newest answer");
+    }
 
     #[test]
     fn stale_cover_answer_is_dropped() {
