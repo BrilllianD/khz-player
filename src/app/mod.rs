@@ -1039,8 +1039,8 @@ impl eframe::App for App {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.cancel_running_download();
-        self.kill_running_probes();
         self.save_now();
+        self.kill_running_probes();
         self.wait_running_download(crate::download::QUIT_WAIT);
         self.t_stop();
     }

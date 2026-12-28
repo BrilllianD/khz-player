@@ -142,7 +142,8 @@ impl ProbeGroups {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Kills every running probe and refuses new ones.
+    /// Kills every listed probe and refuses new ones. A probe that is still in its spawn is not
+    /// waited for: it kills its own child.
     pub fn close(&self) {
         let mut groups = self.lock();
         groups.closed = true;
@@ -167,6 +168,16 @@ impl Drop for Listed<'_> {
     }
 }
 
+/// Test hook of a thread's next probe: runs with the child's pid right after the spawn, as part
+/// of the spawn step.
+#[cfg(test)]
+type SpawnHook = Box<dyn FnOnce(u32)>;
+
+#[cfg(test)]
+thread_local! {
+    static AFTER_SPAWN: std::cell::RefCell<Option<SpawnHook>> = Default::default();
+}
+
 /// Version of `tool`: the first line that `<ytdlp> --version` or `<ffmpeg> -version` prints,
 /// or that of libmpv. The two programs get up to `limit`; libmpv is asked with no limit.
 /// Never call on the UI thread.
@@ -181,11 +192,10 @@ pub fn probe(
         Tool::Ffmpeg => (&tools.ffmpeg, "-version"),
         Tool::Mpv => return crate::video::libmpv_version(),
     };
-    // Held across the spawn, so that `close` cannot miss the child.
-    let mut list = groups.lock();
-    if list.closed {
+    if groups.lock().closed {
         return Err("quitting".into());
     }
+    // Spawned without the lock: exec can hang, on a dead network mount for one.
     let mut child = retry_busy(|| {
         Command::new(bin)
             .arg(flag)
@@ -199,7 +209,19 @@ pub fn probe(
         std::io::ErrorKind::NotFound => "not found".to_string(),
         _ => e.to_string(),
     })?;
+    #[cfg(test)]
+    if let Some(hook) = AFTER_SPAWN.take() {
+        hook(child.id());
+    }
     let pid = child.id();
+    let mut list = groups.lock();
+    if list.closed {
+        // `close` ran during the spawn and could not know this child.
+        drop(list);
+        kill_group(pid, libc::SIGKILL);
+        std::thread::spawn(move || child.wait());
+        return Err("quitting".into());
+    }
     list.pids.push(pid);
     drop(list);
     let listed = Listed { groups, pid };
@@ -1384,6 +1406,79 @@ mod tests {
             Err("quitting".into())
         );
         assert!(!ran.exists());
+    }
+
+    #[test]
+    fn a_stuck_spawn_holds_up_nothing_else() {
+        let base = tdir("probe-stuck");
+        let st = Tools {
+            ytdlp: fake(&base, "yt-dlp", "echo 1"),
+            ffmpeg: fake(&base, "ffmpeg", "echo 2"),
+        };
+        let groups = ProbeGroups::default();
+        let soon = Duration::from_secs(2);
+        let probing = |tool| {
+            let (st, groups) = (st.clone(), groups.clone());
+            move || probe(tool, &st, PROBE_LIMIT, &groups)
+        };
+
+        let (stuck_tx, stuck_rx) = crossbeam_channel::bounded(1);
+        let (release_tx, release_rx) = crossbeam_channel::bounded::<()>(0);
+        let first = probing(Tool::Ytdlp);
+        let stuck = std::thread::spawn(move || {
+            AFTER_SPAWN.set(Some(Box::new(move |_| {
+                stuck_tx.send(()).unwrap();
+                // Until the test drops the sender.
+                let _ = release_rx.recv();
+            })));
+            first()
+        });
+        stuck_rx.recv_timeout(soon).expect("no spawn");
+
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        let second = probing(Tool::Ffmpeg);
+        std::thread::spawn(move || tx.send(second()));
+        assert_eq!(rx.recv_timeout(soon), Ok(Ok("2".into())), "second probe");
+
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        let closing = groups.clone();
+        std::thread::spawn(move || {
+            closing.close();
+            tx.send(())
+        });
+        assert_eq!(rx.recv_timeout(soon), Ok(()), "close");
+
+        drop(release_tx);
+        assert_eq!(stuck.join().unwrap(), Err("quitting".into()));
+    }
+
+    #[test]
+    fn close_right_after_a_spawn_leaves_no_process() {
+        let base = tdir("probe-late");
+        let pid_file = base.join("sleep.pid");
+        let body = format!("sleep 30 & echo $! > {}; wait", pid_file.display());
+        let tool = tools(fake(&base, "yt-dlp", &body));
+        let groups = ProbeGroups::default();
+
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        let (closing, written) = (groups.clone(), pid_file.clone());
+        std::thread::spawn(move || {
+            let probing = closing.clone();
+            AFTER_SPAWN.set(Some(Box::new(move |_| {
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while !std::fs::read_to_string(&written).is_ok_and(|s| s.ends_with('\n')) {
+                    assert!(Instant::now() < deadline, "the tool wrote no pid");
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                closing.close();
+            })));
+            tx.send(probe(Tool::Ytdlp, &tool, PROBE_LIMIT, &probing))
+        });
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(4)),
+            Ok(Err("quitting".into()))
+        );
+        assert_dies(&pid_file);
     }
 
     #[test]
