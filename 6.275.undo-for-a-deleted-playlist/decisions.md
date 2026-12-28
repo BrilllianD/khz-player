@@ -1,0 +1,8 @@
+## 2026-12-28T20:26:45Z — Bronnikov Aleksandr
+
+phase: -
+decision: Undo of a deleted playlist saves the lists at once instead of waiting for the debounced save
+why: The row was deleted at once, so a crash in the debounce second would lose the list; a late database id would also reset its scroll position
+evidence: inferred: delete_playlist deletes the row immediately, list_id in playlist_panel.rs changes when an id arrives
+result: open
+
