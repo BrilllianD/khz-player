@@ -6,3 +6,7 @@ User decisions 2026-12-28. (1) The plugin update must be built into the installe
 
 slice 14 starts at e2abb89
 
+## 2026-12-28T10:52:58Z — claude
+
+Both tasks on main (852b6b2, 1db2034), slice review running. Never run on the real system yet.
+
