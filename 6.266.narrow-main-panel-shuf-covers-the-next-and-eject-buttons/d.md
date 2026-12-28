@@ -10,3 +10,7 @@ Taken into 0.7.2: same code as a step of the epic.
 
 Slice 1 Task 4
 
+## 2026-12-28T19:26:43Z — claude
+
+Implemented in 2d4fe3c; closes after the slice review.
+
