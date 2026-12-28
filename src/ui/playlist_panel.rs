@@ -16,6 +16,7 @@ use crate::config::PLAYLIST_TEXT_DEFAULT;
 use crate::dialog::Purpose;
 use crate::library::{Meta, Track, format_duration};
 use crate::playlist::{ClickMods, Playlist, SortKey};
+use crate::shortcuts::{Action, hint, key_of};
 use crate::theme::{RowState, Theme};
 use crate::ui::key_menu::entry;
 
@@ -598,7 +599,12 @@ fn rows(app: &mut App, ui: &mut Ui) {
             return;
         }
         let galley = ui.painter().layout(
-            "Empty — drop files, press L, or add from the library (Alt+L)".to_owned(),
+            format!(
+                "Empty — drop files, press {}, or add from the {}. Keys: {}",
+                key_of(Action::AddFiles),
+                hint("library", Action::ToggleLibrary),
+                key_of(Action::About)
+            ),
             FontId::monospace(11.0 * k),
             theme.text_dim,
             area.width() - 16.0,
@@ -1677,8 +1683,10 @@ mod tests {
             out.drop_without_applying_deltas();
             let hint = texts
                 .iter()
-                .find(|(t, _)| t.starts_with("Empty"))
-                .expect("the hint is painted")
+                .find(|(t, _)| {
+                    t == "Empty — drop files, press L, or add from the library (Alt+L). Keys: F1"
+                })
+                .unwrap_or_else(|| panic!("the hint is painted: {texts:?}"))
                 .1;
             assert!(
                 list.contains_rect(hint),

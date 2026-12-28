@@ -290,6 +290,33 @@ pub fn main_keys() -> Vec<(String, &'static str)> {
         .collect()
 }
 
+/// Ctrl+V, for `key_of`. `collect` fires this action on the release of V, so it must stay out of
+/// the scanned tables or it would fire twice.
+const STOP_AFTER_KEY: (Modifiers, Key, Action) =
+    (Modifiers::CTRL, Key::V, Action::StopAfterCurrent);
+
+/// The first key bound to `a`, as the man page spells it; panics in debug builds when none is.
+pub fn key_of(a: Action) -> String {
+    let key = BINDINGS
+        .iter()
+        .chain(PLAYLIST_BINDINGS)
+        .chain([&STOP_AFTER_KEY])
+        .find(|(.., b)| *b == a)
+        .map(|&(m, k, _)| key_text(m, k));
+    debug_assert!(key.is_some(), "no key is bound to {a:?}");
+    key.unwrap_or_default()
+}
+
+/// `text` with its key: "Library (Alt+L)".
+pub fn hint(text: &str, a: Action) -> String {
+    let key = key_of(a);
+    if key.is_empty() {
+        text.to_owned()
+    } else {
+        format!("{text} ({key})")
+    }
+}
+
 /// Consumes the presses of the global keys bound to `a`; true for a fresh one, not a repeat.
 /// For a dialog, where `collect` does not run.
 pub fn pressed(ctx: &egui::Context, a: Action) -> bool {
@@ -501,7 +528,7 @@ pub fn collect(ctx: &egui::Context, playlist_focus: bool) -> Vec<Action> {
     });
     ctx.data_mut(|d| d.insert_temp(id, s));
     if stop_after {
-        actions.push(Action::StopAfterCurrent);
+        actions.push(STOP_AFTER_KEY.2);
     }
     actions
 }
@@ -592,6 +619,17 @@ mod tests {
                 key_event(key, true, false, modifiers),
             ]],
         )
+    }
+
+    #[test]
+    fn key_of_names_the_first_key() {
+        assert_eq!(key_of(Action::VolumeDelta(0.02)), "Up");
+        assert_eq!(key_of(Action::About), "F1");
+        assert_eq!(key_of(Action::ToggleLibrary), "Alt+L");
+        assert_eq!(key_of(Action::StopAfterCurrent), "Ctrl+V");
+        // Only in PLAYLIST_BINDINGS.
+        assert_eq!(key_of(Action::RemoveSelected), "Del");
+        assert_eq!(hint("Library", Action::ToggleLibrary), "Library (Alt+L)");
     }
 
     #[test]

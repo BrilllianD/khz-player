@@ -10,7 +10,7 @@ use crate::audio::PlayerState;
 use crate::config::Visualization;
 use crate::dialog::Purpose;
 use crate::library::format_duration;
-use crate::shortcuts::{Action, PAUSE_BUTTON};
+use crate::shortcuts::{Action, PAUSE_BUTTON, hint, key_of};
 
 const PAD: f32 = 8.0;
 pub(super) const TITLE_H: f32 = 20.0;
@@ -100,7 +100,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
     if let Some(rect) = version_r
         && ui
             .interact(rect.expand(2.0), Id::new("title-version"), Sense::click())
-            .on_hover_text("About (F1)")
+            .on_hover_text(hint("About", Action::About))
             .clicked()
     {
         app.open_about();
@@ -113,7 +113,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
         FontId::monospace(10.0),
         &theme,
     )
-    .on_hover_text("Settings (Ctrl+P)")
+    .on_hover_text(hint("Settings", Action::Settings))
     .clicked()
     {
         app.open_settings();
@@ -342,13 +342,22 @@ pub fn show(app: &mut App, ui: &mut Ui) {
             .layout(egui::Layout::right_to_left(egui::Align::Center)),
         |ui| {
             ui.spacing_mut().item_spacing.x = 3.0;
-            if widgets::led_toggle(ui, app.cfg.show_library, "LIB", &theme).clicked() {
+            if widgets::led_toggle(ui, app.cfg.show_library, "LIB", &theme)
+                .on_hover_text(hint("Library", Action::ToggleLibrary))
+                .clicked()
+            {
                 toggle_actions.push(Action::ToggleLibrary);
             }
-            if widgets::led_toggle(ui, app.cfg.show_playlist, "PL", &theme).clicked() {
+            if widgets::led_toggle(ui, app.cfg.show_playlist, "PL", &theme)
+                .on_hover_text(hint("Playlist", Action::TogglePlaylist))
+                .clicked()
+            {
                 toggle_actions.push(Action::TogglePlaylist);
             }
-            if widgets::led_toggle(ui, app.cfg.show_eq, "EQ", &theme).clicked() {
+            if widgets::led_toggle(ui, app.cfg.show_eq, "EQ", &theme)
+                .on_hover_text(hint("Equalizer", Action::ToggleEq))
+                .clicked()
+            {
                 toggle_actions.push(Action::ToggleEq);
             }
         },
@@ -414,7 +423,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
             ui.spacing_mut().item_spacing.x = 2.0;
             let sz = vec2(34.0, 22.0);
             if widgets::button(ui, sz, icons.prev, false, &theme)
-                .on_hover_text("Previous (Z)")
+                .on_hover_text(hint("Previous", Action::Prev))
                 .clicked()
             {
                 actions.push(Action::Prev);
@@ -426,7 +435,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                 app.state == PlayerState::Playing,
                 &theme,
             )
-            .on_hover_text("Play (X)")
+            .on_hover_text(hint("Play", Action::Play))
             .clicked()
             {
                 actions.push(Action::Play);
@@ -438,27 +447,30 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                 app.state == PlayerState::Paused,
                 &theme,
             )
-            .on_hover_text("Pause (C)")
+            .on_hover_text(hint("Pause", PAUSE_BUTTON))
             .clicked()
             {
                 actions.push(PAUSE_BUTTON);
             }
-            let stop = widgets::button(ui, sz, icons.stop, false, &theme)
-                .on_hover_text("Stop (V). Right-click: stop after current (Ctrl+V)");
+            let stop = widgets::button(ui, sz, icons.stop, false, &theme).on_hover_text(format!(
+                "{}. Right-click: {}",
+                hint("Stop", Action::Stop),
+                hint("stop after current", Action::StopAfterCurrent)
+            ));
             if stop.clicked() {
                 actions.push(Action::Stop);
             } else if stop.secondary_clicked() {
                 actions.push(Action::StopAfterCurrent);
             }
             if widgets::button(ui, sz, icons.next, false, &theme)
-                .on_hover_text("Next (B)")
+                .on_hover_text(hint("Next", Action::Next))
                 .clicked()
             {
                 actions.push(Action::Next);
             }
             ui.add_space(6.0);
             if widgets::button(ui, vec2(28.0, 22.0), icons.eject, false, &theme)
-                .on_hover_text("Add files… (L)")
+                .on_hover_text(hint("Add files…", Action::AddFiles))
                 .clicked()
             {
                 open_files = true;
@@ -472,7 +484,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                     &format!("{} {}", icons.repeat, rep.label()),
                     &theme,
                 )
-                .on_hover_text("Repeat: off / all / one (R)")
+                .on_hover_text(hint("Repeat: off / all / one", Action::CycleRepeat))
                 .clicked()
                 {
                     actions.push(Action::CycleRepeat);
@@ -483,7 +495,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                     &format!("{} SHUF", icons.shuffle),
                     &theme,
                 )
-                .on_hover_text("Shuffle (S)")
+                .on_hover_text(hint("Shuffle", Action::ToggleShuffle))
                 .clicked()
                 {
                     actions.push(Action::ToggleShuffle);
@@ -629,7 +641,10 @@ pub(crate) fn marquee_text(app: &App) -> String {
         return format!("Opening: {idx}{}", t.display_name());
     }
     let Some(t) = &app.now_track else {
-        return "khz-player — drop files here or press L to open".into();
+        return format!(
+            "khz-player — drop files here or press {} to open",
+            key_of(Action::AddFiles)
+        );
     };
     let idx = list.and_then(|p| p.current).map(number).unwrap_or_default();
     let dur = app
@@ -723,7 +738,10 @@ fn speed_mark_at(ui: &mut Ui, pos: Pos2, text: &str, color: Color32) -> bool {
         color,
     );
     ui.interact(rect.expand(2.0), Id::new("speed-mark"), Sense::click())
-        .on_hover_text("Playback speed: click or Backspace resets to 1.00x")
+        .on_hover_text(format!(
+            "Playback speed: click or {} resets to 1.00x",
+            key_of(Action::SpeedReset)
+        ))
         .clicked()
 }
 

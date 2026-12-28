@@ -811,6 +811,81 @@ mod tests {
     }
 
     #[test]
+    fn panel_tooltips_name_their_keys() {
+        use crate::audio::PlayerState;
+
+        let size = vec2(MAIN_W, 600.0);
+        let mut cfg = Config::default();
+        cfg.video.enabled = false;
+        cfg.speed = 1.5;
+        let (mut app, ports) = App::for_test(cfg, None);
+        ports.shared.speed.store(1.5);
+        assert_eq!(
+            main_panel::marquee_text(&app),
+            "khz-player — drop files here or press L to open"
+        );
+        let ctx = themed(&mut app, size, 1.0);
+        let i = icons(app.nerd_font);
+        let shuffle = format!("{} SHUF", i.shuffle);
+        let repeat = format!("{} REP", i.repeat);
+        let controls = [
+            (main_panel::VERSION, "About (F1)"),
+            (i.settings, "Settings (Ctrl+P)"),
+            (
+                "1.50x",
+                "Playback speed: click or Backspace resets to 1.00x",
+            ),
+            ("LIB", "Library (Alt+L)"),
+            ("PL", "Playlist (Alt+E)"),
+            ("EQ", "Equalizer (Alt+G)"),
+            (i.prev, "Previous (Z)"),
+            (i.play, "Play (X)"),
+            (i.pause, "Pause (C)"),
+            (i.stop, "Stop (V). Right-click: stop after current (Ctrl+V)"),
+            (i.next, "Next (B)"),
+            (i.eject, "Add files… (L)"),
+            (&repeat, "Repeat: off / all / one (R)"),
+            (&shuffle, "Shuffle (S)"),
+        ];
+        // Past the tooltip delay, at rest.
+        let mut time = 10.0;
+        let mut frame = |app: &mut App, step: f64, events: Vec<Event>| {
+            time += step;
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+                time: Some(time),
+                events,
+                ..Default::default()
+            };
+            let out = ctx.run_ui(input, |ui| show(app, ui));
+            let found = painted_texts(&out);
+            out.drop_without_applying_deltas();
+            found
+        };
+        for state in [
+            PlayerState::Stopped,
+            PlayerState::Playing,
+            PlayerState::Paused,
+        ] {
+            app.state = state;
+            for (label, tip) in controls {
+                let found = frame(&mut app, 0.1, vec![Event::PointerGone]);
+                // The LCD repeats the glyph of the state: the button is the lower one.
+                let at = found
+                    .iter()
+                    .filter(|(t, _)| t == label)
+                    .map(|(_, r)| r.center())
+                    .max_by(|a, b| a.y.total_cmp(&b.y))
+                    .unwrap_or_else(|| panic!("{label:?} is not painted: {found:?}"));
+                frame(&mut app, 0.1, vec![Event::PointerMoved(at)]);
+                frame(&mut app, 1.0, Vec::new());
+                let found = frame(&mut app, 1.0, Vec::new());
+                assert!(has(&found, tip), "{state:?}, {label:?}: {found:?}");
+            }
+        }
+    }
+
+    #[test]
     fn keyboard_seek_shows_the_popup_for_a_second() {
         use crate::audio::PlayerState;
         use std::sync::atomic::Ordering;

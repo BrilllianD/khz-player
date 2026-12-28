@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Tooltips of the LIB, PL and EQ buttons with their keys; the empty playlist names F1, the list of
+  all keys.
+
 ## 0.7.1 — 2026-12-28
 
 - The library no longer squeezes the player: it can be at most as wide as leaves the player 560
