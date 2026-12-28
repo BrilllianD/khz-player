@@ -22,3 +22,11 @@ why: no new dependency, and a failed start can be shown as a toast
 evidence: inferred: webbrowser is not in Cargo.lock
 result: open
 
+## 2026-12-28T08:10:52Z — Bronnikov Aleksandr
+
+phase: -
+decision: The version in the title strip is a click-only area over the strip's drag area, not a button or a click-and-drag widget
+why: egui then gives the click to the version and the drag to the strip, so a press is either a click or a window move; no signature changes
+evidence: inferred: egui 0.36.2 hit_test_on_close returns both widgets; interact starts the drag only when is_decidedly_dragging
+result: open
+
