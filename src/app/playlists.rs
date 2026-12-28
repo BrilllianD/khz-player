@@ -878,7 +878,11 @@ pub(super) fn cycled(active: usize, len: usize, forward: bool) -> usize {
 
 #[cfg(test)]
 mod tests {
+    use super::super::persist::save_lists;
     use super::*;
+    use crate::download::DownloadEvent;
+    use crossbeam_channel::Sender;
+    use std::collections::VecDeque;
 
     #[test]
     fn default_playlist_is_dirty_and_empty() {
@@ -2529,5 +2533,633 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// What the key check's model says a held number means.
+    #[derive(Debug, Clone, Copy)]
+    enum Aim {
+        List(u32),
+        /// The list of this serial number was deleted under the request.
+        Dropped(u32),
+    }
+
+    #[derive(Clone)]
+    struct ModelList {
+        uid: u32,
+        name: String,
+        rows: HashSet<PathBuf>,
+    }
+
+    enum ModelEntry {
+        Rows {
+            uid: u32,
+            rows: Vec<PathBuf>,
+        },
+        List {
+            at: usize,
+            list: ModelList,
+            stand_in: bool,
+            was_playing: bool,
+            id: Option<i64>,
+        },
+    }
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum DownloadIs {
+        Waiting,
+        Running,
+        Failed,
+        Done,
+    }
+
+    struct ModelDownload {
+        id: u64,
+        aim: Aim,
+        is: DownloadIs,
+    }
+
+    /// How often the key check met the cases it has to meet.
+    #[derive(Debug, Default)]
+    struct Met {
+        stand_in_replaced: u32,
+        stand_in_kept_for_a_track: u32,
+        stand_in_kept_for_a_target: u32,
+        playing_list_undone: u32,
+        name_taken: u32,
+        empty_list_deleted: u32,
+        oldest_pushed_out: u32,
+        dropped_add_after_undo: u32,
+        dropped_download_after_undo: u32,
+        database_number_reused: u32,
+    }
+
+    /// Printed when a run of the key check panics, in its own checks or in the player.
+    struct Trace {
+        seed: u64,
+        step: usize,
+        ops: VecDeque<String>,
+    }
+
+    impl Drop for Trace {
+        fn drop(&mut self) {
+            if std::thread::panicking() {
+                eprintln!(
+                    "seed {}, step {}, last operations: {:#?}",
+                    self.seed, self.step, self.ops
+                );
+            }
+        }
+    }
+
+    /// The lists and every held number of them, by serial number instead of by place.
+    struct Model {
+        lists: Vec<ModelList>,
+        entries: VecDeque<ModelEntry>,
+        active: u32,
+        playing: u32,
+        add_job: Option<(Sender<AddEvent>, Aim)>,
+        add_queue: VecDeque<Aim>,
+        checks: Vec<(Sender<DeadPaths>, u32)>,
+        downloads: Vec<ModelDownload>,
+        waiting: VecDeque<u64>,
+        /// Serial numbers of lists and of rows: each is used once.
+        last: u32,
+        last_deleted: Option<String>,
+    }
+
+    impl Model {
+        fn next(&mut self) -> u32 {
+            self.last += 1;
+            self.last
+        }
+
+        fn path(&mut self) -> PathBuf {
+            PathBuf::from(format!("/m/{}", self.next()))
+        }
+
+        fn list(&mut self, uid: u32) -> &mut ModelList {
+            self.lists.iter_mut().find(|l| l.uid == uid).unwrap()
+        }
+
+        fn has(&self, uid: u32) -> bool {
+            self.lists.iter().any(|l| l.uid == uid)
+        }
+
+        fn push(&mut self, entry: ModelEntry, met: &mut Met) {
+            self.entries.push_back(entry);
+            if self.entries.len() > UNDO_DEPTH {
+                self.entries.pop_front();
+                met.oldest_pushed_out += 1;
+            }
+        }
+
+        /// Whether anything may still deliver to list `uid`.
+        fn targeted(&self, uid: u32) -> bool {
+            let aims = |a: &Aim| matches!(a, Aim::List(u) if *u == uid);
+            self.add_job.as_ref().is_some_and(|(_, a)| aims(a))
+                || self.add_queue.iter().any(aims)
+                || self.checks.iter().any(|(_, u)| *u == uid)
+                || self
+                    .downloads
+                    .iter()
+                    .any(|d| d.is != DownloadIs::Done && aims(&d.aim))
+        }
+
+        fn start_next_download(&mut self) {
+            if self.downloads.iter().any(|d| d.is == DownloadIs::Running) {
+                return;
+            }
+            if let Some(id) = self.waiting.pop_front() {
+                let next = self.downloads.iter_mut().find(|d| d.id == id).unwrap();
+                next.is = DownloadIs::Running;
+            }
+        }
+
+        /// The name a list that asked for `want` got: `want`, with a number only when taken.
+        fn check_name(&self, got: &str, want: &str, met: &mut Met) {
+            let taken = |n: &str| self.lists.iter().any(|l| l.name == n);
+            if !taken(want) {
+                assert_eq!(got, want);
+                return;
+            }
+            met.name_taken += 1;
+            let number = got
+                .strip_prefix(want)
+                .and_then(|rest| rest.strip_prefix(' '))
+                .and_then(|n| n.parse::<u32>().ok());
+            assert!(
+                number.is_some_and(|n| n >= 2) && !taken(got),
+                "{got} for the taken name {want}"
+            );
+        }
+
+        fn delete(&mut self, app: &mut App, at: usize, met: &mut Met) {
+            let id = app.playlists[at].id;
+            app.delete_playlist(at);
+            let list = self.lists.remove(at);
+            let gone = list.uid;
+            let stand_in = self.lists.is_empty();
+            if stand_in {
+                let uid = self.next();
+                self.lists.push(ModelList {
+                    uid,
+                    name: "Default".into(),
+                    rows: HashSet::new(),
+                });
+            }
+            let drop_aim = |a: &mut Aim| {
+                if matches!(a, Aim::List(u) if *u == gone) {
+                    *a = Aim::Dropped(gone);
+                }
+            };
+            if let Some((_, aim)) = &mut self.add_job {
+                drop_aim(aim);
+            }
+            self.add_queue.iter_mut().for_each(drop_aim);
+            self.downloads.iter_mut().for_each(|d| drop_aim(&mut d.aim));
+            self.checks.retain(|(_, u)| *u != gone);
+            // The place of the deleted list, or the last one when it was the last tab.
+            let shown = self.lists[at.min(self.lists.len() - 1)].uid;
+            if self.active == gone {
+                self.active = shown;
+            }
+            let was_playing = self.playing == gone;
+            if was_playing {
+                self.playing = self.active;
+            }
+            met.empty_list_deleted += u32::from(list.rows.is_empty());
+            self.last_deleted = Some(list.name.clone());
+            let entry = ModelEntry::List {
+                at,
+                list,
+                stand_in,
+                was_playing,
+                id,
+            };
+            self.push(entry, met);
+        }
+
+        /// Undoes once; true when a list came back.
+        fn undo(&mut self, app: &mut App, met: &mut Met) -> bool {
+            let entry = self.entries.pop_back();
+            if let Some(ModelEntry::List { id: Some(id), .. }) = &entry {
+                let reused = app.playlists.iter().any(|p| p.id == Some(*id));
+                met.database_number_reused += u32::from(reused);
+            }
+            app.undo_removal();
+            match entry {
+                None => false,
+                Some(ModelEntry::Rows { uid, rows }) => {
+                    self.list(uid).rows.extend(rows);
+                    self.active = uid;
+                    false
+                }
+                Some(ModelEntry::List {
+                    at,
+                    mut list,
+                    stand_in,
+                    was_playing,
+                    ..
+                }) => {
+                    if stand_in {
+                        let first = &self.lists[0];
+                        let unused = first.rows.is_empty() && first.name == "Default";
+                        let targeted = self.targeted(first.uid);
+                        if unused && !targeted {
+                            let first = self.lists.remove(0);
+                            if self.playing == first.uid {
+                                self.playing = list.uid;
+                            }
+                            met.stand_in_replaced += 1;
+                        } else if unused {
+                            met.stand_in_kept_for_a_target += 1;
+                        } else {
+                            met.stand_in_kept_for_a_track += 1;
+                        }
+                    }
+                    let got = app.playlists[at].name.clone();
+                    self.check_name(&got, &list.name, met);
+                    list.name = got;
+                    self.active = list.uid;
+                    met.playing_list_undone += u32::from(was_playing);
+                    self.lists.insert(at, list);
+                    true
+                }
+            }
+        }
+
+        /// Every list and held number of `app` is the one the model means.
+        fn compare(&self, app: &App) {
+            let got: Vec<(&str, HashSet<PathBuf>)> = app
+                .playlists
+                .iter()
+                .map(|p| {
+                    let rows = p.tracks.iter().map(|t| t.path.clone()).collect();
+                    (p.name.as_str(), rows)
+                })
+                .collect();
+            let want: Vec<(&str, HashSet<PathBuf>)> = self
+                .lists
+                .iter()
+                .map(|l| (l.name.as_str(), l.rows.clone()))
+                .collect();
+            assert_eq!(got, want, "lists");
+            let names: HashSet<&str> = want.iter().map(|(n, _)| *n).collect();
+            assert_eq!(names.len(), want.len(), "names differ");
+            assert_eq!(self.lists[app.active].uid, self.active, "active");
+            assert_eq!(self.lists[app.playing_list].uid, self.playing, "playing");
+            let meant = |got: AddTarget, want: Aim, what: &str| match (got, want) {
+                (AddTarget::List(i), Aim::List(u)) => assert_eq!(self.lists[i].uid, u, "{what}"),
+                (AddTarget::Dropped, Aim::Dropped(_)) => {}
+                _ => panic!("{what}: {got:?}, meant {want:?}"),
+            };
+            assert_eq!(app.add_job.is_some(), self.add_job.is_some(), "running add");
+            if let (Some(j), Some((_, aim))) = (&app.add_job, &self.add_job) {
+                meant(j.target, *aim, "running add");
+            }
+            assert_eq!(app.add_queue.len(), self.add_queue.len(), "queued adds");
+            for (r, aim) in app.add_queue.iter().zip(&self.add_queue) {
+                meant(r.target, *aim, "queued add");
+            }
+            assert_eq!(app.dead_checks.len(), self.checks.len(), "checks");
+            for (c, (_, uid)) in app.dead_checks.iter().zip(&self.checks) {
+                meant(c.target, Aim::List(*uid), "check");
+            }
+            assert_eq!(app.downloads().len(), self.downloads.len(), "downloads");
+            for d in &self.downloads {
+                meant(app.dl.queue.target(d.id).unwrap(), d.aim, "download");
+            }
+            assert_eq!(app.removals.len(), self.entries.len(), "entries");
+        }
+    }
+
+    /// The database holds the lists of `app`, in their order, with their names and paths.
+    fn assert_stored(app: &App) {
+        let stored = db::load_playlists(app.db.as_ref().unwrap()).unwrap();
+        let but_ids = |lists: &[Playlist]| -> Vec<(String, Vec<PathBuf>)> {
+            saved(lists).into_iter().map(|(_, n, p)| (n, p)).collect()
+        };
+        assert_eq!(but_ids(&stored), but_ids(&app.playlists), "stored");
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    enum Op {
+        NewList,
+        AddRows,
+        Delete,
+        RemoveRows,
+        Show,
+        Play,
+        StartAdd,
+        NextAdd,
+        DeliverAdd,
+        StartCheck,
+        ReportCheck,
+        StartDownload,
+        DeliverFile,
+        EndDownload,
+        Retry,
+        Save,
+        Undo,
+    }
+
+    /// Each operation with its weight.
+    const OPS: [(Op, u32); 17] = [
+        (Op::NewList, 9),
+        (Op::AddRows, 9),
+        (Op::Delete, 16),
+        (Op::RemoveRows, 14),
+        (Op::Show, 4),
+        (Op::Play, 4),
+        (Op::StartAdd, 5),
+        (Op::NextAdd, 3),
+        (Op::DeliverAdd, 6),
+        (Op::StartCheck, 4),
+        (Op::ReportCheck, 4),
+        (Op::StartDownload, 4),
+        (Op::DeliverFile, 6),
+        (Op::EndDownload, 4),
+        (Op::Retry, 2),
+        (Op::Save, 8),
+        (Op::Undo, 13),
+    ];
+
+    /// Random edits and undos: after each one every held list number names the list it named
+    /// before, and what an undo or a save wrote loads back as the same lists.
+    #[test]
+    fn key_check_list_numbers_after_undo() {
+        use rand::{Rng, SeedableRng, rngs::StdRng};
+
+        const SEEDS: u64 = 100;
+        const STEPS: usize = 160;
+        let folder = crate::config::test_dir("app-key-check");
+        let total: u32 = OPS.iter().map(|(_, w)| w).sum();
+        let mut met = Met::default();
+        for seed in 0..SEEDS {
+            let mut rng = StdRng::seed_from_u64(seed);
+            let mut cfg = Config::default();
+            cfg.download.folder = Some(folder.clone());
+            let (mut app, _ports) = App::for_test(cfg, Some(db::open_memory().unwrap()));
+            let mut m = Model {
+                lists: vec![ModelList {
+                    uid: 0,
+                    name: "Default".into(),
+                    rows: HashSet::new(),
+                }],
+                entries: VecDeque::new(),
+                active: 0,
+                playing: 0,
+                add_job: None,
+                add_queue: VecDeque::new(),
+                checks: Vec::new(),
+                downloads: Vec::new(),
+                waiting: VecDeque::new(),
+                last: 0,
+                last_deleted: None,
+            };
+            let mut trace = Trace {
+                seed,
+                step: 0,
+                ops: VecDeque::new(),
+            };
+            for step in 0..STEPS {
+                let mut pick = rng.random_range(0..total);
+                let op = OPS
+                    .iter()
+                    .find(|(_, w)| {
+                        let here = pick < *w;
+                        pick = pick.wrapping_sub(*w);
+                        here
+                    })
+                    .unwrap()
+                    .0;
+                let at = rng.random_range(0..app.playlists.len());
+                trace.step = step;
+                trace.ops.push_back(format!("{op:?} (list {at})"));
+                if trace.ops.len() > 10 {
+                    trace.ops.pop_front();
+                }
+                match op {
+                    Op::NewList => {
+                        let want = match &m.last_deleted {
+                            Some(name) if rng.random_bool(0.4) => name.clone(),
+                            _ => format!("P{}", m.next()),
+                        };
+                        app.new_playlist(want.clone());
+                        let got = app.playlists.last().unwrap().name.clone();
+                        m.check_name(&got, &want, &mut met);
+                        let uid = m.next();
+                        m.lists.push(ModelList {
+                            uid,
+                            name: got,
+                            rows: HashSet::new(),
+                        });
+                        m.active = uid;
+                    }
+                    Op::AddRows => {
+                        let rows: Vec<PathBuf> =
+                            (0..rng.random_range(1..4)).map(|_| m.path()).collect();
+                        m.lists[at].rows.extend(rows.clone());
+                        let tracks = rows.into_iter().map(Track::from_path);
+                        app.edit_playlist(at, |p| p.add(tracks));
+                    }
+                    Op::Delete => m.delete(&mut app, at, &mut met),
+                    Op::RemoveRows => {
+                        let len = app.playlists[at].len();
+                        let picked: std::collections::BTreeSet<usize> =
+                            (0..len).filter(|_| rng.random_bool(0.4)).collect();
+                        if !picked.is_empty() {
+                            let tracks = &app.playlists[at].tracks;
+                            let rows: Vec<PathBuf> =
+                                picked.iter().map(|&i| tracks[i].path.clone()).collect();
+                            for row in &rows {
+                                m.lists[at].rows.remove(row);
+                            }
+                            app.playlists[at].selected = picked;
+                            app.remove_rows(at, Playlist::remove_selected);
+                            let uid = m.lists[at].uid;
+                            m.push(ModelEntry::Rows { uid, rows }, &mut met);
+                        }
+                    }
+                    Op::Show => {
+                        app.active = at;
+                        m.active = m.lists[at].uid;
+                    }
+                    Op::Play => {
+                        app.playing_list = at;
+                        m.playing = m.lists[at].uid;
+                    }
+                    Op::StartAdd => {
+                        let aim = Aim::List(m.lists[at].uid);
+                        if app.add_job.is_none() {
+                            let (tx, job) = job::fake();
+                            app.add_job = Some(add_job(job, at));
+                            m.add_job = Some((tx, aim));
+                        } else {
+                            app.add_queue.push_back(AddRequest {
+                                paths: Vec::new(),
+                                target: AddTarget::List(at),
+                                play: false,
+                            });
+                            m.add_queue.push_back(aim);
+                        }
+                    }
+                    // The running add ends and the next one starts, without the thread that
+                    // `start_next_add` would give it.
+                    Op::NextAdd => {
+                        app.add_job = app.add_queue.pop_front().map(|r| {
+                            let (tx, job) = job::fake();
+                            m.add_job = Some((tx, m.add_queue.pop_front().unwrap()));
+                            AddJob {
+                                target: r.target,
+                                ..add_job(job, 0)
+                            }
+                        });
+                        if app.add_job.is_none() {
+                            m.add_job = None;
+                        }
+                    }
+                    Op::DeliverAdd => {
+                        let row = m.path();
+                        if let Some((tx, aim)) = &m.add_job {
+                            let (tx, aim) = (tx.clone(), *aim);
+                            match aim {
+                                Aim::List(uid) => {
+                                    m.list(uid).rows.insert(row.clone());
+                                }
+                                Aim::Dropped(was) => {
+                                    met.dropped_add_after_undo += u32::from(m.has(was));
+                                }
+                            }
+                            tx.send(AddEvent::Tracks(vec![Track::from_path(row)]))
+                                .unwrap();
+                            app.handle_add_events();
+                        }
+                    }
+                    Op::StartCheck => {
+                        let (tx, job) = job::fake();
+                        let target = AddTarget::List(at);
+                        app.dead_checks.push(DeadCheck { job, target });
+                        m.checks.push((tx, m.lists[at].uid));
+                    }
+                    Op::ReportCheck => {
+                        if !m.checks.is_empty() {
+                            let (tx, uid) = m.checks.remove(rng.random_range(0..m.checks.len()));
+                            let list = m.lists.iter().position(|l| l.uid == uid).unwrap();
+                            // In row order, so that a seed repeats.
+                            let dead: Vec<PathBuf> = app.playlists[list]
+                                .tracks
+                                .iter()
+                                .filter(|_| rng.random_bool(0.3))
+                                .map(|t| t.path.clone())
+                                .collect();
+                            for row in &dead {
+                                m.lists[list].rows.remove(row);
+                            }
+                            tx.send(DeadPaths(dead.iter().cloned().collect())).unwrap();
+                            app.handle_dead_events();
+                            if !dead.is_empty() {
+                                m.push(ModelEntry::Rows { uid, rows: dead }, &mut met);
+                            }
+                        }
+                    }
+                    Op::StartDownload => {
+                        app.active = at;
+                        m.active = m.lists[at].uid;
+                        app.start_download("https://e/x", false);
+                        let id = app.downloads().last().unwrap().id;
+                        m.downloads.push(ModelDownload {
+                            id,
+                            aim: Aim::List(m.active),
+                            is: DownloadIs::Waiting,
+                        });
+                        m.waiting.push_back(id);
+                        m.start_next_download();
+                    }
+                    Op::DeliverFile => {
+                        let row = m.path();
+                        let running = m.downloads.iter_mut().find(|d| d.is == DownloadIs::Running);
+                        if let Some(d) = running {
+                            // A deleted target: the files go to the shown list, said once.
+                            let (uid, told) = match d.aim {
+                                Aim::List(uid) => (uid, 0),
+                                Aim::Dropped(was) => {
+                                    d.aim = Aim::List(m.active);
+                                    let after = m.lists.iter().any(|l| l.uid == was);
+                                    met.dropped_download_after_undo += u32::from(after);
+                                    (m.active, 1)
+                                }
+                            };
+                            m.list(uid).rows.insert(row.clone());
+                            let notices = |app: &App| {
+                                let toasts = app.ui.toasts.iter();
+                                toasts
+                                    .filter(|t| t.0 == super::super::downloads::DOWNLOAD_LIST_GONE)
+                                    .count()
+                            };
+                            let before = notices(&app);
+                            let file = DownloadEvent::File {
+                                path: row,
+                                track: None,
+                            };
+                            app.dl.started.last().unwrap().tx.send(file).unwrap();
+                            app.handle_download_events();
+                            assert_eq!(notices(&app) - before, told, "notices");
+                        }
+                    }
+                    Op::EndDownload => {
+                        let running = m.downloads.iter_mut().find(|d| d.is == DownloadIs::Running);
+                        if let Some(d) = running {
+                            let end = if rng.random_bool(0.5) {
+                                d.is = DownloadIs::Failed;
+                                DownloadEvent::Failed("no".into())
+                            } else {
+                                d.is = DownloadIs::Done;
+                                DownloadEvent::Done { files: Vec::new() }
+                            };
+                            app.dl.started.last().unwrap().tx.send(end).unwrap();
+                            app.handle_download_events();
+                            m.start_next_download();
+                        }
+                    }
+                    Op::Retry => {
+                        let failed = m.downloads.iter_mut().find(|d| d.is == DownloadIs::Failed);
+                        if let Some(d) = failed {
+                            d.is = DownloadIs::Waiting;
+                            let id = d.id;
+                            app.retry_download(id);
+                            m.waiting.push_back(id);
+                            m.start_next_download();
+                        }
+                    }
+                    Op::Save => {
+                        let (_, error) = save_lists(app.db.as_mut(), true, &mut app.playlists);
+                        assert_eq!(error, None);
+                        assert_stored(&app);
+                    }
+                    Op::Undo => {
+                        // A list is saved by its undo, rows with the next save.
+                        if m.undo(&mut app, &mut met) {
+                            assert_stored(&app);
+                        }
+                    }
+                }
+                m.compare(&app);
+            }
+        }
+        let counts = [
+            met.stand_in_replaced,
+            met.stand_in_kept_for_a_track,
+            met.stand_in_kept_for_a_target,
+            met.playing_list_undone,
+            met.name_taken,
+            met.empty_list_deleted,
+            met.oldest_pushed_out,
+            met.dropped_add_after_undo,
+            met.dropped_download_after_undo,
+            met.database_number_reused,
+        ];
+        assert!(counts.iter().all(|&n| n >= 5), "{met:#?}");
+        std::fs::remove_dir_all(&folder).unwrap();
     }
 }
