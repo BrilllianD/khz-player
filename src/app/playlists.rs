@@ -368,6 +368,8 @@ impl App {
             return;
         }
         let p = self.playlists.remove(idx);
+        // An unsaved list is known by its place, so the next one would take over the effect.
+        self.ui.row_motion = Motion::default();
         let failed = match (&self.db, p.id) {
             (Some(db), Some(id)) => db::delete_playlist(db, id).err(),
             _ => None,
@@ -1558,6 +1560,21 @@ mod tests {
         let mut app = setup(true);
         app.remove_selected();
         app.undo_removal();
+        assert!(!app.ui.row_motion.due);
+
+        // A report that comes while the Clear question is open leaves the question.
+        let mut app = setup(true);
+        app.request_confirm(Confirm::ClearPlaylist(0));
+        app.remove_missing_files(0);
+        wait_dead(&mut app);
+        assert_eq!(app.playlists[0].len(), 2);
+        assert!(app.ui.row_motion.due);
+        assert_eq!(app.ui.modals.confirm, Some(Confirm::ClearPlaylist(0)));
+
+        let mut app = setup(false);
+        app.remove_missing_files(0);
+        wait_dead(&mut app);
+        assert_eq!(app.playlists[0].len(), 2);
         assert!(!app.ui.row_motion.due);
 
         let mut app = setup(false);

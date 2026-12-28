@@ -61,14 +61,21 @@ pub struct Fade {
 
 impl Fade {
     /// The effect of removing `removed` (old index and track, ascending) from the list shown as
-    /// `before`, which has `n` rows now. `None` when nothing in view changes.
-    pub fn new(now: f64, before: View, n: usize, removed: &[(usize, Track)]) -> Option<Self> {
+    /// `before`, which has `n` rows now in a list `height` high: a footer that shrinks with the
+    /// removal makes it higher than `before`. `None` when nothing in view changes.
+    pub fn new(
+        now: f64,
+        before: View,
+        height: f32,
+        n: usize,
+        removed: &[(usize, Track)],
+    ) -> Option<Self> {
         let h = before.row_h;
         let first = (before.top / h).floor() as usize;
         let end = ((before.top + before.height) / h).ceil() as usize;
         let a = removed.partition_point(|r| r.0 < first);
         let b = removed.partition_point(|r| r.0 < end);
-        let top = before.top.min((n as f32 * h - before.height).max(0.0));
+        let top = before.top.min((n as f32 * h - height).max(0.0));
         let mut base = a as f32 * h + top - before.top;
         let far = base > before.height + h;
         let ghosts: Vec<Ghost> = if far {
@@ -88,7 +95,11 @@ impl Fade {
         }
         Some(Self {
             start: now,
-            after: View { top, ..before },
+            after: View {
+                top,
+                height,
+                ..before
+            },
             n,
             ghosts,
             base,
@@ -178,7 +189,7 @@ mod tests {
     #[track_caller]
     fn check(case: &str, old: usize, top: f32, gone: &[usize]) {
         let n = old - gone.len();
-        let fade = Fade::new(1.0, view(top), n, &removed(gone))
+        let fade = Fade::new(1.0, view(top), HEIGHT, n, &removed(gone))
             .unwrap_or_else(|| panic!("{case}: no effect"));
         let top_after = top.min((n as f32 * H - HEIGHT).max(0.0));
         assert_eq!(fade.top(), top_after, "{case}");
@@ -260,13 +271,20 @@ mod tests {
     fn far_beyond_one_view_and_a_row() {
         let top = 500.0 * H;
         // `HEIGHT + H` is 11.5 rows.
-        let near = Fade::new(0.0, view(top), 989, &removed(&(0..11).collect::<Vec<_>>())).unwrap();
+        let near = Fade::new(
+            0.0,
+            view(top),
+            HEIGHT,
+            989,
+            &removed(&(0..11).collect::<Vec<_>>()),
+        )
+        .unwrap();
         assert!(!near.far);
         assert_eq!(near.shift(600, 1.0), 11.0 * H);
         assert_eq!(near.opacity(1.0), 1.0);
 
         let gone: Vec<usize> = (0..12).chain([501, 502]).collect();
-        let far = Fade::new(0.0, view(top), 986, &removed(&gone)).unwrap();
+        let far = Fade::new(0.0, view(top), HEIGHT, 986, &removed(&gone)).unwrap();
         assert!(far.far);
         assert_eq!(far.ghosts(1.0).count(), 0);
         assert_eq!(far.shift(600, 1.0), 0.0);
@@ -277,12 +295,12 @@ mod tests {
 
     #[test]
     fn no_effect_when_nothing_in_view_changes() {
-        assert!(Fade::new(0.0, view(0.0), 198, &removed(&[50, 199])).is_none());
+        assert!(Fade::new(0.0, view(0.0), HEIGHT, 198, &removed(&[50, 199])).is_none());
     }
 
     #[test]
     fn over_after_the_motion_or_in_another_view() {
-        let fade = Fade::new(1.0, view(0.0), 199, &removed(&[3])).unwrap();
+        let fade = Fade::new(1.0, view(0.0), HEIGHT, 199, &removed(&[3])).unwrap();
         let same = view(0.0);
         assert_eq!(fade.left(1.0, same), Some(1.0));
         assert_eq!(fade.left(1.0 + MOTION / 2.0, same), Some(0.25));

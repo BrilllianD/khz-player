@@ -757,6 +757,8 @@ impl App {
                 self.cfg.show_playlist = !self.cfg.show_playlist;
                 if !self.cfg.show_playlist {
                     self.ui.playlist_focus = false;
+                    // Or an effect not yet painted would start when the list is shown again.
+                    self.ui.row_motion = Default::default();
                 }
                 self.resize_window(ctx);
             }

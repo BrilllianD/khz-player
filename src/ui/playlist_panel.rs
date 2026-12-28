@@ -503,7 +503,7 @@ fn rows(app: &mut App, ui: &mut Ui) {
             height,
             row_h,
         };
-        fade = Fade::new(now, before, n, &removed.rows);
+        fade = Fade::new(now, before, ui.available_height(), n, &removed.rows);
         starting = fade.is_some();
     }
     let left = fade.as_ref().and_then(|f| {
@@ -3040,6 +3040,15 @@ mod tests {
         tracks
     }
 
+    /// `numbered`, each four minutes long.
+    fn minutes(n: usize) -> Vec<Track> {
+        let mut tracks = numbered(n);
+        for t in &mut tracks {
+            t.duration_ms = Some(240_000);
+        }
+        tracks
+    }
+
     /// Stored list height of one panel of `size` points, settled.
     fn list_height(app: &mut App, ctx: &egui::Context, size: egui::Vec2) -> f32 {
         frames(app, ctx, size, 3).drop_without_applying_deltas();
@@ -3795,7 +3804,6 @@ mod tests {
         }
     }
 
-    // Size 12 only: its footer keeps one row, so no removal changes the height of the list.
     #[test]
     fn an_idle_list_asks_for_no_repaint() {
         for state in [PlayerState::Stopped, PlayerState::Playing] {
@@ -3812,16 +3820,34 @@ mod tests {
             halfway(&mut normal, [3], &case);
             assert_sleeps(&mut normal, &case);
 
-            let case = format!("far, {state:?}");
-            let mut far = rig(1000);
-            far.scroll(500, ScrollMode::Nearest);
-            halfway(&mut far, 0..300, &case);
-            assert_sleeps(&mut far, &case);
+            // At 16 and 24 the footer of these lists has two rows until most of them is gone.
+            for size in [12.0, 16.0, 24.0] {
+                let rig = |rows: usize| {
+                    let mut rig = Rig::new(rows, size, 1.0);
+                    rig.app.playlists[0].tracks = minutes(rows);
+                    now_playing(&mut rig, 1, state);
+                    rig.settle();
+                    assert_eq!(rig.delay, std::time::Duration::MAX, "{state:?}, {size}");
+                    rig
+                };
 
-            let case = format!("emptied, {state:?}");
-            let mut emptied = rig(200);
-            halfway(&mut emptied, 0..200, &case);
-            assert_sleeps(&mut emptied, &case);
+                let case = format!("far, {size}, {state:?}");
+                let mut far = rig(1000);
+                far.app.ui.scroll_to = Some((500, ScrollMode::Nearest));
+                far.settle();
+                halfway(&mut far, 0..300, &case);
+                assert_sleeps(&mut far, &case);
+
+                let case = format!("most, {size}, {state:?}");
+                let mut most = rig(200);
+                halfway(&mut most, 3..200, &case);
+                assert_sleeps(&mut most, &case);
+
+                let case = format!("emptied, {size}, {state:?}");
+                let mut emptied = rig(200);
+                halfway(&mut emptied, 0..200, &case);
+                assert_sleeps(&mut emptied, &case);
+            }
 
             for cut in ["undo", "tab", "text", "switch"] {
                 let case = format!("cut by {cut}, {state:?}");
@@ -3884,13 +3910,20 @@ mod tests {
         }
     }
 
-    // Size 12 only, as above.
     #[test]
     fn long_lists_cost_the_same() {
-        let h = band(12.0);
+        for size in [12.0, 16.0, 24.0] {
+            costs_at(size);
+        }
+    }
+
+    fn costs_at(size: f32) {
+        let h = band(size);
         // Scrolled by part of a row, the pointer away.
         let scrolled = |rows: usize| {
-            let mut rig = Rig::new(rows, 12.0, 1.0);
+            let mut rig = Rig::new(rows, size, 1.0);
+            rig.app.playlists[0].tracks = minutes(rows);
+            rig.settle();
             rig.wheel(10.4 * h);
             rig.frame(vec![egui::Event::PointerGone]);
             rig.settle();
@@ -3915,12 +3948,15 @@ mod tests {
             let most = halfway_shapes(&mut rig, (third..rows - 40).collect());
             (offset, [rest, one, most])
         };
-        assert_eq!(run(100), run(10_000));
+        assert_eq!(run(100), run(10_000), "size {size}");
 
         let mut rig = scrolled(10_000);
         let rest = shapes(&mut rig);
         let half = halfway_shapes(&mut rig, (0..10_000).step_by(2).collect());
-        assert!(half <= 3 * rest, "{half} shapes, {rest} at rest");
+        assert!(
+            half <= 3 * rest,
+            "size {size}: {half} shapes, {rest} at rest"
+        );
     }
 
     /// Height of the middle of row `row` at rest.
@@ -4341,6 +4377,85 @@ mod tests {
             rig.remove([3]);
             rig.remove([4]);
             assert_at_rest(&mut rig, &format!("two removals, size {size}"));
+        }
+    }
+
+    // The lists are unsaved, so the one that moves up takes the id of the deleted one.
+    #[test]
+    fn a_deleted_list_passes_no_effect_to_the_next() {
+        for rows in [2, 300] {
+            let case = format!("{rows} rows next");
+            let mut rig = Rig::new(200, 12.0, 1.0);
+            let mut second = Playlist::new("Second");
+            second.tracks = numbered(rows);
+            rig.app.playlists.push(second);
+            rig.settle();
+            halfway(&mut rig, [3], &case);
+            rig.app.delete_playlist(0);
+            let found = names(&rig.frame(Vec::new()));
+            assert_eq!(gone(&rig, &found), Vec::<String>::new(), "{case}");
+            assert!(rig.app.ui.row_motion.fade.is_none(), "{case}");
+        }
+    }
+
+    // A report and the toggle key can come in one frame, before the panel is painted.
+    #[test]
+    fn a_hidden_playlist_keeps_no_effect_for_later() {
+        for painted in [false, true] {
+            let case = format!("painted {painted}");
+            let mut rig = Rig::new(200, 12.0, 1.0);
+            rig.remove([3]);
+            if painted {
+                rig.frame(Vec::new());
+                assert!(rig.app.ui.row_motion.fade.is_some(), "{case}");
+            }
+            let ctx = rig.ctx.clone();
+            rig.app.dispatch(&ctx, Action::TogglePlaylist);
+            assert!(!rig.app.cfg.show_playlist, "{case}");
+            hidden(&mut rig, 1);
+            rig.app.dispatch(&ctx, Action::TogglePlaylist);
+            assert_at_rest(&mut rig, &case);
+            assert!(rig.app.ui.row_motion.fade.is_none(), "{case}");
+            // The window resize asks for frames of its own first.
+            assert_sleeps(&mut rig, &case);
+        }
+    }
+
+    // At size 16 these 200 tracks of four minutes need two footer rows, and the few that stay
+    // need one: the list is taller from the first frame of the effect on.
+    #[test]
+    fn a_shrinking_footer_keeps_the_effect() {
+        for command in ["del", "crop", "clear"] {
+            let case = command.to_string();
+            let mut rig = Rig::new(200, 16.0, 1.0);
+            rig.app.playlists[0].tracks = minutes(200);
+            rig.settle();
+            // The painted list: an emptied one stores no view.
+            let height = rig.background().height();
+            let before = names(&rig.frame(Vec::new()));
+            match command {
+                "del" => rig.remove(3..200),
+                "crop" => {
+                    rig.app.playlists[0].selected = (0..3).collect();
+                    rig.app.remove_rows(0, Playlist::crop_selected);
+                }
+                _ => rig.app.clear_playlist(0),
+            }
+            let first = names(&rig.frame(Vec::new()));
+            let taller = rig.background().height();
+            assert!(taller > height + 10.0, "{case}: {height} {taller}");
+            assert!(rig.app.ui.row_motion.fade.is_some(), "{case}: no effect");
+            assert!(rig.delay <= FRAME, "{case}: {:?}", rig.delay);
+            // Kept rows and ghosts alike: everything in view is where it was.
+            for (name, y) in &before {
+                assert!(near(y_of(&first, name), *y), "{case}: {name} moved");
+            }
+            assert_eq!(first.len(), before.len(), "{case}: {first:?}");
+
+            // A height change on a later frame still ends it.
+            rig.panel = 460.0;
+            rig.frame(Vec::new());
+            assert!(rig.app.ui.row_motion.fade.is_none(), "{case}");
         }
     }
 
