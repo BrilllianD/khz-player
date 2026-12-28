@@ -1099,11 +1099,7 @@ mod tests {
         let cause = "[youtube] x: Read timed out";
         let row = q.rows().iter().find(|r| r.id == id).expect("row");
         assert_eq!(row.state, DownloadState::Failed(cause.into()));
-        assert!(
-            state_text(&row.state).contains(cause),
-            "state text shows the yt-dlp cause: {}",
-            state_text(&row.state)
-        );
+        assert_eq!(state_text(&row.state), "failed");
         assert!(
             details(row)
                 .iter()

@@ -14,6 +14,8 @@ const TITLE_W: f32 = 280.0;
 const STATE_W: f32 = 130.0;
 /// Greatest height of the body: the tool lines and the rows.
 const BODY_H: f32 = 352.0;
+/// Most lines of a failed row's reason.
+const REASON_ROWS: usize = 10;
 
 pub fn show(app: &mut App, ctx: &egui::Context) {
     if !app.ui.modals.jobs_open {
@@ -108,7 +110,7 @@ pub(crate) fn state_text(s: &DownloadState) -> String {
             (None, None) => "downloading".to_string(),
         },
         DownloadState::Done => "done".to_string(),
-        DownloadState::Failed(m) => format!("failed: {m}"),
+        DownloadState::Failed(_) => "failed".to_string(),
         DownloadState::Cancelled => "cancelled".to_string(),
     }
 }
@@ -189,7 +191,24 @@ pub(crate) fn details(r: &DownloadRow) -> Vec<(&'static str, String)> {
     out
 }
 
-/// One row: title, state and button; a progress line while running; a collapsible Details block.
+/// Why a row failed, wrapped over the full width; past `REASON_ROWS` it ends in "…" and the
+/// `Label` shows the whole text on hover.
+fn reason_ui(ui: &mut egui::Ui, reason: &str, theme: &crate::theme::Theme) {
+    let format = egui::TextFormat {
+        font_id: egui::TextStyle::Body.resolve(ui.style()),
+        color: theme.warn,
+        ..Default::default()
+    };
+    let mut job = egui::text::LayoutJob::single_section(reason.to_string(), format);
+    job.wrap.max_width = ui.available_width();
+    job.wrap.max_rows = REASON_ROWS;
+    // A galley, because a `Label` given the text would replace the wrap settings.
+    let galley = ui.painter().layout_job(job);
+    ui.add(egui::Label::new(galley));
+}
+
+/// One row: title, state and button; the address; why it failed; a progress line while running;
+/// a collapsible Details block.
 fn row_ui(ui: &mut egui::Ui, r: &DownloadRow, theme: &crate::theme::Theme) -> Option<RowButton> {
     let mut action = None;
     // Narrower cells in a narrow dialog; 68 points are left for the button and the gaps.
@@ -218,6 +237,15 @@ fn row_ui(ui: &mut egui::Ui, r: &DownloadRow, theme: &crate::theme::Theme) -> Op
             }
         }
     });
+
+    // A row without a title has the address above; the blank line keeps the height.
+    let address = if row_label(r) == r.url { " " } else { &r.url };
+    ui.add(egui::Label::new(RichText::new(address).color(theme.text_dim)).truncate());
+    if let DownloadState::Failed(m) = &r.state
+        && !m.trim().is_empty()
+    {
+        reason_ui(ui, m, theme);
+    }
 
     if let DownloadState::Running {
         percent,
@@ -350,10 +378,7 @@ mod tests {
             "retrying: Retrying (1/3)"
         );
         assert_eq!(state_text(&DownloadState::Done), "done");
-        assert_eq!(
-            state_text(&DownloadState::Failed("boom".into())),
-            "failed: boom"
-        );
+        assert_eq!(state_text(&DownloadState::Failed("boom".into())), "failed");
         assert_eq!(state_text(&DownloadState::Cancelled), "cancelled");
     }
 
@@ -476,6 +501,179 @@ mod tests {
         assert_eq!(l[2], ("mpv", "checking…".to_string(), true));
     }
 
+    /// The texts that `row_ui` paints for `r` in a dialog `width` wide, and the height it takes.
+    fn paint_row(r: &DownloadRow, width: f32) -> (Vec<egui::epaint::TextShape>, f32) {
+        fn texts(s: &egui::Shape, out: &mut Vec<egui::epaint::TextShape>) {
+            match s {
+                egui::Shape::Vec(v) => v.iter().for_each(|s| texts(s, out)),
+                egui::Shape::Text(t) => out.push(t.clone()),
+                _ => {}
+            }
+        }
+        let ctx = egui::Context::default();
+        let theme = crate::theme::Theme::winamp();
+        let (mut found, mut height) = (Vec::new(), 0.0);
+        // Three frames settle sizes.
+        for _ in 0..3 {
+            let out = ctx.run_ui(screen(), |ui| {
+                ui.set_width(width);
+                height = ui.scope(|ui| row_ui(ui, r, &theme)).response.rect.height();
+            });
+            found.clear();
+            out.shapes.iter().for_each(|c| texts(&c.shape, &mut found));
+            out.drop_without_applying_deltas();
+        }
+        (found, height)
+    }
+
+    fn screen() -> egui::RawInput {
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1200.0, 800.0),
+            )),
+            ..Default::default()
+        }
+    }
+
+    #[track_caller]
+    fn text<'a>(found: &'a [egui::epaint::TextShape], t: &str) -> &'a egui::epaint::TextShape {
+        let mut it = found.iter().filter(|s| s.galley.text() == t);
+        let first = it.next().unwrap_or_else(|| panic!("no text {t:?}"));
+        assert!(it.next().is_none(), "{t:?} painted twice");
+        first
+    }
+
+    #[test]
+    fn a_row_shows_title_then_address() {
+        let dim = crate::theme::Theme::winamp().text_dim;
+        let (found, _) = paint_row(&row(Some("Song")), 520.0);
+        let (title, url) = (text(&found, "Song"), text(&found, "https://x/y"));
+        assert!(title.pos.y < url.pos.y, "{} and {}", title.pos, url.pos);
+        assert_eq!(url.galley.job.sections[0].format.color, dim);
+
+        for title in [None, Some("  ")] {
+            let (found, _) = paint_row(&row(title), 520.0);
+            text(&found, "https://x/y");
+        }
+    }
+
+    #[test]
+    fn a_failed_row_shows_its_reason() {
+        let warn = crate::theme::Theme::winamp().warn;
+        // The warn texts of a row, without its state.
+        let reasons = |state: DownloadState| {
+            let mut r = row(Some("Song"));
+            r.state = state;
+            let (found, height) = paint_row(&r, 520.0);
+            let reasons: Vec<egui::epaint::TextShape> = found
+                .into_iter()
+                .filter(|s| s.galley.job.sections[0].format.color == warn)
+                .filter(|s| s.galley.text() != "failed")
+                .collect();
+            (reasons, height)
+        };
+
+        let long = "no such video ".repeat(15);
+        let (found, _) = reasons(DownloadState::Failed(long.clone()));
+        assert_eq!(found.len(), 1);
+        let galley = &found[0].galley;
+        assert_eq!(galley.text(), long);
+        assert!(galley.rows.len() > 1, "{} rows", galley.rows.len());
+        assert!(!galley.elided);
+        assert!(galley.size().x > STATE_W && galley.size().x <= 520.0);
+
+        let (found, _) = reasons(DownloadState::Failed("e".repeat(5000)));
+        assert_eq!(found[0].galley.rows.len(), 10);
+        assert!(found[0].galley.elided);
+
+        let (found, blank) = reasons(DownloadState::Failed("  ".into()));
+        assert!(found.is_empty());
+        let (found, cancelled) = reasons(DownloadState::Cancelled);
+        assert!(found.is_empty());
+        assert!((blank - cancelled).abs() < 0.01, "{blank} and {cancelled}");
+        for state in [DownloadState::Queued, DownloadState::Done] {
+            assert!(reasons(state).0.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_cut_reason_is_whole_in_one_tooltip() {
+        let reason = format!("{}the end", "e".repeat(5000));
+        let mut r = row(Some("Song"));
+        r.state = DownloadState::Failed(reason.clone());
+        let ctx = egui::Context::default();
+        let theme = crate::theme::Theme::winamp();
+        let at = egui::pos2(40.0, 60.0);
+        let mut whole = 0;
+        for i in 0..20 {
+            let mut input = screen();
+            input.time = Some(f64::from(i) * 0.2);
+            if i == 2 {
+                input.events = vec![egui::Event::PointerMoved(at)];
+            }
+            let out = ctx.run_ui(input, |ui| {
+                ui.set_width(520.0);
+                row_ui(ui, &r, &theme);
+            });
+            whole = out
+                .shapes
+                .iter()
+                .filter(|c| {
+                    matches!(&c.shape, egui::Shape::Text(t)
+                        if t.galley.text() == reason && !t.galley.elided)
+                })
+                .count();
+            out.drop_without_applying_deltas();
+        }
+        assert_eq!(whole, 1, "tooltips with the whole reason");
+    }
+
+    #[test]
+    fn a_running_row_keeps_its_height() {
+        let bare = DownloadState::Running {
+            percent: None,
+            stage: None,
+            downloaded: None,
+            total: None,
+            speed: None,
+            eta_secs: None,
+            retry: None,
+        };
+        let full = DownloadState::Running {
+            percent: Some(42.0),
+            stage: Some("Merger".into()),
+            downloaded: Some(1_610_612_736),
+            total: Some(2_147_483_648),
+            speed: Some(51234.5),
+            eta_secs: Some(65),
+            retry: None,
+        };
+        for width in [520.0, 308.0] {
+            let height = |title: Option<&str>, state: &DownloadState| {
+                let mut r = row(title);
+                r.state = state.clone();
+                paint_row(&r, width).1
+            };
+            let first = height(None, &bare);
+            for (what, h) in [
+                ("title", height(Some("Song"), &bare)),
+                ("blank title", height(Some("  "), &bare)),
+                (
+                    "stage",
+                    height(Some("Song"), &running(Some("Merger"), None)),
+                ),
+                (
+                    "retry",
+                    height(Some("Song"), &running(None, Some(&"r".repeat(300)))),
+                ),
+                ("progress", height(Some("Song"), &full)),
+            ] {
+                assert!((h - first).abs() < 0.01, "{what} at {width}: {h}, {first}");
+            }
+        }
+    }
+
     #[test]
     fn rows_fit_modal_width() {
         let ctx = egui::Context::default();
@@ -515,8 +713,9 @@ mod tests {
             (right, container_right)
         };
 
-        // (a) a failed row: a 500-char title and a 300-char cause.
+        // (a) a failed row: a 500-char title, a 300-char address and a 300-char cause.
         let mut failed = row(Some(&"t".repeat(500)));
+        failed.url = "u".repeat(300);
         failed.state = DownloadState::Failed("e".repeat(300));
         let mut title_w = 0.0;
         let mut draw = |ui: &mut egui::Ui| {
@@ -536,8 +735,9 @@ mod tests {
         );
         assert!(width < 520.0 || title_w > TITLE_W - 10.0, "{title_w}");
 
-        // (b) a running row with every field set and a 300-char retry text.
+        // (b) a running row with every field set, a 300-char address and retry text.
         let mut running_row = row(Some(&"t".repeat(500)));
+        running_row.url = "u".repeat(300);
         running_row.state = DownloadState::Running {
             percent: Some(42.0),
             stage: Some("Merger".into()),

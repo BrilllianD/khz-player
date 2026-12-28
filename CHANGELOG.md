@@ -21,6 +21,8 @@
 - A search button at the right of the playlist tabs opens Jump to file. When a search has more than
   the 200 hits the dialog lists, it says so, as in "200 of 1340 shown".
 - In a narrow window the list of equalizer presets no longer covers AUTO.
+- Downloads shows the title of a download first, its address below, and for a failed one the whole
+  reason.
 
 ## 0.7.1 — 2026-12-28
 
