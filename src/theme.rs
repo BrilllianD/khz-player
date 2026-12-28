@@ -26,8 +26,9 @@ pub struct Theme {
     pub peak: Color32,
     pub warn: Color32,
     pub dark: bool,
-    /// Rails of sliders and outlines of switches and of the seek, volume and balance bars:
-    /// `frame`, pushed only as far as `MARK_CONTRAST` on every ground they lie on needs.
+    /// Rails of sliders, outlines of switches and of the seek, volume and balance bars, and the
+    /// scroll bar handles of dialogs (`widgets::scroll_body`): `frame`, pushed only as far as
+    /// `MARK_CONTRAST` on every ground they lie on needs.
     pub control: Color32,
     /// Translucent tints painted over a list background: odd row, hovered row, current track.
     pub row_alt: Color32,

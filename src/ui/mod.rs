@@ -3191,6 +3191,67 @@ mod tests {
     }
 
     #[test]
+    fn a_key_on_the_search_button_only_opens_jump() {
+        let size = vec2(MAIN_W, 700.0);
+        use egui::{Key, Modifiers};
+        for (opener, modifiers) in [
+            (Key::Enter, Modifiers::NONE),
+            (Key::Enter, Modifiers::CTRL),
+            (Key::Space, Modifiers::NONE),
+        ] {
+            let at = format!("{modifiers:?} {opener:?}");
+            let press = |pressed| Event::Key {
+                key: opener,
+                physical_key: Some(opener),
+                pressed,
+                repeat: false,
+                modifiers,
+            };
+            let (mut app, ports) = App::for_test(Config::default(), None);
+            app.playlists[app.active].add(some_tracks(3));
+            app.playlists[app.active].current = Some(2);
+            let ctx = themed(&mut app, size, 1.0);
+            settle(&mut app, &ctx, size, Vec::new(), SETTLED);
+            let icon = icons(app.nerd_font).search;
+            let (_, icon_at) = settle(&mut app, &ctx, size, Vec::new(), 1)
+                .into_iter()
+                .find(|(t, _)| t == icon)
+                .expect("the search button is painted");
+            let on_button = |ctx: &egui::Context| {
+                ctx.memory(|m| m.focused())
+                    .and_then(|id| ctx.read_response(id))
+                    .is_some_and(|r| r.rect.contains(icon_at.center()))
+            };
+            for _ in 0..100 {
+                if on_button(&ctx) {
+                    break;
+                }
+                settle(
+                    &mut app,
+                    &ctx,
+                    size,
+                    vec![key(egui::Key::Tab, true, false)],
+                    2,
+                );
+            }
+            assert!(on_button(&ctx), "Tab reaches the button, {at}");
+            while ports.commands.try_recv().is_ok() {}
+
+            settle(&mut app, &ctx, size, vec![press(true)], 1);
+            settle(&mut app, &ctx, size, vec![press(false)], 2);
+            assert!(app.ui.modals.jump.is_some(), "the dialog is open, {at}");
+            assert!(ports.commands.try_recv().is_err(), "{at}");
+            assert_eq!(app.playlists[app.active].current, Some(2), "{at}");
+            assert_eq!(app.playlists[app.active].queue_pos(0), None, "{at}");
+
+            let enter = vec![key(egui::Key::Enter, true, false)];
+            settle(&mut app, &ctx, size, enter, 2);
+            assert!(app.ui.modals.jump.is_none(), "a later Enter chooses, {at}");
+            assert_eq!(app.playlists[app.active].current, Some(0), "{at}");
+        }
+    }
+
+    #[test]
     fn jump_hint_has_the_normal_size() {
         for size in [
             vec2(1000.0, 900.0),
@@ -3283,30 +3344,63 @@ mod tests {
 
     #[test]
     fn jump_pages_by_the_visible_rows() {
-        let size = vec2(MAIN_W, MAIN_H);
         for mono in [None, Some(20.0)] {
-            let (mut app, _ports) = strip_app(false, false, "window-jump-page-dl");
-            app.playlists[app.active].add(some_tracks(100));
-            let ctx = themed(&mut app, size, 1.0);
-            if let Some(points) = mono {
-                ctx.all_styles_mut(|s| {
-                    s.text_styles
-                        .insert(egui::TextStyle::Monospace, egui::FontId::monospace(points));
-                });
-            }
-            app.open_jump();
-            settle(&mut app, &ctx, size, Vec::new(), SETTLED);
+            // Over one row pitch of heights, so the list ends at every place in a row.
+            let mut gap_only = false;
+            let pitch_max = 32.0;
+            for extra in 0..32u8 {
+                let size = vec2(MAIN_W, MAIN_H + f32::from(extra));
+                let (mut app, _ports) = strip_app(false, false, "window-jump-page-dl");
+                app.playlists[app.active].add(some_tracks(100));
+                let ctx = themed(&mut app, size, 1.0);
+                if let Some(points) = mono {
+                    ctx.all_styles_mut(|s| {
+                        let font = egui::FontId::monospace(points);
+                        s.text_styles.insert(egui::TextStyle::Monospace, font);
+                    });
+                }
+                app.open_jump();
+                settle(&mut app, &ctx, size, Vec::new(), SETTLED);
 
-            let (first, clip, _) = galley(&mut app, &ctx, size, "1. 0");
-            let (second, ..) = galley(&mut app, &ctx, size, "2. 1");
-            let pitch = second.top() - first.top();
-            assert!(clip.height() < 360.0, "a low window: {clip:?}");
-            let page = (clip.height() / pitch) as usize;
-            let down = vec![key(egui::Key::PageDown, true, false)];
-            settle(&mut app, &ctx, size, down, 2);
-            let cursor = app.ui.modals.jump.as_ref().expect("still open").cursor;
-            let want = crate::playlist::Move::Page(1).target(Some(0), 100, page);
-            assert_eq!(Some(cursor), want, "page {page}, pitch {pitch}, {mono:?}");
+                let out = output(&mut app, &ctx, size);
+                let found = painted_texts(&out);
+                // The marked row is the one with a ground, as high as every row.
+                let text = rect_of(&found, "1. 0");
+                let marked = painted_rects(&out)
+                    .into_iter()
+                    .filter(|r| r.contains_rect(text))
+                    .min_by(|a, b| a.area().total_cmp(&b.area()))
+                    .expect("the marked row is painted");
+                assert!(
+                    marked.height() < pitch_max,
+                    "the row, not the list: {marked:?}"
+                );
+                out.drop_without_applying_deltas();
+                let (first, clip, _) = galley(&mut app, &ctx, size, "1. 0");
+                let (second, ..) = galley(&mut app, &ctx, size, "2. 1");
+                let pitch = second.top() - first.top();
+                assert!(pitch < pitch_max, "the heights cover a pitch: {pitch}");
+                assert!(clip.height() < 360.0, "a low window: {clip:?}");
+                let whole = found
+                    .iter()
+                    .filter(|(t, r)| {
+                        let row = (1..=100).any(|n| *t == format!("{n}. {}", n - 1));
+                        row && r.center().y + marked.height() / 2.0 <= clip.bottom() + 0.1
+                    })
+                    .count();
+                gap_only |= whole > (clip.height() / pitch) as usize;
+
+                let down = vec![key(egui::Key::PageDown, true, false)];
+                settle(&mut app, &ctx, size, down, 2);
+                let cursor = app.ui.modals.jump.as_ref().expect("still open").cursor;
+                let want = crate::playlist::Move::Page(1).target(Some(0), 100, whole);
+                let at = format!("{whole} rows of {pitch} in {clip:?}, {mono:?}");
+                assert_eq!(Some(cursor), want, "{at}");
+            }
+            assert!(
+                gap_only,
+                "a height with a last row and no gap below it, {mono:?}"
+            );
         }
     }
 

@@ -67,7 +67,13 @@ fn list_heights(ctx: &egui::Context, width: f32) -> (f32, f32) {
             galley.size().y
         };
         let (body_h, small_h) = (hint(TextStyle::Body), hint(TextStyle::Small));
-        (f.row_height(&font(TextStyle::Monospace)), body_h, small_h)
+        // The height of a laid out line, which egui rounds, unlike `row_height`.
+        let mono = f.layout_no_wrap(
+            "0".into(),
+            font(TextStyle::Monospace),
+            s.visuals.text_color(),
+        );
+        (mono.size().y, body_h, small_h)
     });
     let row_h = s
         .spacing
@@ -91,7 +97,9 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
 
     let width = 480f32.min(settings::room(ctx).x);
     let (list_h, pitch) = list_heights(ctx, width);
-    let page = ((list_h / pitch) as usize).max(1);
+    // No gap is needed below the last row in view.
+    let gap = ctx.global_style().spacing.item_spacing.y;
+    let page = (((list_h + gap) / pitch) as usize).max(1);
     let (up, down, page_up, page_down, first, last, ctrl_enter, enter) = ctx.input_mut(|i| {
         (
             i.consume_key(egui::Modifiers::NONE, Key::ArrowUp),
@@ -119,6 +127,8 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         }
     }
     jump.cursor = clamp_cursor(jump.cursor, &hits);
+    // In the opening frame Enter is the one that pressed a button to open the dialog.
+    let (ctrl_enter, enter) = (ctrl_enter && !jump.focus, enter && !jump.focus);
 
     let queue_pos: Vec<Option<usize>> = hits.iter().map(|&i| pl.queue_pos(i)).collect();
     let highlighted = row_at_cursor(&hits, jump.cursor);
