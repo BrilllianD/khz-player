@@ -351,6 +351,26 @@ mod tests {
         fn len(&self) -> usize {
             self.app.playlists[self.app.active].len()
         }
+
+        fn paths(&self) -> Vec<PathBuf> {
+            let pl = &self.app.playlists[self.app.active];
+            pl.tracks.iter().map(|t| t.path.clone()).collect()
+        }
+
+        /// The pointer moves to `pos` and stays there.
+        fn rest_pointer(&mut self, pos: Pos2) {
+            self.frame(vec![Event::PointerMoved(pos)]);
+            self.settle();
+        }
+    }
+
+    fn wheel(dy: f32) -> Event {
+        Event::MouseWheel {
+            unit: MouseWheelUnit::Point,
+            delta: vec2(0.0, dy),
+            phase: TouchPhase::Move,
+            modifiers: Modifiers::NONE,
+        }
     }
 
     fn key(modifiers: Modifiers, key: Key, pressed: bool) -> Event {
@@ -702,12 +722,7 @@ mod tests {
         let over = rect_of(&rig.settle(), "t01").left_center();
         rig.shift_f10();
         rig.frame(vec![Event::PointerMoved(over)]);
-        rig.frame(vec![Event::MouseWheel {
-            unit: MouseWheelUnit::Point,
-            delta: vec2(0.0, -600.0),
-            phase: TouchPhase::Move,
-            modifiers: Modifiers::NONE,
-        }]);
+        rig.frame(vec![wheel(-600.0)]);
         for _ in 0..3 {
             rig.settle();
         }
@@ -932,5 +947,147 @@ mod tests {
         assert!(!tree_menu(&found), "{found:?}");
         rig.keys(&[(Modifiers::NONE, Key::Space)]);
         assert_eq!(rig.actions, [Action::TogglePlay]);
+    }
+
+    /// Tracks are told by their number in the fixture, which a removal above does not change.
+    struct State {
+        name: &'static str,
+        len: usize,
+        cursor: usize,
+        selected: &'static [usize],
+        /// Rows removed from the top with Del just before the menu is asked for.
+        removed_above: usize,
+        /// Shift+F10 again while the menu is open.
+        again: bool,
+        /// What "Remove selected" of the menu must take.
+        hit: &'static [usize],
+    }
+
+    #[test]
+    fn keyboard_menu_hits_the_cursor_row() {
+        let plain = State {
+            name: "pointer on another row",
+            len: 6,
+            cursor: 3,
+            selected: &[3],
+            removed_above: 0,
+            again: false,
+            hit: &[3],
+        };
+        let states = [
+            State {
+                name: "cursor row out of view",
+                len: 100,
+                cursor: 80,
+                selected: &[80],
+                hit: &[80],
+                ..plain
+            },
+            State {
+                name: "one of several selected",
+                selected: &[2, 3, 5],
+                hit: &[2, 3, 5],
+                ..plain
+            },
+            State {
+                name: "outside the selection",
+                selected: &[0, 5],
+                ..plain
+            },
+            State {
+                name: "rows above just removed",
+                len: 10,
+                cursor: 5,
+                selected: &[5],
+                removed_above: 2,
+                hit: &[5],
+                ..plain
+            },
+            State {
+                name: "second Shift+F10",
+                again: true,
+                ..plain
+            },
+            plain,
+        ];
+        let down = (Modifiers::NONE, Key::ArrowDown);
+        let shift_f10 = (Modifiers::SHIFT, Key::F10);
+        for s in states {
+            let mut rig = Rig::on(s.len, s.cursor);
+            // The second row, which is never the cursor row.
+            let over = rect_of(&rig.settle(), "t01").center();
+            rig.rest_pointer(over);
+            if s.removed_above > 0 {
+                rig.app.playlists[0].selected = (0..s.removed_above).collect();
+                rig.keys(&[(Modifiers::NONE, Key::Delete)]);
+            }
+            rig.cursor(s.cursor - s.removed_above);
+            rig.app.playlists[0].selected =
+                s.selected.iter().map(|&t| t - s.removed_above).collect();
+
+            rig.keys(&[shift_f10]);
+            let fading = rig.app.ui.row_motion.fade.is_some();
+            assert_eq!(fading, s.removed_above > 0, "{}", s.name);
+            let found = rig.frame(Vec::new());
+            assert_eq!(menu_row(&found), Some(s.cursor), "{}", s.name);
+
+            // Three times Down from "Play" is "Remove selected".
+            rig.keys(&[down]);
+            if s.again {
+                rig.keys(&[shift_f10]);
+            }
+            rig.keys(&[down, down, (Modifiers::NONE, Key::Enter)]);
+            rig.settle();
+            let left: Vec<PathBuf> = tracks(s.len)
+                .into_iter()
+                .enumerate()
+                .filter(|(t, _)| *t >= s.removed_above && !s.hit.contains(t))
+                .map(|(_, track)| track.path)
+                .collect();
+            assert_eq!(rig.paths(), left, "{}", s.name);
+        }
+    }
+
+    #[test]
+    fn keyboard_menu_hits_the_tree_cursor() {
+        // Twelve artists with one album of three tracks each: five lines per artist once open.
+        let library: Vec<Track> = (0..12)
+            .flat_map(|a| {
+                let names = [1, 2, 3].map(|t| format!("a{a:02}_{t}"));
+                album(&format!("A{a:02}"), &names.each_ref().map(String::as_str))
+            })
+            .collect();
+        let cases: [(usize, &[&str]); 3] = [
+            // The artist, the album and the second track of the third artist.
+            (10, &["a02_1", "a02_2", "a02_3"]),
+            (11, &["a02_1", "a02_2", "a02_3"]),
+            (13, &["a02_2"]),
+        ];
+        for (line, names) in cases {
+            let mut rig = Rig::library(library.clone());
+            rig.open_all();
+            // A short scroll, so the cursor line's number is also that of another line in view.
+            let found = rig.settle();
+            rig.rest_pointer(rect_of(&found, "a04_1").center());
+            rig.frame(vec![wheel(-100.0)]);
+            for _ in 0..3 {
+                rig.settle();
+            }
+            let found = rig.settle();
+            assert!(!has(&found, "a00_1"), "the tree did not scroll");
+            rig.rest_pointer(rect_of(&found, "a04_1").center());
+            rig.click_line(line, one());
+
+            let found = rig.shift_f10();
+            // Without a menu, Enter would add the cursor line's tracks all the same.
+            assert!(has(&found, "Add to playlist"), "line {line}: {found:?}");
+            // The first entry is "Add to playlist".
+            rig.press(Key::Enter);
+            let want: Vec<PathBuf> = names
+                .iter()
+                .map(|n| format!("{DIR}{n}.mp3").into())
+                .collect();
+            assert_eq!(rig.paths(), want, "line {line}");
+        }
     }
 }
