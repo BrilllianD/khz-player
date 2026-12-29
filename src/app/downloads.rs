@@ -630,8 +630,9 @@ impl App {
 
     #[cfg(not(test))]
     fn spawn_upsert(&mut self, tracks: Vec<Track>) -> Job<Upserted> {
+        let db_path = self.db_path.clone();
         job::spawn("library-upsert", self.ctx.clone(), move |sink, _| {
-            sink.send(match db::open(&db::default_path()) {
+            sink.send(match db::open(&db_path) {
                 Ok(conn) => upsert_and_reload(&conn, &tracks),
                 Err(e) => Upserted {
                     failed: vec![],

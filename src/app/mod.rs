@@ -15,7 +15,7 @@ use crate::dialog::{self, Purpose};
 use crate::eq_presets::{self, Preset};
 use crate::job::{Job, Poll};
 use crate::library::adder::{self, AddEvent};
-use crate::library::scanner::{self, ScanEvent};
+use crate::library::scanner::{self, ScanEvent, ScanRequest};
 use crate::library::{Meta, Track, db, tags};
 use crate::mpris::{self, Caps, Mpris, MprisAction, MprisUpdate};
 use crate::playlist::{Playlist, Removed};
@@ -187,6 +187,8 @@ pub struct App {
     pub library: Vec<Track>,
     pub library_gen: u64,
     scan: Option<Job<ScanEvent>>,
+    /// The library database the jobs open; tests point it at their own file.
+    pub(crate) db_path: PathBuf,
     /// A scan asked for while one runs; the flag is `force`.
     scan_queued: Option<bool>,
     /// Roots of the running scan.
@@ -414,6 +416,7 @@ impl App {
             library,
             library_gen: 0,
             scan: None,
+            db_path: db::default_path(),
             scan_queued: None,
             scan_roots: Vec::new(),
             dialog: None,

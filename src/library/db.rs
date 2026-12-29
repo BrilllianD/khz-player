@@ -403,15 +403,16 @@ pub fn delete_outside_roots(conn: &Connection, roots: &[PathBuf]) -> rusqlite::R
     )
 }
 
-/// Clears `seen` for tracks under `roots` before a scan.
-pub fn clear_seen(conn: &Connection, roots: &[PathBuf]) -> rusqlite::Result<()> {
+/// Clears `seen` for tracks at or under `paths` before a scan, so its prune takes those it does
+/// not see.
+pub fn clear_seen(conn: &Connection, paths: &[PathBuf]) -> rusqlite::Result<()> {
     // Rows left at seen = 0 by an interrupted scan must not be deleted by this scan's prune.
     conn.execute("UPDATE tracks SET seen = 1 WHERE seen = 0", [])?;
-    for root in roots {
-        let (lo, hi) = subtree_range(root);
+    for path in paths {
+        let (lo, hi) = subtree_range(path);
         conn.execute(
-            "UPDATE tracks SET seen = 0 WHERE path >= ?1 AND path < ?2",
-            params![lo, hi],
+            "UPDATE tracks SET seen = 0 WHERE path = ?3 OR (path >= ?1 AND path < ?2)",
+            params![lo, hi, path_bytes(path)],
         )?;
     }
     Ok(())
@@ -579,7 +580,6 @@ pub fn open_scan(conn: &Connection) -> rusqlite::Result<Option<bool>> {
     .optional()
 }
 
-#[cfg_attr(not(test), expect(dead_code, reason = "used from Slice 2"))]
 pub fn set_open_scan(conn: &Connection, open: Option<bool>) -> rusqlite::Result<()> {
     match open {
         Some(force) => conn.execute(
@@ -1172,6 +1172,35 @@ mod tests {
         );
         clear_seen(&conn, &[PathBuf::from("/")]).unwrap();
         assert_eq!(delete_unseen(&conn).unwrap(), 2);
+    }
+
+    #[test]
+    fn clear_seen_covers_the_path_itself() {
+        let mut conn = open_memory().unwrap();
+        let tx = conn.transaction().unwrap();
+        for p in ["/m/a.wav", "/m/a.wav/x.wav", "/m/a.wav2", "/m/b.wav"] {
+            upsert_track(&tx, &track(p, "t")).unwrap();
+        }
+        tx.commit().unwrap();
+        // Left unseen by a scan that was cut off.
+        let n = conn
+            .execute(
+                "UPDATE tracks SET seen = 0 WHERE path = ?1",
+                params![path_bytes(Path::new("/m/b.wav"))],
+            )
+            .unwrap();
+        assert_eq!(n, 1);
+        clear_seen(&conn, &[PathBuf::from("/m/a.wav")]).unwrap();
+        assert_eq!(delete_unseen(&conn).unwrap(), 2);
+        let left: Vec<_> = load_tracks(&conn)
+            .unwrap()
+            .into_iter()
+            .map(|t| t.path)
+            .collect();
+        assert_eq!(
+            left,
+            [PathBuf::from("/m/a.wav2"), PathBuf::from("/m/b.wav")]
+        );
     }
 
     #[test]

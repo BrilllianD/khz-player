@@ -1,6 +1,8 @@
 //! Background library scan: walk roots, read changed files, prune missing ones.
 
-use std::path::{Path, PathBuf};
+use std::collections::HashMap;
+use std::io::ErrorKind;
+use std::path::{Component, Path, PathBuf};
 
 use walkdir::WalkDir;
 
@@ -31,14 +33,29 @@ impl Terminal for ScanEvent {
     }
 }
 
+/// What a scan reads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ScanRequest {
+    /// Every file under every root; `force` ignores the stamps.
+    Full { force: bool },
+    /// Only what changed at these files and folders.
+    #[expect(dead_code, reason = "used from the next task")]
+    Paths(Vec<PathBuf>),
+}
+
 pub fn start(
     roots: Vec<PathBuf>,
     db_path: PathBuf,
-    force: bool,
+    request: ScanRequest,
     repaint: egui::Context,
 ) -> Job<ScanEvent> {
     job::spawn("library-scan", repaint, move |sink, _cancel| {
-        match scan(&roots, &db_path, force, &|ev| sink.send(ev)) {
+        let send = |ev| sink.send(ev);
+        let done = match request {
+            ScanRequest::Full { force } => scan(&roots, &db_path, force, &send),
+            ScanRequest::Paths(list) => scan_paths(&roots, &db_path, &list, &send),
+        };
+        match done {
             Ok(ev) => sink.send(ev),
             Err(e) => sink.send(ScanEvent::Error(format!("{e:#}"))),
         }
@@ -60,14 +77,49 @@ impl RootWalk {
     }
 }
 
+/// Folders a walk or probe started in, on this thread; the call empties the list.
+#[cfg(test)]
+fn walks() -> Vec<PathBuf> {
+    WALKS.take()
+}
+
+#[cfg(test)]
+thread_local! {
+    static WALKS: std::cell::RefCell<Vec<PathBuf>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 fn walk_root(root: &Path) -> RootWalk {
+    walk_dir(root, &[])
+}
+
+/// Walks `dir`; `above` holds the canonical paths of the folders over it, and a link to one of
+/// them is not followed.
+fn walk_dir(dir: &Path, above: &[PathBuf]) -> RootWalk {
+    #[cfg(test)]
+    WALKS.with_borrow_mut(|w| w.push(dir.to_path_buf()));
     let mut walk = RootWalk {
         files: Vec::new(),
         errors: Vec::new(),
         error_paths: Vec::new(),
     };
-    for entry in WalkDir::new(root).follow_links(true) {
+    let mut entries = WalkDir::new(dir).follow_links(true).into_iter();
+    while let Some(entry) = entries.next() {
         match entry {
+            // A full scan reports such a link as a loop too.
+            Ok(e)
+                if e.path_is_symlink()
+                    && e.file_type().is_dir()
+                    && std::fs::canonicalize(e.path()).is_ok_and(|c| above.contains(&c)) =>
+            {
+                let error = format!(
+                    "File system loop found: {} points to a folder above it",
+                    e.path().display()
+                );
+                tracing::warn!("scan walk: {error}");
+                walk.error_paths.push(e.path().to_path_buf());
+                walk.errors.push(error);
+                entries.skip_current_dir();
+            }
             Ok(e) if e.file_type().is_file() && tags::is_audio(e.path()) => {
                 walk.files.push(e.into_path());
             }
@@ -99,47 +151,61 @@ fn apply_read(
     }
 }
 
-fn scan(
-    roots: &[PathBuf],
-    db_path: &std::path::Path,
-    force: bool,
-    send: &dyn Fn(ScanEvent),
-) -> anyhow::Result<ScanEvent> {
-    let started = std::time::Instant::now();
-    let mut conn = db::open(db_path)?;
-    let mut files: Vec<PathBuf> = Vec::new();
-    let mut prune_roots: Vec<PathBuf> = Vec::new();
-    let mut keep_roots: Vec<PathBuf> = Vec::new();
-    let mut errors: Vec<String> = Vec::new();
+/// What a scan found on disk, before anything is stored.
+#[derive(Default)]
+struct Found {
+    files: Vec<PathBuf>,
+    /// Rows at and under these go unless this scan sees them.
+    prune: Vec<PathBuf>,
+    /// Rows at and under these stay.
+    keep: Vec<PathBuf>,
+    errors: Vec<String>,
+}
+
+fn find_roots(roots: &[PathBuf]) -> Found {
+    let mut found = Found::default();
     for root in roots {
         let walk = walk_root(root);
         if walk.prunable() {
-            prune_roots.push(root.clone());
+            found.prune.push(root.clone());
             // Walk-error paths inside a pruned root are re-marked seen (G3.9).
-            keep_roots.extend(walk.error_paths);
+            found.keep.extend(walk.error_paths);
         } else {
-            keep_roots.push(root.clone());
+            found.keep.push(root.clone());
             if walk.errors.is_empty() {
-                errors.push(format!(
+                found.errors.push(format!(
                     "{}: no audio files found, kept its tracks",
                     root.display()
                 ));
             }
         }
-        errors.extend(walk.errors);
-        files.extend(walk.files);
+        found.errors.extend(walk.errors);
+        found.files.extend(walk.files);
     }
-    files.sort();
-    files.dedup();
-    let total = files.len();
+    found
+}
+
+/// Reads the changed files of `found` and removes the rows that are gone; returns
+/// `(updated, removed)`.
+fn store(
+    conn: &mut rusqlite::Connection,
+    found: &mut Found,
+    force: bool,
+    send: &dyn Fn(ScanEvent),
+) -> anyhow::Result<(usize, usize)> {
+    found.files.sort();
+    found.files.dedup();
+    let total = found.files.len();
     send(ScanEvent::Progress { done: 0, total });
 
-    let known = db::stamps(&conn)?;
-    db::clear_seen(&conn, &prune_roots)?;
-    db::mark_seen_under(&conn, &keep_roots)?;
+    let known = db::stamps(conn)?;
+    let tx = conn.transaction()?;
+    db::clear_seen(&tx, &found.prune)?;
+    db::mark_seen_under(&tx, &found.keep)?;
+    tx.commit()?;
     let mut updated = 0;
     // Tags are read before the transaction so the write lock is held only for the inserts.
-    for (i, batch) in files.chunks(BATCH).enumerate() {
+    for (i, batch) in found.files.chunks(BATCH).enumerate() {
         let work: Vec<Option<Track>> = batch
             .iter()
             .map(|path| {
@@ -160,22 +226,187 @@ fn scan(
             total,
         });
     }
-    let mut removed = db::delete_unseen(&conn)?;
-    if !prune_roots.is_empty() {
+    let removed = db::delete_unseen(conn)?;
+    Ok((updated, removed))
+}
+
+fn scan(
+    roots: &[PathBuf],
+    db_path: &std::path::Path,
+    force: bool,
+    send: &dyn Fn(ScanEvent),
+) -> anyhow::Result<ScanEvent> {
+    let started = std::time::Instant::now();
+    let mut conn = db::open(db_path)?;
+    // Stays set when the scan does not reach its end.
+    db::set_open_scan(&conn, Some(force))?;
+    let mut found = find_roots(roots);
+    let (updated, mut removed) = store(&mut conn, &mut found, force, send)?;
+    if !found.prune.is_empty() {
         removed += db::delete_outside_roots(&conn, roots)?;
     }
     let tracks = db::load_tracks(&conn)?;
     tracing::info!(
-        "library scan: {total} files, {updated} updated, {removed} removed, {} walk problems in {:.1}s",
-        errors.len(),
+        "library scan: {} files, {updated} updated, {removed} removed, {} walk problems in {:.1}s",
+        found.files.len(),
+        found.errors.len(),
+        started.elapsed().as_secs_f32()
+    );
+    db::set_open_scan(&conn, None)?;
+    Ok(ScanEvent::Done {
+        tracks,
+        updated,
+        removed,
+        errors: found.errors,
+    })
+}
+
+/// Reads only what changed at the paths of `list`; no root is walked unless it is listed.
+fn scan_paths(
+    roots: &[PathBuf],
+    db_path: &Path,
+    list: &[PathBuf],
+    send: &dyn Fn(ScanEvent),
+) -> anyhow::Result<ScanEvent> {
+    let started = std::time::Instant::now();
+    let mut conn = db::open(db_path)?;
+    let mut found = find_paths(roots, list);
+    let (updated, removed) = store(&mut conn, &mut found, false, send)?;
+    let tracks = db::load_tracks(&conn)?;
+    tracing::info!(
+        "library scan of {} paths: {} files, {updated} updated, {removed} removed, {} walk problems in {:.1}s",
+        list.len(),
+        found.files.len(),
+        found.errors.len(),
         started.elapsed().as_secs_f32()
     );
     Ok(ScanEvent::Done {
         tracks,
         updated,
         removed,
-        errors,
+        errors: found.errors,
     })
+}
+
+/// `path` spelled as a full scan of its deepest root spells it, with that root; `None` outside
+/// every root.
+fn under_root<'a>(roots: &'a [PathBuf], path: &Path) -> Option<(PathBuf, &'a Path)> {
+    let root = roots
+        .iter()
+        .filter(|root| path.starts_with(root))
+        .max_by_key(|root| root.components().count())?;
+    let mut spelled = root.clone();
+    for part in path.strip_prefix(root).ok()?.components() {
+        match part {
+            Component::Normal(name) => spelled.push(name),
+            _ => return None,
+        }
+    }
+    Some((spelled, root))
+}
+
+fn find_paths(roots: &[PathBuf], list: &[PathBuf]) -> Found {
+    let mut paths: Vec<(PathBuf, &Path)> = list
+        .iter()
+        .filter_map(|path| under_root(roots, path))
+        .collect();
+    paths.sort();
+    // Sorted, so what lies under a kept path follows it.
+    paths.dedup_by(|next, kept| next.0.starts_with(&kept.0));
+
+    let mut found = Found::default();
+    let mut probed = HashMap::new();
+    for (path, root) in &paths {
+        match std::fs::symlink_metadata(path) {
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                if gone(path, root, &mut probed) {
+                    found.prune.push(path.clone());
+                } else {
+                    tracing::info!("scan: {} is missing, kept its tracks", path.display());
+                    found.keep.push(path.clone());
+                }
+                continue;
+            }
+            Err(e) => {
+                tracing::warn!("scan: {}: {e}", path.display());
+                found.keep.push(path.clone());
+                continue;
+            }
+            Ok(_) => {}
+        }
+        match std::fs::metadata(path) {
+            Err(e) => {
+                tracing::warn!("scan: {}: {e}", path.display());
+                found.keep.push(path.clone());
+            }
+            Ok(m) if m.is_dir() => {
+                let above: Vec<PathBuf> = path
+                    .ancestors()
+                    .skip(1)
+                    .take_while(|dir| dir.starts_with(root))
+                    .filter_map(|dir| std::fs::canonicalize(dir).ok())
+                    .collect();
+                let walk = walk_dir(path, &above);
+                if walk.prunable() {
+                    found.prune.push(path.clone());
+                    found.keep.extend(walk.error_paths);
+                } else if walk.errors.is_empty() {
+                    tracing::debug!("scan: {}: no audio files, kept its tracks", path.display());
+                }
+                found.errors.extend(walk.errors);
+                found.files.extend(walk.files);
+            }
+            Ok(m) if m.is_file() && tags::is_audio(path) => found.files.push(path.clone()),
+            Ok(_) => {}
+        }
+    }
+    // A root inside a listed folder that shows no file may be a drive that is away.
+    for root in roots {
+        let inside = paths
+            .iter()
+            .any(|(path, _)| root != path && root.starts_with(path));
+        if inside && !found.files.iter().any(|file| file.starts_with(root)) {
+            found.keep.push(root.clone());
+        }
+    }
+    found
+}
+
+/// Whether the rows of the missing `path` may go: the nearest folder above it that still exists,
+/// not above `root`, has an audio file. A missing root, or an unreadable folder, keeps them.
+fn gone(path: &Path, root: &Path, probed: &mut HashMap<PathBuf, bool>) -> bool {
+    if path == root {
+        return false;
+    }
+    for dir in path.ancestors().skip(1) {
+        match std::fs::symlink_metadata(dir) {
+            Ok(_) => {
+                return *probed
+                    .entry(dir.to_path_buf())
+                    .or_insert_with(|| probe(dir));
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound && dir != root => {}
+            Err(_) => return false,
+        }
+    }
+    false
+}
+
+/// Whether `dir` reads without error up to its first audio file.
+fn probe(dir: &Path) -> bool {
+    #[cfg(test)]
+    WALKS.with_borrow_mut(|w| w.push(dir.to_path_buf()));
+    for entry in WalkDir::new(dir).follow_links(true) {
+        match entry {
+            Ok(e) if e.file_type().is_file() && tags::is_audio(e.path()) => return true,
+            Ok(_) => {}
+            Err(e) => {
+                tracing::warn!("scan probe: {e}");
+                return false;
+            }
+        }
+    }
+    false
 }
 
 #[cfg(test)]
@@ -346,6 +577,209 @@ pub(crate) mod tests {
             } => (tracks.len(), updated, removed, errors.len()),
             other => panic!("{other:?}"),
         }
+    }
+
+    /// A scan of `list`: the row paths below `dir`, `updated` and `removed`.
+    fn run_paths(
+        dir: &Path,
+        roots: &[PathBuf],
+        db: &Path,
+        list: &[PathBuf],
+    ) -> (Vec<String>, usize, usize) {
+        match scan_paths(roots, db, list, &|_| {}).unwrap() {
+            ScanEvent::Done {
+                tracks,
+                updated,
+                removed,
+                ..
+            } => {
+                let rows = tracks
+                    .iter()
+                    .map(|t| t.path.strip_prefix(dir).unwrap().display().to_string())
+                    .collect();
+                (rows, updated, removed)
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_link_upward_is_not_followed() {
+        let dir = crate::config::test_dir("scan-link-upward");
+        let music = dir.join("music");
+        let boxed = music.join("box");
+        std::fs::create_dir_all(&boxed).unwrap();
+        let db = dir.join("lib.db");
+        write_wav(&music.join("a.wav"), 800);
+        write_wav(&boxed.join("b.wav"), 800);
+        std::os::unix::fs::symlink(&music, boxed.join("up")).unwrap();
+        let roots = [music.clone()];
+        assert_eq!(run_roots(&roots, &db), (2, 2, 0, 1));
+        let list = std::slice::from_ref(&boxed);
+        let rows = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            run_paths(&dir, &roots, &db, list),
+            (rows(&["music/a.wav", "music/box/b.wav"]), 0, 0)
+        );
+
+        // A row under the link stays.
+        let conn = db::open(&db).unwrap();
+        let mut old = tags::read(&music.join("a.wav"));
+        old.path = boxed.join("up/old.wav");
+        db::upsert_one(&conn, &old).unwrap();
+        drop(conn);
+        assert_eq!(
+            run_paths(&dir, &roots, &db, list),
+            (
+                rows(&["music/a.wav", "music/box/b.wav", "music/box/up/old.wav"]),
+                0,
+                0
+            )
+        );
+    }
+
+    #[test]
+    fn a_scan_of_paths_follows_changes() {
+        let dir = crate::config::test_dir("scan-paths-changes");
+        let music = dir.join("music");
+        let boxed = music.join("box");
+        let crated = music.join("crate");
+        std::fs::create_dir_all(&boxed).unwrap();
+        let db = dir.join("lib.db");
+        write_wav(&music.join("a.wav"), 800);
+        write_wav(&boxed.join("b.wav"), 800);
+        write_wav(&boxed.join("c.wav"), 800);
+        std::fs::write(music.join("cover.txt"), "x").unwrap();
+        write_wav(&dir.join("out.wav"), 800);
+        let roots = [music.clone()];
+        assert_eq!(run_roots(&roots, &db), (3, 3, 0, 0));
+        walks();
+
+        let size = |path: &Path| {
+            let conn = db::open(&db).unwrap();
+            db::get_track(&conn, path).unwrap().unwrap().size
+        };
+        let step = |stage: &str,
+                    list: &[PathBuf],
+                    rows: &[&str],
+                    updated: usize,
+                    removed: usize,
+                    walked: &[&PathBuf]| {
+            let got = run_paths(&dir, &roots, &db, list);
+            let rows: Vec<String> = rows.iter().map(|n| n.to_string()).collect();
+            assert_eq!(got, (rows, updated, removed), "{stage}");
+            let walked: Vec<PathBuf> = walked.iter().map(|&p| p.clone()).collect();
+            assert_eq!(walks(), walked, "{stage}");
+        };
+
+        write_wav(&music.join("n.wav"), 800);
+        write_wav(&music.join("x.wav"), 800);
+        let all = [
+            "music/a.wav",
+            "music/box/b.wav",
+            "music/box/c.wav",
+            "music/n.wav",
+        ];
+        let n = [music.join("n.wav")];
+        step("new file", &n, &all, 1, 0, &[]);
+
+        let a_size = size(&music.join("a.wav"));
+        write_wav(&music.join("n.wav"), 1600);
+        write_wav(&music.join("a.wav"), 1600);
+        step("changed file", &n, &all, 1, 0, &[]);
+        assert_eq!(size(&music.join("a.wav")), a_size);
+        step("the same list again", &n, &all, 0, 0, &[]);
+
+        std::fs::remove_file(boxed.join("b.wav")).unwrap();
+        step(
+            "deleted file",
+            &[boxed.join("b.wav")],
+            &["music/a.wav", "music/box/c.wav", "music/n.wav"],
+            0,
+            1,
+            &[&boxed],
+        );
+
+        std::fs::rename(&boxed, &crated).unwrap();
+        let moved = ["music/a.wav", "music/crate/c.wav", "music/n.wav"];
+        step(
+            "renamed folder",
+            &[boxed.clone(), crated.clone()],
+            &moved,
+            1,
+            1,
+            &[&music, &crated],
+        );
+
+        let slashed = PathBuf::from(format!("{}/", crated.display()));
+        step(
+            "slash and a path under another",
+            &[slashed, crated.join("c.wav")],
+            &moved,
+            0,
+            0,
+            &[&crated],
+        );
+
+        let nothing = [
+            dir.join("out.wav"),
+            music.join("../out.wav"),
+            PathBuf::from("music/a.wav"),
+            music.join("cover.txt"),
+        ];
+        step("empty list", &[], &moved, 0, 0, &[]);
+        step("nothing to read", &nothing, &moved, 0, 0, &[]);
+
+        let doubled = PathBuf::from(format!("{}//a.wav", music.display()));
+        step("another spelling", &[doubled], &moved, 1, 0, &[]);
+
+        std::fs::remove_file(crated.join("c.wav")).unwrap();
+        step(
+            "emptied folder",
+            std::slice::from_ref(&crated),
+            &moved,
+            0,
+            0,
+            &[&crated],
+        );
+    }
+
+    #[test]
+    fn a_full_scan_holds_its_marker() {
+        let dir = crate::config::test_dir("scan-marker");
+        let music = dir.join("music");
+        std::fs::create_dir_all(&music).unwrap();
+        let db = dir.join("lib.db");
+        write_wav(&music.join("a.wav"), 800);
+        let roots = [music.clone()];
+        let marker = || db::open_scan(&db::open(&db).unwrap()).unwrap();
+
+        for force in [false, true] {
+            let seen = std::cell::RefCell::new(Vec::new());
+            scan(&roots, &db, force, &|ev| {
+                if matches!(ev, ScanEvent::Progress { .. }) {
+                    seen.borrow_mut().push(marker());
+                }
+            })
+            .unwrap();
+            assert_eq!(seen.borrow()[0], Some(force));
+            assert_eq!(marker(), None);
+        }
+
+        let failed = scan(&roots, &db, true, &|_| {
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            conn.execute_batch("DROP TABLE tracks").unwrap();
+        });
+        assert!(failed.is_err(), "{failed:?}");
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        assert_eq!(db::open_scan(&conn).unwrap(), Some(true));
+
+        // A scan of paths leaves whatever marker it finds.
+        let db = dir.join("paths.db");
+        let conn = db::open(&db).unwrap();
+        db::set_open_scan(&conn, Some(true)).unwrap();
+        scan_paths(&roots, &db, &[music.join("a.wav")], &|_| {}).unwrap();
+        assert_eq!(db::open_scan(&conn).unwrap(), Some(true));
     }
 
     #[test]

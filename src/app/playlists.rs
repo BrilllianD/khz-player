@@ -120,7 +120,7 @@ impl App {
             } else {
                 HashSet::new()
             };
-            let job = adder::start(req.paths, db::default_path(), self.ctx.clone());
+            let job = adder::start(req.paths, self.db_path.clone(), self.ctx.clone());
             self.add_job = Some(AddJob {
                 job,
                 target: req.target,
@@ -759,8 +759,8 @@ impl App {
         self.scan_roots = roots.clone();
         self.scan = Some(scanner::start(
             roots,
-            db::default_path(),
-            force,
+            self.db_path.clone(),
+            ScanRequest::Full { force },
             self.ctx.clone(),
         ));
     }
