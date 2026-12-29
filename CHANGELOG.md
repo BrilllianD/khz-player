@@ -6,6 +6,7 @@
   player: another track can be picked at once, and after 10 seconds it says so and stops.
 - A window in which the library has less room than its chosen width opens as wide as it was
   closed, and a panel switch or a scale change no longer widens it.
+- In a tiled window the library's edge can be dragged right after a panel switch.
 
 ## 0.7.2 — 2026-12-29
 

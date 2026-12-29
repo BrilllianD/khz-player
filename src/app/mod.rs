@@ -219,6 +219,8 @@ pub struct App {
     last_frame: Instant,
     zoom_pending: bool,
     zoom_settle: Option<Instant>,
+    /// The wait began with a start or a zoom change: the library is pinned while it lasts.
+    settle_pins: bool,
     /// The zoom changed since the start; cleared when the window has settled after it.
     zoom_changed: bool,
     /// Content size when settling last ended, per axis; `None` once the user changed that axis.
@@ -433,6 +435,7 @@ impl App {
             zoom_pending: false,
             // A start settles too: the size the window opens with is not the user's choice.
             zoom_settle: Some(Instant::now() + ZOOM_SETTLE),
+            settle_pins: true,
             zoom_changed: false,
             held: [None; 2],
             monitor: None,
@@ -984,6 +987,7 @@ impl App {
         ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
         // The size that comes of this request is not the user's choice.
         self.zoom_settle = Some(Instant::now() + ZOOM_SETTLE);
+        self.settle_pins = false;
         self.mark_cfg();
     }
 

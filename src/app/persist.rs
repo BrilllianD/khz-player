@@ -85,6 +85,7 @@ impl App {
             ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(self.min_size()));
             self.resize_window(ctx);
             self.zoom_settle = Some(now + ZOOM_SETTLE);
+            self.settle_pins = true;
         }
         self.remember_window(ctx, now);
     }
@@ -174,6 +175,12 @@ impl App {
     /// True while a zoom change is applied or the window is still taking a requested size.
     pub fn window_settling(&self) -> bool {
         self.zoom_pending || self.zoom_settle.is_some()
+    }
+
+    /// True while a zoom change is applied, or while the window settles after a start or a zoom
+    /// change. A wait that a panel switch began does not count.
+    pub(crate) fn zoom_settling(&self) -> bool {
+        self.zoom_pending || (self.settle_pins && self.zoom_settle.is_some())
     }
 }
 
@@ -1394,10 +1401,15 @@ mod tests {
         assert_eq!(shown.size().x.round(), 390.0);
     }
 
-    #[test]
-    fn a_drag_of_the_library_edge_is_saved_while_the_width_is_held() {
-        let (mut app, mut window, ctx, now) = squeezed_library();
-        // The library's edge is 390 points from the right.
+    /// Drags the library's edge from `from` to `to`, both in points from the left.
+    fn drag_edge(
+        app: &mut App,
+        window: &mut FakeWindow,
+        ctx: &egui::Context,
+        now: Instant,
+        from: f32,
+        to: f32,
+    ) {
         let at = |x| egui::pos2(x, 400.0);
         let button = |x, pressed| egui::Event::PointerButton {
             pos: at(x),
@@ -1406,15 +1418,22 @@ mod tests {
             modifiers: egui::Modifiers::NONE,
         };
         for events in [
-            vec![egui::Event::PointerMoved(at(561.0))],
-            vec![button(561.0, true)],
-            vec![egui::Event::PointerMoved(at(590.0))],
-            vec![egui::Event::PointerMoved(at(625.0))],
+            vec![egui::Event::PointerMoved(at(from))],
+            vec![button(from, true)],
+            vec![egui::Event::PointerMoved(at((from + to) / 2.0))],
+            vec![egui::Event::PointerMoved(at(to))],
             Vec::new(),
-            vec![button(625.0, false)],
+            vec![button(to, false)],
         ] {
-            window.frame(&mut app, &ctx, now, events);
+            window.frame(app, ctx, now, events);
         }
+    }
+
+    #[test]
+    fn a_drag_of_the_library_edge_is_saved_while_the_width_is_held() {
+        let (mut app, mut window, ctx, now) = squeezed_library();
+        // The library's edge is 390 points from the right.
+        drag_edge(&mut app, &mut window, &ctx, now, 561.0, 625.0);
         assert!(!app.width_held());
         assert_eq!(app.cfg.window.library_w, Some(325.0));
     }
@@ -1540,6 +1559,117 @@ mod tests {
                     let chosen = library_w.unwrap_or(420.0);
                     assert_eq!(library_width(&ctx), chosen, "{state}: widened");
                 }
+            }
+        }
+    }
+
+    /// The library's width in the last frame.
+    fn library_width(ctx: &egui::Context) -> f32 {
+        let state = egui::PanelState::load(ctx, egui::Id::new("library"));
+        state.expect("the library").outer_rect.width().round()
+    }
+
+    /// A tile in which a library saved at 600 points is shown 390 wide, its edge at 560.
+    fn tiled_library() -> (App, FakeWindow, egui::Context) {
+        tiled(true, true, egui::vec2(950.0, 1040.0))
+    }
+
+    #[test]
+    fn the_library_edge_can_be_dragged_after_a_switch() {
+        use crate::shortcuts::Action::{ToggleEq, ToggleLibrary, TogglePlaylist};
+        let cases: [(&str, &[_]); 4] = [
+            ("EQ", &[ToggleEq]),
+            ("PL", &[TogglePlaylist]),
+            ("LIB off and on", &[ToggleLibrary, ToggleLibrary]),
+            ("playlist text size", &[]),
+        ];
+        for (state, switches) in cases {
+            let (mut app, mut window, ctx) = tiled_library();
+            app.cfg.window.library_shown = Some(300.0);
+            for &switch in switches {
+                app.dispatch(&ctx, switch);
+                window.run(&mut app, &ctx, Instant::now());
+            }
+            if switches.is_empty() {
+                // At this saved height the larger text needs a higher window.
+                app.cfg.window.h = Some(606.0);
+                app.set_playlist_text_size(&ctx, 24.0);
+                window.run(&mut app, &ctx, Instant::now());
+            }
+            let [w, h, ..] = saved_all(&app);
+            assert!(app.window_settling(), "{state}");
+            assert_eq!(library_width(&ctx), 390.0, "{state}");
+            drag_edge(&mut app, &mut window, &ctx, Instant::now(), 561.0, 625.0);
+            assert!(app.window_settling(), "{state}");
+            assert_eq!(library_width(&ctx), 325.0, "{state}");
+            assert_eq!(app.cfg.window.library_w, Some(325.0), "{state}");
+            settled(&mut app, &mut window, &ctx);
+            assert_eq!(saved_all(&app), [w, h, Some(325.0), None], "{state}");
+        }
+    }
+
+    #[test]
+    fn only_a_start_and_a_zoom_change_pin_the_library() {
+        use crate::shortcuts::Action::ToggleEq;
+        let drag = |app: &mut App, window: &mut FakeWindow, ctx: &egui::Context| {
+            drag_edge(app, window, ctx, Instant::now(), 561.0, 625.0);
+            assert!(app.window_settling());
+            (library_width(ctx), app.cfg.window.library_w)
+        };
+        let starting = || {
+            let (mut app, _ports) = App::for_test(config_with_saved_window(), None);
+            let monitor = Some(egui::vec2(1920.0, 1080.0));
+            let tile = Some(egui::vec2(950.0, 1040.0));
+            let (mut window, ctx) = FakeWindow::start(&mut app, monitor, tile);
+            window.run(&mut app, &ctx, Instant::now());
+            (app, window, ctx)
+        };
+        let (mut app, mut window, ctx) = starting();
+        assert_eq!(drag(&mut app, &mut window, &ctx), (390.0, Some(600.0)));
+
+        for switch_first in [false, true] {
+            let (mut app, mut window, ctx) = tiled_library();
+            if switch_first {
+                app.dispatch(&ctx, ToggleEq);
+                window.run(&mut app, &ctx, Instant::now());
+            }
+            app.cfg.ui_scale = 0.95;
+            window.run(&mut app, &ctx, Instant::now());
+            let got = drag(&mut app, &mut window, &ctx);
+            assert_eq!(got, (440.0, Some(600.0)), "switch first: {switch_first}");
+        }
+
+        let (mut app, mut window, ctx) = starting();
+        app.dispatch(&ctx, ToggleEq);
+        window.run(&mut app, &ctx, Instant::now());
+        assert_eq!(drag(&mut app, &mut window, &ctx), (325.0, Some(325.0)));
+    }
+
+    #[test]
+    fn a_library_opened_by_a_switch_has_its_width() {
+        use crate::shortcuts::Action::ToggleLibrary;
+        for panels in [true, false] {
+            let cfg = Config {
+                show_library: false,
+                show_playlist: panels,
+                show_eq: panels,
+                ..config_with_saved_window()
+            };
+            let (mut app, _ports) = App::for_test(cfg, None);
+            let saved = saved_all(&app);
+            let monitor = Some(egui::vec2(1920.0, 1080.0));
+            let (mut window, ctx) = FakeWindow::start(&mut app, monitor, None);
+            settled(&mut app, &mut window, &ctx);
+            for open in 0..2 {
+                let state = format!("playlist and equalizer: {panels}, opening {open}");
+                app.dispatch(&ctx, ToggleLibrary);
+                window.run(&mut app, &ctx, Instant::now());
+                assert_eq!(library_width(&ctx), 600.0, "{state}");
+                settled(&mut app, &mut window, &ctx);
+                assert_eq!(library_width(&ctx), 600.0, "{state}: settled");
+                assert_eq!(saved_all(&app), saved, "{state}");
+                app.dispatch(&ctx, ToggleLibrary);
+                settled(&mut app, &mut window, &ctx);
             }
         }
     }

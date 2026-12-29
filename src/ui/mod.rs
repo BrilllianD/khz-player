@@ -107,8 +107,9 @@ fn section_frame(app: &App) -> Frame {
         .stroke(egui::Stroke::new(1.0, app.theme.frame))
 }
 
-/// Pin while settling and one frame after: App::logic clears the settle before ui runs,
-/// while egui still holds the panel rect of the previous (possibly squeezed) frame.
+/// Pin while the window settles after a start or a zoom change, and one frame after: App::logic
+/// clears the settle before ui runs, while egui still holds the panel rect of the previous
+/// (possibly squeezed) frame.
 fn library_pinned(settling: bool, was_settling: bool) -> bool {
     settling || was_settling
 }
@@ -170,7 +171,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         let was_settling = ctx
             .data(|d| d.get_temp::<bool>(settling_id))
             .unwrap_or(false);
-        let settling = app.window_settling();
+        let settling = app.zoom_settling();
         ctx.data_mut(|d| d.insert_temp(settling_id, settling));
         // The widest library that leaves the main panel `MAIN_W`.
         let cap = (ui.available_width() - MAIN_W).max(LIBRARY_MIN_W);
@@ -202,7 +203,11 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         {
             app.release_held_width();
             if let Some(w) = library_w_to_save(w, app.cfg.window.library_w, pinned, cap) {
-                app.update_cfg(|c| c.window.library_w = Some(w));
+                app.update_cfg(|c| {
+                    c.window.library_w = Some(w);
+                    // The dragged width is the one on the screen.
+                    c.window.library_shown = None;
+                });
             }
         }
     } else {
