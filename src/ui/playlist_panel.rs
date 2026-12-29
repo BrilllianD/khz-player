@@ -47,7 +47,8 @@ impl RowMetrics {
 
     /// Width of the number column of a list of `n` rows.
     fn num_width(&self, n: usize) -> f32 {
-        format!("{n}").len() as f32 * self.num_char + self.font
+        // One more character than the digits: the dot.
+        (format!("{n}").len() + 1) as f32 * self.num_char + self.font
     }
 
     /// Width of the bar at the left edge of the current row.
@@ -614,18 +615,19 @@ fn rows(app: &mut App, ui: &mut Ui) {
             .data_mut(|d| d.remove::<(usize, usize, f64, u64)>(lens_id)),
     }
     let lens = lens.map(|(row, .., size)| (row, size));
+    // Ghosts keep the column of the list they left, so their numbers stay whole and in place.
+    let removed = app.last_removed(active).map_or(0, |r| r.rows.len());
+    let ghost_num_w = m.num_width(n + removed);
     if n == 0 {
         let area = ui.max_rect();
         if let Some(motion) = fade.as_ref().zip(left) {
-            // All rows left in one removal, so its size is the old row count.
-            let old = app.last_removed(active).map_or(0, |r| r.rows.len());
             paint_ghosts(
                 &ui.painter().with_clip_rect(area),
                 (area.x_range(), area.top()),
                 motion,
                 &theme,
                 m,
-                m.num_width(old),
+                ghost_num_w,
                 app.state,
                 &app.failed,
             );
@@ -859,7 +861,7 @@ fn rows(app: &mut App, ui: &mut Ui) {
                 (f, left),
                 &theme,
                 m,
-                num_w,
+                ghost_num_w,
                 app.state,
                 &app.failed,
             );
@@ -1574,9 +1576,9 @@ mod tests {
         for (size, height) in [(9.0, 13.0), (12.0, 17.0), (24.0, 34.0)] {
             assert_eq!(RowMetrics::new(size).height, height, "{size}");
         }
-        assert_eq!(RowMetrics::new(12.0).num_width(999), 34.5);
-        assert_eq!(RowMetrics::new(12.0).num_width(1000), 42.0);
-        assert_eq!(RowMetrics::new(24.0).num_width(1000), 84.0);
+        assert_eq!(RowMetrics::new(12.0).num_width(999), 42.0);
+        assert_eq!(RowMetrics::new(12.0).num_width(1000), 49.5);
+        assert_eq!(RowMetrics::new(24.0).num_width(1000), 99.0);
     }
 
     #[test]
@@ -2730,6 +2732,125 @@ mod tests {
                     assert!(bar.right() < mark.left(), "{case}: {bar:?} {mark:?}");
                     assert!(mark.right() < name.left(), "{case}: {mark:?} {name:?}");
                     assert!(mark.top() >= top && mark.bottom() <= bottom, "{case}");
+                }
+            }
+        }
+    }
+
+    /// Line boxes of the text `text` in the last frame of `rig`.
+    fn boxes(rig: &Rig, text: &str) -> Vec<Rect> {
+        rig.shapes
+            .iter()
+            .filter_map(|c| match &c.shape {
+                egui::Shape::Text(t) if t.galley.text() == text => {
+                    Some(t.galley.rect.translate(t.pos.to_vec2()))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Checks the `copies` paintings of the number and the title of the last row of `n`: the
+    /// number is whole, clear of the cursor outline at `left` and of the title. Their boxes.
+    #[track_caller]
+    fn whole_number(rig: &Rig, n: usize, left: f32, copies: usize, case: &str) -> (Rect, Rect) {
+        let numbers = boxes(rig, &format!("{n}."));
+        let titles = boxes(rig, &format!("t{:05}", n - 1));
+        assert_eq!((numbers.len(), titles.len()), (copies, copies), "{case}");
+        for (number, title) in numbers.iter().zip(&titles) {
+            assert!(
+                number.left() >= left + 1.0,
+                "{case}: number at {}, row at {left}",
+                number.left()
+            );
+            assert!(
+                number.right() < title.left(),
+                "{case}: {number:?} {title:?}"
+            );
+        }
+        (numbers[0], titles[0])
+    }
+
+    /// Scrolls to the last row of `n` and lets every effect and the lens run out, in a few
+    /// frames a second apart: `settle` would take 60 for each case.
+    fn rest_at_end(rig: &mut Rig, n: usize) {
+        for i in 0..6 {
+            // Not on the first frame: after an undo the footer may still take its second row,
+            // which makes the list lower.
+            if i == 2 {
+                rig.app.ui.scroll_to = Some((n - 1, ScrollMode::Nearest));
+            }
+            rig.time += 1.0;
+            rig.frame(Vec::new());
+        }
+    }
+
+    #[test]
+    fn the_row_number_is_whole() {
+        // egui's own fonts, then the monospace one 10 % wider.
+        for scale in [1.0, 1.1] {
+            for (zoom, n) in [0.75, 1.0, 2.0]
+                .into_iter()
+                .flat_map(|z| [9, 99, 999, 1000].map(|n| (z, n)))
+            {
+                let mut rig = Rig::new(n, 12.0, zoom);
+                let mut fonts = egui::FontDefinitions::default();
+                let mono = fonts.families[&egui::FontFamily::Monospace][0].clone();
+                let data = fonts.font_data.get_mut(&mono).expect("the monospace font");
+                std::sync::Arc::make_mut(data).tweak.scale = scale;
+                rig.ctx.set_fonts(fonts);
+                rig.settle();
+                for size in 9..=24 {
+                    let case = format!("font x{scale}, zoom {zoom}, {n} rows, size {size}");
+                    // The size changes while the last row is in view.
+                    rig.app.playlists[0].cursor = Some(n - 1);
+                    rest_at_end(&mut rig, n);
+                    rig.app.update_cfg(|c| c.playlist_text_size = size as f32);
+                    // The first frame at the new size already has the new column.
+                    rig.frame(Vec::new());
+                    let row = RowMetrics::new(size as f32).height;
+                    let outline = |rig: &Rig| {
+                        let found = rig.shapes.iter().find_map(|c| match &c.shape {
+                            egui::Shape::Rect(r)
+                                if r.stroke_kind == egui::StrokeKind::Inside
+                                    && r.stroke.width == 1.0
+                                    && r.rect.height() == row =>
+                            {
+                                Some(r.rect.left())
+                            }
+                            _ => None,
+                        });
+                        found.expect("the cursor outline")
+                    };
+                    let first = whole_number(&rig, n, outline(&rig), 1, &case);
+                    rest_at_end(&mut rig, n);
+                    let left = outline(&rig);
+                    let (number, title) = whole_number(&rig, n, left, 1, &case);
+                    assert!(near(first.1.left(), title.left()), "{case}: {first:?}");
+
+                    // The lens, over the row at rest.
+                    rig.app.playlists[0].cursor = Some(n - 2);
+                    press_key(&mut rig, Move::By(1));
+                    rig.frame(Vec::new());
+                    whole_number(&rig, n, left, 2, &format!("{case}, lens"));
+
+                    // The ghost of the last row, then of every row of an emptied list.
+                    for all in [false, true] {
+                        rest_at_end(&mut rig, n);
+                        if all {
+                            rig.app.playlists[0].select_all();
+                        } else {
+                            rig.app.playlists[0].selected = [n - 1].into_iter().collect();
+                        }
+                        let ctx = rig.ctx.clone();
+                        rig.app.dispatch(&ctx, Action::RemoveSelected);
+                        rig.frame(Vec::new());
+                        let case = format!("{case}, ghost, emptied {all}");
+                        let ghost = whole_number(&rig, n, left, 1, &case);
+                        assert!(near(ghost.0.left(), number.left()), "{case}: {ghost:?}");
+                        assert!(near(ghost.1.left(), title.left()), "{case}: {ghost:?}");
+                        rig.app.dispatch(&ctx, Action::UndoRemove);
+                    }
                 }
             }
         }

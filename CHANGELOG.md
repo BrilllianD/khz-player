@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- The row numbers of the playlist and their dots are no longer cut at the left. Titles start a
+  little further right for it.
 - An empty library says what to do, with a button to add a music folder, to rescan or to open the
   folders in Settings. A search without hits says so and offers to clear it. No message sends you
   to the config file for music folders any more.
