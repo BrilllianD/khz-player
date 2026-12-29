@@ -1107,4 +1107,301 @@ pub(crate) mod tests {
             step("file deleted", &both, 3, 1);
         }
     }
+
+    /// One line of `a_scan_of_paths_keeps_what_is_only_away`; all names are below its test directory.
+    struct Away {
+        name: &'static str,
+        roots: &'static [&'static str],
+        change: fn(&Path),
+        list: &'static [&'static str],
+        after_paths: &'static [&'static str],
+        after_full: &'static [&'static str],
+        walked: &'static [&'static str],
+    }
+
+    /// Puts the mode of a folder back, also when a scan panics.
+    struct Mode755(PathBuf);
+
+    impl Drop for Mode755 {
+        fn drop(&mut self) {
+            if std::fs::symlink_metadata(&self.0).is_ok_and(|m| m.is_dir()) {
+                set_mode(&self.0, 0o755);
+            }
+        }
+    }
+
+    fn set_mode(path: &Path, mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    /// Removes `box` and puts a link to `target` there.
+    fn link_box(dir: &Path, target: &str) {
+        std::fs::remove_dir_all(dir.join("music/box")).unwrap();
+        std::os::unix::fs::symlink(target, dir.join("music/box")).unwrap();
+    }
+
+    fn delete(dir: &Path, name: &str) {
+        std::fs::remove_file(dir.join(name)).unwrap();
+    }
+
+    #[test]
+    fn a_scan_of_paths_keeps_what_is_only_away() {
+        const A: &str = "music/a.wav";
+        const B: &str = "music/box/b.wav";
+        const C: &str = "music/box/c.wav";
+        const D: &str = "music/drive/d.wav";
+        const G: &str = "music/drive/disc/g.wav";
+        const E: &str = "other/e.wav";
+        const F: &str = "out/f.wav";
+        const ALL: &[&str] = &[A, B, C, D, E];
+        const NO_B: &[&str] = &[A, C, D, E];
+        const NO_D: &[&str] = &[A, B, C, E];
+        const ROOTS: &[&str] = &["music", "other"];
+        const DRIVE_ROOT: &[&str] = &["music", "music/drive", "other"];
+        const DISC_ROOT: &[&str] = &["music", "music/drive/disc", "other"];
+        const IN_MUSIC: &[&str] = &["music/a.wav", "music/box", "music/drive"];
+
+        // These need file modes that bind, so not root; a link loop covers "unreadable" there.
+        const MODES: [&str; 3] = [
+            "mode 000, folder listed",
+            "mode 000, file listed",
+            "mode 111, file deleted",
+        ];
+
+        let lines = [
+            Away {
+                name: "last file deleted, folder listed",
+                roots: ROOTS,
+                change: |dir| delete(dir, D),
+                list: &["music/drive"],
+                after_paths: ALL,
+                after_full: NO_D,
+                walked: &["music/drive"],
+            },
+            Away {
+                name: "last file deleted, file listed",
+                roots: ROOTS,
+                change: |dir| delete(dir, D),
+                list: &[D],
+                after_paths: ALL,
+                after_full: NO_D,
+                walked: &["music/drive"],
+            },
+            Away {
+                name: "folder removed",
+                roots: ROOTS,
+                change: |dir| std::fs::remove_dir_all(dir.join("music/drive")).unwrap(),
+                list: &["music/drive"],
+                after_paths: NO_D,
+                after_full: NO_D,
+                walked: &["music"],
+            },
+            Away {
+                name: "file deleted beside another",
+                roots: ROOTS,
+                change: |dir| delete(dir, B),
+                list: &[B],
+                after_paths: NO_B,
+                after_full: NO_B,
+                walked: &["music/box"],
+            },
+            Away {
+                name: "root emptied",
+                roots: ROOTS,
+                change: |dir| {
+                    std::fs::remove_dir_all(dir.join("music")).unwrap();
+                    std::fs::create_dir(dir.join("music")).unwrap();
+                },
+                list: IN_MUSIC,
+                after_paths: ALL,
+                after_full: ALL,
+                walked: &["music"],
+            },
+            Away {
+                name: "root removed, paths in it listed",
+                roots: ROOTS,
+                change: |dir| std::fs::remove_dir_all(dir.join("music")).unwrap(),
+                list: IN_MUSIC,
+                after_paths: ALL,
+                after_full: ALL,
+                walked: &[],
+            },
+            Away {
+                name: "root removed, root listed",
+                roots: ROOTS,
+                change: |dir| std::fs::remove_dir_all(dir.join("music")).unwrap(),
+                list: &["music"],
+                after_paths: ALL,
+                after_full: ALL,
+                walked: &[],
+            },
+            Away {
+                name: MODES[0],
+                roots: ROOTS,
+                change: |dir| set_mode(&dir.join("music/box"), 0o000),
+                list: &["music/box"],
+                after_paths: ALL,
+                after_full: ALL,
+                walked: &["music/box"],
+            },
+            Away {
+                name: MODES[1],
+                roots: ROOTS,
+                change: |dir| set_mode(&dir.join("music/box"), 0o000),
+                list: &[B],
+                after_paths: ALL,
+                after_full: ALL,
+                walked: &[],
+            },
+            Away {
+                name: MODES[2],
+                roots: ROOTS,
+                change: |dir| {
+                    delete(dir, B);
+                    set_mode(&dir.join("music/box"), 0o111);
+                },
+                list: &[B],
+                after_paths: ALL,
+                after_full: ALL,
+                walked: &["music/box"],
+            },
+            Away {
+                name: "dangling link, folder listed",
+                roots: ROOTS,
+                change: |dir| link_box(dir, "nowhere"),
+                list: &["music/box"],
+                after_paths: ALL,
+                after_full: ALL,
+                walked: &[],
+            },
+            Away {
+                name: "dangling link, file listed",
+                roots: ROOTS,
+                change: |dir| link_box(dir, "nowhere"),
+                list: &[B],
+                after_paths: ALL,
+                after_full: ALL,
+                walked: &["music/box"],
+            },
+            Away {
+                name: "link loop",
+                roots: ROOTS,
+                change: |dir| link_box(dir, "box"),
+                list: &["music/box"],
+                after_paths: ALL,
+                after_full: ALL,
+                walked: &[],
+            },
+            Away {
+                name: "nested root emptied",
+                roots: DRIVE_ROOT,
+                change: |dir| delete(dir, D),
+                list: &["music"],
+                after_paths: ALL,
+                after_full: ALL,
+                walked: &["music"],
+            },
+            Away {
+                name: "folder above a nested root removed",
+                roots: DISC_ROOT,
+                change: |dir| std::fs::remove_dir_all(dir.join("music/drive")).unwrap(),
+                list: &["music/drive"],
+                after_paths: &[A, B, C, G, E],
+                after_full: &[A, B, C, G, E],
+                walked: &["music"],
+            },
+            Away {
+                name: "row outside the roots",
+                roots: ROOTS,
+                change: |dir| delete(dir, F),
+                list: &["out", F],
+                after_paths: &[A, B, C, D, E, F],
+                after_full: ALL,
+                walked: &[],
+            },
+        ];
+
+        let as_root = unsafe { libc::geteuid() } == 0;
+        let mut failed = Vec::new();
+        for (i, line) in lines.iter().enumerate() {
+            if as_root && MODES.contains(&line.name) {
+                continue;
+            }
+            let dir = crate::config::test_dir(&format!("scan-paths-away-{i}"));
+            for folder in ["music/box", "music/drive/disc", "other", "out"] {
+                std::fs::create_dir_all(dir.join(folder)).unwrap();
+            }
+            for file in [A, B, C, D, E, F] {
+                write_wav(&dir.join(file), 800);
+            }
+            if line.roots == DISC_ROOT {
+                write_wav(&dir.join(G), 800);
+            }
+            let below = |names: &[&str]| names.iter().map(|n| dir.join(n)).collect::<Vec<_>>();
+            let roots = below(line.roots);
+            let (p, f) = (dir.join("p.db"), dir.join("f.db"));
+            for db in [&p, &f] {
+                run_roots(&roots, db);
+                // A full scan drops such a row, so it is put in after the fill.
+                if line.after_paths.contains(&F) {
+                    let conn = db::open(db).unwrap();
+                    db::upsert_one(&conn, &tags::read(&dir.join(F))).unwrap();
+                }
+            }
+            let rows = |db: &Path| {
+                let conn = db::open(db).unwrap();
+                let mut rows: Vec<String> = db::load_tracks(&conn)
+                    .unwrap()
+                    .iter()
+                    .map(|t| t.path.strip_prefix(&dir).unwrap().display().to_string())
+                    .collect();
+                rows.sort();
+                rows
+            };
+            let sorted = |names: &[&str]| {
+                let mut names: Vec<String> = names.iter().map(|n| n.to_string()).collect();
+                names.sort();
+                names
+            };
+
+            let restore = Mode755(dir.join("music/box"));
+            (line.change)(&dir);
+            walks();
+            let after_paths = {
+                run_paths(&dir, &roots, &p, &below(line.list));
+                rows(&p)
+            };
+            let walked = walks();
+            run_roots(&roots, &p);
+            run_roots(&roots, &f);
+            drop(restore);
+            let (after_full, full_only) = (rows(&p), rows(&f));
+
+            let mut wrong = Vec::new();
+            if after_paths != sorted(line.after_paths) {
+                wrong.push(format!("rows after paths {after_paths:?}"));
+            }
+            if after_full != sorted(line.after_full) {
+                wrong.push(format!("rows after full {after_full:?}"));
+            }
+            let lost: Vec<&String> = full_only
+                .iter()
+                .filter(|row| !after_paths.contains(row))
+                .collect();
+            if !lost.is_empty() {
+                wrong.push(format!("removed what a full scan keeps {lost:?}"));
+            }
+            if after_full != full_only {
+                wrong.push(format!("a full scan alone leaves {full_only:?}"));
+            }
+            if walked != below(line.walked) {
+                wrong.push(format!("walked {walked:?}"));
+            }
+            if !wrong.is_empty() {
+                failed.push(format!("{}: {}", line.name, wrong.join("; ")));
+            }
+        }
+        assert!(failed.is_empty(), "\n{}", failed.join("\n"));
+    }
 }
