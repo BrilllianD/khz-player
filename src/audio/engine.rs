@@ -1309,6 +1309,8 @@ mod tests {
     use super::*;
     use std::sync::atomic::AtomicBool;
 
+    mod stall;
+
     /// Simulates the realtime callback at roughly 4x real time.
     fn fake_callback(shared: Arc<Shared>, mut ring: rtrb::Consumer<f32>, stop: Arc<AtomicBool>) {
         let mut buf = vec![0.0f32; 2048];
