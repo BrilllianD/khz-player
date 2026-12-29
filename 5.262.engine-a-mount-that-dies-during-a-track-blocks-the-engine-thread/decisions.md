@@ -22,3 +22,11 @@ why: Shared.xruns counts only cpal stream errors; a ring that ran dry because th
 evidence: measured: on_stream_error is the only writer; a 1 s SIGSTOP of the player shows as one 1046 ms gap in the recording
 result: open
 
+## 2026-12-29T14:53:52Z — Bronnikov Aleksandr
+
+phase: -
+decision: Each open file keeps one thread that owns its decoder; the engine holds only channel ends (loan for the life of the file, not per call)
+why: No double loan, no stale answer and no close on the engine thread are possible by type; same hand-over cost
+evidence: measured: trial on bed8df7, 298 audio tests pass, 16 healthy cases with random delays bit-equal, 16-25 us more per packet
+result: open
+
