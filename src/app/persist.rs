@@ -1401,7 +1401,27 @@ mod tests {
         assert_eq!(shown.size().x.round(), 390.0);
     }
 
-    /// Drags the library's edge from `from` to `to`, both in points from the left.
+    /// The frames of a drag of the library's edge from `from` to `to`, both in points from the
+    /// left.
+    fn drag_frames(from: f32, to: f32) -> [Vec<egui::Event>; 6] {
+        let at = |x| egui::pos2(x, 400.0);
+        let button = |x, pressed| egui::Event::PointerButton {
+            pos: at(x),
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        [
+            vec![egui::Event::PointerMoved(at(from))],
+            vec![button(from, true)],
+            vec![egui::Event::PointerMoved(at((from + to) / 2.0))],
+            vec![egui::Event::PointerMoved(at(to))],
+            Vec::new(),
+            vec![button(to, false)],
+        ]
+    }
+
+    /// Drags the library's edge, with all its frames at `now`.
     fn drag_edge(
         app: &mut App,
         window: &mut FakeWindow,
@@ -1410,21 +1430,7 @@ mod tests {
         from: f32,
         to: f32,
     ) {
-        let at = |x| egui::pos2(x, 400.0);
-        let button = |x, pressed| egui::Event::PointerButton {
-            pos: at(x),
-            button: egui::PointerButton::Primary,
-            pressed,
-            modifiers: egui::Modifiers::NONE,
-        };
-        for events in [
-            vec![egui::Event::PointerMoved(at(from))],
-            vec![button(from, true)],
-            vec![egui::Event::PointerMoved(at((from + to) / 2.0))],
-            vec![egui::Event::PointerMoved(at(to))],
-            Vec::new(),
-            vec![button(to, false)],
-        ] {
+        for events in drag_frames(from, to) {
             window.frame(app, ctx, now, events);
         }
     }
@@ -1504,10 +1510,6 @@ mod tests {
         use crate::shortcuts::Action::{ToggleEq, ToggleLibrary, TogglePlaylist};
         let file = test_dir("persist-squeezed-window").join("config.toml");
         let monitor = Some(egui::vec2(4000.0, 2000.0));
-        let library_width = |ctx: &egui::Context| {
-            let state = egui::PanelState::load(ctx, egui::Id::new("library"));
-            state.expect("the library").outer_rect.width().round()
-        };
         for scale in [1.0, 1.25, 2.0] {
             for library_w in [None, Some(700.0_f32)] {
                 for width in [820.0, 900.0] {
@@ -1606,6 +1608,35 @@ mod tests {
             settled(&mut app, &mut window, &ctx);
             assert_eq!(saved_all(&app), [w, h, Some(325.0), None], "{state}");
         }
+    }
+
+    #[test]
+    fn a_pull_at_the_librarys_limit_keeps_the_saved_width() {
+        let file = test_dir("persist-pull-at-limit").join("config.toml");
+        let floating = |app: &App| {
+            let (mut app, _ports) = restarted(app, &file);
+            let monitor = Some(egui::vec2(1920.0, 1080.0));
+            let (mut window, ctx) = FakeWindow::start(&mut app, monitor, None);
+            settled(&mut app, &mut window, &ctx);
+            window.px
+        };
+        let (mut app, mut window, ctx) = tiled_library();
+        let saved = saved_all(&app);
+        let size = floating(&app);
+
+        // The library is at its limit, 390 of the chosen 600: the pull outwards changes nothing.
+        for (frame, events) in drag_frames(561.0, 500.0).into_iter().enumerate() {
+            window.frame(&mut app, &ctx, Instant::now(), events);
+            assert_eq!(saved_all(&app), saved, "frame {frame}");
+        }
+        settled(&mut app, &mut window, &ctx);
+        assert_eq!(library_width(&ctx), 390.0);
+        assert_eq!(saved_all(&app), saved);
+        assert_eq!(floating(&app), size);
+
+        drag_edge(&mut app, &mut window, &ctx, Instant::now(), 561.0, 625.0);
+        let inwards = [Some(625.0), Some(734.0), Some(325.0), None];
+        assert_eq!(saved_all(&app), inwards);
     }
 
     #[test]
@@ -1787,8 +1818,19 @@ mod tests {
             .chain([None]);
         for width in windows {
             for show_library in [true, false] {
-                for zoom in [1.0, 2.0] {
-                    let state = format!("tile {width:?}, library {show_library}, zoom {zoom}");
+                // The one choice has a run of its own, so that the other one takes the saved values
+                // of this tile through the switches and the restart too.
+                let drags: &[bool] = if width == Some(900.0) && show_library {
+                    &[false, true]
+                } else {
+                    &[false]
+                };
+                for (zoom, &drag) in [1.0, 2.0]
+                    .into_iter()
+                    .flat_map(|zoom| drags.iter().map(move |drag| (zoom, drag)))
+                {
+                    let state =
+                        format!("tile {width:?}, library {show_library}, zoom {zoom}, drag {drag}");
                     let monitor = Some(match width {
                         Some(_) => egui::vec2(5000.0, 2200.0),
                         None => egui::vec2(1000.0, 900.0),
@@ -1806,8 +1848,8 @@ mod tests {
                     settled(&mut app, &mut window, &ctx);
                     assert_eq!(saved_all(&app), expected, "{state}");
 
-                    if width == Some(900.0) && show_library {
-                        // The one choice: 340 points of library are shown, dragged to 270.
+                    if drag {
+                        // 340 points of library are shown, dragged to 270.
                         drag_edge(&mut app, &mut window, &ctx, Instant::now(), 561.0, 630.0);
                         expected = [Some(630.0), Some(734.0), Some(270.0), None];
                         assert_eq!(saved_all(&app), expected, "{state}: drag");

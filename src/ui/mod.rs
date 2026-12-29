@@ -114,10 +114,15 @@ fn library_pinned(settling: bool, was_settling: bool) -> bool {
     settling || was_settling
 }
 
-/// Width to write to cfg.window.library_w, if any. `cap` is the widest the window allows: a
-/// library held there while the chosen width is larger is not the user's choice.
+/// The library stands at `cap`, the widest the window allows, while the chosen width is larger.
+/// A drag that leaves it there chooses nothing.
+fn library_at_limit(w: f32, saved: Option<f32>, cap: f32) -> bool {
+    (w - cap).abs() <= 0.5 && saved.unwrap_or(LIBRARY_W) > cap
+}
+
+/// Width to write to cfg.window.library_w, if any.
 fn library_w_to_save(w: f32, saved: Option<f32>, pinned: bool, cap: f32) -> Option<f32> {
-    let capped = (w - cap).abs() <= 0.5 && saved.unwrap_or(LIBRARY_W) > cap;
+    let capped = library_at_limit(w, saved, cap);
     (!pinned && !capped && w >= LIBRARY_MIN_W && Some(w) != saved).then_some(w)
 }
 
@@ -200,6 +205,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         if ctx
             .read_response(edge)
             .is_some_and(|r| r.dragged() || r.drag_stopped())
+            && !library_at_limit(w, app.cfg.window.library_w, cap)
         {
             app.release_held_width();
             if let Some(w) = library_w_to_save(w, app.cfg.window.library_w, pinned, cap) {
