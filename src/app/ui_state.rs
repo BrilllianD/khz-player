@@ -5,6 +5,7 @@ use super::{Confirm, JumpState, Prompt};
 use crate::library::Track;
 use crate::playlist::Move;
 use crate::shortcuts::Action;
+use crate::ui::settings::Section;
 
 /// The open state of every modal. Opened only by the `App` openers; the UI closes one by
 /// writing `None` or `false`.
@@ -20,6 +21,8 @@ pub struct Modals {
     pub info: Option<Track>,
     /// The settings dialog.
     pub settings_open: bool,
+    /// The section Settings shows when it is painted next; `None` keeps the last one.
+    pub(crate) settings_section: Option<Section>,
     /// The downloads dialog.
     pub jobs_open: bool,
     /// The About dialog.
@@ -36,6 +39,7 @@ impl Modals {
             jump,
             info,
             settings_open,
+            settings_section: _,
             jobs_open,
             about_open,
         } = self;

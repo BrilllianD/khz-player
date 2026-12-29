@@ -17,7 +17,7 @@ use crate::shortcuts::Action;
 use crate::theme::Theme;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-enum Section {
+pub(crate) enum Section {
     Library,
     Playback,
     Audio,
@@ -264,8 +264,13 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         return;
     }
     let section_id = Id::new("settings-section");
-    let mut section = ctx
-        .data(|d| d.get_temp::<Section>(section_id))
+    // A section asked for by `open_settings_at` goes before the one shown last, once.
+    let mut section = app
+        .ui
+        .modals
+        .settings_section
+        .take()
+        .or_else(|| ctx.data(|d| d.get_temp::<Section>(section_id)))
         .unwrap_or(Section::Library);
     let mut close = false;
     let theme = app.theme.clone();
@@ -986,6 +991,52 @@ mod tests {
             .find(|(t, r)| t == text && (r.center().y - y).abs() < 6.0)
             .unwrap_or_else(|| panic!("no {text} beside {label}: {found:?}"))
             .1
+    }
+
+    #[test]
+    fn settings_open_at_the_asked_section() {
+        let (mut app, _ports) = App::for_test(crate::config::Config::default(), None);
+        let ctx = ctx();
+        let shown = |app: &mut App| {
+            settings_frame(app, &ctx, SCREEN, Vec::new());
+            let found = settings_frame(app, &ctx, SCREEN, Vec::new());
+            let has = |text| find(&found, text).is_some();
+            match (
+                has("Add folder…"),
+                has("Interface scale"),
+                has("Gapless playback"),
+            ) {
+                (true, false, false) => Section::Library,
+                (false, true, false) => Section::Appearance,
+                (false, false, true) => Section::Playback,
+                _ => panic!("{found:?}"),
+            }
+        };
+        let choose = |app: &mut App, label| {
+            let found = settings_frame(app, &ctx, SCREEN, Vec::new());
+            let at = find(&found, label).expect("in the window").center();
+            click(app, &ctx, at);
+        };
+
+        // Shown last at Appearance, and closed.
+        appearance_settings(&mut app, &ctx, SCREEN);
+        choose(&mut app, "Close");
+        assert!(!app.ui.modals.settings_open);
+        app.open_settings_at(Section::Library);
+        assert_eq!(shown(&mut app), Section::Library);
+
+        // Already open at another section.
+        choose(&mut app, "Appearance");
+        assert_eq!(shown(&mut app), Section::Appearance);
+        app.open_settings_at(Section::Library);
+        assert_eq!(shown(&mut app), Section::Library);
+
+        // The asked section does not stick.
+        choose(&mut app, "Playback");
+        assert_eq!(shown(&mut app), Section::Playback);
+        choose(&mut app, "Close");
+        app.open_settings();
+        assert_eq!(shown(&mut app), Section::Playback);
     }
 
     #[test]

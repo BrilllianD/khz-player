@@ -23,6 +23,7 @@ use crate::shortcuts::{self, Action};
 use crate::theme::Theme;
 use crate::theme_watch::{self, ThemeWatcher};
 use crate::ui;
+use crate::ui::settings::Section;
 use crate::video::{Closer, MpvPort, VideoEvent, VideoPlayer};
 use crate::{fonts, m3u};
 
@@ -691,6 +692,12 @@ impl App {
     /// Opens the settings dialog.
     pub fn open_settings(&mut self) {
         self.ui.modals.settings_open = true;
+    }
+
+    /// Opens the settings dialog at `section`, also when it is already open.
+    pub(crate) fn open_settings_at(&mut self, section: Section) {
+        self.ui.modals.settings_section = Some(section);
+        self.open_settings();
     }
 
     /// Opens the downloads dialog.

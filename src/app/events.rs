@@ -622,6 +622,10 @@ impl App {
                                 p.display()
                             ));
                         }
+                        if added {
+                            // During a scan this queues one more, whatever the end of that one.
+                            self.rescan();
+                        }
                     }
                     _ => {}
                 }
@@ -760,13 +764,14 @@ fn video_event_applies(ev: &VideoEvent, cur: Option<&Path>) -> bool {
 
 /// Adds picked folders to the roots; returns whether any was added and the
 /// refused ones. TOML cannot store a non-UTF-8 path, so saving would fail
-/// forever with one in the config.
+/// forever with one in the config. A folder listed with `~` is the folder it stands
+/// for, and keeps its spelling.
 fn add_library_roots(roots: &mut Vec<PathBuf>, picked: Vec<PathBuf>) -> (bool, Vec<PathBuf>) {
     let (mut added, mut refused) = (false, Vec::new());
     for p in picked {
         if p.to_str().is_none() {
             refused.push(p);
-        } else if !roots.contains(&p) {
+        } else if !roots.iter().any(|r| expand_tilde(r) == p) {
             roots.push(p);
             added = true;
         }
@@ -1788,6 +1793,7 @@ mod routing_tests {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use crate::config::test_dir;
     use std::os::unix::ffi::OsStrExt;
 
     #[test]
@@ -1961,6 +1967,132 @@ mod tests {
         assert_eq!(refused, vec![bad]);
         let (added, _) = add_library_roots(&mut roots, vec![a]);
         assert!(!added);
+
+        // The picker gives the full path of a folder the config spells with `~`.
+        let mut roots = vec![PathBuf::from("~/m")];
+        let (added, _) = add_library_roots(&mut roots, vec![expand_tilde(Path::new("~/m"))]);
+        assert!(!added);
+        assert_eq!(roots, [PathBuf::from("~/m")]);
+    }
+
+    /// An app whose only music folders are `roots`, never the user's own.
+    fn app_with_roots(roots: Vec<PathBuf>) -> (App, crate::app::TestPorts) {
+        let cfg = Config {
+            library_roots: roots,
+            ..Config::default()
+        };
+        App::for_test(cfg, None)
+    }
+
+    /// Delivers `paths` as the answer of the music folder picker.
+    fn pick(app: &mut App, paths: Vec<PathBuf>) {
+        let (tx, rx) = crossbeam_channel::unbounded();
+        app.dialog = Some(rx);
+        let purpose = Purpose::LibraryRoot;
+        tx.send(crate::dialog::Picked { purpose, paths }).unwrap();
+        app.handle_dialog();
+    }
+
+    fn queued_notices(app: &App) -> usize {
+        let queued = |t: &&(String, _, _)| t.0 == "Library scan queued";
+        app.ui.toasts.iter().filter(queued).count()
+    }
+
+    #[test]
+    fn a_picked_folder_is_scanned_at_once() {
+        let (a, b) = (test_dir("pick-a"), test_dir("pick-b"));
+        let bad = PathBuf::from(std::ffi::OsStr::from_bytes(b"/m\xffusic"));
+        let (mut app, _ports) = app_with_roots(Vec::new());
+        pick(&mut app, vec![a.clone(), bad, b.clone()]);
+        assert!(app.scan.is_some() && app.scan_progress.is_some());
+        assert_eq!(app.scan_roots, [a, b]);
+        assert_eq!(app.scan_queued, None, "one scan for the whole pick");
+        assert_eq!(queued_notices(&app), 0);
+        assert!(app.cfg_changed.is_some());
+    }
+
+    #[test]
+    fn a_folder_added_during_a_scan_is_scanned_after_it() {
+        let (old, new) = (test_dir("during-old"), test_dir("during-new"));
+        // Every case runs before the verdict, so a failure names all the ends it breaks.
+        let mut wrong = Vec::new();
+        for end in ["done", "error", "lost"] {
+            for before in [None, Some(true)] {
+                let what = format!("{end}, queued {before:?}");
+                let (mut app, _ports) = app_with_roots(vec![old.clone()]);
+                let (tx, job) = crate::job::fake::<ScanEvent>();
+                app.scan = Some(job);
+                app.scan_progress = Some((0, 0));
+                app.scan_roots = vec![old.clone()];
+                app.scan_queued = before;
+                pick(&mut app, vec![new.clone()]);
+                let kind = Some(before == Some(true));
+                if app.scan_queued != kind || queued_notices(&app) != 1 {
+                    wrong.push(format!("{what}: queued {:?} at the pick", app.scan_queued));
+                }
+                assert_eq!(app.scan_roots, std::slice::from_ref(&old), "{what}");
+
+                match end {
+                    "done" => tx
+                        .send(ScanEvent::Done {
+                            tracks: Vec::new(),
+                            updated: 0,
+                            removed: 0,
+                            errors: Vec::new(),
+                        })
+                        .unwrap(),
+                    "error" => tx.send(ScanEvent::Error("broken".into())).unwrap(),
+                    _ => drop(tx),
+                }
+                app.handle_scan_events();
+                let both = [old.clone(), new.clone()];
+                if app.scan.is_none() || app.scan_roots != both || app.scan_queued.is_some() {
+                    wrong.push(format!("{what}: the new folder is not scanned after it"));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    #[test]
+    fn a_pick_that_adds_nothing_starts_no_scan() {
+        let old = test_dir("nothing-old");
+        // A folder that does not exist, so that even a wrong scan of it reads no music.
+        let tilde = PathBuf::from("~/khz-test-no-such-folder");
+        let roots = vec![old.clone(), tilde.clone()];
+        let bad = PathBuf::from(std::ffi::OsStr::from_bytes(b"/m\xffusic"));
+        for picked in [
+            Vec::new(),
+            vec![old.clone()],
+            vec![expand_tilde(&tilde)],
+            vec![bad],
+        ] {
+            for scanning in [false, true] {
+                let what = format!("{picked:?}, scanning {scanning}");
+                let (mut app, _ports) = app_with_roots(roots.clone());
+                let fake = scanning.then(crate::job::fake::<ScanEvent>);
+                let (_tx, job) = fake.unzip();
+                app.scan = job;
+                pick(&mut app, picked.clone());
+                assert_eq!(app.scan.is_some(), scanning, "{what}");
+                assert_eq!(app.scan_queued, None, "{what}");
+                assert_eq!(app.cfg.library_roots, roots, "{what}");
+            }
+        }
+
+        // A folder inside a listed one is added, and so scanned.
+        let inner = old.join("inner");
+        std::fs::create_dir(&inner).unwrap();
+        let (mut app, _ports) = app_with_roots(vec![old]);
+        pick(&mut app, vec![inner]);
+        assert!(app.scan.is_some());
+
+        // A removal starts none.
+        let (mut app, _ports) = app_with_roots(roots);
+        app.update_cfg(|c| {
+            c.library_roots.remove(0);
+        });
+        assert!(app.scan.is_none() && app.scan_queued.is_none());
     }
 
     #[test]

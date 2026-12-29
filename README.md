@@ -8,7 +8,8 @@ A Winamp-classic style music player for Linux, written in Rust.
 - 10-band equalizer with presets (built-in and your own) and AUTO mode, which
   remembers the preset chosen for each track.
 - Several playlists, stored in SQLite; M3U import and export; a play queue (Q).
-- Media library scanned from your music folders, with a search box.
+- Media library scanned from your music folders, with a search box; an empty library says what
+  to do.
 - Gapless playback (can be turned off); MP3 (and MP1/MP2), FLAC, Ogg Vorbis, Opus (`.opus`, and
   Opus in `.webm`), AAC and ALAC in M4A/MP4, WAV and AIFF. WavPack, APE and Musepack are not supported.
 - Download from YouTube and other sites with yt-dlp (Ctrl+L): audio keeps its original codec
@@ -325,6 +326,11 @@ Useful keys in `config.toml`:
 sections: Library (library folders, rescan, re-read all tags, clear cover cache), Playback (speed, speed mode, gapless, sleep timer, "Play video in a separate window", "Notify on track change"), Audio (ReplayGain, output device), Appearance (theme,
 animation frame rate, remaining-time display, show cover, visualization, interface scale, double size, font file)
 and Downloads (folder, keep video default, highest resolution, whole playlists, tool versions).
+
+A music folder added in Settings is scanned at once, or right after the scan that is running. The
+tracks of a removed folder leave the library with the next scan that finds music. An empty library
+offers "Add music folder…", or "Rescan" and "Music folders…" when folders are set, and a search
+without hits offers "Clear search".
 
 A rescan reads only files whose size or modification time (whole seconds) changed. After a tag
 editor that keeps the file time, use Settings > Library > Re-read all tags.

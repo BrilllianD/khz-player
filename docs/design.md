@@ -175,7 +175,7 @@ Main 560×206 (always)
 EQ 560×200 (toggle Alt+G / EQ): [ON][AUTO] preamp vslider | 10 vsliders | Presets ComboBox
 Playlist 560×fill min 200, more at large playlist text (toggle Alt+E / PL): tabs [Default][Rock][+] scrolling left of the search button (jump dialog) at the right end; ScrollArea rows
   "1. Artist - Title   3:45" (a long title ends in "…"); [ADD v][REM v][SEL v][MISC v][LIST v]  total
-Library SidePanel::right 420 (Alt+L): search, rescan + ProgressBar, Artist > Album > Track tree
+Library SidePanel::right 420 (Alt+L): search, rescan + ProgressBar, Artist > Album > Track tree (when empty: a hint with buttons)
 ```
 While a file takes longer than 300 ms to open, the title line reads `Opening:` and its name, and time, kbps, kHz and the seek bar are blank and inert.
 Viewport: `with_inner_size(size).with_min_inner_size(min).with_decorations(false).with_app_id("khz-player")`. `size` comes from `window_size(cfg)` (the saved `[window]` w/h/library_w, else the `ui/mod.rs` constants), `min` is always `MAIN_W`×`MAIN_H`, and `app::initial_viewport` multiplies both by the zoom.
@@ -227,7 +227,7 @@ CREATE TABLE playlist_items (playlist_id INTEGER NOT NULL REFERENCES playlists(i
   position INTEGER NOT NULL, path TEXT NOT NULL, PRIMARY KEY (playlist_id, position));
 CREATE TABLE eq_auto (path TEXT PRIMARY KEY, preset TEXT NOT NULL);
 ```
-Scanner: clear `seen`, set per visit, delete `seen=0`. A walk error with a path (dangling symlink, unreadable folder) keeps the rows at and under that path; one without a path keeps the whole root. A forced scan (Re-read all tags) ignores the stamps. Playlist item metadata resolved from `tracks` by path, else lofty on demand.
+Scanner: clear `seen`, set per visit, delete `seen=0`. A walk error with a path (dangling symlink, unreadable folder) keeps the rows at and under that path; one without a path keeps the whole root. A forced scan (Re-read all tags) ignores the stamps. A folder added in Settings is scanned at once, or after the running scan; the rows of a removed folder go with the next scan that finds music. Playlist item metadata resolved from `tracks` by path, else lofty on demand.
 Schema v6 adds ReplayGain columns (filled from the `REPLAYGAIN_*` tags, NULL when absent or unparsable) and sets `mtime = -1`. -1 matches no file stamp, so `App::new` (`needs_rescan`) runs one background rescan that re-reads every row. A build older than the DB schema refuses to open it.
 Schema v7 adds `added_at` (filled from `mtime` for rows with a real stamp), used by the Added sort. `SCHEMA_VERSION` is 7.
 

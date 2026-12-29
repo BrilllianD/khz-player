@@ -5,6 +5,7 @@ use std::path::PathBuf;
 
 use egui::{Align2, FontId, RichText, Sense, Ui, pos2, vec2};
 
+use super::settings::Section;
 use super::widgets;
 use crate::app::{Act, App, TreeKey};
 use crate::config::{Config, LibraryView, TrackSort};
@@ -247,14 +248,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
             let scanning = app.scan_progress.is_some();
             if ui
                 .add_enabled(!scanning, egui::Button::new("Rescan"))
-                .on_hover_text(
-                    app.cfg
-                        .library_roots
-                        .iter()
-                        .map(|p| p.display().to_string())
-                        .collect::<Vec<_>>()
-                        .join("\n"),
-                )
+                .on_hover_text(rescan_tip(&app.cfg.library_roots))
                 .clicked()
             {
                 app.rescan();
@@ -354,24 +348,135 @@ pub fn show(app: &mut App, ui: &mut Ui) {
         }
     }
 
+    let shown_hint = hint_for(
+        app.library.len(),
+        !app.cfg.library_roots.is_empty(),
+        app.scan_progress.is_some(),
+        searching,
+        app.ui.library_cache.matches,
+    );
+    let mut hint_act: Option<HintAct> = None;
     let h = ui.available_height();
-    ui.allocate_ui(vec2(ui.available_width(), h), |ui| {
-        if let Some(a) = tree(
-            ui,
-            &mut app.ui.library_cache,
-            &app.library,
-            searching,
-            &theme,
-            &mut app.ui.key_menu,
-            ask,
-        ) {
-            act = Some(a);
+    ui.allocate_ui(vec2(ui.available_width(), h), |ui| match shown_hint {
+        Some(which) => hint_act = hint(ui, which, &theme),
+        // The first scan: the progress bar above says all there is to say.
+        None if app.library.is_empty() => {}
+        None => {
+            if let Some(a) = tree(
+                ui,
+                &mut app.ui.library_cache,
+                &app.library,
+                searching,
+                &theme,
+                &mut app.ui.key_menu,
+                ask,
+            ) {
+                act = Some(a);
+            }
         }
     });
 
     if let Some(a) = act {
         app.apply_library_act(a);
     }
+    match hint_act {
+        Some(HintAct::Rescan) => app.rescan(),
+        Some(HintAct::Folders) => app.open_settings_at(Section::Library),
+        Some(HintAct::ClearSearch) => {
+            app.ui.library_search.clear();
+            app.ui.library_search_focus = true;
+        }
+        None => {}
+    }
+}
+
+/// The tooltip of the header's Rescan button: the folders it scans.
+fn rescan_tip(roots: &[PathBuf]) -> String {
+    if roots.is_empty() {
+        return "No music folders yet".to_owned();
+    }
+    let folders: Vec<String> = roots.iter().map(|p| p.display().to_string()).collect();
+    folders.join("\n")
+}
+
+/// What the panel shows in the place of a tree that would be empty.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+// Each says what is missing.
+#[allow(clippy::enum_variant_names)]
+enum Hint {
+    NoFolders,
+    NoTracks,
+    NoMatch,
+}
+
+/// The button pressed under a hint.
+#[derive(Clone, Copy)]
+enum HintAct {
+    Rescan,
+    Folders,
+    ClearSearch,
+}
+
+/// The hint for a library of `tracks` tracks; `None` while the tree, or the first scan, has
+/// something to show.
+fn hint_for(
+    tracks: usize,
+    folders: bool,
+    scanning: bool,
+    searching: bool,
+    matches: usize,
+) -> Option<Hint> {
+    if tracks > 0 {
+        return (searching && matches == 0).then_some(Hint::NoMatch);
+    }
+    if scanning {
+        None
+    } else if folders {
+        Some(Hint::NoTracks)
+    } else {
+        Some(Hint::NoFolders)
+    }
+}
+
+/// Paints `which` with its buttons, scrolled when the panel is low; returns the pressed one.
+fn hint(ui: &mut Ui, which: Hint, theme: &Theme) -> Option<HintAct> {
+    let (text, buttons): (&str, &[(&str, HintAct)]) = match which {
+        Hint::NoFolders => (
+            "No music folders yet. Add one, and its music shows here.",
+            &[("Add music folder…", HintAct::Folders)],
+        ),
+        Hint::NoTracks => (
+            "No tracks found in your music folders. If a folder is on a drive that is not \
+             connected, connect it, then rescan.",
+            &[
+                ("Rescan", HintAct::Rescan),
+                ("Music folders…", HintAct::Folders),
+            ],
+        ),
+        Hint::NoMatch => (
+            "Nothing matches.",
+            &[("Clear search", HintAct::ClearSearch)],
+        ),
+    };
+    let color = Theme::readable(theme.text_dim, theme.bg, Theme::TEXT_CONTRAST);
+    let mut pressed = None;
+    egui::ScrollArea::vertical()
+        .id_salt("library-hint")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            let margin = egui::Frame::NONE.inner_margin(egui::Margin::symmetric(8, 4));
+            margin.show(ui, |ui| {
+                ui.vertical_centered(|ui| {
+                    ui.add(egui::Label::new(RichText::new(text).color(color)).wrap());
+                    for &(label, act) in buttons {
+                        if ui.button(label).clicked() {
+                            pressed = Some(act);
+                        }
+                    }
+                });
+            });
+        });
+    pressed
 }
 
 /// View picker; returns the view when another one was clicked.
@@ -899,7 +1004,7 @@ fn selection_menu(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::test_dir;
+    use crate::config::{Config, test_dir};
     use crate::playlist::Move;
     use crate::playlist::cursor_cases::D21_CASES;
     use egui::Rect;
@@ -2539,5 +2644,157 @@ mod tests {
             ctx.fonts(|f| f.num_galleys_in_cache())
         });
         assert!(small.abs_diff(large) <= 2, "{small} and {large} galleys");
+    }
+
+    #[test]
+    fn every_empty_tree_has_its_hint() {
+        for bits in 0..32u32 {
+            let on = |b: u32| bits & (1 << b) != 0;
+            let (tracks, matches) = (if on(0) { 3 } else { 0 }, if on(1) { 2 } else { 0 });
+            let (searching, scanning, folders) = (on(2), on(3), on(4));
+            let want = match (on(0), searching, on(1), scanning, folders) {
+                (true, false, _, _, _) => None,
+                (true, true, true, _, _) => None,
+                (true, true, false, _, _) => Some(Hint::NoMatch),
+                (false, _, _, true, _) => None,
+                (false, _, _, false, false) => Some(Hint::NoFolders),
+                (false, _, _, false, true) => Some(Hint::NoTracks),
+            };
+            assert_eq!(
+                hint_for(tracks, folders, scanning, searching, matches),
+                want,
+                "tracks {tracks} folders {folders} scanning {scanning} searching {searching} \
+                 matches {matches}"
+            );
+        }
+    }
+
+    /// One frame of `draw` over a window of `size`: every text with its whole rect, and the
+    /// part of it that shows.
+    fn hint_frame(
+        ctx: &egui::Context,
+        size: egui::Vec2,
+        events: Vec<egui::Event>,
+        mut draw: impl FnMut(&mut Ui),
+    ) -> Vec<(String, Rect, Rect)> {
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, size)),
+            events,
+            ..Default::default()
+        };
+        let out = ctx.run_ui(input, |ui| {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE)
+                .show(ui, &mut draw);
+        });
+        let found = out
+            .shapes
+            .iter()
+            .filter_map(|c| match &c.shape {
+                egui::Shape::Text(t) => {
+                    let r = t.visual_bounding_rect();
+                    Some((t.galley.text().to_owned(), r, r.intersect(c.clip_rect)))
+                }
+                _ => None,
+            })
+            .collect();
+        out.drop_without_applying_deltas();
+        found
+    }
+
+    const HINTS: [(Hint, &[&str]); 3] = [
+        (Hint::NoFolders, &["Add music folder…"]),
+        (Hint::NoTracks, &["Rescan", "Music folders…"]),
+        (Hint::NoMatch, &["Clear search"]),
+    ];
+
+    #[test]
+    fn hints_wrap_and_scroll_in_a_small_panel() {
+        let [theme, ..] = Theme::test_palettes();
+        for (which, buttons) in HINTS {
+            for height in [60.0, 400.0] {
+                for zoom in [0.75, 1.0, 2.0] {
+                    let what = format!("{which:?} at {height}, zoom {zoom}");
+                    let ctx = egui::Context::default();
+                    theme.apply(&ctx);
+                    ctx.set_zoom_factor(zoom);
+                    let size = vec2(260.0, height);
+                    let frame = |events| {
+                        hint_frame(&ctx, size, events, |ui| {
+                            hint(ui, which, &theme);
+                        })
+                    };
+                    let mut found = Vec::new();
+                    for _ in 0..3 {
+                        found = frame(Vec::new());
+                    }
+                    for (text, whole, _) in &found {
+                        assert!(
+                            whole.left() >= 0.0 && whole.right() <= 260.0,
+                            "{what}: {text} {whole:?}"
+                        );
+                    }
+                    // Every button comes wholly into view by the wheel.
+                    let mut unseen: Vec<&str> = buttons.to_vec();
+                    frame(vec![egui::Event::PointerMoved(pos2(130.0, 30.0))]);
+                    for _ in 0..40 {
+                        unseen.retain(|b| {
+                            !found
+                                .iter()
+                                .any(|(t, whole, shown)| t == b && shown == whole)
+                        });
+                        found = frame(vec![egui::Event::MouseWheel {
+                            unit: egui::MouseWheelUnit::Point,
+                            delta: vec2(0.0, -10.0),
+                            modifiers: egui::Modifiers::NONE,
+                            phase: egui::TouchPhase::Move,
+                        }]);
+                    }
+                    assert!(unseen.is_empty(), "{what}: {unseen:?} not seen: {found:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn hints_stay_inside_a_narrow_panel_at_any_text_size() {
+        for (which, buttons) in HINTS {
+            for size in [9.0, 24.0] {
+                let cfg = Config {
+                    playlist_text_size: size,
+                    library_roots: match which {
+                        Hint::NoFolders => Vec::new(),
+                        // Never scanned: nothing presses Rescan.
+                        _ => vec!["/nonexistent/khz-music".into()],
+                    },
+                    ..Config::default()
+                };
+                let (mut app, _ports) = App::for_test(cfg, None);
+                if which == Hint::NoMatch {
+                    app.library = long_lib();
+                    app.ui.library_search = "nothing like it".into();
+                }
+                let ctx = egui::Context::default();
+                app.theme.apply(&ctx);
+                let mut found = Vec::new();
+                for _ in 0..3 {
+                    found = hint_frame(&ctx, vec2(260.0, 400.0), Vec::new(), |ui| {
+                        show(&mut app, ui);
+                    });
+                }
+                for button in buttons {
+                    assert!(found.iter().any(|f| f.0 == *button), "{which:?}: {found:?}");
+                }
+                // The words of the hint and the buttons are below the status row's separator.
+                let status = found.iter().find(|f| f.0 == "Add all shown");
+                let top = status.expect("the status row").1.bottom();
+                for (text, whole, _) in found.iter().filter(|f| f.1.top() > top) {
+                    assert!(
+                        whole.left() >= 0.0 && whole.right() <= 260.0,
+                        "{which:?} at text size {size}: {text} {whole:?}"
+                    );
+                }
+            }
+        }
     }
 }

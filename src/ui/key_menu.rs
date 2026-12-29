@@ -243,6 +243,8 @@ mod tests {
         fn library(library: Vec<Track>) -> Self {
             let cfg = Config {
                 show_library: true,
+                // The default is the user's own music folder, which no test may scan.
+                library_roots: Vec::new(),
                 ..Config::default()
             };
             let mut rig = Self::new(0, vec2(1000.0, 620.0), cfg);
@@ -1528,5 +1530,177 @@ mod tests {
             rig.added()
         );
         assert!(!tree_menu(&rig.settle()));
+    }
+
+    const NO_FOLDERS: &str = "No music folders yet. Add one, and its music shows here.";
+    const NO_TRACKS: &str = "No tracks found in your music folders. If a folder is on a drive \
+                             that is not connected, connect it, then rescan.";
+    const NO_MATCH: &str = "Nothing matches.";
+
+    /// An empty library with a music folder that holds nothing.
+    fn empty_with_folder(name: &str) -> Rig {
+        let mut rig = Rig::library(Vec::new());
+        let dir = crate::config::test_dir(name);
+        rig.app.update_cfg(|c| c.library_roots = vec![dir]);
+        rig.settle();
+        rig
+    }
+
+    /// The lowest `text`: the hint's button, not the one of the same name in the header.
+    fn lowest(found: &Texts, text: &str) -> Rect {
+        found
+            .iter()
+            .filter(|(t, _)| t == text)
+            .map(|(_, r)| *r)
+            .max_by(|a, b| a.top().total_cmp(&b.top()))
+            .unwrap_or_else(|| panic!("{text} not painted: {found:?}"))
+    }
+
+    fn count(found: &Texts, text: &str) -> usize {
+        found.iter().filter(|(t, _)| t == text).count()
+    }
+
+    /// Settings is open at Library; closes it.
+    #[track_caller]
+    fn settings_at_library(rig: &mut Rig) {
+        assert!(rig.app.ui.modals.settings_open);
+        let found = rig.settle();
+        assert!(has(&found, "Add folder…"), "{found:?}");
+        rig.app.ui.modals.settings_open = false;
+        rig.settle();
+    }
+
+    #[test]
+    fn empty_library_says_what_to_do() {
+        let mut rig = Rig::library(Vec::new());
+        let found = rig.settle();
+        assert!(has(&found, NO_FOLDERS), "{found:?}");
+        let at = rect_of(&found, "Add music folder…").center();
+        rig.button(at, PointerButton::Primary);
+        settings_at_library(&mut rig);
+
+        let mut rig = empty_with_folder("hint-no-tracks");
+        let found = rig.settle();
+        assert!(has(&found, NO_TRACKS), "{found:?}");
+        let at = rect_of(&found, "Music folders…").center();
+        rig.button(at, PointerButton::Primary);
+        settings_at_library(&mut rig);
+        let at = lowest(&rig.settle(), "Rescan").center();
+        assert!(rig.app.scan_progress.is_none());
+        let found = rig.button(at, PointerButton::Primary);
+        assert!(rig.app.scan_progress.is_some());
+        assert!(!has(&found, NO_TRACKS), "{found:?}");
+        assert!(!has(&found, "Music folders…"), "{found:?}");
+        assert_eq!(count(&found, "Rescan"), 1, "only the header's: {found:?}");
+        rig.app.scan_progress = None;
+        let found = rig.settle();
+        assert!(has(&found, NO_TRACKS), "the scan ended: {found:?}");
+    }
+
+    #[test]
+    fn search_without_hits_offers_to_clear_it() {
+        let mut rig = Rig::library(two_groups());
+        rig.open_all();
+        let lines = rig.lines();
+        rig.app.ui.library_search = "   ".into();
+        let found = rig.settle();
+        assert!(!has(&found, NO_MATCH), "blanks are no search: {found:?}");
+
+        rig.app.ui.library_search = "no such thing".into();
+        let found = rig.settle();
+        assert!(has(&found, NO_MATCH), "{found:?}");
+        rig.app.scan_progress = Some((0, 0));
+        let found = rig.settle();
+        assert!(has(&found, NO_MATCH), "also during a scan: {found:?}");
+        rig.app.scan_progress = None;
+
+        let at = rect_of(&rig.settle(), "Clear search").center();
+        let found = rig.button(at, PointerButton::Primary);
+        assert_eq!(rig.app.ui.library_search, "");
+        assert!(!has(&found, NO_MATCH), "{found:?}");
+        assert_eq!(rig.lines(), lines, "the open groups stay");
+        rig.frame(vec![Event::Text("a".into())]);
+        assert_eq!(rig.app.ui.library_search, "a", "the field has the focus");
+
+        // Removed folders whose tracks remain: the tree.
+        let mut rig = Rig::library(two_groups());
+        assert!(rig.app.cfg.library_roots.is_empty());
+        let found = rig.settle();
+        assert!(!has(&found, NO_FOLDERS), "{found:?}");
+    }
+
+    /// Presses Tab until the focus is on the widget painted around `text`.
+    #[track_caller]
+    fn tab_to(rig: &mut Rig, text: &str) {
+        for _ in 0..30 {
+            let found = rig.press(Key::Tab);
+            let at = lowest(&found, text).center();
+            let focused = rig.ctx.memory(|m| m.focused());
+            let focused = focused.and_then(|id| rig.ctx.read_response(id));
+            if focused.is_some_and(|r| r.rect.contains(at)) {
+                return;
+            }
+        }
+        panic!("Tab does not reach {text}");
+    }
+
+    #[test]
+    fn hint_buttons_work_by_keyboard() {
+        let mut rig = Rig::library(Vec::new());
+        tab_to(&mut rig, "Add music folder…");
+        rig.press(Key::Enter);
+        settings_at_library(&mut rig);
+
+        let mut rig = empty_with_folder("hint-keys-folders");
+        tab_to(&mut rig, "Music folders…");
+        rig.press(Key::Enter);
+        settings_at_library(&mut rig);
+
+        let mut rig = empty_with_folder("hint-keys-rescan");
+        tab_to(&mut rig, "Rescan");
+        rig.press(Key::Enter);
+        assert!(rig.app.scan_progress.is_some());
+        let found = rig.settle();
+        assert!(!has(&found, NO_TRACKS), "{found:?}");
+        rig.keys(&[(Modifiers::NONE, Key::Space)]);
+        assert_eq!(rig.actions, [Action::TogglePlay]);
+
+        let mut rig = Rig::library(two_groups());
+        rig.app.ui.library_search = "no such thing".into();
+        rig.settle();
+        tab_to(&mut rig, "Clear search");
+        rig.press(Key::Enter);
+        assert_eq!(rig.app.ui.library_search, "");
+    }
+
+    #[test]
+    fn empty_tree_takes_no_key_and_opens_no_menu() {
+        let mut rig = empty_with_folder("hint-tree-keys");
+        assert!(rig.app.ui.library_focus);
+        for key in [Key::ArrowDown, Key::ArrowUp, Key::ArrowRight, Key::Enter] {
+            rig.press(key);
+        }
+        let found = rig.shift_f10();
+        assert!(!tree_menu(&found), "{found:?}");
+        assert!(has(&found, NO_TRACKS), "{found:?}");
+        assert!(rig.added().is_empty());
+        assert!(rig.app.scan_progress.is_none(), "Enter pressed no button");
+    }
+
+    #[test]
+    fn rescan_tooltip_names_the_folders_or_says_there_are_none() {
+        let dir = crate::config::test_dir("hint-tooltip");
+        for (roots, tip) in [
+            (Vec::new(), "No music folders yet".to_owned()),
+            (vec![dir.clone()], dir.display().to_string()),
+        ] {
+            let mut rig = Rig::library(two_groups());
+            rig.app.update_cfg(|c| c.library_roots = roots);
+            let at = rect_of(&rig.settle(), "Rescan").center();
+            rig.frame(vec![Event::PointerMoved(at)]);
+            rig.time += 2.0;
+            let found = rig.settle();
+            assert!(has(&found, &tip), "{tip}: {found:?}");
+        }
     }
 }

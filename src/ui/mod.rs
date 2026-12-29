@@ -2828,6 +2828,8 @@ mod tests {
                 c.show_eq = self.eq;
                 c.show_playlist = self.playlist;
                 c.playlist_text_size = text_size;
+                // The library is empty: with a folder, the longer hint and its two buttons.
+                c.library_roots = vec!["/nonexistent/khz-music".into()];
             });
             (app, ports)
         }
@@ -3016,7 +3018,9 @@ mod tests {
         }
         if window.library {
             let library = Rect::from_min_max(pos2(main_w, 0.0), size.to_pos2());
-            controls(library, &["Rescan"], 1);
+            // The header's Rescan and the empty library's, one under the other.
+            controls(library, &["Rescan"], 2);
+            controls(library, &["Music folders…"], 1);
         }
     }
 

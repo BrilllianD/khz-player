@@ -752,7 +752,7 @@ impl App {
         }
         let roots = self.library_roots();
         if roots.is_empty() {
-            self.toast("No library folders configured (library_roots in config.toml)");
+            self.toast("No music folders yet: add one in Settings, Library");
             return;
         }
         self.scan_progress = Some((0, 0));
@@ -898,6 +898,19 @@ mod tests {
         assert!(p.dirty);
         assert!(p.is_empty());
         assert!(p.id.is_none());
+    }
+
+    #[test]
+    fn a_scan_without_folders_points_to_settings() {
+        let cfg = Config {
+            library_roots: Vec::new(),
+            ..Config::default()
+        };
+        let (mut app, _ports) = App::for_test(cfg, None);
+        app.rescan();
+        assert!(app.scan.is_none() && app.scan_progress.is_none());
+        let said: Vec<&str> = app.ui.toasts.iter().map(|t| t.0.as_str()).collect();
+        assert_eq!(said, ["No music folders yet: add one in Settings, Library"]);
     }
 
     #[test]

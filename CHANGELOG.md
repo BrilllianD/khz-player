@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- An empty library says what to do, with a button to add a music folder, to rescan or to open the
+  folders in Settings. A search without hits says so and offers to clear it. No message sends you
+  to the config file for music folders any more.
+- A music folder added in Settings is scanned at once, or right after the scan that is running. A
+  folder already listed with `~` is not added a second time.
 - A title too long for its row in the playlist or the library ends in "…" and shows in full when
   the pointer rests on it. Tooltips of library lines no longer appear for a line that the keyboard
   or a rescan brought under a resting pointer.
