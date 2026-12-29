@@ -138,6 +138,9 @@ pub struct WindowConfig {
     pub h: Option<f32>,
     /// Width of the library panel.
     pub library_w: Option<f32>,
+    /// Width the library had in the window whose size was saved, when that was less than its
+    /// chosen width.
+    pub library_shown: Option<f32>,
 }
 
 pub const MIN_VIDEO_HEIGHT: u32 = 144;
@@ -499,6 +502,7 @@ impl Config {
             &mut self.window.w,
             &mut self.window.h,
             &mut self.window.library_w,
+            &mut self.window.library_shown,
         ] {
             *v = v.filter(|x| x.is_finite() && *x > 0.0);
         }
@@ -570,6 +574,7 @@ fn schema() -> toml::Table {
             w: Some(0.0),
             h: Some(0.0),
             library_w: Some(0.0),
+            library_shown: Some(0.0),
         },
         download: DownloadConfig {
             folder: Some(PathBuf::from("d")),
@@ -1238,6 +1243,7 @@ mod tests {
             "visualization",
             "volume",
             "window.h",
+            "window.library_shown",
             "window.library_w",
             "window.w",
         ];
@@ -1313,6 +1319,7 @@ mod tests {
                 w: Some(700.0),
                 h: Some(500.0),
                 library_w: Some(300.0),
+                library_shown: Some(280.0),
             },
             download: DownloadConfig {
                 folder: Some(PathBuf::from("/m/dl")),
@@ -1372,6 +1379,18 @@ mod tests {
         assert_eq!(
             (c.window.w, c.window.h, c.window.library_w),
             (None, None, None)
+        );
+
+        for bad in ["nan", "inf", "0.0", "-1.0"] {
+            std::fs::write(&path, format!("[window]\nlibrary_shown = {bad}\n")).unwrap();
+            let (c, msg) = Config::load_from(&path);
+            assert_eq!(msg, None, "{bad}");
+            assert_eq!(c.window.library_shown, None, "{bad}");
+        }
+        assert!(
+            !toml::to_string(&Config::default())
+                .unwrap()
+                .contains("library_shown")
         );
 
         std::fs::write(&path, "[window]\nw = 0.5\nh = 400.0\n").unwrap();

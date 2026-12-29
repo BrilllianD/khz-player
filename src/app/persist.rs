@@ -123,18 +123,27 @@ impl App {
             self.cfg.window.h = Some(h);
             self.mark_cfg();
         }
-        let lib_w = if self.cfg.show_library {
-            self.cfg
-                .window
-                .library_w
-                .unwrap_or(ui::LIBRARY_W)
-                .max(ui::LIBRARY_MIN_W)
+        let total = content.x.round();
+        let window = &self.cfg.window;
+        let (w, shown) = if self.cfg.show_library {
+            let chosen = ui::library_w(&self.cfg);
+            let shown = chosen.min((total - ui::MAIN_W).max(ui::LIBRARY_MIN_W));
+            (total - shown, (shown < chosen).then_some(shown))
         } else {
-            0.0
+            // Only another width makes the library's own one stale.
+            (
+                total,
+                window.library_shown.filter(|_| window.w == Some(total)),
+            )
         };
-        let main_w = content.x.round() - lib_w;
-        if self.held[0].is_none() && self.cfg.window.w != Some(main_w) && main_w >= ui::MAIN_W {
-            self.cfg.window.w = Some(main_w);
+        // `w` is under `MAIN_W` wherever the library stands in the playlist's place, so nothing
+        // is saved there.
+        if self.held[0].is_none()
+            && w >= ui::MAIN_W
+            && (window.w != Some(w) || window.library_shown != shown)
+        {
+            self.cfg.window.w = Some(w);
+            self.cfg.window.library_shown = shown;
             self.mark_cfg();
         }
     }
@@ -1408,6 +1417,131 @@ mod tests {
         }
         assert!(!app.width_held());
         assert_eq!(app.cfg.window.library_w, Some(325.0));
+    }
+
+    /// The saved sizes: main width, height, library width and the width it was shown with.
+    fn saved_all(app: &App) -> [Option<f32>; 4] {
+        let w = &app.cfg.window;
+        [w.w, w.h, w.library_w, w.library_shown]
+    }
+
+    #[test]
+    fn the_width_is_saved_as_shown() {
+        let monitor = Some(egui::vec2(1920.0, 1080.0));
+        let cfg = Config {
+            show_library: true,
+            ..Default::default()
+        };
+        let (mut app, _ports) = App::for_test(cfg, None);
+        let (mut window, ctx) = FakeWindow::start(&mut app, monitor, None);
+        settled(&mut app, &mut window, &ctx);
+        let now = Instant::now();
+        let width = |app: &App| (app.cfg.window.w, app.cfg.window.library_shown);
+        for (x, w, shown) in [
+            (1100.0, 680.0, None),
+            (820.0, 560.0, Some(260.0)),
+            (900.0, 560.0, Some(340.0)),
+            (979.0, 560.0, Some(419.0)),
+            (980.0, 560.0, None),
+            (981.0, 561.0, None),
+            (900.0, 560.0, Some(340.0)),
+        ] {
+            window.px = egui::vec2(x, 700.0);
+            window.run(&mut app, &ctx, now);
+            assert_eq!(width(&app), (Some(w), shown), "window {x}");
+        }
+        for (x, y, in_place) in [
+            (819.0, 700.0, true),
+            (600.0, 700.0, true),
+            (700.0, 500.0, false),
+        ] {
+            window.px = egui::vec2(x, y);
+            window.run(&mut app, &ctx, now);
+            assert_eq!(app.library_in_place(&ctx), in_place, "window {x}x{y}");
+            assert_eq!(width(&app), (Some(560.0), Some(340.0)), "window {x}x{y}");
+        }
+
+        let mut cfg = Config {
+            show_library: false,
+            ..Default::default()
+        };
+        cfg.window.w = Some(560.0);
+        cfg.window.library_shown = Some(260.0);
+        let (mut app, _ports) = App::for_test(cfg, None);
+        let (mut window, ctx) = FakeWindow::start(&mut app, monitor, None);
+        settled(&mut app, &mut window, &ctx);
+        app.release_held_width();
+        window.px.y = 700.0;
+        window.run(&mut app, &ctx, now);
+        assert_eq!(app.cfg.window.h, Some(700.0));
+        assert_eq!(width(&app), (Some(560.0), Some(260.0)), "height alone");
+        window.px.x = 640.0;
+        window.run(&mut app, &ctx, now);
+        assert_eq!(width(&app), (Some(640.0), None), "another width");
+    }
+
+    #[test]
+    fn a_squeezed_window_comes_back() {
+        use crate::shortcuts::Action::{ToggleEq, ToggleLibrary, TogglePlaylist};
+        let file = test_dir("persist-squeezed-window").join("config.toml");
+        let monitor = Some(egui::vec2(4000.0, 2000.0));
+        let library_width = |ctx: &egui::Context| {
+            let state = egui::PanelState::load(ctx, egui::Id::new("library"));
+            state.expect("the library").outer_rect.width().round()
+        };
+        for scale in [1.0, 1.25, 2.0] {
+            for library_w in [None, Some(700.0_f32)] {
+                for width in [820.0, 900.0] {
+                    let state = format!("scale {scale}, library {library_w:?}, width {width}");
+                    let mut cfg = Config {
+                        ui_scale: scale,
+                        show_library: true,
+                        ..Default::default()
+                    };
+                    cfg.window.library_w = library_w;
+                    let (mut app, _ports) = App::for_test(cfg, None);
+                    let (mut window, ctx) = FakeWindow::start(&mut app, monitor, None);
+                    settled(&mut app, &mut window, &ctx);
+                    for x in [1100.0, width] {
+                        window.px = (egui::vec2(x, 736.0) * scale).round();
+                        window.run(&mut app, &ctx, Instant::now());
+                    }
+                    let px = window.px;
+                    let saved = saved_all(&app);
+                    let library = library_width(&ctx);
+
+                    for switch in [ToggleEq, TogglePlaylist, ToggleLibrary] {
+                        for _ in 0..2 {
+                            app.dispatch(&ctx, switch);
+                            settled(&mut app, &mut window, &ctx);
+                            assert_eq!(saved_all(&app), saved, "{state}: {switch:?}");
+                        }
+                        assert_eq!(window.px, px, "{state}: {switch:?}");
+                    }
+                    for to in [1.5, scale] {
+                        app.cfg.ui_scale = to;
+                        settled(&mut app, &mut window, &ctx);
+                        assert_eq!(saved_all(&app), saved, "{state}: scale {to}");
+                    }
+                    assert_eq!(window.px, px, "{state}: scale and back");
+
+                    app.cfg.save_to(&file).unwrap();
+                    let (cfg, error) = Config::load_from(&file);
+                    assert_eq!(error, None, "{state}");
+                    let (mut app, _ports) = App::for_test(cfg, None);
+                    let (mut window, ctx) = FakeWindow::start(&mut app, monitor, None);
+                    settled(&mut app, &mut window, &ctx);
+                    assert_eq!(window.px, px, "{state}: restart");
+                    assert_eq!(saved_all(&app), saved, "{state}: restart");
+                    assert_eq!(library_width(&ctx), library, "{state}: restart");
+
+                    window.px.x = (1400.0 * scale).round();
+                    window.run(&mut app, &ctx, Instant::now());
+                    let chosen = library_w.unwrap_or(420.0);
+                    assert_eq!(library_width(&ctx), chosen, "{state}: widened");
+                }
+            }
+        }
     }
 
     #[test]

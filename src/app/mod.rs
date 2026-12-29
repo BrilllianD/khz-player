@@ -236,10 +236,11 @@ pub fn window_size(cfg: &Config) -> egui::Vec2 {
     let main_w = cfg.window.w.map_or(ui::MAIN_W, |w| w.max(ui::MAIN_W));
     let w = main_w
         + if cfg.show_library {
+            // As narrow as it was shown in the saved window, so that window comes back.
+            let chosen = ui::library_w(cfg);
             cfg.window
-                .library_w
-                .unwrap_or(ui::LIBRARY_W)
-                .max(ui::LIBRARY_MIN_W)
+                .library_shown
+                .map_or(chosen, |s| s.max(ui::LIBRARY_MIN_W).min(chosen))
         } else {
             0.0
         };
@@ -1899,6 +1900,16 @@ mod tests {
         assert_eq!(window_size(&cfg).x, ui::MAIN_W + 300.0);
         cfg.show_library = false;
         assert_eq!(window_size(&cfg).x, ui::MAIN_W);
+
+        cfg.window.w = Some(560.0);
+        cfg.window.library_w = None;
+        for (shown, width) in [(260.0, 820.0), (500.0, 980.0), (100.0, 820.0)] {
+            cfg.window.library_shown = Some(shown);
+            cfg.show_library = true;
+            assert_eq!(window_size(&cfg).x, width, "shown {shown}");
+            cfg.show_library = false;
+            assert_eq!(window_size(&cfg).x, 560.0, "shown {shown}");
+        }
     }
 
     #[test]

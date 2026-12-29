@@ -47,6 +47,11 @@ pub fn library_in_place(cfg: &Config, room: egui::Vec2) -> bool {
     cfg.show_library && room.x.round() < MAIN_W + LIBRARY_MIN_W && room.y.round() >= in_place_h(cfg)
 }
 
+/// The width the user chose for the library.
+pub fn library_w(cfg: &Config) -> f32 {
+    cfg.window.library_w.unwrap_or(LIBRARY_W).max(LIBRARY_MIN_W)
+}
+
 /// Icon glyphs: Font Awesome codepoints from the Nerd Font when present,
 /// plain Unicode otherwise.
 pub struct Icons {
@@ -177,12 +182,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             ctx.data_mut(|d| d.insert_temp(cap_id, cap));
         }
         let pinned = library_pinned(settling, was_settling) || new_cap;
-        let saved = app
-            .cfg
-            .window
-            .library_w
-            .unwrap_or(LIBRARY_W)
-            .max(LIBRARY_MIN_W);
+        let saved = library_w(&app.cfg);
         let panel = Panel::right("library")
             .resizable(true)
             .min_size(LIBRARY_MIN_W)
