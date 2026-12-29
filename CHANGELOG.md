@@ -5,8 +5,8 @@
 - The equalizer preset that AUTO remembers for a track is kept when a scan does not find the
   file, for example while its drive is not connected. Before, it was forgotten.
 - **Breaking:** the library database moves to schema 8 at the first start. 0.7 refuses the
-  upgraded database. To be able to go back, copy `library.db` before the update, while the
-  player is closed (README, Files).
+  upgraded database. To be able to go back, copy `library.db`, and `library.db-wal` if there
+  is one, before the update, while the player is closed (README, Files).
 
 ## 0.7.3 — 2026-12-30
 
