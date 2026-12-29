@@ -18,6 +18,8 @@ pub(super) enum Op {
 struct StallState {
     /// The kind of call that does not return.
     cut: Option<Op>,
+    /// The guard is gone: no later cut holds anything.
+    retired: bool,
     /// Calls held right now.
     held: usize,
     reads: usize,
@@ -32,7 +34,10 @@ pub(super) struct Stall(Arc<(Mutex<StallState>, Condvar)>);
 impl Stall {
     /// This kind of call no longer returns.
     pub(super) fn cut(&self, op: Op) {
-        self.0.0.lock().unwrap().cut = Some(op);
+        let mut s = self.0.0.lock().unwrap();
+        if !s.retired {
+            s.cut = Some(op);
+        }
     }
 
     pub(super) fn mend(&self) {
@@ -78,6 +83,8 @@ pub(super) struct StallGuard(PathBuf, Stall);
 
 impl Drop for StallGuard {
     fn drop(&mut self) {
+        // Before mending: the engine thread may still be on its way to `cut`.
+        self.1.0.0.lock().unwrap().retired = true;
         self.1.mend();
         REGISTRY.lock().unwrap().remove(&self.0);
     }
@@ -257,6 +264,21 @@ fn a_cut_read_is_held_until_the_guard_drops() {
 }
 
 #[test]
+fn a_cut_after_the_guard_dropped_holds_nothing() {
+    let (stall, guard) = stall(Path::new("engine-stall-late-cut"));
+    let mut source = StallSource {
+        cur: Cursor::new(vec![0; 16]),
+        stall: stall.clone(),
+    };
+    drop(guard);
+    stall.cut(Op::Read);
+    let (tx, rx) = crossbeam_channel::bounded(1);
+    let reader = std::thread::spawn(move || tx.send(source.read(&mut [0; 4]).ok()).unwrap());
+    assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok(Some(4)));
+    reader.join().unwrap();
+}
+
+#[test]
 fn a_pick_beside_a_healthy_file_loads() {
     for (name, during) in [
         ("engine-stall-control-fill", During::Fill),
@@ -293,7 +315,8 @@ fn a_pick_loads_while_the_reopen_hangs() {
 #[test]
 #[ignore = "yman 262"]
 fn run_takes_a_pick_while_a_pipe_read_hangs() {
-    use std::io::Write;
+    use std::io::{ErrorKind, Write};
+    use std::os::unix::fs::OpenOptionsExt;
 
     let dir = crate::config::test_dir("engine-stall-pipe");
     let [pipe, full, c] = ["pipe.wav", "full.wav", "c.wav"].map(|n| dir.join(n));
@@ -315,15 +338,31 @@ fn run_takes_a_pick_while_a_pipe_read_hangs() {
 
     let t = spawn_engine();
     t.tx.send(load(&pipe, 1)).unwrap();
-    // Read and write: this open does not wait for the reader.
+    // Read and write: this open does not wait for the reader. Nonblocking: an engine
+    // that stops reading fails the test instead of holding it in `write`.
     let mut writer = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
+        .custom_flags(libc::O_NONBLOCK)
         .open(&pipe)
         .unwrap();
-    writer
-        .write_all(&std::fs::read(&full).unwrap()[..100_000])
-        .unwrap();
+    let bytes = std::fs::read(&full).unwrap();
+    let mut rest = &bytes[..100_000];
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !rest.is_empty() {
+        assert!(
+            Instant::now() < deadline,
+            "the engine left {} bytes unwritable for 5 s",
+            rest.len()
+        );
+        match writer.write(rest) {
+            Ok(n) => rest = &rest[n..],
+            Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Err(e) => panic!("write to the pipe: {e}"),
+        }
+    }
     wait_for(
         &t.events,
         |e| matches!(e, Event::Loaded { token: 1, .. }),

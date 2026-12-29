@@ -582,6 +582,11 @@ fn case_resampled_revoke(open: Open, dir: &Path) {
             let mark = join.marks[0];
             let mut log = loaded(a);
             log.extend(ended(mark, 1));
+            // As the engine asks at the end of A: only a finished chain can be carried.
+            let [rate_a, rate_b] = [a, b].map(|p| Decoder::open(p).unwrap().info.sample_rate);
+            let mut chain = Chain::new(rate_a, RATE, speed, mode).unwrap();
+            chain.finish();
+            let carried = chain.can_carry(rate_b);
             // Well inside the join, the ring holding all of A.
             rig.play(mark - 1000);
             rig.send(Command::PrefetchNext(None));
@@ -592,6 +597,12 @@ fn case_resampled_revoke(open: Open, dir: &Path) {
             let mut rig = Rig::new(open, mode, speed, a);
             rig.next(b);
             rig.play(mark - RING - 1);
+            if carried {
+                assert!(
+                    !rig.e.transitions.is_empty(),
+                    "{name}, early: not inside the join"
+                );
+            }
             rig.send(Command::PrefetchNext(None));
             rig.play(usize::MAX);
             rig.check(
