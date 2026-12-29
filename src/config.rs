@@ -957,6 +957,114 @@ mod tests {
         assert!(file.exists());
     }
 
+    /// Set, to `parallel` or `single`, only on the child that runs the peers.
+    const PEERS: &str = "KHZ_TEST_DIR_PEERS";
+
+    /// Files of one peer, each with its bytes as just written: `name` in the
+    /// `test_dir` of the peer and a fixture whose name both peers use.
+    fn peer_files(name: &str, secs: &str) -> Vec<(PathBuf, Vec<u8>)> {
+        use crate::audio::decoder::fixtures::ffmpeg_fixture;
+
+        let own = test_dir(name).join("own");
+        std::fs::write(&own, name).unwrap();
+        let sine = format!("sine=duration={secs}");
+        let fixture = ffmpeg_fixture(&["-f", "lavfi", "-i", &sine], "peer.wav");
+        std::iter::once(own)
+            .chain(fixture)
+            .map(|p| {
+                let bytes = std::fs::read(&p).unwrap();
+                (p, bytes)
+            })
+            .collect()
+    }
+
+    fn assert_kept(files: &[(PathBuf, Vec<u8>)]) {
+        for (path, bytes) in files {
+            let read = std::fs::read(path);
+            assert!(
+                read.as_ref().is_ok_and(|r| r == bytes),
+                "not kept: {} ({:?})",
+                path.display(),
+                read.map(|r| r.len())
+            );
+        }
+    }
+
+    fn wait_for(what: &str, done: impl Fn() -> bool) {
+        use std::time::{Duration, Instant};
+
+        let start = Instant::now();
+        while !done() {
+            assert!(
+                start.elapsed() < Duration::from_secs(20),
+                "waited 20 s for {what}"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    #[ignore = "run by tests_keep_their_directories_until_they_end"]
+    fn dir_peer_1_ends_first() {
+        let Ok(mode) = std::env::var(PEERS) else {
+            return;
+        };
+        let files = peer_files("peer-1", "0.1");
+        let signals = std::env::temp_dir();
+        let list: String = files
+            .iter()
+            .map(|(p, _)| format!("{}\n", p.display()))
+            .collect();
+        std::fs::write(signals.join("part"), list).unwrap();
+        std::fs::rename(signals.join("part"), signals.join("peer-1")).unwrap();
+        if mode == "parallel" {
+            wait_for("the files of peer 2", || signals.join("peer-2").exists());
+        }
+        assert_kept(&files);
+    }
+
+    #[test]
+    #[ignore = "run by tests_keep_their_directories_until_they_end"]
+    fn dir_peer_2_ends_last() {
+        if std::env::var_os(PEERS).is_none() {
+            return;
+        }
+        let files = peer_files("peer-2", "0.2");
+        let signals = std::env::temp_dir();
+        wait_for("the files of peer 1", || signals.join("peer-1").exists());
+        let list = std::fs::read_to_string(signals.join("peer-1")).unwrap();
+        let first: Vec<PathBuf> = list.lines().map(PathBuf::from).collect();
+        assert_eq!(first.len(), files.len());
+        std::fs::write(signals.join("peer-2"), "").unwrap();
+        wait_for("the end of peer 1", || {
+            first.iter().all(|p| !p.parent().unwrap().exists())
+        });
+        assert_kept(&files);
+    }
+
+    #[test]
+    fn tests_keep_their_directories_until_they_end() {
+        for (mode, threads) in [("parallel", "2"), ("single", "1")] {
+            let tmp = test_dir("dir-peers");
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["config::tests::dir_peer_", "--ignored", "--test-threads"])
+                .arg(threads)
+                .env("TMPDIR", &tmp)
+                .env(PEERS, mode)
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success(), "{mode}: {stdout}");
+            assert!(stdout.contains("2 passed"), "{mode}: {stdout}");
+            let left: Vec<_> = std::fs::read_dir(&tmp)
+                .unwrap()
+                .map(|e| e.unwrap().file_name())
+                .filter(|n| n.to_string_lossy().starts_with("khz-"))
+                .collect();
+            assert!(left.is_empty(), "{mode}: left {left:?}");
+        }
+    }
+
     #[test]
     fn write_via_syncs_file_then_dir() {
         let dir = test_dir("atomic-sync-order");
