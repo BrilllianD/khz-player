@@ -367,6 +367,7 @@ mod tests {
 
     use crate::audio::output::{self, OutputParts};
     use crate::audio::shared::Shared;
+    use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 
     /// One look: sink, default, settled, and the expected answer.
     type Look = (Option<&'static str>, Option<&'static str>, bool, Next);
@@ -789,14 +790,15 @@ mod tests {
                 .collect()
         }
 
-        /// `pactl` itself. Private: everyone else goes through `Private`.
-        fn run(args: &[&str]) -> String {
-            let out = process::Command::new("pactl")
+        /// `pactl` or `pw-metadata` itself. Private: everyone else goes through
+        /// `Private`.
+        fn run(program: &str, args: &[&str]) -> String {
+            let out = process::Command::new(program)
                 .env("LC_ALL", "C")
                 .args(args)
                 .output()
-                .expect("run pactl");
-            assert!(out.status.success(), "pactl {args:?}: {out:?}");
+                .unwrap_or_else(|e| panic!("run {program}: {e}"));
+            assert!(out.status.success(), "{program} {args:?}: {out:?}");
             String::from_utf8(out.stdout).expect("utf-8")
         }
 
@@ -818,14 +820,23 @@ mod tests {
                     .any(|name| std::env::var_os(name).is_some()),
                     socket: socket_path_from_env().and_then(canonical),
                 };
-                if let Some(why) = refusal(&env, run) {
+                if let Some(why) = refusal(&env, |args| run("pactl", args)) {
                     panic!("not a private session: {why}");
                 }
                 Private(())
             }
 
             pub(super) fn pactl(&self, args: &[&str]) -> String {
-                run(args)
+                run("pactl", args)
+            }
+
+            /// The whole default metadata. `pw-metadata` can leave before the
+            /// entries arrive, above all under load: read until they are there.
+            pub(super) fn metadata(&self) -> String {
+                (0..100)
+                    .map(|_| run("pw-metadata", &[]))
+                    .find(|all| all.contains("key:'default.audio.sink'"))
+                    .expect("the default metadata")
             }
 
             fn sinks(&self) -> Vec<(String, String)> {
@@ -1067,5 +1078,202 @@ mod tests {
         server.default_to("B");
         server.check("system default, default B", "B");
         output::retire(out.output);
+    }
+
+    /// A connection to the private server that stays open, as a mixer's does.
+    struct Mover(Raw);
+
+    impl Mover {
+        fn connect(_: &Private) -> Mover {
+            let path = socket_path_from_env().expect("socket path");
+            let cookie = cookie_path_from_env().and_then(|p| std::fs::read(p).ok());
+            let socket = connect_nonblocking(&path).expect("connect");
+            let cookie = cookie.unwrap_or_default();
+            let raw = open_raw(socket, cookie, CONNECT_TIMEOUT, |_| Ok(())).expect("handshake");
+            // A loaded server may answer late; only a hung one ends the test.
+            let limit = Some(Duration::from_secs(10));
+            raw.socket.get_ref().set_read_timeout(limit).expect("limit");
+            Mover(raw)
+        }
+
+        fn move_to(&mut self, stream: u32, sink: &str) {
+            let move_to = protocol::MoveStreamParams {
+                index: Some(stream),
+                device_index: None,
+                device_name: Some(CString::new(sink).expect("sink name")),
+            };
+            self.0.ack(&Command::MoveSinkInput(move_to)).expect("move");
+        }
+    }
+
+    /// A silent cpal stream on the sink `sink`, without a pin.
+    fn bare_stream(sink: &str) -> cpal::Stream {
+        let host = cpal::default_host();
+        let id = format!("pulseaudio:{sink}");
+        let device = host
+            .output_devices()
+            .expect("devices")
+            .find(|d| d.id().is_ok_and(|found| found.to_string() == id))
+            .expect("the device");
+        let config = device.default_output_config().expect("config").config();
+        let stream = device
+            .build_output_stream::<f32, _, _>(
+                config,
+                |data: &mut [f32], _: &cpal::OutputCallbackInfo| data.fill(0.0),
+                |e| eprintln!("stream: {e}"),
+                None,
+            )
+            .expect("stream");
+        stream.play().expect("play");
+        stream
+    }
+
+    /// The `target.object` of our stream `stream`: the sink it was told to
+    /// stay on, if any.
+    fn target_of(server: &Private, stream: u32) -> Option<String> {
+        let inputs = server.pactl(&["list", "sink-inputs"]);
+        let block = inputs
+            .split("Sink Input #")
+            .find(|block| block.lines().next() == Some(&stream.to_string()))
+            .expect("our stream");
+        let node = block
+            .lines()
+            .find_map(|l| l.trim().strip_prefix("object.id = "))
+            .expect("the node")
+            .trim_matches('"');
+        let key = format!("id:{node} key:'target.object'");
+        let metadata = server.metadata();
+        let line = metadata.lines().find(|l| l.contains(&key))?;
+        let value = line.split("value:'").nth(1)?;
+        value.split('\'').next().map(str::to_owned)
+    }
+
+    /// Waits until the server has no stream of ours.
+    fn await_no_stream(server: &Private) {
+        let name = format!("application.name = \"cpal-pulseaudio-{}\"", process::id());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while server.pactl(&["list", "sink-inputs"]).contains(&name) {
+            assert!(Instant::now() < deadline, "the stream stayed");
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// One case of the moves: A to C by `pactl`, or over a kept connection.
+    struct MoveCase {
+        name: &'static str,
+        /// The stream has the target A before the move.
+        target: bool,
+        /// The move goes over a `Mover`.
+        kept: bool,
+    }
+
+    /// Moves a fresh stream from A to C while B is the default. Returns the
+    /// row to print and the verdict, None when the stream was not as the case
+    /// needs it before the move.
+    fn one_move(server: &Private, case: &MoveCase) -> (String, Option<&'static str>) {
+        let second = Duration::from_secs(1);
+        server.default_to("C");
+        let stream = bare_stream("A");
+        thread::sleep(second);
+        server.default_to("B");
+        thread::sleep(second);
+        let index = server.our_stream().0;
+        let mut mover = Mover::connect(server);
+        if case.target {
+            mover.move_to(index, "A");
+            thread::sleep(second);
+        }
+        let before = server.our_stream().1;
+        let target = target_of(server, index);
+        let mut row = format!("before {before}, target {target:?}");
+        let mut verdict = None;
+        if before == "A" && target.is_some() == case.target {
+            if case.kept {
+                mover.move_to(index, "C");
+            } else {
+                server.pactl(&["move-sink-input", &index.to_string(), "C"]);
+            }
+            let moved = Instant::now();
+            // The first look can show the server's promise, not the real
+            // place: held needs two.
+            let look = |after: Duration| {
+                thread::sleep(after.saturating_sub(moved.elapsed()));
+                server.our_stream().1
+            };
+            let first = look(second);
+            let again = look(Duration::from_millis(1500));
+            row += &format!(", looks {first} {again}");
+            verdict = Some(if first == "C" && again == "C" {
+                "held"
+            } else {
+                let last = look(Duration::from_secs(4));
+                row += &format!(" {last}, target after {:?}", target_of(server, index));
+                if last == "C" { "late" } else { "lost" }
+            });
+        }
+        drop(stream);
+        await_no_stream(server);
+        (row, verdict)
+    }
+
+    /// Counts the lost moves of `pactl`, which leaves at once, and of a
+    /// connection that stays open, without and with a target. Run it under
+    /// load; `KHZ_ROUNDS` rounds of the four cases.
+    #[test]
+    #[ignore = "needs a private pulse server"]
+    fn mixer_moves_under_load() {
+        const MAX_INVALID: usize = 5;
+        let server = Private::enter();
+        assert_eq!(cpal::default_host().id(), cpal::HostId::PulseAudio);
+        let rounds: usize =
+            std::env::var("KHZ_ROUNDS").map_or(1, |n| n.parse().expect("KHZ_ROUNDS"));
+        #[rustfmt::skip]
+        let cases = [
+            MoveCase { name: "pactl, no target", target: false, kept: false },
+            MoveCase { name: "pactl, target A", target: true, kept: false },
+            MoveCase { name: "kept, no target", target: false, kept: true },
+            MoveCase { name: "kept, target A", target: true, kept: true },
+        ];
+        // Runs, lost, late, invalid.
+        let mut counts = [[0usize; 4]; 4];
+        let mut invalid = 0;
+        'rounds: for round in 0..rounds {
+            // None of the cases always comes first.
+            for turn in 0..cases.len() {
+                let n = (round + turn) % cases.len();
+                let case = &cases[n];
+                loop {
+                    let (row, verdict) = one_move(&server, case);
+                    let said = verdict.unwrap_or("invalid");
+                    println!("round {round}, {}: {row}: {said}", case.name);
+                    let Some(verdict) = verdict else {
+                        counts[n][3] += 1;
+                        invalid += 1;
+                        if invalid > MAX_INVALID {
+                            break 'rounds;
+                        }
+                        continue;
+                    };
+                    counts[n][0] += 1;
+                    counts[n][1] += usize::from(verdict == "lost");
+                    counts[n][2] += usize::from(verdict == "late");
+                    break;
+                }
+            }
+        }
+        for (case, [runs, lost, late, invalid]) in cases.iter().zip(counts) {
+            println!(
+                "{}: runs {runs}, lost {lost}, late {late}, invalid {invalid}",
+                case.name
+            );
+        }
+        assert!(invalid <= MAX_INVALID, "too many invalid runs");
+        let kept_lost: usize = cases
+            .iter()
+            .zip(counts)
+            .filter(|(case, _)| case.kept)
+            .map(|(_, count)| count[1])
+            .sum();
+        assert_eq!(kept_lost, 0, "a kept connection lost a move");
     }
 }
