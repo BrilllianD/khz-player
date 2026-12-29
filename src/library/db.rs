@@ -605,6 +605,53 @@ pub(crate) fn write_v5_db(path: &Path, track: &Path, stamp: (i64, i64)) {
     conn.execute_batch("PRAGMA user_version = 5;").unwrap();
 }
 
+/// A database file as a build of schema `version` left it: `tracks` with the stamps of their files,
+/// playlists "Mix" (all of `stored`, in order) and "Empty", an `eq_auto` row for each preset.
+#[cfg(test)]
+pub(crate) fn write_old_db(
+    file: &Path,
+    version: i64,
+    tracks: &[&Path],
+    stored: &[(&Path, Option<&str>)],
+) {
+    let conn = Connection::open(file).unwrap();
+    migrate_to(&conn, version);
+    // Paths are TEXT before v5 and raw bytes from v5 on.
+    let bound = |p: &Path| -> rusqlite::types::Value {
+        if version < 5 {
+            p.to_str().unwrap().to_owned().into()
+        } else {
+            path_bytes(p).to_vec().into()
+        }
+    };
+    for &track in tracks {
+        let (mtime, size) = tags::file_stamp(track).unwrap();
+        conn.execute(
+            "INSERT INTO tracks (path, mtime, size) VALUES (?1, ?2, ?3)",
+            params![bound(track), mtime, size],
+        )
+        .unwrap();
+    }
+    conn.execute_batch(
+        "INSERT INTO playlists (id, name, position) VALUES (1, 'Mix', 0), (2, 'Empty', 1);",
+    )
+    .unwrap();
+    for (position, &(path, preset)) in stored.iter().enumerate() {
+        conn.execute(
+            "INSERT INTO playlist_items (playlist_id, position, path) VALUES (1, ?1, ?2)",
+            params![position as i64, bound(path)],
+        )
+        .unwrap();
+        if let Some(preset) = preset {
+            conn.execute(
+                "INSERT INTO eq_auto (path, preset) VALUES (?1, ?2)",
+                params![bound(path), preset],
+            )
+            .unwrap();
+        }
+    }
+}
+
 /// Brings an empty database to `version` with the real steps, as an older build left it.
 #[cfg(test)]
 pub(crate) fn migrate_to(conn: &Connection, version: i64) {

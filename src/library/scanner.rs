@@ -560,4 +560,118 @@ pub(crate) mod tests {
         drop(conn);
         std::fs::remove_dir_all(dir).unwrap();
     }
+
+    #[test]
+    fn updates_and_scans_keep_everything_stored() {
+        use std::collections::HashMap;
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        use crate::library::PlayStat;
+
+        const STORED: [&str; 3] = [
+            "SELECT * FROM playlists ORDER BY id",
+            "SELECT playlist_id, position, CAST(path AS BLOB) FROM playlist_items ORDER BY 1, 2",
+            "SELECT CAST(path AS BLOB), preset FROM eq_auto ORDER BY 1",
+        ];
+
+        for version in [1, 7] {
+            let dir = crate::config::test_dir(&format!("scan-keeps-v{version}"));
+            let music = dir.join("music");
+            let drive = music.join("drive");
+            let other = dir.join("other");
+            std::fs::create_dir_all(&drive).unwrap();
+            std::fs::create_dir_all(&other).unwrap();
+            let a = music.join("a.wav");
+            // v1 stored paths as text, so only v7 can hold a name that is not UTF-8.
+            let b_name: &[u8] = if version < 5 { b"b.wav" } else { b"b\xff.wav" };
+            let b = drive.join(OsStr::from_bytes(b_name));
+            let c = drive.join("c.wav");
+            let d = other.join("d.wav");
+            let outside = dir.join("outside.wav");
+            for file in [&a, &b, &c, &d, &outside] {
+                write_wav(file, 8000);
+            }
+            let presets: [(&Path, Option<&str>); 4] = [
+                (&c, Some("Rock")),
+                (&a, None),
+                (&b, Some("Pop")),
+                (&outside, Some("Jazz")),
+            ];
+            let db = dir.join("lib.db");
+            db::write_old_db(&db, version, &[&a, &b, &c], &presets);
+
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            let before = STORED.map(|sql| db::rows(&conn, sql));
+            assert_eq!(before.each_ref().map(Vec::len), [2, 4, 3], "v{version}");
+            drop(conn);
+
+            let conn = db::open(&db).unwrap();
+            for (path, now) in [(&a, 100), (&b, 200), (&b, 300), (&outside, 400)] {
+                db::count_play(&conn, path, now).unwrap();
+            }
+            drop(conn);
+            let stat = |plays, last_played| PlayStat { plays, last_played };
+            let played = HashMap::from([
+                (a.clone(), stat(1, 100)),
+                (b.clone(), stat(2, 300)),
+                (outside.clone(), stat(1, 400)),
+            ]);
+
+            let check = |stage: &str| {
+                let at = format!("v{version}, {stage}");
+                let conn = db::open(&db).unwrap();
+                for (sql, rows) in STORED.iter().zip(&before) {
+                    assert_eq!(&db::rows(&conn, sql), rows, "{at}: {sql}");
+                }
+                assert_eq!(db::load_play_stats(&conn).unwrap(), played, "{at}");
+                for (path, preset) in presets {
+                    assert_eq!(
+                        db::eq_auto_get(&conn, path).unwrap().as_deref(),
+                        preset,
+                        "{at}: {}",
+                        path.display()
+                    );
+                }
+            };
+            check("update");
+            if version == 7 {
+                let conn = db::open(&db).unwrap();
+                assert_eq!(db::load_tracks(&conn).unwrap().len(), 3);
+            }
+
+            // Tracks and removed rows of one scan; without a removal a stage proves nothing.
+            let step = |stage: &str, roots: &[PathBuf], tracks: usize, removed: usize| {
+                let got = run_roots(roots, &db);
+                assert_eq!((got.0, got.2), (tracks, removed), "v{version}, {stage}");
+                check(stage);
+            };
+
+            // A folder inside a listed one is emptied, as an unmounted drive leaves it.
+            let music_only = std::slice::from_ref(&music);
+            step("first scan", music_only, 3, 0);
+            let away = dir.join("away");
+            std::fs::rename(&drive, &away).unwrap();
+            std::fs::create_dir(&drive).unwrap();
+            step("folder emptied", music_only, 1, 2);
+            step("folder still empty", music_only, 1, 0);
+            std::fs::remove_dir(&drive).unwrap();
+            std::fs::rename(&away, &drive).unwrap();
+            step("folder back", music_only, 3, 0);
+
+            // The folder list is lost, replaced and restored.
+            let both = [music.clone(), other.clone()];
+            step("no roots", &[], 3, 0);
+            step("other root only", std::slice::from_ref(&other), 1, 3);
+            step("first root back", &both, 4, 0);
+
+            match scan(&both, &db, true, &|_| {}).unwrap() {
+                ScanEvent::Done { updated, .. } => assert_eq!(updated, 4, "v{version}"),
+                other => panic!("{other:?}"),
+            }
+            check("forced scan");
+            std::fs::remove_file(&c).unwrap();
+            step("file deleted", &both, 3, 1);
+        }
+    }
 }
