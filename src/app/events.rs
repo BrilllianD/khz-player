@@ -1,4 +1,4 @@
-use super::playlists::refresh_entries;
+use super::playlists::{ScanAsk, refresh_entries};
 use super::*;
 use crate::audio::OutputNotice;
 use crate::library::art;
@@ -431,7 +431,11 @@ impl App {
                 }
             };
             match ev {
-                ScanEvent::Progress { done, total } => self.scan_progress = Some((done, total)),
+                ScanEvent::Progress { done, total } => {
+                    if !self.scan_quiet {
+                        self.scan_progress = Some((done, total));
+                    }
+                }
                 ScanEvent::Done {
                     tracks,
                     updated,
@@ -439,14 +443,20 @@ impl App {
                     errors,
                 } => {
                     if let Some(first) = errors.first() {
-                        self.toast(format!(
-                            "Library scan: {} problem(s), first: {first}",
-                            errors.len()
-                        ));
+                        let msg =
+                            format!("Library scan: {} problem(s), first: {first}", errors.len());
+                        if self.scan_quiet {
+                            tracing::warn!("{msg}");
+                        } else {
+                            self.toast(msg);
+                        }
                     }
-                    self.library = tracks;
-                    self.library_gen += 1;
-                    self.refresh_playlist_metadata();
+                    // A new generation clears the selection, so only a change makes one.
+                    if tracks != self.library {
+                        self.library = tracks;
+                        self.library_gen += 1;
+                        self.refresh_playlist_metadata();
+                    }
                     if updated + removed > 0 {
                         tracing::info!("library: {updated} updated, {removed} removed");
                     }
@@ -466,8 +476,9 @@ impl App {
         let again = rescan_after(self.scan_queued.take(), done, &self.scan_roots, &now);
         self.scan = None;
         self.scan_progress = None;
-        if let Some(force) = again {
-            self.start_scan(force);
+        self.scan_quiet = false;
+        if let Some(ask) = again {
+            self.request_scan(ask.request, ask.quiet);
         }
     }
 
@@ -636,15 +647,22 @@ impl App {
     }
 }
 
-/// Scan to start after one ended: the queued one, else a plain rescan when a finished scan
-/// ran over roots that have changed since.
+/// Scan to start after one ended: a queued full one, else a plain rescan when a finished scan
+/// ran over roots that have changed since, else whatever is queued.
 fn rescan_after(
-    queued: Option<bool>,
+    queued: Option<ScanAsk>,
     done: bool,
     started: &[PathBuf],
     now: &[PathBuf],
-) -> Option<bool> {
-    queued.or((done && started != now).then_some(false))
+) -> Option<ScanAsk> {
+    let full = matches!(&queued, Some(a) if matches!(a.request, ScanRequest::Full { .. }));
+    if !full && done && started != now {
+        return Some(ScanAsk {
+            request: ScanRequest::Full { force: false },
+            quiet: false,
+        });
+    }
+    queued
 }
 
 /// What a cover answer is for: the now-playing display or the open info dialog.
@@ -1948,11 +1966,29 @@ mod tests {
     fn rescan_after_cases() {
         let a = [PathBuf::from("/a")];
         let b = [PathBuf::from("/b")];
-        assert_eq!(rescan_after(Some(true), true, &a, &a), Some(true));
-        assert_eq!(rescan_after(Some(false), false, &a, &b), Some(false));
-        assert_eq!(rescan_after(None, true, &a, &b), Some(false));
+        assert_eq!(rescan_after(full(true), true, &a, &a), full(true), "forced");
+        assert_eq!(rescan_after(full(false), false, &a, &b), full(false));
+        assert_eq!(rescan_after(None, true, &a, &b), full(false));
         assert_eq!(rescan_after(None, true, &a, &a), None);
         assert_eq!(rescan_after(None, false, &a, &b), None);
+
+        let paths = Some(ScanAsk {
+            request: ScanRequest::Paths(vec![PathBuf::from("/a/x.mp3")]),
+            quiet: true,
+        });
+        assert_eq!(rescan_after(paths.clone(), true, &a, &b), full(false));
+        assert_eq!(rescan_after(paths.clone(), false, &a, &b), paths);
+        assert_eq!(rescan_after(paths.clone(), true, &a, &a), paths);
+        let quiet = full(false).map(|a| ScanAsk { quiet: true, ..a });
+        assert_eq!(rescan_after(quiet.clone(), true, &a, &b), quiet);
+    }
+
+    /// A visible full scan, as a queued one.
+    fn full(force: bool) -> Option<ScanAsk> {
+        Some(ScanAsk {
+            request: ScanRequest::Full { force },
+            quiet: false,
+        })
     }
 
     #[test]
@@ -2017,16 +2053,16 @@ mod tests {
         // Every case runs before the verdict, so a failure names all the ends it breaks.
         let mut wrong = Vec::new();
         for end in ["done", "error", "lost"] {
-            for before in [None, Some(true)] {
+            for before in [None, full(true)] {
                 let what = format!("{end}, queued {before:?}");
                 let (mut app, _ports) = app_with_roots(vec![old.clone()]);
                 let (tx, job) = crate::job::fake::<ScanEvent>();
                 app.scan = Some(job);
                 app.scan_progress = Some((0, 0));
                 app.scan_roots = vec![old.clone()];
-                app.scan_queued = before;
+                app.scan_queued = before.clone();
                 pick(&mut app, vec![new.clone()]);
-                let kind = Some(before == Some(true));
+                let kind = full(before.is_some());
                 if app.scan_queued != kind || queued_notices(&app) != 1 {
                     wrong.push(format!("{what}: queued {:?} at the pick", app.scan_queued));
                 }
@@ -2093,6 +2129,154 @@ mod tests {
             c.library_roots.remove(0);
         });
         assert!(app.scan.is_none() && app.scan_queued.is_none());
+    }
+
+    fn done(tracks: Vec<Track>, errors: Vec<String>) -> ScanEvent {
+        ScanEvent::Done {
+            tracks,
+            updated: 0,
+            removed: 0,
+            errors,
+        }
+    }
+
+    /// Feeds the scan's events to the app until `until` holds.
+    #[track_caller]
+    fn pump(app: &mut App, until: impl Fn(&App) -> bool) {
+        let start = Instant::now();
+        while !until(app) {
+            assert!(start.elapsed() < Duration::from_secs(10), "the scan hangs");
+            app.handle_scan_events();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn a_quiet_scan_speaks_only_when_it_fails() {
+        let root = test_dir("quiet-speaks");
+        for (end, messages) in [("done", 0), ("problems", 0), ("error", 1), ("lost", 1)] {
+            let (mut app, _ports) = app_with_roots(vec![root.clone()]);
+            let (tx, job) = crate::job::fake::<ScanEvent>();
+            app.scan = Some(job);
+            app.scan_quiet = true;
+            app.scan_roots = vec![root.clone()];
+            tx.send(ScanEvent::Progress { done: 1, total: 2 }).unwrap();
+            app.handle_scan_events();
+            assert_eq!(app.scan_progress, None, "{end}");
+            match end {
+                "done" => tx.send(done(Vec::new(), Vec::new())).unwrap(),
+                "problems" => tx.send(done(Vec::new(), vec!["denied".into()])).unwrap(),
+                "error" => tx.send(ScanEvent::Error("broken".into())).unwrap(),
+                _ => drop(tx),
+            }
+            app.handle_scan_events();
+            assert!(app.scan.is_none(), "{end}");
+            assert_eq!(app.scan_progress, None, "{end}");
+            assert_eq!(app.ui.toasts.len(), messages, "{end}");
+        }
+
+        let (mut app, _ports) = app_with_roots(Vec::new());
+        app.request_scan(ScanRequest::Full { force: false }, true);
+        assert!(app.scan.is_none() && app.scan_queued.is_none());
+        assert!(app.ui.toasts.is_empty());
+    }
+
+    #[test]
+    fn rescan_during_a_quiet_scan_is_shown() {
+        let dir = test_dir("quiet-rescan");
+        let root = dir.join("music");
+        std::fs::create_dir(&root).unwrap();
+        let (mut app, _ports) = app_with_roots(vec![root.clone()]);
+        app.db_path = dir.join("library.db");
+        app.request_scan(ScanRequest::Paths(vec![root.join("a.wav")]), true);
+        assert!(app.scan.is_some() && app.scan_progress.is_none());
+        app.rescan();
+        assert_eq!(queued_notices(&app), 1);
+        assert_eq!(app.scan_queued, full(false));
+
+        pump(&mut app, |a| a.scan_queued.is_none());
+        assert!(app.scan.is_some() && app.scan_progress.is_some());
+        // Its progress is followed, not only announced.
+        let (tx, job) = crate::job::fake::<ScanEvent>();
+        let mut real = app.scan.replace(job).unwrap();
+        // It writes into the test directory, so it ends before that is removed.
+        assert!(real.wait_finished(Duration::from_secs(10)));
+        tx.send(ScanEvent::Progress { done: 1, total: 2 }).unwrap();
+        app.handle_scan_events();
+        assert_eq!(app.scan_progress, Some((1, 2)));
+    }
+
+    #[test]
+    fn a_quiet_scan_of_paths_adds_the_file() {
+        let dir = test_dir("quiet-adds");
+        let root = dir.join("music");
+        std::fs::create_dir(&root).unwrap();
+        let file = root.join("a.wav");
+        crate::library::scanner::tests::write_wav(&file, 800);
+        let (mut app, _ports) = app_with_roots(vec![root]);
+        app.db_path = dir.join("library.db");
+        app.request_scan(ScanRequest::Paths(vec![file.clone()]), true);
+        pump(&mut app, |a| a.scan.is_none());
+        let found: Vec<&Path> = app.library.iter().map(|t| t.path.as_path()).collect();
+        assert_eq!(found, [file.as_path()]);
+        assert!(app.ui.toasts.is_empty());
+        assert!(app.db_path.is_file());
+    }
+
+    #[test]
+    fn a_scan_without_a_change_changes_nothing() {
+        use crate::config::LibraryView;
+        use crate::playlist::Move;
+
+        fn track(name: &str) -> Track {
+            Track {
+                path: format!("/m/{name}.mp3").into(),
+                artist: Some(name.into()),
+                title: Some(name.into()),
+                ..Default::default()
+            }
+        }
+        for quiet in [false, true] {
+            for changed in [false, true] {
+                let what = format!("quiet {quiet}, changed {changed}");
+                let cfg = Config {
+                    library_view: LibraryView::TrackList,
+                    library_sort: crate::config::TrackSort::Artist,
+                    library_sort_desc: false,
+                    library_roots: Vec::new(),
+                    ..Config::default()
+                };
+                let (mut app, _ports) = App::for_test(cfg, None);
+                app.library = vec![track("A"), track("B"), track("C")];
+                app.library_gen += 1;
+                let entry = Track {
+                    title: Some("old".into()),
+                    ..track("B")
+                };
+                app.playlists[app.active].add(vec![entry]);
+                app.ui.library_focus = true;
+                let ctx = app.ctx.clone();
+                app.route_key(&ctx, Action::Cursor(Move::Last, false));
+                let generation = app.library_gen;
+
+                let mut tracks = app.library.clone();
+                if changed {
+                    tracks[1].title = Some("new".into());
+                }
+                let (tx, job) = crate::job::fake::<ScanEvent>();
+                app.scan = Some(job);
+                app.scan_quiet = quiet;
+                tx.send(done(tracks, Vec::new())).unwrap();
+                app.handle_scan_events();
+                app.route_key(&ctx, Action::PlaySelected);
+
+                let pl = &app.playlists[app.active];
+                let title = pl.tracks[0].title.as_deref();
+                assert_eq!(app.library_gen, generation + u64::from(changed), "{what}");
+                assert_eq!(title, Some(if changed { "new" } else { "old" }), "{what}");
+                assert_eq!(pl.len(), if changed { 1 } else { 2 }, "{what}");
+            }
+        }
     }
 
     #[test]

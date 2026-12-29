@@ -3,6 +3,45 @@ use crate::job::{self, Terminal};
 use crate::shortcuts::key_of;
 use crate::ui::row_motion::Motion;
 
+/// More changed paths than this become one full scan.
+const MAX_SCAN_PATHS: usize = 1000;
+
+/// A scan asked for, and whether it shows nothing unless it fails.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ScanAsk {
+    pub request: ScanRequest,
+    pub quiet: bool,
+}
+
+impl ScanAsk {
+    /// Sorts the paths and drops doubles; too many of them become a full scan.
+    fn capped(mut self) -> Self {
+        if let ScanRequest::Paths(list) = &mut self.request {
+            list.sort();
+            list.dedup();
+            if list.len() > MAX_SCAN_PATHS {
+                self.request = ScanRequest::Full { force: false };
+            }
+        }
+        self
+    }
+
+    /// One scan that does the work of both; quiet only when both are.
+    fn merge(self, other: Self) -> Self {
+        use ScanRequest::{Full, Paths};
+        let request = match (self.request, other.request) {
+            (Full { force: a }, Full { force: b }) => Full { force: a || b },
+            (full @ Full { .. }, Paths(_)) | (Paths(_), full @ Full { .. }) => full,
+            (Paths(mut a), Paths(b)) => {
+                a.extend(b);
+                ScanRequest::Paths(a)
+            }
+        };
+        let quiet = self.quiet && other.quiet;
+        ScanAsk { request, quiet }.capped()
+    }
+}
+
 /// Where the tracks of an add request go.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) enum AddTarget {
@@ -731,12 +770,12 @@ impl App {
     }
 
     pub fn rescan(&mut self) {
-        self.start_scan(false);
+        self.request_scan(ScanRequest::Full { force: false }, false);
     }
 
     /// Scans the library and re-reads the tags of every file, changed or not.
     pub fn reread_tags(&mut self) {
-        self.start_scan(true);
+        self.request_scan(ScanRequest::Full { force: true }, false);
     }
 
     /// The configured library roots, `~` expanded.
@@ -744,23 +783,34 @@ impl App {
         expand_roots(&self.cfg.library_roots)
     }
 
-    pub(super) fn start_scan(&mut self, force: bool) {
+    /// Starts a scan, or merges it into the one that waits for the running scan. A quiet scan
+    /// shows nothing unless it fails.
+    pub fn request_scan(&mut self, request: ScanRequest, quiet: bool) {
+        let ask = ScanAsk { request, quiet };
         if self.scan.is_some() {
-            self.scan_queued = Some(self.scan_queued.unwrap_or(false) || force);
-            self.notice("Library scan queued");
+            self.scan_queued = Some(match self.scan_queued.take() {
+                Some(waiting) => waiting.merge(ask),
+                None => ask.capped(),
+            });
+            if !quiet {
+                self.notice("Library scan queued");
+            }
             return;
         }
         let roots = self.library_roots();
         if roots.is_empty() {
-            self.toast("No music folders yet: add one in Settings, Library");
+            if !quiet {
+                self.toast("No music folders yet: add one in Settings, Library");
+            }
             return;
         }
-        self.scan_progress = Some((0, 0));
+        self.scan_quiet = quiet;
+        self.scan_progress = (!quiet).then_some((0, 0));
         self.scan_roots = roots.clone();
         self.scan = Some(scanner::start(
             roots,
             self.db_path.clone(),
-            ScanRequest::Full { force },
+            ask.capped().request,
             self.ctx.clone(),
         ));
     }
@@ -898,6 +948,51 @@ mod tests {
         assert!(p.dirty);
         assert!(p.is_empty());
         assert!(p.id.is_none());
+    }
+
+    #[test]
+    fn scan_asks_merge() {
+        use ScanRequest::{Full, Paths};
+
+        fn names(range: std::ops::Range<usize>) -> Vec<PathBuf> {
+            range.map(|i| format!("/m/{i:04}.wav").into()).collect()
+        }
+        let full = |force| Full { force };
+        let paths = |range| Paths(names(range));
+        let mut doubled = names(0..MAX_SCAN_PATHS + 1);
+        doubled.push(doubled[0].clone());
+        let cases = [
+            ("full, full", full(false), full(false), full(false)),
+            ("forced, full", full(true), full(false), full(true)),
+            ("full, forced", full(false), full(true), full(true)),
+            ("forced, forced", full(true), full(true), full(true)),
+            ("forced, paths", full(true), paths(0..2), full(true)),
+            ("full, paths", full(false), paths(0..2), full(false)),
+            ("paths, forced", paths(0..2), full(true), full(true)),
+            ("paths, full", paths(0..2), full(false), full(false)),
+            ("a double", paths(1..3), paths(0..2), paths(0..3)),
+            ("1000", paths(0..600), paths(400..1000), paths(0..1000)),
+            ("1001", paths(0..600), paths(600..1001), full(false)),
+            (
+                "1001 with a double",
+                Paths(doubled),
+                paths(0..1),
+                full(false),
+            ),
+        ];
+        for (what, waiting, new, want) in cases {
+            for (a, b) in [(false, false), (false, true), (true, false), (true, true)] {
+                let ask = |request: &ScanRequest, quiet| ScanAsk {
+                    request: request.clone(),
+                    quiet,
+                };
+                assert_eq!(
+                    ask(&waiting, a).merge(ask(&new, b)),
+                    ask(&want, a && b),
+                    "{what}, quiet {a} {b}"
+                );
+            }
+        }
     }
 
     #[test]

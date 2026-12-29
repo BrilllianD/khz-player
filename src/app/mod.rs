@@ -189,8 +189,10 @@ pub struct App {
     scan: Option<Job<ScanEvent>>,
     /// The library database the jobs open; tests point it at their own file.
     pub(crate) db_path: PathBuf,
-    /// A scan asked for while one runs; the flag is `force`.
-    scan_queued: Option<bool>,
+    /// The one scan that waits for the running one.
+    scan_queued: Option<playlists::ScanAsk>,
+    /// The running scan shows nothing unless it fails.
+    scan_quiet: bool,
     /// Roots of the running scan.
     scan_roots: Vec<PathBuf>,
     pub scan_progress: Option<(usize, usize)>,
@@ -418,6 +420,7 @@ impl App {
             scan: None,
             db_path: db::default_path(),
             scan_queued: None,
+            scan_quiet: false,
             scan_roots: Vec::new(),
             dialog: None,
             scan_progress: None,

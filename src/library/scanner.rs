@@ -39,7 +39,6 @@ pub enum ScanRequest {
     /// Every file under every root; `force` ignores the stamps.
     Full { force: bool },
     /// Only what changed at these files and folders.
-    #[expect(dead_code, reason = "used from the next task")]
     Paths(Vec<PathBuf>),
 }
 

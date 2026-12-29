@@ -1598,6 +1598,41 @@ mod tests {
     }
 
     #[test]
+    fn a_quiet_scan_leaves_the_panel_as_it_is() {
+        let mut rig = empty_with_folder("hint-quiet-scan");
+        let dir = crate::config::test_dir("hint-quiet-scan-db");
+        rig.app.db_path = dir.join("library.db");
+        let request = crate::library::scanner::ScanRequest::Full { force: false };
+        rig.app.request_scan(request, true);
+        let found = rig.settle();
+        assert!(
+            !found.iter().any(|(t, _)| t.starts_with("Scanning")),
+            "{found:?}"
+        );
+        assert!(has(&found, NO_TRACKS), "{found:?}");
+        let queued = |rig: &Rig| {
+            let toasts = rig.app.ui.toasts.iter();
+            toasts.filter(|t| t.0 == "Library scan queued").count()
+        };
+        assert_eq!(queued(&rig), 0);
+
+        let header = found
+            .iter()
+            .filter(|(t, _)| t == "Rescan")
+            .map(|(_, r)| *r)
+            .min_by(|a, b| a.top().total_cmp(&b.top()))
+            .expect("the header's Rescan");
+        rig.button(header.center(), PointerButton::Primary);
+        assert_eq!(queued(&rig), 1);
+
+        let at = rect_of(&rig.settle(), "Music folders…").center();
+        rig.button(at, PointerButton::Primary);
+        let at = rect_of(&rig.settle(), "Rescan now").center();
+        rig.button(at, PointerButton::Primary);
+        assert_eq!(queued(&rig), 2);
+    }
+
+    #[test]
     fn search_without_hits_offers_to_clear_it() {
         let mut rig = Rig::library(two_groups());
         rig.open_all();
