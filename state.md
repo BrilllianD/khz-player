@@ -4,7 +4,7 @@ Plan approved by the user 2026-12-29, run without the user: /home/bronnikov/.cla
 - 0.7.3 (epic 290), folder P = ~/.claude/plans/khz-0.7.3/ (outline.md, outline-constraints.md, slice-1.md to slice-6.md, all accepted; rulings at the end of each file win). Slices 1 (268), 2 and 3 (262) are done, their tasks closed.
 - Slice 4 (286, 263) done: 9388d37, b993845, 1430445, 63339eb pushed, both reviews ruled on, tasks closed.
 - Slice 5 (289) done: 2c78e32 pushed, both reviews ruled on, no fix wave needed, task closed.
-- Slice 6 (269), base 2c78e32: Tasks 1 to 3 = fb026b8, 0843875, 6b3a958, all gated and pushed. Result 1: the pin is cleared, a one-shot `pactl` connection loses the move. The live test still fails under load at `system default, open` (25 of 60, older than this slice): task 294, not in 0.7.3. Reviewer and codex run 1 over 2c78e32..6b3a958 started 2026-12-30; outputs P/slice-6-findings.md (main agent saves it) and P/slice-6-second-review-1.md. Then fix wave if needed, evidence to 269, close it.
+- Slice 6 (269), base 2c78e32: Tasks 1 to 3 = fb026b8, 0843875, 6b3a958, all gated and pushed. Result 1: the pin is cleared, a one-shot `pactl` connection loses the move. The live test still fails under load at `system default, open` (25 of 60, older than this slice): task 294, not in 0.7.3. Reviewer Approved (4 minor, all taken), codex run 1: S5 taken as F1, the rest ruled out in P/slice-6-second-review-1.md. Fix wave started 2026-12-30: P/slice-6-fix-brief.md, report P/slice-6-fix-report.md. Then gate, push, re-review with codex run 2 over 6b3a958..HEAD, evidence to 269, close it.
 - 0.8.0 (epic 247), folder ~/.claude/plans/khz-0.8.0/: request.md, outline.md (5 slices, 14 tasks), outline-constraints.md. Read and accepted, rulings at its end.
 
 
