@@ -451,6 +451,13 @@ impl App {
         }
     }
 
+    /// Waits for the running scan's thread. False without a scan or when it does not end.
+    #[cfg(test)]
+    pub(crate) fn wait_for_scan(&mut self) -> bool {
+        let wait = Duration::from_secs(10);
+        self.scan.as_mut().is_some_and(|s| s.wait_finished(wait))
+    }
+
     #[cfg(test)]
     pub(crate) fn for_test(cfg: Config, db: Option<Connection>) -> (App, TestPorts) {
         let ctx = egui::Context::default();

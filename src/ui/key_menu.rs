@@ -1630,6 +1630,9 @@ mod tests {
         let at = rect_of(&rig.settle(), "Rescan now").center();
         rig.button(at, PointerButton::Primary);
         assert_eq!(queued(&rig), 2);
+
+        // It writes into the test directory, so it ends before that is removed.
+        assert!(rig.app.wait_for_scan());
     }
 
     #[test]

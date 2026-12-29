@@ -843,6 +843,13 @@ fn needs_metadata(old: &Track, _fresh: &Track) -> bool {
     matches!(old.meta, Meta::Unread | Meta::Missing)
 }
 
+/// The same file may have got its length from playback, which the DB lacks.
+pub(super) fn keep_length(old: &Track, new: &mut Track) {
+    if old.meta == new.meta && old.size == new.size {
+        new.duration_ms = new.duration_ms.or(old.duration_ms);
+    }
+}
+
 /// Replaces playlist entries that `replace(old, fresh)` accepts by their `fresh` counterpart by path.
 pub(super) fn refresh_entries(
     playlists: &mut [Playlist],
@@ -859,10 +866,7 @@ pub(super) fn refresh_entries(
                 && replace(t, f)
             {
                 let mut new = (*f).clone();
-                // The same file may have got its length from playback, which the DB lacks.
-                if t.meta == new.meta && t.size == new.size {
-                    new.duration_ms = new.duration_ms.or(t.duration_ms);
-                }
+                keep_length(t, &mut new);
                 if *t != new {
                     *t = new;
                     changed = true;

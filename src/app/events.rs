@@ -1,4 +1,4 @@
-use super::playlists::{ScanAsk, refresh_entries};
+use super::playlists::{ScanAsk, keep_length, refresh_entries};
 use super::*;
 use crate::audio::OutputNotice;
 use crate::library::art;
@@ -455,8 +455,9 @@ impl App {
                     if tracks != self.library {
                         self.library = tracks;
                         self.library_gen += 1;
-                        self.refresh_playlist_metadata();
                     }
+                    // Also without a change: an entry can be older than the library.
+                    self.refresh_playlist_metadata();
                     if updated + removed > 0 {
                         tracing::info!("library: {updated} updated, {removed} removed");
                     }
@@ -485,12 +486,20 @@ impl App {
     /// Replaces playlist entries' metadata with fresh library data after a scan.
     pub(super) fn refresh_playlist_metadata(&mut self) {
         let now = self.now.as_ref().map(|n| n.path.clone());
-        let r = refresh_entries(
+        let mut r = refresh_entries(
             &mut self.playlists,
             now.as_deref(),
             &self.library,
             |old, new| old != new,
         );
+        // A playing track that stays as it is must not be published at every scan.
+        if let Some(old) = &self.now_track {
+            r.now = r.now.map(|mut new| {
+                keep_length(old, &mut new);
+                new
+            });
+            r.now = r.now.filter(|new| new != old);
+        }
         self.after_entries_refreshed(r);
     }
 
@@ -1329,6 +1338,56 @@ mod routing_tests {
         app.set_volume(0.6);
         assert_eq!(app.sleep_gain, 0.25);
         assert_eq!(ports.shared.sleep_gain.load(), 0.25);
+    }
+
+    #[test]
+    fn a_refresh_that_finds_nothing_different_has_no_effect() {
+        let (mut app, ports) = App::for_test(Config::default(), None);
+        let mut a = Track::from_path(PathBuf::from("/m/a.opus"));
+        a.title = Some("old".into());
+        app.library = vec![a.clone()];
+        // The length is from playback: the library has none.
+        let played = Track {
+            duration_ms: Some(60_000),
+            ..a
+        };
+        let mut list = Playlist::new("A");
+        list.add([played, Track::from_path(PathBuf::from("/m/b.opus"))]);
+        list.set_current(0);
+        app.playlists = vec![list];
+        app.playing_list = 0;
+        app.on_track_started(info("/m/a.opus"), false);
+        while ports.mpris.try_recv().is_ok() {}
+        while ports.commands.try_recv().is_ok() {}
+        titles(&app);
+
+        let scan = |app: &mut App| {
+            let (tx, job) = crate::job::fake::<ScanEvent>();
+            app.scan = Some(job);
+            tx.send(ScanEvent::Done {
+                tracks: app.library.clone(),
+                updated: 0,
+                removed: 0,
+                errors: Vec::new(),
+            })
+            .unwrap();
+            app.handle_scan_events();
+        };
+        scan(&mut app);
+        assert!(ports.mpris.try_recv().is_err());
+        assert!(ports.commands.try_recv().is_err());
+        assert!(titles(&app).is_empty());
+        let length = app.now_track.as_ref().and_then(|t| t.duration_ms);
+        assert_eq!(length, Some(60_000));
+
+        // A difference is still published.
+        app.library[0].title = Some("new".into());
+        scan(&mut app);
+        assert!(matches!(
+            ports.mpris.try_recv(),
+            Ok(MprisUpdate::Track { .. })
+        ));
+        assert_eq!(titles(&app), ["new - khz-player"]);
     }
 
     #[test]
@@ -2273,7 +2332,8 @@ mod tests {
                 let pl = &app.playlists[app.active];
                 let title = pl.tracks[0].title.as_deref();
                 assert_eq!(app.library_gen, generation + u64::from(changed), "{what}");
-                assert_eq!(title, Some(if changed { "new" } else { "old" }), "{what}");
+                // The entry was older than the library: every scan brings it up to date.
+                assert_eq!(title, Some(if changed { "new" } else { "B" }), "{what}");
                 assert_eq!(pl.len(), if changed { 1 } else { 2 }, "{what}");
             }
         }
