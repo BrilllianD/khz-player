@@ -2204,6 +2204,8 @@ mod tests {
     const JUMP_HINT: &str =
         "Enter play · Ctrl+Enter enqueue · Esc close · ↑↓ PgUp PgDn Ctrl+Home/End select";
 
+    const INFO_BUTTONS: [&str; 3] = ["Copy path", "Open folder", "Close"];
+
     fn dialog_cases() -> [DialogCase; 7] {
         use crate::app::PromptKind;
 
@@ -2224,7 +2226,7 @@ mod tests {
                 480.0,
                 |a| a.open_jump(),
             ),
-            case("info", "File info", &["Close"], 460.0, |a| {
+            case("info", "File info", &INFO_BUTTONS, 460.0, |a| {
                 a.open_info(long_track())
             }),
             case("jobs", "Downloads", &["Close"], 520.0, open_downloads),
@@ -2282,6 +2284,14 @@ mod tests {
             .map(|&name| (name, rect_of(&found[1..], name)));
         for (name, r) in std::iter::once(title).chain(controls) {
             assert!(window.contains_rect(r), "{name:?} at {r:?}, {state}");
+        }
+        if case.id == "info" {
+            let tops = case.inside.iter().map(|&n| rect_of(&found[1..], n).top());
+            let tops: Vec<f32> = tops.collect();
+            assert!(
+                tops.iter().all(|t| (t - tops[0]).abs() < 0.5),
+                "the buttons are not on one line: {tops:?}, {state}"
+            );
         }
         if case.id == "confirm" {
             let cancel = rect_of(found, "Cancel");
@@ -3529,6 +3539,12 @@ mod tests {
 
         click(&mut app, &ctx, size, rect_of(&found, url).center());
 
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while app.ui.toasts.is_empty() {
+            assert!(std::time::Instant::now() < deadline, "no message");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            app.handle_opener();
+        }
         let toasts: Vec<&str> = app.ui.toasts.iter().map(|(m, ..)| m.as_str()).collect();
         assert!(
             matches!(toasts[..], [m] if m.starts_with(&format!("Cannot open {url}: "))),

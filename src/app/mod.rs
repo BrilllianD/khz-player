@@ -205,8 +205,11 @@ pub struct App {
     mpris: Mpris,
     last_mpris_pos: Instant,
     mpris_caps: Option<Caps>,
-    /// The program that opens a link; tests give one that cannot start.
-    link_opener: PathBuf,
+    /// The program that opens a link or a folder; tests give their own.
+    pub(crate) link_opener: PathBuf,
+    /// Failures of the opener, sent by its threads.
+    opener_tx: crossbeam_channel::Sender<String>,
+    opener_rx: Receiver<String>,
 
     pub builtin_presets: Vec<Preset>,
     pub user_presets: Vec<Preset>,
@@ -350,6 +353,7 @@ impl App {
         );
         playlists[active].current = current;
         let spectrum = Spectrum::new(audio.out_rate());
+        let (opener_tx, opener_rx) = crossbeam_channel::unbounded();
         Self {
             ctx,
             builtin_presets: eq_presets::builtin(),
@@ -417,6 +421,8 @@ impl App {
             last_mpris_pos: Instant::now(),
             mpris_caps: None,
             link_opener,
+            opener_tx,
+            opener_rx,
             ui: UiState::default(),
             last_frame: Instant::now(),
             zoom_pending: false,
@@ -697,29 +703,54 @@ impl App {
         self.ui.modals.about_open = true;
     }
 
-    /// Opens `url` with the desktop's opener; when that cannot start, a toast says so.
+    /// Opens `url` with the desktop's opener. Failures arrive as messages.
     pub fn open_link(&mut self, url: &str) {
-        let opener = Command::new(&self.link_opener)
-            .arg(url)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .process_group(0)
-            .spawn();
-        match opener {
-            Ok(mut child) => {
-                let reaper = std::thread::Builder::new()
-                    .name("link-opener".into())
-                    .spawn(move || match child.wait() {
-                        Ok(status) if status.success() => {}
-                        Ok(status) => tracing::warn!("link opener: {status}"),
-                        Err(e) => tracing::warn!("link opener: {e}"),
-                    });
-                if let Err(e) = reaper {
-                    tracing::error!("spawn link-opener: {e}");
-                }
-            }
-            Err(e) => self.toast(format!("Cannot open {url}: {e}")),
+        self.launch(Target::Link(url.to_string()));
+    }
+
+    /// Puts the absolute path on the clipboard and says so; false when it is not valid text.
+    pub fn copy_path(&mut self, ctx: &egui::Context, path: &Path) -> bool {
+        let full = absolute(path);
+        let Some(text) = full.to_str() else {
+            self.toast(PATH_NOT_TEXT);
+            return false;
+        };
+        ctx.copy_text(text.to_string());
+        self.notice("Path copied");
+        true
+    }
+
+    /// Opens the folder of `path` in the file manager. Failures arrive as messages.
+    pub fn open_folder(&mut self, path: &Path) {
+        let full = absolute(path);
+        let folder = full.parent().unwrap_or(&full).to_path_buf();
+        self.launch(Target::Folder(folder));
+    }
+
+    /// Runs the opener in its own thread, so neither a dead disk nor the opener holds up
+    /// the window.
+    fn launch(&mut self, target: Target) {
+        let opener = self.link_opener.clone();
+        let tx = self.opener_tx.clone();
+        let ctx = self.ctx.clone();
+        let what = target.what();
+        let thread = std::thread::Builder::new()
+            .name("opener".into())
+            .spawn(move || {
+                run_opener(&opener, &target, |msg| {
+                    // Fails only when the app is gone.
+                    let _ = tx.send(msg);
+                    ctx.request_repaint();
+                });
+            });
+        if let Err(e) = thread {
+            self.toast(format!("Cannot open {what}: {e}"));
+        }
+    }
+
+    pub(crate) fn handle_opener(&mut self) {
+        while let Ok(msg) = self.opener_rx.try_recv() {
+            self.toast(msg);
         }
     }
 
@@ -986,6 +1017,151 @@ impl App {
     }
 }
 
+/// What `copy_path` says of a path that the clipboard cannot hold.
+pub(crate) const PATH_NOT_TEXT: &str =
+    "Cannot copy this path: it contains characters that are not valid text";
+const FOLDER_MISSING: &str =
+    "Folder not found: it was moved or deleted, or its disk is not connected";
+
+/// What the opener is asked to open.
+enum Target {
+    Folder(PathBuf),
+    Link(String),
+}
+
+impl Target {
+    /// Its name in a "Cannot open ..." message.
+    fn what(&self) -> String {
+        match self {
+            Target::Folder(_) => "the folder".into(),
+            Target::Link(url) => url.clone(),
+        }
+    }
+}
+
+/// `path` from the root, so the opener cannot read it as an option; unchanged when that
+/// cannot be told.
+fn absolute(path: &Path) -> PathBuf {
+    std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// Whether an opener that failed after `ran` is worth a message. A later failure is that
+/// of a file manager being closed.
+fn reports_exit(ran: Duration) -> bool {
+    ran < Duration::from_secs(10)
+}
+
+/// Starts `opener` on `target` and waits for it; `fail` gets the message of a failure.
+fn run_opener(opener: &Path, target: &Target, fail: impl FnOnce(String)) {
+    let mut command = Command::new(opener);
+    match target {
+        Target::Folder(folder) => {
+            use std::io::ErrorKind::{NotADirectory, NotFound};
+            match std::fs::metadata(folder) {
+                Ok(m) if m.is_dir() => {}
+                Ok(_) => return fail(FOLDER_MISSING.into()),
+                Err(e) if matches!(e.kind(), NotFound | NotADirectory) => {
+                    return fail(FOLDER_MISSING.into());
+                }
+                Err(e) => return fail(format!("Cannot open the folder: {e}")),
+            }
+            command.arg(folder);
+        }
+        Target::Link(url) => {
+            command.arg(url);
+        }
+    }
+    let start = Instant::now();
+    let child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0)
+        .spawn();
+    let mut child = match child {
+        Ok(child) => child,
+        Err(e) => {
+            let missing =
+                matches!(target, Target::Folder(_)) && e.kind() == std::io::ErrorKind::NotFound;
+            let why = if missing {
+                format!("{} is not installed", opener.display())
+            } else {
+                e.to_string()
+            };
+            return fail(format!("Cannot open {}: {why}", target.what()));
+        }
+    };
+    match child.wait() {
+        Ok(status) if status.success() => {}
+        Ok(status) => {
+            match target {
+                Target::Folder(folder) => tracing::warn!("opener, {folder:?}: {status}"),
+                Target::Link(url) => tracing::warn!("opener, {url}: {status}"),
+            }
+            if reports_exit(start.elapsed()) {
+                let need = match target {
+                    Target::Folder(_) => "a file manager",
+                    Target::Link(_) => "a browser",
+                };
+                fail(format!(
+                    "Cannot open {}. Is {need} installed?",
+                    target.what()
+                ));
+            }
+        }
+        Err(e) => tracing::warn!("opener: {e}"),
+    }
+}
+
+/// A stand-in for the desktop's opener, for tests.
+#[cfg(test)]
+pub(crate) mod opener_probe {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::{Path, PathBuf};
+    use std::time::{Duration, Instant};
+
+    use super::{App, Severity};
+
+    /// Makes `app` open with a script that writes down what it is given; returns that file.
+    pub(crate) fn record(app: &mut App, name: &str) -> PathBuf {
+        let dir = crate::config::test_dir(name);
+        let (script, out) = (dir.join("opener"), dir.join("opened"));
+        let text = format!(
+            "#!/bin/sh\nprintf %s \"$1\" > '{0}.part' && mv '{0}.part' '{0}'\n",
+            out.display()
+        );
+        // Written by `cp`: a test running beside this one could fork while this process
+        // holds the script open for writing, and then starting it fails ("Text file busy").
+        let source = dir.join("opener.src");
+        std::fs::write(&source, text).unwrap();
+        let copied = std::process::Command::new("cp")
+            .args([&source, &script])
+            .status();
+        assert!(copied.unwrap().success());
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        app.link_opener = script;
+        out
+    }
+
+    /// The argument the script of `record` got, once it has run.
+    #[track_caller]
+    pub(crate) fn opened(app: &mut App, out: &Path) -> PathBuf {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Ok(bytes) = std::fs::read(out) {
+                std::fs::remove_file(out).unwrap();
+                return OsString::from_vec(bytes).into();
+            }
+            app.handle_opener();
+            assert!(app.ui.toasts.iter().all(|t| t.2 != Severity::Failure));
+            assert!(Instant::now() < deadline, "the opener did not run");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
 impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         let now = Instant::now();
@@ -1011,6 +1187,7 @@ impl eframe::App for App {
         self.handle_add_events();
         self.handle_dead_events();
         self.handle_download_events();
+        self.handle_opener();
         self.handle_dialog();
         self.handle_mpris(ctx);
         self.handle_theme(ctx);
@@ -1730,15 +1907,190 @@ mod tests {
 
     type Opener = (&'static str, fn(&mut App));
 
+    /// Polls until the opener has said something, then gives every message.
+    #[track_caller]
+    fn opener_messages(app: &mut App) -> Vec<(String, Severity)> {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while app.ui.toasts.is_empty() {
+            assert!(Instant::now() < deadline, "the opener said nothing");
+            std::thread::sleep(Duration::from_millis(10));
+            app.handle_opener();
+        }
+        std::thread::sleep(Duration::from_millis(50));
+        app.handle_opener();
+        app.ui.toasts.drain(..).map(|(m, _, s)| (m, s)).collect()
+    }
+
+    #[test]
+    fn copy_path_puts_the_absolute_path_on_the_clipboard() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let cwd = std::env::current_dir().unwrap();
+        let cases = [
+            (PathBuf::from("/m/a.flac"), "/m/a.flac".to_string()),
+            (
+                PathBuf::from("/m/a b/'q' \"r\" %20 #1.mp3"),
+                "/m/a b/'q' \"r\" %20 #1.mp3".to_string(),
+            ),
+            (PathBuf::from("-x.mp3"), format!("{}/-x.mp3", cwd.display())),
+        ];
+        let (mut app, _ports) = App::for_test(Config::default(), None);
+        let ctx = egui::Context::default();
+        let copy = |app: &mut App, path: &Path| {
+            let mut said = false;
+            let out = ctx.run_ui(Default::default(), |ui| {
+                said = app.copy_path(ui.ctx(), path);
+            });
+            let commands = out.platform_output.commands.clone();
+            out.drop_without_applying_deltas();
+            (said, commands)
+        };
+        for (path, want) in cases {
+            let (said, commands) = copy(&mut app, &path);
+            assert!(said, "{path:?}");
+            assert_eq!(commands, [egui::OutputCommand::CopyText(want)]);
+            let toasts: Vec<_> = app.ui.toasts.drain(..).map(|(m, _, s)| (m, s)).collect();
+            assert_eq!(toasts, [("Path copied".to_string(), Severity::Notice)]);
+        }
+
+        let path = Path::new(std::ffi::OsStr::from_bytes(b"/m/\xff.mp3"));
+        let (said, commands) = copy(&mut app, path);
+        assert!(!said);
+        assert_eq!(commands, []);
+        let toasts: Vec<_> = app.ui.toasts.drain(..).map(|(m, _, s)| (m, s)).collect();
+        assert_eq!(toasts, [(PATH_NOT_TEXT.to_string(), Severity::Failure)]);
+    }
+
+    #[test]
+    fn open_folder_gives_the_opener_the_folder() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let (mut app, _ports) = App::for_test(Config::default(), None);
+        let out = opener_probe::record(&mut app, "open-folder-probe");
+        let root = crate::config::test_dir("open-folder");
+        std::fs::write(root.join("a.mp3"), b"").unwrap();
+        let folders = [
+            root.clone(),
+            root.join("with spaces 'q' \"r\" %20 #"),
+            root.join("-x"),
+            root.join(std::ffi::OsStr::from_bytes(b"\xff")),
+        ];
+        let mut files = vec![root.join("a.mp3"), root.join("missing.mp3")];
+        files.push(root.join("video.mkv"));
+        for folder in &folders[1..] {
+            std::fs::create_dir(folder).unwrap();
+            files.push(folder.join("-a.mp3"));
+        }
+        for file in files {
+            app.open_folder(&file);
+            let got = opener_probe::opened(&mut app, &out);
+            assert_eq!(got, file.parent().unwrap(), "{file:?}");
+        }
+        app.open_folder(Path::new("-x.mp3"));
+        let got = opener_probe::opened(&mut app, &out);
+        assert_eq!(got, std::env::current_dir().unwrap());
+        assert!(app.ui.toasts.is_empty());
+    }
+
+    #[test]
+    fn open_folder_says_why_it_failed() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (mut app, _ports) = App::for_test(Config::default(), None);
+        let root = crate::config::test_dir("open-folder-fail");
+        std::fs::write(root.join("file"), b"").unwrap();
+        let one = |m: &str| vec![(m.to_string(), Severity::Failure)];
+
+        app.link_opener = "true".into();
+        for path in [root.join("gone/a.mp3"), root.join("file/a.mp3")] {
+            app.open_folder(&path);
+            assert_eq!(opener_messages(&mut app), one(FOLDER_MISSING), "{path:?}");
+        }
+        app.open_folder(&root.join("file/below/a.mp3"));
+        assert_eq!(opener_messages(&mut app), one(FOLDER_MISSING));
+
+        app.link_opener = "/nonexistent/khz-opener".into();
+        app.open_folder(&root.join("a.mp3"));
+        assert_eq!(
+            opener_messages(&mut app),
+            one("Cannot open the folder: /nonexistent/khz-opener is not installed")
+        );
+
+        // A start error other than a missing program.
+        app.link_opener = root.join("file");
+        app.open_folder(&root.join("a.mp3"));
+        let said = opener_messages(&mut app);
+        assert!(
+            matches!(&said[..], [(m, Severity::Failure)]
+                if m.starts_with("Cannot open the folder: ") && m.contains("os error")),
+            "{said:?}"
+        );
+
+        app.link_opener = "false".into();
+        app.open_folder(&root.join("a.mp3"));
+        assert_eq!(
+            opener_messages(&mut app),
+            one("Cannot open the folder. Is a file manager installed?")
+        );
+
+        // Root reads every folder, so there is nothing to check for it.
+        let closed = root.join("closed");
+        std::fs::create_dir_all(closed.join("in")).unwrap();
+        std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::metadata(closed.join("in")).is_err() {
+            app.link_opener = "true".into();
+            app.open_folder(&closed.join("in/a.mp3"));
+            let said = opener_messages(&mut app);
+            assert!(
+                matches!(&said[..], [(m, Severity::Failure)]
+                    if m.starts_with("Cannot open the folder: ")),
+                "{said:?}"
+            );
+        }
+        std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[test]
+    fn open_folder_is_silent_when_the_opener_succeeds_and_never_waits_for_it() {
+        let (mut app, _ports) = App::for_test(Config::default(), None);
+        let dir = crate::config::test_dir("open-folder-true");
+        app.link_opener = "true".into();
+        app.open_folder(&dir.join("a.mp3"));
+        app.link_opener = "sleep".into();
+        let start = Instant::now();
+        // As a link, "2" keeps "sleep" running: the call must not wait for it.
+        app.open_link("2");
+        assert!(start.elapsed() < Duration::from_secs(1));
+        std::thread::sleep(Duration::from_millis(300));
+        app.handle_opener();
+        assert!(app.ui.toasts.is_empty());
+    }
+
+    #[test]
+    fn open_exit_is_reported_for_ten_seconds() {
+        assert!(reports_exit(Duration::ZERO));
+        assert!(reports_exit(Duration::from_millis(9_999)));
+        assert!(!reports_exit(Duration::from_secs(10)));
+        assert!(!reports_exit(Duration::from_secs(3600)));
+    }
+
     #[test]
     fn open_link_runs_the_opener() {
         let (mut app, _ports) = App::for_test(Config::default(), None);
         app.open_link("https://example.com");
-        let failures: Vec<_> = app.ui.toasts.iter().map(|(m, _, s)| (m, *s)).collect();
+        let failures = opener_messages(&mut app);
         assert!(
-            matches!(failures[..], [(m, Severity::Failure)]
+            matches!(&failures[..], [(m, Severity::Failure)]
                 if m.starts_with("Cannot open https://example.com: ")),
             "{failures:?}"
+        );
+
+        app.link_opener = "false".into();
+        app.open_link("https://example.com");
+        let want = "Cannot open https://example.com. Is a browser installed?";
+        assert_eq!(
+            opener_messages(&mut app),
+            [(want.to_string(), Severity::Failure)]
         );
 
         let opened = crate::config::test_dir("open-link").join("opened");
@@ -1749,7 +2101,8 @@ mod tests {
             assert!(Instant::now() < deadline, "the opener did not run");
             std::thread::sleep(Duration::from_millis(10));
         }
-        assert_eq!(app.ui.toasts.len(), 1);
+        app.handle_opener();
+        assert!(app.ui.toasts.is_empty());
     }
 
     #[test]

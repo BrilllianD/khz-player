@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- "Copy path" and "Open folder" in the playlist's row menu and in File info.
+- A link that cannot be opened now says so also when the opener fails.
 - Row, tree and footer menus show keys at the right edge of the menu. The footer buttons ADD, REM,
   SEL, MISC and LIST have tooltips. The library tree's "File info" no longer names a key, which
   acted on the playlist's track.

@@ -2,9 +2,9 @@
 
 use std::path::PathBuf;
 
-use egui::{Id, Modal, RichText};
+use egui::{Button, Id, Modal, RichText, TextStyle, TextWrapMode, WidgetText, vec2};
 
-use crate::app::App;
+use crate::app::{App, PATH_NOT_TEXT};
 use crate::library::{Track, format_duration};
 use crate::ui::{settings, widgets};
 
@@ -28,7 +28,13 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     let theme = app.theme.clone();
     let tex = app.ui.info_cover.texture().map(|h| (h.id(), h.size_vec2()));
 
+    // The path last copied, while the dialog is open: messages lie under it.
+    let copied_id = Id::new("info-copied");
+    let copied = ctx.data(|d| d.get_temp::<PathBuf>(copied_id)).as_ref() == Some(&path);
+
     let mut close = false;
+    let mut copy = false;
+    let mut open_folder = false;
     let resp = Modal::new(Id::new("info")).show(ctx, |ui| {
         let room = settings::room(ui.ctx());
         ui.set_width(460f32.min(room.x));
@@ -54,13 +60,43 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 }
             });
         });
-        if ui.button("Close").clicked() {
-            close = true;
-        }
+        ui.horizontal(|ui| {
+            // "Copied" is shorter; its button keeps the width, so the others do not move.
+            let name = WidgetText::from("Copy path").into_galley(
+                ui,
+                Some(TextWrapMode::Extend),
+                f32::INFINITY,
+                TextStyle::Button,
+            );
+            let width = name.size().x + 2.0 * ui.spacing().button_padding.x;
+            let text = if copied { "Copied" } else { "Copy path" };
+            let button = Button::new(text).min_size(vec2(width, 0.0));
+            copy = ui
+                .add_enabled(path.to_str().is_some(), button)
+                .on_disabled_hover_text(PATH_NOT_TEXT)
+                .clicked();
+            if ui.button("Open folder").clicked() {
+                open_folder = true;
+                close = true;
+            }
+            if ui.button("Close").clicked() {
+                close = true;
+            }
+        });
     });
+    if copy && app.copy_path(ctx, &path) {
+        ctx.data_mut(|d| d.insert_temp(copied_id, path.clone()));
+        ctx.request_repaint();
+    }
+    if open_folder {
+        app.open_folder(&path);
+    }
     if close || resp.should_close() {
         app.close_info();
-        ctx.data_mut(|d| d.remove::<(PathBuf, Option<String>)>(src_id));
+        ctx.data_mut(|d| {
+            d.remove::<(PathBuf, Option<String>)>(src_id);
+            d.remove::<PathBuf>(copied_id);
+        });
         app.ui.info_cover.sync(ctx, None);
     }
 }

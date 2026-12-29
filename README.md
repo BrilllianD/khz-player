@@ -22,7 +22,8 @@ A Winamp-classic style music player for Linux, written in Rust.
   stream: it follows the default while the named device is the default;
   `wpctl settings --save linking.follow-default-target false` stops that for all programs.
 - MPRIS, so media keys and desktop widgets can control it, with cover art.
-- File info dialog (Alt+3 or right-click): tags, format, ReplayGain and cover.
+- File info dialog (Alt+3 or right-click): tags, format, ReplayGain and cover, with buttons to
+  copy the path and to open the folder.
 - Optional cover of the current track in the main window (off by default).
 - Uses the current Omarchy theme colors and follows theme switches;
   falls back to the classic Winamp palette elsewhere.
@@ -217,6 +218,8 @@ keys to the player.
 ## Mouse
 
 - Double-click a track to play it; right-click for its menu.
+- "Copy path" and "Open folder" in a playlist row's menu, and in File info, act on that track: the
+  first puts its full path on the clipboard, the second opens its folder in the file manager.
 - Double-click a library track (or right-click > Play now) to replace the active playlist with it and play it; right-click > Add to playlist appends it instead.
 - Drag tracks to reorder them; a selection moves as one block.
 - Shift-click and Ctrl-click select ranges and single tracks.

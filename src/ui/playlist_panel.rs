@@ -652,6 +652,8 @@ fn rows(app: &mut App, ui: &mut Ui) {
     let mut remove_ctx = false;
     let mut queue_ctx = false;
     let mut info_ctx: Option<usize> = None;
+    let mut copy_ctx: Option<usize> = None;
+    let mut folder_ctx: Option<usize> = None;
     // Drag-reorder: set when a row drag starts, cleared on release.
     let drag_id = list.with("drag");
     let mut dragging = ui
@@ -814,6 +816,14 @@ fn rows(app: &mut App, ui: &mut Ui) {
                             info_ctx = Some(row);
                             ui.close();
                         }
+                        if entry(ui, ids, "Copy path", None) {
+                            copy_ctx = Some(row);
+                            ui.close();
+                        }
+                        if entry(ui, ids, "Open folder", None) {
+                            folder_ctx = Some(row);
+                            ui.close();
+                        }
                         let key = Some(Action::RemoveSelected);
                         if entry(ui, ids, "Remove selected", key) {
                             remove_ctx = true;
@@ -962,6 +972,14 @@ fn rows(app: &mut App, ui: &mut Ui) {
         && let Some(t) = app.playlists[active].tracks.get(i).cloned()
     {
         app.open_info(t);
+    }
+    let path = |i: usize| Some(app.playlists[active].tracks.get(i)?.path.clone());
+    let (copy, folder) = (copy_ctx.and_then(path), folder_ctx.and_then(path));
+    if let Some(p) = copy {
+        app.copy_path(ui.ctx(), &p);
+    }
+    if let Some(p) = folder {
+        app.open_folder(&p);
     }
 }
 
@@ -3646,7 +3664,14 @@ mod tests {
             ("Default", &["Rename…", "Delete"]),
             (
                 "t00000",
-                &["Play", "Queue / unqueue", "File info", "Remove selected"],
+                &[
+                    "Play",
+                    "Queue / unqueue",
+                    "File info",
+                    "Copy path",
+                    "Open folder",
+                    "Remove selected",
+                ],
             ),
             (
                 "ADD",
@@ -3805,7 +3830,14 @@ mod tests {
         const MENUS: [(&str, &[&str]); 4] = [
             (
                 "t00000",
-                &["Play", "Queue / unqueue", "File info", "Remove selected"],
+                &[
+                    "Play",
+                    "Queue / unqueue",
+                    "File info",
+                    "Copy path",
+                    "Open folder",
+                    "Remove selected",
+                ],
             ),
             ("ADD", &["Add files…", "Download URL…"]),
             ("REM", &["Remove selected"]),
@@ -3833,7 +3865,14 @@ mod tests {
         const MENUS: [(&str, &[&str]); 6] = [
             (
                 "t00000",
-                &["Play", "Queue / unqueue", "File info", "Remove selected"],
+                &[
+                    "Play",
+                    "Queue / unqueue",
+                    "File info",
+                    "Copy path",
+                    "Open folder",
+                    "Remove selected",
+                ],
             ),
             (
                 "ADD",

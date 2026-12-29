@@ -160,6 +160,7 @@ pub fn entry(ui: &mut Ui, ids: &mut Vec<Id>, text: &str, key: Option<Action>) ->
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
+    use std::time::{Duration, Instant};
 
     use egui::{
         Color32, Event, Key, Modifiers, MouseWheelUnit, PointerButton, Pos2, Rect, TouchPhase,
@@ -167,6 +168,7 @@ mod tests {
     };
 
     use crate::app::ScrollMode;
+    use crate::app::opener_probe;
     use crate::app::{App, TestPorts};
     use crate::config::Config;
     use crate::library::Track;
@@ -191,6 +193,8 @@ mod tests {
         actions: Vec<Action>,
         /// Shapes of the last frame.
         shapes: Vec<egui::epaint::ClippedShape>,
+        /// Every text put on the clipboard.
+        copied: Vec<String>,
         _ports: TestPorts,
     }
 
@@ -221,6 +225,7 @@ mod tests {
                 time: 0.0,
                 actions: Vec::new(),
                 shapes: Vec::new(),
+                copied: Vec::new(),
                 _ports: ports,
             };
             rig.settle();
@@ -313,6 +318,11 @@ mod tests {
             });
             let found = painted_texts(&out);
             self.shapes = out.shapes.clone();
+            for command in &out.platform_output.commands {
+                if let egui::OutputCommand::CopyText(t) = command {
+                    self.copied.push(t.clone());
+                }
+            }
             out.drop_without_applying_deltas();
             found
         }
@@ -455,13 +465,13 @@ mod tests {
         let back = (Modifiers::SHIFT, Key::Tab);
         let home = (Modifiers::NONE, Key::Home);
         let end = (Modifiers::NONE, Key::End);
-        // The entries: Play, Queue, File info, Remove.
+        // The entries: Play, Queue, File info, Copy path, Open folder, Remove.
         let cases: [(&[(Modifiers, Key)], usize); 9] = [
             (&[down], 1),
             (&[tab], 1),
-            (&[up], 3),
-            (&[back], 3),
-            (&[end], 3),
+            (&[up], 5),
+            (&[back], 5),
+            (&[end], 5),
             (&[end, home, down], 1),
             (&[end, down, down], 1),
             (&[down, down, up], 1),
@@ -487,13 +497,132 @@ mod tests {
                         rig.app.playlists[0].current == Some(2),
                         rig.queued() == [2],
                         rig.app.ui.modals.info.is_some(),
+                        !rig.copied.is_empty(),
                         rig.len() == 4,
                     ];
-                    let want: [bool; 4] = std::array::from_fn(|i| i == entry);
+                    // No walk ends on "Open folder", the fifth entry.
+                    let want: [bool; 5] = std::array::from_fn(|i| [0, 1, 2, 3, 5][i] == entry);
                     assert_eq!(did, want, "{walk:?} {activate:?} together: {together}");
                 }
             }
         }
+    }
+
+    /// Rows 1, 2 and 4 selected with the cursor on 2: the menu on 4, then that of the cursor.
+    fn row_menus(prepare: impl Fn(&mut Rig, usize)) -> [(Rig, usize); 2] {
+        [true, false].map(|mouse| {
+            let mut rig = Rig::on(6, 2);
+            prepare(&mut rig, if mouse { 4 } else { 2 });
+            rig.app.playlists[0].selected = [1, 2, 4].into();
+            if mouse {
+                let row = rect_of(&rig.settle(), "t04").center();
+                rig.button(row, PointerButton::Secondary);
+                (rig, 4)
+            } else {
+                rig.shift_f10();
+                (rig, 2)
+            }
+        })
+    }
+
+    #[test]
+    fn copy_path_of_the_row_menu_takes_the_menus_row() {
+        for (mut rig, row) in row_menus(|_, _| {}) {
+            let found = rig.settle();
+            assert_eq!(menu_row(&found), Some(row));
+            let pos = rect_of(&found, "Copy path").center();
+            let found = rig.button(pos, PointerButton::Primary);
+            assert_eq!(rig.copied, [format!("{DIR}t{row:02}.mp3")]);
+            assert!(has(&found, "Path copied"), "{found:?}");
+            assert_eq!(menu_row(&found), None, "the entry closes the menu");
+            assert_eq!(rig.selected(), [1, 2, 4]);
+        }
+    }
+
+    #[test]
+    fn open_folder_of_the_row_menu_takes_the_menus_row() {
+        // Each row has its own folder, which exists.
+        let folders = |row: usize| crate::config::test_dir(&format!("row-menu-folder-{row}"));
+        let prepare = |rig: &mut Rig, row: usize| {
+            let root = folders(row);
+            for (i, track) in rig.app.playlists[0].tracks.iter_mut().enumerate() {
+                std::fs::create_dir(root.join(i.to_string())).unwrap();
+                track.path = root.join(format!("{i}/a.mp3"));
+                track.title = Some(format!("t{i:02}"));
+            }
+        };
+        for (mut rig, row) in row_menus(prepare) {
+            let found = rig.settle();
+            let out = opener_probe::record(&mut rig.app, &format!("row-menu-probe-{row}"));
+            let pos = rect_of(&found, "Open folder").center();
+            let found = rig.button(pos, PointerButton::Primary);
+            assert!(!has(&found, "Open folder"), "the entry closes the menu");
+            let got = opener_probe::opened(&mut rig.app, &out);
+            let folder = rig.app.playlists[0].tracks[row].path.parent().unwrap();
+            assert_eq!(got, folder, "row {row}");
+        }
+    }
+
+    #[test]
+    fn file_info_copy_path_reads_copied_until_the_dialog_closes() {
+        let mut rig = Rig::on(3, 1);
+        let track = rig.app.playlists[0].tracks[1].clone();
+        rig.app.open_info(track.clone());
+        let found = rig.settle();
+        let places = |found: &Texts| ["Open folder", "Close"].map(|n| rect_of(found, n));
+        let before = places(&found);
+        let pos = rect_of(&found, "Copy path").center();
+        let found = rig.button(pos, PointerButton::Primary);
+        assert_eq!(rig.copied, [format!("{DIR}t01.mp3")]);
+        assert!(has(&found, "Copied"), "{found:?}");
+        assert!(!has(&found, "Copy path"), "{found:?}");
+        assert_eq!(places(&found), before);
+
+        let pos = rect_of(&found, "Close").center();
+        rig.button(pos, PointerButton::Primary);
+        assert!(rig.app.ui.modals.info.is_none());
+        rig.app.open_info(track);
+        let found = rig.settle();
+        assert!(has(&found, "Copy path"), "{found:?}");
+        assert!(!has(&found, "Copied"), "{found:?}");
+    }
+
+    #[test]
+    fn file_info_open_folder_closes_the_dialog() {
+        let mut rig = Rig::on(3, 1);
+        let root = crate::config::test_dir("info-folder");
+        let track = Track::from_path(root.join("a.mp3"));
+        rig.app.open_info(track);
+        let found = rig.settle();
+        rig.app.link_opener = "false".into();
+        let pos = rect_of(&found, "Open folder").center();
+        rig.button(pos, PointerButton::Primary);
+        assert!(rig.app.ui.modals.info.is_none());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while rig.app.ui.toasts.is_empty() {
+            assert!(Instant::now() < deadline, "the opener said nothing");
+            std::thread::sleep(Duration::from_millis(10));
+            rig.app.handle_opener();
+        }
+    }
+
+    #[test]
+    fn file_info_cannot_copy_a_path_that_is_not_text() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let mut rig = Rig::on(3, 1);
+        let path = std::ffi::OsStr::from_bytes(b"/nonexistent/khz/\xff.mp3");
+        rig.app.open_info(Track::from_path(path.into()));
+        let found = rig.settle();
+        let pos = rect_of(&found, "Copy path").center();
+        rig.button(pos, PointerButton::Primary);
+        assert_eq!(rig.copied, Vec::<String>::new());
+        assert!(rig.app.ui.toasts.is_empty(), "the button is disabled");
+        // A click hides tooltips until the pointer moves.
+        rig.rest_pointer(pos + vec2(1.0, 0.0));
+        rig.time += 2.0;
+        let found = rig.settle();
+        assert!(has(&found, crate::app::PATH_NOT_TEXT), "{found:?}");
     }
 
     #[test]
@@ -683,7 +812,8 @@ mod tests {
 
     #[test]
     fn right_click_on_another_row_gives_its_mouse_menu() {
-        let mut rig = Rig::on(12, 8);
+        let mut rig = Rig::new(12, vec2(SIZE.x, 900.0), Config::default());
+        rig.cursor(8);
         let row = rect_of(&rig.settle(), "t01");
         rig.shift_f10();
         let at = pos2(row.left() + 1.0, row.center().y);
@@ -900,13 +1030,24 @@ mod tests {
         }
     }
 
+    /// `shape` and the shapes nested in it, in paint order: a frame nests its fill.
+    fn leaves<'a>(shape: &'a egui::Shape, out: &mut Vec<&'a egui::Shape>) {
+        match shape {
+            egui::Shape::Vec(all) => all.iter().for_each(|s| leaves(s, out)),
+            one => out.push(one),
+        }
+    }
+
     /// The colour of the text `text` and the fill it is painted on.
     fn colours(rig: &Rig, text: &str) -> (Color32, Color32) {
-        let (at, shape) = rig
-            .shapes
+        let mut shapes = Vec::new();
+        for c in &rig.shapes {
+            leaves(&c.shape, &mut shapes);
+        }
+        let (at, shape) = shapes
             .iter()
             .enumerate()
-            .find_map(|(i, c)| match &c.shape {
+            .find_map(|(i, s)| match s {
                 egui::Shape::Text(t) if t.galley.text() == text => Some((i, t)),
                 _ => None,
             })
@@ -917,9 +1058,9 @@ mod tests {
             own => own,
         });
         let pos = shape.galley.rect.translate(shape.pos.to_vec2()).center();
-        let ground = rig.shapes[..at]
+        let ground = shapes[..at]
             .iter()
-            .filter_map(|c| match &c.shape {
+            .filter_map(|s| match s {
                 egui::Shape::Rect(r) if r.rect.contains(pos) => Some(r.fill),
                 _ => None,
             })
@@ -1158,12 +1299,12 @@ mod tests {
             let found = rig.frame(Vec::new());
             assert_eq!(menu_row(&found), Some(s.cursor), "{}", s.name);
 
-            // Three times Down from "Play" is "Remove selected".
+            // Five times Down from "Play" is "Remove selected".
             rig.keys(&[down]);
             if s.again {
                 rig.keys(&[shift_f10]);
             }
-            rig.keys(&[down, down, (Modifiers::NONE, Key::Enter)]);
+            rig.keys(&[down, down, down, down, (Modifiers::NONE, Key::Enter)]);
             rig.settle();
             let left: Vec<PathBuf> = tracks(s.len)
                 .into_iter()
@@ -1295,7 +1436,9 @@ mod tests {
 
     #[test]
     fn menu_closes_when_another_row_is_dragged() {
-        let mut rig = Rig::on(10, 3);
+        // High enough for the menu to open below row 3, which leaves row 1 free.
+        let mut rig = Rig::new(10, vec2(SIZE.x, 720.0), Config::default());
+        rig.cursor(3);
         let from = rect_of(&rig.settle(), "t01").center();
         rig.shift_f10();
         let to = from + vec2(20.0, 0.0);
