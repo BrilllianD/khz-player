@@ -6,7 +6,7 @@ Plan approved by the user 2026-12-29, run without the user: /home/bronnikov/.cla
 
 ## Unchecked results
 - Slice 2: fix wave 967372f gated, pushed, re-review approved. Codex run 2 ruled on (end of slice-2-second-2.md); slice 2 is complete.
-- Slice 3: Tasks 1 to 3 = bbf55fd, 3f2781d, 3099f3a on 262-lent, gated. No rise in dropouts; the control was repeated (end of slice-3-task-3-262.md, to be posted to 262 after the merge). Reviewed, codex run 1 ruled on. Fix wave (slice-3-fix-brief.md) started 2026-12-29; report slice-3-fix-report.md. Then gate, re-review with codex run 2, merge --ff-only, push, remove the worktree, close 262. The branch is not pushed before the merge.
+- Slice 3: Tasks 1 to 3 = bbf55fd, 3f2781d, 3099f3a on 262-lent, gated. No rise in dropouts; the control was repeated (end of slice-3-task-3-262.md, to be posted to 262 after the merge). Reviewed, codex run 1 ruled on. Fix wave = a6ea66d, gated, re-review approved with no findings. Codex run 2 is running (slice-3-second-2.md); rule on it, then merge --ff-only, push, remove the worktree, close 262. The branch is not pushed before the merge.
 
 ## Next steps
 3. Slice 3 (262, the fix) in the worktree /pro/tools/khz-player-262, branch `262-lent` (Tasks 1, 2, 3 in order), merged with --ff-only only after its Task 3 is green; on exit no commit of it stays. Dropout runs bound to two CPUs, base and new in turns.
