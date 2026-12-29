@@ -38,3 +38,11 @@ why: Same order of effects as today's blocked engine, without blocking a pick
 evidence: measured: trial, pick through run loaded 5 ms after Load with a hung read
 result: open
 
+## 2026-12-29T14:53:52Z — Bronnikov Aleksandr
+
+phase: -
+decision: A seek inside the gapless window that hangs on a dead predecessor stops playback after 10 s, even if the successor is healthy
+why: Smallest rule, C5 forbids a switch during a wait and never skips on
+evidence: inferred: C5 and user decision of 234
+result: open
+
