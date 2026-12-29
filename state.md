@@ -5,7 +5,7 @@ Plan approved by the user 2026-12-29, run without the user: /home/bronnikov/.cla
 - Slice 4 (286, 263) done: 9388d37, b993845, 1430445, 63339eb pushed, both reviews ruled on, tasks closed.
 - Slice 5 (289) done: 2c78e32 pushed, both reviews ruled on, no fix wave needed, task closed.
 - Slice 6 (269) done: fb026b8, 0843875, 6b3a958, 85360ef pushed, both reviews clean, task closed. New: 294 (the live test fails under load at `system default, open`), not in 0.7.3.
-- Release 0.7.3 started 2026-12-30: CI commands and release build on 85360ef, then the manual test (P/manual-test-brief.md, report P/manual-test-report.md, tools P/uibox/, boxes under /tmp/khz-ui).
+- Release 0.7.3 started 2026-12-30: all CI commands, the 22.04 build and the release build are green on 85360ef. The manual test runs since 01:13 (P/manual-test-brief.md, report P/manual-test-report.md, tools P/uibox/, boxes under /tmp/khz-ui). Next: fix its defects, then `release` skill, tag, package, GitHub release, hand-check list.
 - 0.8.0 (epic 247), folder ~/.claude/plans/khz-0.8.0/: request.md, outline.md (5 slices, 14 tasks), outline-constraints.md. Read and accepted, rulings at its end.
 
 
