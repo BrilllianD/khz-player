@@ -283,8 +283,9 @@ unchecked, only the audio is downloaded, in the site's own codec (no transcode).
 A newer version may upgrade `library.db` at its first start, after which older versions refuse
 it (0.8 upgrades the file of 0.7). To be able to go back, copy `library.db`, and
 `library.db-wal` if there is one, while the player is closed and before the update.
-To go back, close the player, remove `library.db`, `library.db-wal` and `library.db-shm`, put
-the copies back, and then start the older version.
+Going back works only with such a copy. Close the player, move `library.db`, `library.db-wal`
+and `library.db-shm` to another folder, put the copies in their place, and then start the older
+version. What changed since the update is not in the copy.
 
 The three directories follow `XDG_CONFIG_HOME`, `XDG_DATA_HOME` and `XDG_CACHE_HOME` when set.
 
