@@ -21,6 +21,8 @@ pub(super) enum Op {
 struct StallState {
     /// The kind of call that does not return.
     cut: Option<Op>,
+    /// The kind of call that returns an error, once it returns.
+    fail: Option<Op>,
     /// The guard is gone: no later cut holds anything.
     retired: bool,
     /// Calls held right now.
@@ -43,6 +45,11 @@ impl Stall {
         }
     }
 
+    /// This kind of call returns an error from now on. Not for `Close`.
+    pub(super) fn fail(&self, op: Op) {
+        self.0.0.lock().unwrap().fail = Some(op);
+    }
+
     pub(super) fn mend(&self) {
         self.0.0.lock().unwrap().cut = None;
         self.0.1.notify_all();
@@ -54,7 +61,7 @@ impl Stall {
     }
 
     /// Every read, seek and close goes through here.
-    fn pass(&self, op: Op) {
+    fn pass(&self, op: Op) -> std::io::Result<()> {
         let (state, mended) = &*self.0;
         let mut s = state.lock().unwrap();
         match op {
@@ -67,6 +74,10 @@ impl Stall {
             s = mended.wait_while(s, |s| s.cut == Some(op)).unwrap();
             s.held -= 1;
         }
+        if s.fail == Some(op) {
+            return Err(std::io::Error::other("the source failed"));
+        }
+        Ok(())
     }
 
     /// How often the call that `during` is about reached this file.
@@ -112,20 +123,20 @@ struct StallSource {
 
 impl Drop for StallSource {
     fn drop(&mut self) {
-        self.stall.pass(Op::Close);
+        let _ = self.stall.pass(Op::Close);
     }
 }
 
 impl Read for StallSource {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        self.stall.pass(Op::Read);
+        self.stall.pass(Op::Read)?;
         self.cur.read(buf)
     }
 }
 
 impl Seek for StallSource {
     fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
-        self.stall.pass(Op::Seek);
+        self.stall.pass(Op::Seek)?;
         self.cur.seek(pos)
     }
 }
@@ -315,16 +326,14 @@ fn a_pick_loads_while_a_read_hangs() {
 }
 
 #[test]
-#[ignore = "yman 262"]
 fn a_pick_loads_while_a_seek_hangs() {
     let dir = crate::config::test_dir("engine-stall-seek");
     pick_beside(&dir, During::Seek, Some(Op::Seek));
 }
 
 #[test]
-#[ignore = "yman 262"]
 fn a_pick_loads_while_the_reopen_hangs() {
-    let dir = crate::config::test_dir("engine-stall-reopen");
+    let dir = crate::config::test_dir("engine-stall-reopen-pick");
     pick_beside(&dir, During::Reopen, Some(Op::Read));
 }
 
@@ -985,7 +994,10 @@ fn a_thread_that_ends_ends_the_track_with_an_error() {
         panic!("no error");
     };
     assert_eq!(e.to_string(), "the thread of the file ended");
-    assert!(reader.seek(Duration::ZERO).is_err());
+    assert!(matches!(
+        reader.seek(Duration::ZERO, None, CALL_WAIT),
+        Some(Answer::Sought(Err(_), ..))
+    ));
 }
 
 /// Waits until no thread in `released` is stuck.
@@ -1104,4 +1116,556 @@ fn the_engine_goes_on_when_a_file_cannot_be_closed() {
     let mut stuck = b.e.released.stuck(CALL_WAIT);
     stuck.sort();
     assert_eq!(stuck, [b.a.clone(), next]);
+}
+
+/// `a` sounds on while its seek is out, the frames still in `buf` included; the answer flushes.
+#[test]
+fn a_seek_plays_the_ring_until_the_answer() {
+    let mut b = Behind::new("engine-stall-seek-ring");
+    b.play(20_000);
+    b.e.fill();
+    let buffered = (b.e.buf.len() - b.e.buf_pos) / 2;
+    assert!(buffered > 0, "nothing left in buf");
+    let decoded = b.e.pushed_total as usize + buffered;
+    b.stall.cut(Op::Seek);
+    b.send(Command::Seek(Duration::from_secs(8)));
+    assert!(b.e.waiting());
+    for _ in 0..100 {
+        b.turn();
+    }
+    assert_eq!(b.frames(), decoded, "what was decoded did not sound");
+    b.heard_is_a();
+    let events = b.events();
+    assert!(events.is_empty(), "{events:?}");
+
+    b.answer();
+    assert_eq!(seeks(&b.events()), [Duration::from_secs(8)]);
+    b.play(4800);
+    let from = 8 * 48000 * 2;
+    assert!(b.heard[decoded * 2..][..9600] == input(1, LEN)[from..][..9600]);
+}
+
+#[test]
+fn a_late_seek_error_leaves_ring_and_clock_alone() {
+    let mut b = Behind::new("engine-stall-seek-error");
+    b.play(20_000);
+    b.stall.cut(Op::Seek);
+    b.stall.fail(Op::Seek);
+    b.send(Command::Seek(Duration::from_secs(8)));
+    assert!(b.e.waiting());
+    b.play(4800);
+    assert_eq!(b.e.shared.position_frames() as usize, b.frames());
+    b.answer();
+    let events = b.events();
+    assert!(
+        matches!(&events[..], [Event::Error { path: None, .. }]),
+        "{events:?}"
+    );
+    assert_eq!(b.e.shared.position_frames() as usize, b.frames());
+    b.play(48_000);
+    assert_eq!(b.e.shared.position_frames() as usize, b.frames());
+    b.heard_is_a();
+}
+
+/// The only track is read to its end when the seek hangs: the ring runs empty, and
+/// nothing ends.
+#[test]
+fn a_seek_after_the_last_read_does_not_end_the_track() {
+    let mut b = Behind::with("engine-stall-seek-eof", 48000, 96_000);
+    b.until("read out", |b| b.e.eof);
+    b.stall.cut(Op::Seek);
+    b.send(Command::Seek(Duration::from_secs(1)));
+    assert!(b.e.waiting());
+    b.until("silent", |b| b.ring.slots() == 0);
+    for _ in 0..20 {
+        b.turn();
+    }
+    assert_eq!(b.e.state, PlayerState::Playing);
+    let events = b.events();
+    assert!(events.is_empty(), "{events:?}");
+
+    b.answer();
+    assert_eq!(seeks(&b.events()), [Duration::from_secs(1)]);
+    let from = b.heard.len();
+    b.until("ended", |b| b.e.state == PlayerState::Stopped);
+    assert!(b.heard[from..] == input(1, 96_000)[96_000..]);
+    let events = b.events();
+    assert!(
+        matches!(
+            &events[..],
+            [
+                Event::StateChanged(PlayerState::Stopped),
+                Event::TrackEnded { token: 1 }
+            ]
+        ),
+        "{events:?}"
+    );
+}
+
+#[track_caller]
+fn near(got: Duration, want: Duration) {
+    assert!(
+        got.abs_diff(want) < Duration::from_millis(2),
+        "{got:?}, not {want:?}"
+    );
+}
+
+/// A change of speed, mode or output drops the ring: while its seek is out the clock
+/// already stands at the target.
+#[test]
+fn a_late_seek_after_a_restart_shows_the_target() {
+    for case in ["speed", "mode", "output"] {
+        let mut b = Behind::new("engine-stall-restart");
+        if case == "mode" {
+            b.e.call_wait = Duration::from_secs(10);
+            b.send(Command::SetSpeed(1.5));
+            b.e.call_wait = CALL_WAIT;
+            b.events();
+        }
+        b.play(20_000);
+        let pos = b.e.heard_position();
+        b.stall.cut(Op::Seek);
+        match case {
+            "speed" => b.send(Command::SetSpeed(1.5)),
+            "mode" => b.send(Command::SetSpeedMode(SpeedMode::Tempo)),
+            _ => {
+                let (ring, ring_rx) = rtrb::RingBuffer::new(TEST_RING);
+                b.ring = ring_rx;
+                b.send(Command::SetOutput {
+                    ring,
+                    rate: 48000,
+                    generation: 0,
+                });
+            }
+        }
+        assert!(b.e.waiting(), "{case}");
+        near(b.e.heard_position(), pos);
+        b.turn();
+        near(b.e.position(), pos);
+        let events = b.events();
+        assert!(events.is_empty(), "{case}: {events:?}");
+
+        b.answer();
+        let [reached] = seeks(&b.events())[..] else {
+            panic!("{case}: not one Seeked");
+        };
+        near(reached, pos);
+        let before = b.frames();
+        b.play(4800);
+        let played = (b.frames() - before) as i64;
+        near(
+            b.e.position(),
+            reached + frames_to_time(played, 48000, b.e.speed),
+        );
+    }
+}
+
+/// The successor is the current decoder and was never announced: a late restart announces
+/// it at once.
+#[test]
+fn a_late_restart_announces_the_successor_at_once() {
+    let dir = crate::config::test_dir("engine-stall-restart-window");
+    let (mut e, events, mut ring) = test_engine();
+    let [_, b] = into_gapless_window(&mut e, &events, &mut ring, &dir);
+    let (stall, _guard) = stall(&b);
+    e.cur.as_mut().unwrap().decoder = Reader::spawn(open_stalling(&b).unwrap(), &e.released);
+    e.call_wait = CALL_WAIT;
+    stall.cut(Op::Seek);
+    let (ring, _ring_rx) = rtrb::RingBuffer::new(TEST_RING);
+    e.handle(Command::SetOutput {
+        ring,
+        rate: 48000,
+        generation: 0,
+    });
+    assert!(e.waiting() && e.transitions.is_empty());
+    near(e.heard_position(), Duration::ZERO);
+    let events: Vec<Event> = events.try_iter().collect();
+    assert!(
+        matches!(&events[..], [Event::Advanced { token: 2, .. }]),
+        "{events:?}"
+    );
+}
+
+/// `Resume` at a position, and a late seek that then works or fails.
+#[test]
+fn a_resume_with_a_late_seek_shows_the_position() {
+    for fails in [false, true] {
+        let mut b = Behind::new("engine-stall-resume");
+        let at = Duration::from_secs(4);
+        b.e.start_load(
+            b.a.clone(),
+            PlayerState::Paused,
+            at,
+            ReplayGain::default(),
+            5,
+        );
+        let reader = Reader::spawn(open_stalling(&b.a).unwrap(), &b.e.released);
+        b.stall.cut(Op::Seek);
+        if fails {
+            b.stall.fail(Op::Seek);
+        }
+        b.e.opened((b.e.open_id, b.a.clone(), Ok(reader)));
+        assert!(b.e.waiting());
+        assert_eq!(b.e.state, PlayerState::Paused);
+        near(b.e.heard_position(), at);
+        b.events();
+
+        b.answer();
+        let events = b.events();
+        let start = if fails {
+            assert!(matches!(&events[..], [Event::Error { .. }]), "{events:?}");
+            Duration::ZERO
+        } else {
+            assert_eq!(seeks(&events), [at]);
+            at
+        };
+        near(b.e.heard_position(), start);
+        b.send(Command::Play);
+        b.play(4800);
+        let from = start.as_secs() as usize * 48000 * 2;
+        assert!(b.heard[..9600] == input(1, LEN)[from..][..9600], "{fails}");
+    }
+}
+
+#[test]
+fn a_restart_that_fails_late_goes_on_at_the_decoder_position() {
+    let mut b = Behind::new("engine-stall-restart-fails");
+    b.play(20_000);
+    let pos = b.e.heard_position();
+    let decoded = b.e.pushed_total as usize + (b.e.buf.len() - b.e.buf_pos) / 2;
+    b.stall.cut(Op::Seek);
+    b.stall.fail(Op::Seek);
+    let (ring, ring_rx) = rtrb::RingBuffer::new(TEST_RING);
+    b.ring = ring_rx;
+    b.send(Command::SetOutput {
+        ring,
+        rate: 48000,
+        generation: 0,
+    });
+    near(b.e.heard_position(), pos);
+    b.events();
+    b.answer();
+    let events = b.events();
+    assert!(matches!(&events[..], [Event::Error { .. }]), "{events:?}");
+    near(
+        b.e.heard_position(),
+        frames_to_time(decoded as i64, 48000, 1.0),
+    );
+    let from = b.heard.len();
+    b.play(4800);
+    assert!(b.heard[from..][..9600] == input(1, LEN)[decoded * 2..][..9600]);
+}
+
+/// The engine of `into_gapless_window`, `a` behind the switch for the reopen.
+struct Window {
+    e: Engine,
+    events: Receiver<Event>,
+    ring: rtrb::Consumer<f32>,
+    stall: Stall,
+    _guard: StallGuard,
+    a: PathBuf,
+}
+
+impl Window {
+    fn new(name: &str) -> Window {
+        let dir = crate::config::test_dir(name);
+        let (mut e, events, mut ring) = test_engine();
+        let [a, _] = into_gapless_window(&mut e, &events, &mut ring, &dir);
+        e.reopen = open_stalling;
+        let (stall, guard) = stall(&a);
+        Window {
+            e,
+            events,
+            ring,
+            stall,
+            _guard: guard,
+            a,
+        }
+    }
+
+    /// A seek to 500 ms whose reopen hangs in `op`.
+    fn hang(&mut self, op: Op) {
+        self.e.call_wait = CALL_WAIT;
+        self.stall.cut(op);
+        self.send(Command::Seek(Duration::from_millis(500)));
+        assert!(self.e.reopening.is_some());
+        wait_until(|| self.stall.stuck(), 5);
+        // The calls after the answer are healthy ones.
+        self.e.call_wait = Duration::from_secs(10);
+    }
+
+    fn answer(&mut self) {
+        self.stall.mend();
+        let a = self.e.answers().recv_timeout(Duration::from_secs(5));
+        self.e.answered(Some(a.expect("late answer")));
+    }
+
+    fn send(&mut self, c: Command) {
+        assert!(self.e.handle(c));
+    }
+
+    fn turn(&mut self) {
+        turn(&mut self.e, &mut self.ring, 777);
+    }
+
+    /// Plays past the join.
+    fn pass_the_mark(&mut self) {
+        let mark = self.e.transitions.front().expect("mark").0;
+        for _ in 0..200 {
+            self.turn();
+        }
+        assert!(self.e.consumed() > mark, "the mark was not passed");
+    }
+
+    fn events(&self) -> Vec<Event> {
+        self.events.try_iter().collect()
+    }
+}
+
+#[test]
+fn the_join_waits_for_the_reopen() {
+    let mut w = Window::new("engine-stall-window-mark");
+    w.hang(Op::Read);
+    w.pass_the_mark();
+    assert_eq!(w.e.state, PlayerState::Playing);
+    let events = w.events();
+    assert!(events.is_empty(), "{events:?}");
+
+    w.answer();
+    let events = w.events();
+    assert!(
+        matches!(&events[..], [Event::Seeked { token: 1, pos }] if *pos <= Duration::from_millis(500)),
+        "{events:?}"
+    );
+    assert_eq!(w.e.cur.as_ref().map(|c| &c.decoder.info.path), Some(&w.a));
+    assert!(w.e.transitions.is_empty() && w.e.pending.is_some());
+}
+
+#[test]
+fn a_late_reopen_that_cannot_open_seeks_the_successor() {
+    let mut w = Window::new("engine-stall-window-open");
+    w.stall.fail(Op::Read);
+    w.hang(Op::Read);
+    w.pass_the_mark();
+    w.answer();
+    let events = w.events();
+    assert!(
+        matches!(
+            &events[..],
+            [
+                Event::Advanced { token: 2, .. },
+                Event::Seeked { token: 2, .. }
+            ]
+        ),
+        "{events:?}"
+    );
+}
+
+#[test]
+fn a_late_reopen_that_cannot_seek_leaves_the_successor() {
+    let mut w = Window::new("engine-stall-window-seek");
+    // The open seeks the source too, so the switch is armed once it is done.
+    w.e.reopen = |path| {
+        let d = open_stalling(path)?;
+        let stall = REGISTRY.lock().unwrap()[path].clone();
+        stall.fail(Op::Seek);
+        stall.cut(Op::Seek);
+        Ok(d)
+    };
+    w.e.call_wait = CALL_WAIT;
+    w.send(Command::Seek(Duration::from_millis(500)));
+    wait_until(|| w.stall.stuck(), 5);
+    w.e.call_wait = Duration::from_secs(10);
+    w.answer();
+    let events = w.events();
+    assert!(matches!(&events[..], [Event::Error { .. }]), "{events:?}");
+    w.pass_the_mark();
+    let events = w.events();
+    assert!(
+        matches!(events.first(), Some(Event::Advanced { token: 2, .. })),
+        "{events:?}"
+    );
+}
+
+#[test]
+fn seeks_while_the_reopen_is_out_follow_it() {
+    let mut w = Window::new("engine-stall-window-seeks");
+    w.hang(Op::Read);
+    // From the target of the reopen.
+    w.send(Command::SeekRelMs(100));
+    w.send(Command::Seek(Duration::from_millis(800)));
+    w.send(Command::SeekRelMs(-500));
+    assert_eq!(w.e.held.len(), 1);
+    w.answer();
+    let got = seeks(&w.events());
+    assert_eq!(got.len(), 2, "{got:?}");
+    near(got[1], Duration::from_millis(300));
+
+    let mut w = Window::new("engine-stall-window-relative");
+    w.hang(Op::Read);
+    w.send(Command::SeekRelMs(100));
+    let Some(Command::Seek(pos)) = w.e.held.back() else {
+        panic!("no held seek");
+    };
+    assert_eq!(*pos, Duration::from_millis(600));
+}
+
+#[test]
+fn stop_while_the_reopen_is_out_ignores_its_answer() {
+    let mut w = Window::new("engine-stall-window-stop");
+    w.hang(Op::Read);
+    w.send(Command::Stop);
+    assert!(!w.e.waiting() && w.e.cur.is_none());
+    std::thread::sleep(CALL_WAIT);
+    assert_eq!(
+        w.e.released.stuck(CALL_WAIT),
+        std::slice::from_ref(&w.a),
+        "the thread still opening is not counted"
+    );
+    w.stall.mend();
+    ends(&w.e.released);
+    for _ in 0..20 {
+        w.turn();
+    }
+    assert_eq!(states(&w.events()), [PlayerState::Stopped]);
+}
+
+#[test]
+fn a_revoke_while_the_reopen_is_out_acts_after_it() {
+    let mut w = Window::new("engine-stall-window-revoke");
+    w.hang(Op::Read);
+    w.send(Command::PrefetchNext(None));
+    assert!(!w.e.transitions.is_empty(), "not held");
+    w.answer();
+    assert!(w.e.pending.is_none() && w.e.next.is_none());
+    for _ in 0..200 {
+        w.turn();
+    }
+    let events = w.events();
+    assert!(
+        matches!(
+            &events[..],
+            [
+                Event::Seeked { token: 1, .. },
+                Event::StateChanged(PlayerState::Stopped),
+                Event::TrackEnded { token: 1 },
+            ]
+        ),
+        "{events:?}"
+    );
+}
+
+#[test]
+fn the_engine_goes_on_when_the_reopened_file_cannot_be_closed() {
+    let mut w = Window::new("engine-stall-window-close");
+    w.stall.cut(Op::Close);
+    w.send(Command::Seek(Duration::from_millis(500)));
+    assert!(!w.e.waiting());
+    // Mends after 3 s, so that an engine that closes the file itself ends the test.
+    let (done, waiting) = crossbeam_channel::bounded::<()>(1);
+    let mender = std::thread::spawn({
+        let stall = w.stall.clone();
+        move || {
+            if waiting.recv_timeout(Duration::from_secs(3)).is_err() {
+                stall.mend();
+            }
+        }
+    });
+    let start = Instant::now();
+    w.send(Command::Stop);
+    let took = start.elapsed();
+    done.send(()).unwrap();
+    mender.join().unwrap();
+    assert!(took < Duration::from_secs(2), "{took:?}");
+    std::thread::sleep(CALL_WAIT);
+    assert_eq!(w.e.released.stuck(CALL_WAIT), std::slice::from_ref(&w.a));
+}
+
+#[track_caller]
+fn reported(events: &[Event], file: &Path) {
+    assert!(
+        matches!(
+            events,
+            [
+                Event::StateChanged(PlayerState::Stopped),
+                Event::LoadFailed { path, msg, play: false, token: 1 },
+            ] if path == file && msg == NO_ANSWER
+        ),
+        "{events:?}"
+    );
+}
+
+#[test]
+fn a_seek_or_reopen_with_no_answer_for_10_s_is_reported() {
+    let mut b = Behind::new("engine-stall-seek-deadline");
+    b.play(20_000);
+    b.stall.cut(Op::Seek);
+    b.send(Command::Seek(Duration::from_secs(8)));
+    b.events();
+    let since = b.since();
+    b.e.check_answer(since + OPEN_DEADLINE - Duration::from_secs(1));
+    assert!(b.e.waiting());
+    b.e.check_answer(since + OPEN_DEADLINE);
+    reported(&b.events(), &b.a);
+    assert!(b.e.cur.is_none() && !b.e.waiting());
+
+    // The predecessor is reported, though its successor would play.
+    let mut w = Window::new("engine-stall-reopen-deadline");
+    w.hang(Op::Read);
+    let since = w.e.reopening.as_ref().expect("reopen").since;
+    w.e.check_answer(since + OPEN_DEADLINE - Duration::from_secs(1));
+    assert!(w.e.waiting());
+    w.e.check_answer(since + OPEN_DEADLINE);
+    reported(&w.events(), &w.a);
+    assert!(w.e.cur.is_none() && !w.e.waiting() && w.e.transitions.is_empty());
+}
+
+/// A seek into another link of a chained Ogg opens the file again, inside the decoder.
+#[cfg(unix)]
+#[test]
+fn a_seek_into_another_link_returns_while_the_open_hangs() {
+    let Some(path) = crate::audio::decoder::fixtures::chained_fixture(
+        &[("libvorbis", 44100, "1"), ("libvorbis", 48000, "1")],
+        "stall-chain.ogg",
+    ) else {
+        return;
+    };
+    let (mut e, events, _ring) = test_engine();
+    e.load(path.clone(), true, ReplayGain::default(), 1);
+    std::fs::remove_file(&path).unwrap();
+    let made = std::process::Command::new("mkfifo")
+        .arg(&path)
+        .status()
+        .is_ok_and(|s| s.success());
+    if !made {
+        return;
+    }
+    e.call_wait = CALL_WAIT;
+    events.try_iter().for_each(drop);
+    let (done, waiting) = crossbeam_channel::bounded::<()>(1);
+    // Read and write: this open waits for nothing and releases the reader. After 3 s
+    // without an answer it releases an engine that opens the file itself.
+    let writer = std::thread::spawn({
+        let path = path.clone();
+        move || {
+            let _ = waiting.recv_timeout(Duration::from_secs(3));
+            std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(path)
+                .unwrap()
+        }
+    });
+    let start = Instant::now();
+    e.handle(Command::Seek(Duration::from_millis(1500)));
+    let took = start.elapsed();
+    let out = e.waiting();
+    done.send(()).unwrap();
+    assert!(took < Duration::from_millis(500), "{took:?}");
+    assert!(out, "the seek did not wait for the open");
+    let a = e.answers().recv_timeout(Duration::from_secs(5));
+    e.answered(Some(a.expect("late answer")));
+    drop(writer.join().unwrap());
+    let events: Vec<Event> = events.try_iter().collect();
+    assert!(matches!(&events[..], [Event::Error { .. }]), "{events:?}");
 }

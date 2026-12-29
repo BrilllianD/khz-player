@@ -10,7 +10,7 @@ use crossbeam_channel::{Receiver, Sender, select};
 
 use crate::audio::chain::Chain;
 use crate::audio::decoder::{Decoder, TrackInfo};
-use crate::audio::lent::{self, Answer, Reader, Released};
+use crate::audio::lent::{self, Answer, Call, Reader, Refused, Released, Reopen};
 use crate::audio::shared::Shared;
 use crate::audio::{
     Command, Event, LoadToken, PlayerState, SpeedMode, frames_to_time, snap_speed, time_to_frames,
@@ -144,6 +144,8 @@ struct Engine {
     call_wait: Duration,
     /// Seam for reopening `last_path` in the gapless window.
     reopen: fn(&Path) -> anyhow::Result<Decoder>,
+    /// A reopen without an answer: `cur` is still the successor.
+    reopening: Option<Reopen>,
     next: Option<(PathBuf, Reader, ReplayGain, LoadToken)>,
     /// Background opens report here; results whose generation is not
     /// `prefetch_gen` were superseded and are dropped.
@@ -322,6 +324,7 @@ impl Engine {
             held: VecDeque::new(),
             call_wait: CALL_WAIT,
             reopen: Decoder::open,
+            reopening: None,
             next: None,
             prefetch_tx,
             prefetch_rx,
@@ -537,13 +540,16 @@ impl Engine {
         true
     }
 
-    /// A call to the current file's thread has no answer yet.
+    /// A call to the current file's thread, or a reopen, has no answer yet.
     fn waiting(&self) -> bool {
-        self.cur.as_ref().is_some_and(|c| c.decoder.out().is_some())
+        self.reopening.is_some() || self.cur.as_ref().is_some_and(|c| c.decoder.out().is_some())
     }
 
     /// Where the late answer arrives; never ready while no call is out.
     fn answers(&self) -> Receiver<Answer> {
+        if let Some(r) = self.reopening.as_ref() {
+            return r.answers.clone();
+        }
         match self.cur.as_ref() {
             Some(c) if c.decoder.out().is_some() => c.decoder.answers().clone(),
             _ => crossbeam_channel::never(),
@@ -580,18 +586,26 @@ impl Engine {
         None
     }
 
-    /// The held seek target, else the position heard: the base of a relative seek.
+    /// The held seek target, else the one of the seek or reopen that is out, else the
+    /// position heard: the base of a relative seek.
     fn sought_position(&mut self) -> Duration {
         let held = self.held.iter().find_map(|c| match c {
             Command::Seek(pos) => Some(*pos),
             _ => None,
         });
-        held.unwrap_or_else(|| self.heard_position())
+        let out = self.reopening.as_ref().map(|r| r.pos).or_else(|| {
+            match self.cur.as_ref()?.decoder.out()? {
+                (Call::Seek { target, .. }, _) => Some(target),
+                (Call::Read, _) => None,
+            }
+        });
+        held.or(out).unwrap_or_else(|| self.heard_position())
     }
 
     /// Lets go of the current file, whose thread keeps the call that is out. Held output
     /// and speed changes apply; held seeks and prefetches were meant for that file.
     fn abandon(&mut self) {
+        self.reopening = None;
         self.cur = None;
         for cmd in std::mem::take(&mut self.held) {
             if matches!(
@@ -603,15 +617,32 @@ impl Engine {
         }
     }
 
-    /// Takes the late answer of the current file, then the held commands.
+    /// Takes the late answer of the current file or of the reopen, then the held commands.
     fn answered(&mut self, a: Option<Answer>) {
-        let Some(cur) = self.cur.as_mut() else {
-            return;
-        };
-        match cur.decoder.returned(a) {
-            Answer::Read { frames, more, .. } => self.decoded(frames, more),
-            // `Reader::seek` waits for its own answer.
-            Answer::Sought(..) => debug_assert!(false, "a late seek"),
+        if let Some(r) = self.reopening.take() {
+            let a = match a {
+                Some(Answer::Reopened(a)) => a,
+                _ => Err(Refused::Open(anyhow::anyhow!(
+                    "the thread of the file ended"
+                ))),
+            };
+            self.reopened(&r.path, r.pos, a);
+        } else {
+            let Some(cur) = self.cur.as_mut() else {
+                return;
+            };
+            let call = cur.decoder.out();
+            match cur.decoder.returned(a) {
+                Answer::Read { frames, more, .. } => self.decoded(frames, more),
+                Answer::Sought(reached, ..) => {
+                    let restart = match call {
+                        Some((Call::Seek { restart, .. }, _)) => restart,
+                        _ => None,
+                    };
+                    self.sought(reached, restart);
+                }
+                Answer::Reopened(_) => debug_assert!(false, "a reopen from a file's thread"),
+            }
         }
         // In order, until one sends a new call.
         while !self.waiting() {
@@ -624,27 +655,35 @@ impl Engine {
 
     /// Reports a file whose call got no answer within `OPEN_DEADLINE` and stops.
     fn check_answer(&mut self, now: Instant) {
-        let Some(cur) = self.cur.as_ref() else {
-            return;
-        };
-        let Some((_, since)) = cur.decoder.out() else {
-            return;
-        };
-        if now.saturating_duration_since(since) < OPEN_DEADLINE {
-            return;
-        }
-        let path = cur.decoder.info.path.clone();
-        if !self.transitions.is_empty() {
-            // The app does not know the stuck track yet: its predecessor plays out first.
-            if self.buf_pos < self.buf.len() || self.consumed() < self.pushed_total {
+        let late = |since| now.saturating_duration_since(since) >= OPEN_DEADLINE;
+        let path = if let Some(r) = self.reopening.as_ref() {
+            // The app knows this track already. Its successor is not rescued.
+            if !late(r.since) {
                 return;
             }
-            // A carried chain marks the successor past the frames it still holds, which
-            // only the successor's read would push out.
-            while let Some((_, info, gain, token)) = self.transitions.pop_front() {
-                self.advanced(info, gain, token);
+            r.path.clone()
+        } else {
+            let Some(cur) = self.cur.as_ref() else {
+                return;
+            };
+            let Some((_, since)) = cur.decoder.out() else {
+                return;
+            };
+            if !late(since) {
+                return;
             }
-        }
+            let path = cur.decoder.info.path.clone();
+            if !self.transitions.is_empty() {
+                // The app does not know the stuck track yet: its predecessor plays out first.
+                if self.buf_pos < self.buf.len() || self.consumed() < self.pushed_total {
+                    return;
+                }
+                // A carried chain marks the successor past the frames it still holds, which
+                // only the successor's read would push out.
+                self.announce_successors();
+            }
+            path
+        };
         self.abandon();
         self.stop();
         // Never skips on: the next file is likely on the same mount.
@@ -698,6 +737,7 @@ impl Engine {
         token: LoadToken,
     ) {
         self.flush();
+        self.reopening = None;
         self.cur = None;
         self.cancel_prefetch();
         self.eof = false;
@@ -788,7 +828,7 @@ impl Engine {
                     token: self.last_token,
                 });
                 if !o.at.is_zero() {
-                    self.seek(o.at);
+                    self.seek(o.at, Some(Duration::ZERO));
                 }
                 self.set_state(o.then);
             }
@@ -831,6 +871,7 @@ impl Engine {
 
     fn stop(&mut self) {
         self.opening = None;
+        self.reopening = None;
         self.flush();
         self.cur = None;
         self.cancel_prefetch();
@@ -841,44 +882,50 @@ impl Engine {
 
     /// Inside the gapless window the decoder is already the successor while
     /// the predecessor is still audible. Reopens and seeks the predecessor as
-    /// a candidate and makes it current only once the seek succeeded, so a
-    /// failed seek leaves the successor and its transition in place. A failed
-    /// reopen falls back to seeking the successor.
+    /// a candidate, on a thread of its own, and makes it current only once the
+    /// seek succeeded, so a failed seek leaves the successor and its transition
+    /// in place. A failed reopen falls back to seeking the successor.
     fn seek_heard(&mut self, pos: Duration) {
         let Some(path) = self
             .last_path
             .clone()
             .filter(|_| !self.transitions.is_empty())
         else {
-            self.seek(pos);
+            self.seek(pos, None);
             return;
         };
-        let reopened = guard(|| (self.reopen)(&path)).and_then(|d| {
-            let (reader, serve) = lent::pair(d, &self.released);
-            std::thread::Builder::new()
-                .name("track-reopen".into())
-                .spawn(move || serve.run())?;
-            Ok(reader)
-        });
-        let mut d = match reopened {
-            Ok(d) => d,
+        let reopen = match lent::reopen(path.clone(), pos, self.reopen, &self.released) {
+            Ok(r) => r,
             Err(e) => {
-                tracing::warn!("reopen {}: {e:#}", path.display());
-                self.seek(pos);
+                tracing::warn!("reopen {}: {e}", path.display());
+                self.seek(pos, None);
                 return;
             }
         };
-        let target = seek_target(pos, d.info.duration);
-        let reached = match d.seek(target) {
-            Ok(reached) => reached,
-            Err(e) => {
+        match reopen.answers.recv_timeout(self.call_wait) {
+            Ok(Answer::Reopened(a)) => self.reopened(&path, pos, a),
+            // Not received yet, or a dead thread, which `answered` reports.
+            _ => self.reopening = Some(reopen),
+        }
+    }
+
+    /// Makes the reopened predecessor current, or goes on without it.
+    fn reopened(&mut self, path: &Path, pos: Duration, a: Result<(Reader, Duration), Refused>) {
+        let (d, reached) = match a {
+            Ok(a) => a,
+            Err(Refused::Open(e)) => {
+                tracing::warn!("reopen {}: {e:#}", path.display());
+                self.seek(pos, None);
+                return;
+            }
+            Err(Refused::Seek(e)) => {
                 self.emit_seek_error(&e);
                 return;
             }
         };
         if let Err(e) = self.open_current(d, self.last_gain) {
             tracing::warn!("reopen {}: {e:#}", path.display());
-            self.seek(pos);
+            self.seek(pos, None);
             return;
         }
         let (_, info, gain, token) = self.transitions.pop_front().expect("front");
@@ -897,25 +944,54 @@ impl Engine {
     }
 
     /// Seeks the current track; every target is clamped to 0.5 s before the
-    /// known end. A failed seek changes nothing but the error event: the ring,
-    /// the clock and pending transitions stay as they were. Returns success.
-    fn seek(&mut self, pos: Duration) -> bool {
+    /// known end. The result goes to `sought`, at once or with the late answer.
+    /// `restart` is set when the ring holds nothing to play on: the decoder
+    /// position, where the clock goes back to if the seek fails.
+    fn seek(&mut self, pos: Duration, restart: Option<Duration>) {
         // Also the drain after a revoked successor (< 0.3 s): Seek, SeekRelMs and
         // Play reach this through `seek_heard` and are silent no-ops there.
         let Some(cur) = self.cur.as_mut() else {
-            return false;
+            return;
         };
         let target = seek_target(pos, cur.decoder.info.duration);
         // Before any flush: a failed seek must leave the ring playing.
-        let reached = match cur.decoder.seek(target) {
-            Ok(reached) => reached,
+        match cur.decoder.seek(target, restart, self.call_wait) {
+            Some(Answer::Sought(reached, ..)) => self.sought(reached, restart),
+            Some(_) => debug_assert!(false, "a seek answered as another call"),
+            // Nothing else is left to show: the clock goes to the target at once.
+            None if restart.is_some() => self.anchor_at(target),
+            None => {}
+        }
+    }
+
+    /// A failed seek changes nothing but the error event: the ring, the clock
+    /// and pending transitions stay as they were. With `restart` nothing was
+    /// flushed or reset either: the decoder goes on where it stopped, so the
+    /// clock is the decoder position.
+    fn sought(&mut self, reached: anyhow::Result<Duration>, restart: Option<Duration>) {
+        match reached {
+            Ok(reached) => self.seeked(reached),
             Err(e) => {
                 self.emit_seek_error(&e);
-                return false;
+                if let Some(decoded) = restart {
+                    self.anchor_at(decoded);
+                }
             }
-        };
-        self.seeked(reached);
-        true
+        }
+    }
+
+    /// Makes `at` the position of the current track from the next frame pushed on.
+    /// A pending successor is current and was never announced: announce it now.
+    fn anchor_at(&mut self, at: Duration) {
+        self.announce_successors();
+        let frames = time_to_frames(at, self.out_rate, self.speed);
+        self.rebase(self.pushed_total - frames);
+    }
+
+    fn announce_successors(&mut self) {
+        while let Some((_, info, gain, token)) = self.transitions.pop_front() {
+            self.advanced(info, gain, token);
+        }
     }
 
     /// Post-seek tail: announces whichever successor becomes current, flushes
@@ -923,9 +999,7 @@ impl Engine {
     fn seeked(&mut self, reached: Duration) {
         // The current decoder may already be a gapless successor whose first
         // frames are about to be discarded: it becomes current right now.
-        while let Some((_, info, gain, token)) = self.transitions.pop_front() {
-            self.advanced(info, gain, token);
-        }
+        self.announce_successors();
         self.flush();
         let cur = self.cur.as_mut().expect("current");
         cur.chain.reset();
@@ -1032,9 +1106,7 @@ impl Engine {
         }
         // A pending successor is current and was never announced: announce it
         // now, before the flush drops the transitions.
-        while let Some((_, info, gain, token)) = self.transitions.pop_front() {
-            self.advanced(info, gain, token);
-        }
+        self.announce_successors();
         self.flush();
         self.restart_at(pos, decoded);
     }
@@ -1101,16 +1173,7 @@ impl Engine {
             });
             return;
         }
-        if !self.seek(pos) {
-            // Nothing was flushed or reset. The decoder goes on where it stopped,
-            // so the clock is the decoder position. A pending successor is
-            // current and was never announced: announce it now.
-            while let Some((_, info, gain, token)) = self.transitions.pop_front() {
-                self.advanced(info, gain, token);
-            }
-            let frames = time_to_frames(decoded, self.out_rate, self.speed);
-            self.rebase(self.pushed_total - frames);
-        }
+        self.seek(pos, Some(decoded));
     }
 
     /// Drops the prefetched decoder and makes any open in flight stale.
@@ -1269,7 +1332,7 @@ impl Engine {
             let frames = std::mem::take(&mut self.scratch);
             match cur.decoder.read(frames, self.call_wait) {
                 Some(Answer::Read { frames, more, .. }) => self.decoded(frames, more),
-                Some(Answer::Sought(..)) => debug_assert!(false, "a read answered as a seek"),
+                Some(_) => debug_assert!(false, "a read answered as another call"),
                 None => return,
             }
         }
@@ -1409,6 +1472,10 @@ impl Engine {
     /// have its mark a frame past the last one.
     fn announce_heard(&mut self) {
         self.apply_speed_marks();
+        // The reopened predecessor takes the successor's place: its mark waits for it.
+        if self.reopening.is_some() {
+            return;
+        }
         let consumed = self.consumed();
         while let Some(&(mark, ..)) = self.transitions.front() {
             if consumed < mark && !(self.drained() && consumed >= self.pushed_total) {
@@ -1450,7 +1517,7 @@ impl Engine {
 }
 
 /// Clamps a seek target to 0.5 s before the known end.
-fn seek_target(pos: Duration, duration: Option<Duration>) -> Duration {
+pub(super) fn seek_target(pos: Duration, duration: Option<Duration>) -> Duration {
     match duration {
         Some(d) => pos.min(d.saturating_sub(Duration::from_millis(500))),
         None => pos,

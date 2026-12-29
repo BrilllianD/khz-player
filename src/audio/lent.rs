@@ -2,7 +2,7 @@
 //! for each answer only for a bounded time, so a file that stops answering holds its own
 //! thread and not the engine (yman 262).
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
@@ -10,7 +10,7 @@ use anyhow::anyhow;
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, bounded};
 
 use crate::audio::decoder::{Decoder, TrackInfo};
-use crate::audio::engine::guard;
+use crate::audio::engine::{guard, seek_target};
 
 const ENDED: &str = "the thread of the file ended";
 
@@ -30,12 +30,25 @@ pub(super) enum Answer {
         channels: usize,
     },
     Sought(anyhow::Result<Duration>, u32, usize),
+    /// The candidate of a `Reopen`, seeked, and the position it reached.
+    Reopened(Result<(Reader, Duration), Refused>),
+}
+
+/// Why a `Reopen` has no candidate.
+pub(super) enum Refused {
+    Open(anyhow::Error),
+    Seek(anyhow::Error),
 }
 
 /// The kind of call that is out.
 #[derive(Debug, Clone, Copy)]
 pub(super) enum Call {
     Read,
+    /// `restart`: the decoder position, set when the ring is gone already.
+    Seek {
+        target: Duration,
+        restart: Option<Duration>,
+    },
 }
 
 /// A thread whose `Reader` was dropped: its path, since when, and whether it still runs.
@@ -96,34 +109,34 @@ pub(super) struct Reader {
 impl Reader {
     /// Decodes the next packet; `None` when no answer came within `wait`.
     pub(super) fn read(&mut self, frames: Vec<f32>, wait: Duration) -> Option<Answer> {
+        self.call(Job::Read(frames), Call::Read, wait)
+    }
+
+    /// Seeks to `target`; `None` when no answer came within `wait`.
+    pub(super) fn seek(
+        &mut self,
+        target: Duration,
+        restart: Option<Duration>,
+        wait: Duration,
+    ) -> Option<Answer> {
+        let call = Call::Seek { target, restart };
+        self.call(Job::Seek(target), call, wait)
+    }
+
+    fn call(&mut self, job: Job, call: Call, wait: Duration) -> Option<Answer> {
         // There is one decoder: a second call cannot be served before the first returns.
         debug_assert!(self.out.is_none(), "a second call");
         if self.out.is_some() {
             return None;
         }
-        self.out = Some((Call::Read, Instant::now()));
-        if self.jobs.send(Job::Read(frames)).is_err() {
+        self.out = Some((call, Instant::now()));
+        if self.jobs.send(job).is_err() {
             return Some(self.returned(None));
         }
         match self.answers.recv_timeout(wait) {
             Ok(a) => Some(self.returned(Some(a))),
             Err(RecvTimeoutError::Timeout) => None,
             Err(RecvTimeoutError::Disconnected) => Some(self.returned(None)),
-        }
-    }
-
-    /// Seeks and waits for as long as it takes.
-    pub(super) fn seek(&mut self, target: Duration) -> anyhow::Result<Duration> {
-        debug_assert!(self.out.is_none(), "a second call");
-        if self.jobs.send(Job::Seek(target)).is_err() {
-            return Err(anyhow!(ENDED));
-        }
-        match self.answers.recv() {
-            Ok(Answer::Sought(reached, rate, channels)) => {
-                (self.info.sample_rate, self.info.channels) = (rate, channels);
-                reached
-            }
-            _ => Err(anyhow!(ENDED)),
         }
     }
 
@@ -138,15 +151,20 @@ impl Reader {
 
     /// Ends the call that is out with its answer; `None` means the thread is gone.
     pub(super) fn returned(&mut self, a: Option<Answer>) -> Answer {
-        self.out = None;
-        let a = a.unwrap_or_else(|| Answer::Read {
-            frames: Vec::new(),
-            more: Err(anyhow!(ENDED)),
-            rate: self.info.sample_rate,
-            channels: self.info.channels,
+        let call = self.out.take();
+        let (rate, channels) = (self.info.sample_rate, self.info.channels);
+        let a = a.unwrap_or_else(|| match call {
+            Some((Call::Seek { .. }, _)) => Answer::Sought(Err(anyhow!(ENDED)), rate, channels),
+            _ => Answer::Read {
+                frames: Vec::new(),
+                more: Err(anyhow!(ENDED)),
+                rate,
+                channels,
+            },
         });
-        let (Answer::Read { rate, channels, .. } | Answer::Sought(_, rate, channels)) = &a;
-        (self.info.sample_rate, self.info.channels) = (*rate, *channels);
+        if let Answer::Read { rate, channels, .. } | Answer::Sought(_, rate, channels) = &a {
+            (self.info.sample_rate, self.info.channels) = (*rate, *channels);
+        }
         a
     }
 
@@ -235,4 +253,73 @@ pub(super) fn open_and_serve(
         }
         Err(e) => done(path, Err(e)),
     }
+}
+
+/// A second decoder of a file, being opened and seeked on its own thread. Dropping it
+/// drops only channel ends.
+pub(super) struct Reopen {
+    pub(super) path: PathBuf,
+    /// The position asked for.
+    pub(super) pos: Duration,
+    /// When it was asked for.
+    pub(super) since: Instant,
+    /// One `Answer::Reopened`; disconnected when the thread died without it.
+    pub(super) answers: Receiver<Answer>,
+    _tether: Tether,
+}
+
+/// Opens `path` with `open` and seeks it to `pos` on a thread of its own, which then serves
+/// the `Reader` it answers with.
+pub(super) fn reopen(
+    path: PathBuf,
+    pos: Duration,
+    open: fn(&Path) -> anyhow::Result<Decoder>,
+    released: &Released,
+) -> std::io::Result<Reopen> {
+    let (answers_tx, answers) = bounded(1);
+    let alive = Arc::new(());
+    let reopen = Reopen {
+        path: path.clone(),
+        pos,
+        since: Instant::now(),
+        answers,
+        _tether: Tether {
+            path: path.clone(),
+            alive: Arc::downgrade(&alive),
+            released: released.clone(),
+        },
+    };
+    let released = released.clone();
+    std::thread::Builder::new()
+        .name("track-reopen".into())
+        .spawn(move || {
+            // Declared before the decoder, so that it drops later: the thread counts as
+            // running until a refused file is closed.
+            let alive = alive;
+            let refuse = |why| {
+                let _ = answers_tx.send(Answer::Reopened(Err(why)));
+            };
+            let mut d = match guard(|| open(&path)) {
+                Ok(d) => d,
+                Err(e) => return refuse(Refused::Open(e)),
+            };
+            let target = seek_target(pos, d.info.duration);
+            let reached = match guard(|| d.seek(target)) {
+                Ok(reached) => reached,
+                Err(e) => return refuse(Refused::Seek(e)),
+            };
+            let (reader, serve) = pair(d, &released);
+            // The `Reader` takes over: from here on its tether watches this thread.
+            drop(alive);
+            if answers_tx
+                .send(Answer::Reopened(Ok((reader, reached))))
+                .is_err()
+            {
+                return;
+            }
+            // So that dropping the `Reopen` drops an answer that was not taken.
+            drop(answers_tx);
+            serve.run();
+        })?;
+    Ok(reopen)
 }

@@ -2,8 +2,8 @@
 
 ## Unreleased
 
-- A disk or network mount that stops answering during a track no longer blocks the player: another
-  track can be picked at once, and after 10 seconds it says so and stops.
+- A disk or network mount that stops answering during a track or a seek no longer blocks the
+  player: another track can be picked at once, and after 10 seconds it says so and stops.
 
 ## 0.7.2 — 2026-12-29
 
