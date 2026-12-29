@@ -14,3 +14,11 @@ why: Resampler and stretcher pick SIMD code per CPU and Ogg fixtures come from t
 evidence: measured: bit-equal in 7 of 7 runs of a prototype, bypass, both speed modes, seek, join, revoke, chained Ogg
 result: open
 
+## 2026-12-29T14:25:25Z — Bronnikov Aleksandr
+
+phase: -
+decision: Dropouts under load are counted as silent stretches in a recording, not from the xrun line of the log
+why: Shared.xruns counts only cpal stream errors; a ring that ran dry because the engine was late does not raise it
+evidence: measured: on_stream_error is the only writer; a 1 s SIGSTOP of the player shows as one 1046 ms gap in the recording
+result: open
+
