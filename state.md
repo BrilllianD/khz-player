@@ -4,12 +4,12 @@ Plan approved by the user 2026-12-29, run without the user: /home/bronnikov/.cla
 - 0.7.3 (epic 290), folder P = ~/.claude/plans/khz-0.7.3/ (outline.md, outline-constraints.md, slice-1.md to slice-6.md, all accepted; rulings at the end of each file win). Slices 1 (268), 2 and 3 (262) are done, their tasks closed.
 - Slice 4 (286, 263) done: 9388d37, b993845, 1430445, 63339eb pushed, both reviews ruled on, tasks closed.
 - Slice 5 (289) done: 2c78e32 pushed, both reviews ruled on, no fix wave needed, task closed.
-- Slice 6 (269), base 2c78e32: Tasks 1 to 3 = fb026b8, 0843875, 6b3a958, all gated and pushed. Result 1: the pin is cleared, a one-shot `pactl` connection loses the move. The live test still fails under load at `system default, open` (25 of 60, older than this slice): task 294, not in 0.7.3. Reviewer Approved (4 minor, all taken), codex run 1: S5 taken as F1, the rest ruled out in P/slice-6-second-review-1.md. Fix = 85360ef, gated and pushed. Re-review and codex run 2 (P/slice-6-second-review-2.md) over 6b3a958..85360ef started 2026-12-30. Then rulings, evidence to 269, close it, release 0.7.3.
+- Slice 6 (269) done: fb026b8, 0843875, 6b3a958, 85360ef pushed, both reviews clean, task closed. New: 294 (the live test fails under load at `system default, open`), not in 0.7.3.
+- Release 0.7.3 started 2026-12-30: CI commands and release build on 85360ef, then the manual test (P/manual-test-brief.md, report P/manual-test-report.md, tools P/uibox/, boxes under /tmp/khz-ui).
 - 0.8.0 (epic 247), folder ~/.claude/plans/khz-0.8.0/: request.md, outline.md (5 slices, 14 tasks), outline-constraints.md. Read and accepted, rulings at its end.
 
 
 ## Next steps
-3. Slice 6 (269), P/slice-6.md: Tasks 1 to 3 in order, then review with codex run 1. The load runs of Tasks 2 and 3 must not overlap builds.
 4. Release 0.7.3 by the "Release steps" of the plan (uibox for the manual test: /mem/projects/khz-player/runs/khz-audit-193/tools/uibox/), hand-check list and its task.
 5. 0.8.0 (settle 291 before 255; designers start after tag v0.7.3), 0.9.0 (248), loop spike for 218, then stop and report.
 
