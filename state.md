@@ -2,11 +2,11 @@
 Plan approved by the user 2026-12-29, run without the user: /home/bronnikov/.claude/plans/4d-groovy-hanrahan-of-d8bb929f-9a5c-45b2-bd2e-28bae239c2c9.md (0.7.2, 0.7.3, 0.8.0, 0.9.0, then a loop spike for 218; the agent releases each version itself). Pipeline: `orchestrate` skill, second review by codex on each slice.
 - 0.7.2 is released: tag v0.7.2 (5148e0f), GitHub release, Arch package in ~/pkgs.
 - 0.7.3 is released: tag v0.7.3 (d9be3d1), GitHub release, Arch package in ~/pkgs, epic 290 closed. Plans and reports: ~/.claude/plans/khz-0.7.3/ (box tools for a manual test: uibox/ there).
-- 0.8.0 (epic 247), folder ~/.claude/plans/khz-0.8.0/: request.md, outline.md (5 slices, 14 tasks), outline-constraints.md. Read and accepted, rulings at its end. Slice 1 (291, schema v8), base d9be3d1: slice-1-map.md done, the designer writes slice-1.md since 01:50 on 2026-12-30; nothing implemented yet.
+- 0.8.0 (epic 247), folder ~/.claude/plans/khz-0.8.0/: request.md, outline.md (5 slices, 14 tasks), outline-constraints.md. Read and accepted, rulings at its end. Slice 1 (291, schema v8), base d9be3d1: 292b267, 45b6f08, 51f8f1e pushed, gates 0; since 02:05 on 2026-12-30 the reviewer (findings go to slice-1-findings.md) and codex run 1 (slice-1-second-review-1.md) run, and the designer writes slice-2.md (map done). New: the audio baseline tests are load-sensitive, filed as a task; not in 0.8.0.
 
 
 ## Next steps
-1. Read slice-1.md, then implementers one at a time (`orchestrate`), reviews, slices 2 to 5, release 0.8.0 (schema release: migrate a copy of the real library.db, compare counts, back up the original to ~/khz-backup-<date>/).
+1. Rule on the slice 1 reviews, fix wave if needed, close 291; read slice-2.md, then implementers one at a time (`orchestrate`), reviews, slices 2 to 5, release 0.8.0 (schema release: migrate a copy of the real library.db, compare counts, back up the original to ~/khz-backup-<date>/).
    The `manual-tester` role takes only web stacks; for the player give the brief to a general-purpose agent (sonnet), as for 0.7.3.
 2. 0.9.0 (248), loop spike for 218, then stop and report.
 
