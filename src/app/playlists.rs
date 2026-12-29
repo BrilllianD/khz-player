@@ -62,6 +62,11 @@ pub(super) enum Removal {
 
 pub(super) const QUEUE_REFUSED: &str = "Queue works on the playing playlist only";
 
+/// Said after a deletion, and taken back when it is undone.
+fn deleted_notice() -> String {
+    format!("Playlist deleted, {} to undo", key_of(Action::UndoRemove))
+}
+
 /// The empty "Default" list App starts with and falls back to after a delete;
 /// dirty, so the next save persists it like any user-created list.
 pub(super) fn default_playlist() -> Playlist {
@@ -428,10 +433,7 @@ impl App {
             list: Box::new(p),
             stand_in,
         });
-        self.notice(format!(
-            "Playlist deleted, {} to undo",
-            key_of(Action::UndoRemove)
-        ));
+        self.notice(deleted_notice());
     }
 
     /// Call after any change to playlist contents.
@@ -528,6 +530,11 @@ impl App {
     fn restore_list(&mut self, index: usize, mut list: Box<Playlist>, stand_in: bool) {
         // A tab menu names its list by number.
         egui::Popup::close_all(&self.ctx);
+        // The newest message of a deletion is this one's, and it is no longer true.
+        let msg = deleted_notice();
+        if let Some(i) = self.ui.toasts.iter().rposition(|t| t.0 == msg) {
+            self.ui.toasts.remove(i);
+        }
         let replaced = stand_in && self.stand_in_is_vacant();
         if replaced {
             let stand_in = self.playlists.remove(0);
@@ -2152,8 +2159,28 @@ mod tests {
         assert!(app.ui.toasts.is_empty());
     }
 
+    #[test]
+    fn undoing_a_deletion_takes_its_message_away() {
+        const DELETED: &str = "Playlist deleted, Ctrl+Z to undo";
+        let told =
+            |app: &App| -> Vec<String> { app.ui.toasts.iter().map(|t| t.0.clone()).collect() };
+        let (mut app, _ports) = App::for_test(Config::default(), None);
+        lists_of(&mut app, &["A", "B", "C"]);
+        app.delete_playlist(0);
+        app.notice("other");
+        app.delete_playlist(0);
+        app.toast("later");
+        app.remove_rows(0, |p| p.remove(&[0].into()));
+        app.undo_removal();
+        assert_eq!(told(&app), [DELETED, "other", DELETED, "later"], "rows");
+        app.undo_removal();
+        assert_eq!(told(&app), [DELETED, "other", "later"]);
+        app.undo_removal();
+        assert_eq!(told(&app), ["other", "later"]);
+    }
+
     /// Lists of these names, each with three rows of its own, a current, queued, selected and
-    /// cursor row. The empty name makes no list.
+    /// cursor row.
     fn lists_of(app: &mut App, lists: &[&str]) {
         app.playlists = lists.iter().map(|n| Playlist::new(*n)).collect();
         for (i, name) in lists.iter().enumerate() {
@@ -2229,6 +2256,14 @@ mod tests {
         assert!(app.playlists[1].is_empty());
         assert_eq!(app.active, 1);
         assert_eq!(app.ui.scroll_to, None);
+
+        // A hidden playlist panel stays hidden.
+        let mut app = two_lists();
+        app.cfg.show_playlist = false;
+        app.delete_playlist(1);
+        app.undo_removal();
+        assert!(!app.cfg.show_playlist);
+        assert_eq!(list_names(&app), ["A", "B"]);
     }
 
     #[test]

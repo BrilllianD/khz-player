@@ -4471,6 +4471,40 @@ mod tests {
     }
 
     #[test]
+    fn the_open_question_follows_a_theme_change() {
+        use crate::theme::Theme;
+        const SIZE: Vec2 = Vec2::new(900.0, 700.0);
+        const VERB: &str = "Delete playlist";
+        let ask = |theme: &Theme| {
+            let (mut app, ports, ctx) = painted_window(theme, Config::default(), SIZE);
+            // An empty list is deleted without a question.
+            app.playlists[0].add([Track::from_path("/nonexistent/khz/a.mp3".into())]);
+            app.request_confirm(crate::app::Confirm::DeletePlaylist(0));
+            settle(&mut app, &ctx, SIZE, Vec::new(), 20);
+            (app, ports, ctx)
+        };
+        // Text and fill of the deleting button in the next frame.
+        let look = |app: &mut App, ctx: &egui::Context| {
+            let out = output(app, ctx, SIZE);
+            let (text, ground, _) = painted(&out, VERB);
+            out.drop_without_applying_deltas();
+            (text, ground)
+        };
+        let themes = Theme::test_palettes();
+        for (old, new) in themes.iter().zip(themes.iter().cycle().skip(1)) {
+            let what = format!("{} to {}", old.name, new.name);
+            let (mut fresh, _ports, ctx) = ask(new);
+            let want = look(&mut fresh, &ctx);
+            let (mut app, _ports, ctx) = ask(old);
+            assert_ne!(look(&mut app, &ctx), want, "{what}: same colours");
+            // As `App::handle_theme` does.
+            new.apply(&ctx);
+            app.theme = new.clone();
+            assert_eq!(look(&mut app, &ctx), want, "{what}");
+        }
+    }
+
+    #[test]
     fn rails_stand_out_as_painted() {
         use crate::config::ReplayGainMode;
         const SIZE: Vec2 = Vec2::new(900.0, 700.0);
