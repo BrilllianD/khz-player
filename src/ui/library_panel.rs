@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 use std::path::PathBuf;
 
-use egui::{Align2, FontId, Rect, RichText, Sense, Ui, pos2, vec2};
+use egui::{Align2, FontId, RichText, Sense, Ui, pos2, vec2};
 
 use super::widgets;
 use crate::app::{Act, App, TreeKey};
@@ -727,9 +727,10 @@ pub fn tree(
                         } else {
                             theme.text
                         };
-                        p.text(
+                        let cut = widgets::elided(
+                            &p,
                             pos2(x + 10.0, y),
-                            Align2::LEFT_CENTER,
+                            rect.right() - 6.0 - (x + 10.0),
                             &group.label,
                             header_font.clone(),
                             name(color),
@@ -743,6 +744,9 @@ pub fn tree(
                             }
                             selection_menu(ui, ids, cache, line.row, multi, &mut act);
                         });
+                        if widgets::row_tip(&resp, id) && cut {
+                            resp.on_hover_text(widgets::one_line(&group.label));
+                        }
                     }
                     Row::Track(i) => {
                         let t = &lib[i];
@@ -766,14 +770,12 @@ pub fn tree(
                             let no = t.track_no.map(|n| format!("{n:02}. ")).unwrap_or_default();
                             format!("{no}{}", t.display_title())
                         };
-                        let name_clip = Rect::from_min_max(
-                            pos2(rect.left(), rect.top()),
-                            pos2(dur_rect.left() - 8.0, rect.bottom()),
-                        );
-                        p.with_clip_rect(name_clip.intersect(p.clip_rect())).text(
-                            pos2(rect.left() + 6.0 + line.depth as f32 * INDENT, y),
-                            Align2::LEFT_CENTER,
-                            text,
+                        let x = rect.left() + 6.0 + line.depth as f32 * INDENT;
+                        let cut = widgets::elided(
+                            &p,
+                            pos2(x, y),
+                            dur_rect.left() - 8.0 - x,
+                            &text,
                             track_font.clone(),
                             name(theme.text),
                         );
@@ -788,14 +790,16 @@ pub fn tree(
                                 ui.close();
                             }
                         });
-                        if line.depth == 0 {
-                            resp.on_hover_text(format!(
-                                "{}\n{}",
-                                t.group_album(),
-                                t.path.display()
-                            ));
-                        } else {
-                            resp.on_hover_text(t.path.to_string_lossy());
+                        if widgets::row_tip(&resp, id) {
+                            let mut tip = if line.depth == 0 {
+                                format!("{}\n{}", t.group_album(), t.path.display())
+                            } else {
+                                t.path.to_string_lossy().into_owned()
+                            };
+                            if cut {
+                                tip = format!("{}\n{tip}", widgets::one_line(&text));
+                            }
+                            resp.on_hover_text(tip);
                         }
                     }
                 }
@@ -898,6 +902,7 @@ mod tests {
     use crate::config::test_dir;
     use crate::playlist::Move;
     use crate::playlist::cursor_cases::D21_CASES;
+    use egui::Rect;
 
     fn track(artist: &str, album: &str, no: u32, title: &str) -> Track {
         Track {
@@ -2295,5 +2300,244 @@ mod tests {
             Some(45.0),
             "a half-hidden last line scrolls"
         );
+    }
+
+    /// The tree of `lib` in a panel 260 points wide, driven by events.
+    struct TreeRig {
+        ctx: egui::Context,
+        theme: Theme,
+        cache: Cache,
+        lib: Vec<Track>,
+        view: LibraryView,
+        generation: u64,
+        time: f64,
+        shapes: Vec<egui::epaint::ClippedShape>,
+    }
+
+    impl TreeRig {
+        fn new(view: LibraryView, lib: Vec<Track>) -> Self {
+            let [theme, ..] = Theme::test_palettes();
+            let ctx = egui::Context::default();
+            theme.apply(&ctx);
+            let mut rig = TreeRig {
+                ctx,
+                theme,
+                cache: Cache::default(),
+                lib: Vec::new(),
+                view,
+                generation: 0,
+                time: 0.0,
+                shapes: Vec::new(),
+            };
+            rig.replace(lib);
+            rig
+        }
+
+        fn replace(&mut self, lib: Vec<Track>) {
+            self.lib = lib;
+            self.generation += 1;
+            let spec = spec(self.view, &[]);
+            refresh(&mut self.cache, &self.lib, self.generation, "", &spec);
+            for depth in 0..2 {
+                for line in self.cache.lines(false).to_vec() {
+                    let shut = matches!(line.row, Row::Group(i)
+                        if !self.cache.is_open(&self.cache.groups[i], false));
+                    if line.depth == depth && shut {
+                        self.cache.toggle(line.row, false);
+                    }
+                }
+            }
+            self.settle();
+        }
+
+        fn frame(&mut self, events: Vec<egui::Event>) {
+            self.time += 1.0 / 60.0;
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(260.0, 300.0))),
+                time: Some(self.time),
+                events,
+                ..Default::default()
+            };
+            let out = self.ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ui, |ui| {
+                        let (cache, menu) = (&mut self.cache, &mut KeyMenu::default());
+                        tree(ui, cache, &self.lib, false, &self.theme, menu, false);
+                    });
+            });
+            self.shapes = out.shapes.clone();
+            out.drop_without_applying_deltas();
+        }
+
+        fn settle(&mut self) {
+            for _ in 0..12 {
+                self.frame(Vec::new());
+            }
+        }
+
+        fn rest(&mut self) {
+            self.frame(Vec::new());
+            self.time += 2.0;
+            self.settle();
+        }
+
+        /// Every painted text: its job, whether it was cut, and its line box.
+        fn texts(&self) -> Vec<(String, bool, Rect)> {
+            self.shapes
+                .iter()
+                .filter_map(|c| match &c.shape {
+                    egui::Shape::Text(t) => Some((
+                        t.galley.text().to_owned(),
+                        t.galley.elided,
+                        t.galley.rect.translate(t.pos.to_vec2()),
+                    )),
+                    _ => None,
+                })
+                .collect()
+        }
+
+        #[track_caller]
+        fn line(&self, text: &str) -> (bool, Rect) {
+            let texts = self.texts();
+            let found = texts.iter().find(|t| t.0 == text);
+            let found = found.unwrap_or_else(|| panic!("no {text} in {texts:?}"));
+            (found.1, found.2)
+        }
+
+        /// The texts of the tooltip the pointer brings up on the line showing `text`.
+        #[track_caller]
+        fn tip_on(&mut self, text: &str) -> Vec<String> {
+            let at = pos2(40.0, self.line(text).1.center().y);
+            self.frame(vec![egui::Event::PointerMoved(at)]);
+            self.rest();
+            self.tip()
+        }
+
+        /// The texts of a tooltip: a line of the tree is clipped to its row, a tooltip is not.
+        fn tip(&self) -> Vec<String> {
+            self.shapes
+                .iter()
+                .filter(|c| c.clip_rect.height() > ROW_H + 1.0)
+                .filter_map(|c| match &c.shape {
+                    egui::Shape::Text(t) => Some(t.galley.text().to_owned()),
+                    _ => None,
+                })
+                .collect()
+        }
+    }
+
+    fn long_lib() -> Vec<Track> {
+        let artist = "An artist with a very long name "
+            .repeat(3)
+            .trim()
+            .to_owned();
+        let mut long = track(&artist, "A1", 1, &"a very long title ".repeat(4));
+        long.title = long.title.map(|t| t.trim().to_owned());
+        let mut short = track("b", "B1", 2, "song");
+        short.path = "/m/s.mp3".into();
+        [long, short]
+            .into_iter()
+            .map(|t| Track {
+                duration_ms: Some(180_000),
+                ..t
+            })
+            .collect()
+    }
+
+    #[test]
+    fn library_lines_are_cut_and_show_in_full() {
+        let lib = long_lib();
+        let (long, short) = (lib[0].clone(), lib[1].clone());
+        let title = long.display_title();
+        let artist = long.artist.clone().unwrap();
+        let group = format!("{artist}  (1)");
+        let deep = format!("01. {title}");
+        let path = long.path.to_string_lossy().into_owned();
+
+        let mut rig = TreeRig::new(LibraryView::ArtistAlbum, lib.clone());
+        for text in [&group, &deep] {
+            let (cut, line) = rig.line(text);
+            assert!(cut && line.right() <= 260.0 - 6.0, "{text}: {line:?}");
+        }
+        assert!(rig.line(&deep).1.right() <= rig.line("3:00").1.left() - 8.0);
+        assert!(!rig.line("b  (1)").0 && !rig.line("02. song").0);
+        assert_eq!(rig.tip_on(&group), std::slice::from_ref(&group));
+        assert_eq!(rig.tip_on("b  (1)"), Vec::<String>::new(), "it fits");
+        assert_eq!(rig.tip_on(&deep), [format!("{deep}\n{path}")]);
+        assert_eq!(rig.tip_on("02. song"), ["/m/s.mp3"]);
+
+        // Another library under the resting pointer.
+        let line = rig.line("02. song").1;
+        let other: Vec<Track> = lib
+            .iter()
+            .map(|t| Track {
+                path: t.path.with_extension("ogg"),
+                ..t.clone()
+            })
+            .collect();
+        rig.replace(other);
+        rig.rest();
+        assert_eq!(rig.tip(), Vec::<String>::new(), "rescan");
+        let at = pos2(41.0, line.center().y);
+        rig.frame(vec![egui::Event::PointerMoved(at)]);
+        rig.rest();
+        assert_eq!(rig.tip(), ["/m/s.ogg"], "moved");
+
+        let mut rig = TreeRig::new(LibraryView::TrackList, lib);
+        let flat = format!("{artist} - {title}");
+        assert!(rig.line(&flat).0);
+        let album = long.group_album();
+        assert_eq!(rig.tip_on(&flat), [format!("{flat}\n{album}\n{path}")]);
+        let album = short.group_album();
+        assert_eq!(rig.tip_on("b - song"), [format!("{album}\n/m/s.mp3")]);
+    }
+
+    #[test]
+    fn a_bigger_library_costs_no_more_per_frame() {
+        let [theme, ..] = Theme::test_palettes();
+        let [small, large] = [100, 10_000].map(|n| {
+            let lib: Vec<Track> = (0..n)
+                .map(|i| {
+                    track(
+                        "a",
+                        "A1",
+                        i,
+                        &format!("{i} {}", "a very long title ".repeat(4)),
+                    )
+                })
+                .collect();
+            let mut c = Cache::default();
+            refresh(&mut c, &lib, 1, "", &spec(LibraryView::TrackList, &[]));
+            let ctx = egui::Context::default();
+            theme.apply(&ctx);
+            let mut titles = 0;
+            for _ in 0..3 {
+                let input = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(260.0, 300.0))),
+                    ..Default::default()
+                };
+                let out = ctx.run_ui(input, |ui| {
+                    tree(
+                        ui,
+                        &mut c,
+                        &lib,
+                        false,
+                        &theme,
+                        &mut KeyMenu::default(),
+                        false,
+                    );
+                });
+                titles = crate::ui::painted_texts(&out)
+                    .iter()
+                    .filter(|(t, _)| t.contains("very long title"))
+                    .count();
+                out.drop_without_applying_deltas();
+            }
+            let most = (300.0 / ROW_H) as usize + 2;
+            assert!(titles > 0 && titles <= most, "{n}: {titles} titles painted");
+            ctx.fonts(|f| f.num_galleys_in_cache())
+        });
+        assert!(small.abs_diff(large) <= 2, "{small} and {large} galleys");
     }
 }

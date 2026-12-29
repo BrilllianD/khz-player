@@ -377,7 +377,8 @@ struct RowView<'a> {
     queue: Option<usize>,
 }
 
-/// Paints one row into `rect`; `num_w` is the width of the number column.
+/// Paints one row into `rect`; `num_w` is the width of the number column. True when the title
+/// was cut.
 fn paint_row(
     p: &egui::Painter,
     rect: Rect,
@@ -386,7 +387,7 @@ fn paint_row(
     num_w: f32,
     player: PlayerState,
     row: &RowView,
-) {
+) -> bool {
     let font = FontId::monospace(m.font);
     let current = row.state.current;
     let ground = widgets::row_ground(p, rect, theme.bg_darker, theme, row.state);
@@ -457,13 +458,14 @@ fn paint_row(
         pos2(rect.left() + num_w, rect.top()),
         pos2(name_right - 8.0, rect.bottom()),
     );
-    painter.with_clip_rect(name_clip).text(
+    widgets::elided(
+        &painter.with_clip_rect(name_clip),
         pos2(name_clip.left(), rect.center().y),
-        Align2::LEFT_CENTER,
-        row.track.display_name(),
+        name_clip.width(),
+        &row.track.display_name(),
         font,
         color,
-    );
+    )
 }
 
 /// Paints the ghosts of `fade` into the list content that starts at height `origin`.
@@ -495,7 +497,7 @@ fn paint_ghosts(
             },
             cursor: false,
             muted: row_muted(&ghost.track, failed),
-            queue: None,
+            queue: ghost.queue,
         };
         paint_row(&p, rect, theme, m, num_w, player, &row);
     }
@@ -548,6 +550,9 @@ fn rows(app: &mut App, ui: &mut Ui) {
             row_h,
         };
         fade = Fade::new(now, before, ui.available_height(), n, &removed.rows);
+        if let Some(f) = &mut fade {
+            f.set_queue(|old| removed.queue_place(old));
+        }
         starting = fade.is_some();
     }
     let left = fade.as_ref().and_then(|f| {
@@ -747,6 +752,9 @@ fn rows(app: &mut App, ui: &mut Ui) {
         let origin = ui.max_rect().top() - range.start as f32 * m.height;
         let x = ui.max_rect().x_range();
         let mut hovered: Option<usize> = None;
+        // The hovered row's response, and whether its title was cut.
+        let mut tip: Option<egui::Response> = None;
+        let mut cut = false;
         let mut drop_line: Option<f32> = None;
         // Layout and hit tests, on the resting rows.
         for i in range.clone() {
@@ -837,6 +845,9 @@ fn rows(app: &mut App, ui: &mut Ui) {
                         );
                     });
                 });
+            if hovered == Some(i) {
+                tip = Some(resp);
+            }
         }
         // The painting, from the places the rows are shown at.
         let mut painter = ui.painter().clone();
@@ -878,9 +889,20 @@ fn rows(app: &mut App, ui: &mut Ui) {
                 muted: row_muted(t, &app.failed),
                 queue: pl.queue_pos(i),
             };
-            paint_row(&painter, rect, &theme, m, num_w, app.state, &row);
+            let cut_row = paint_row(&painter, rect, &theme, m, num_w, app.state, &row);
+            if hovered == Some(i) {
+                cut = cut_row;
+            }
             if let Some((_, size)) = lens.filter(|&(at, _)| at == i) {
                 magnified = Some((rect, row, size));
+            }
+        }
+        if let Some((i, resp)) = hovered.zip(tip) {
+            let path = &pl.tracks[i].path;
+            // Asked for every hovered row, so the row the pointer last reached is known.
+            if widgets::row_tip(&resp, (list, i, path)) && cut {
+                let title = pl.tracks[i].display_name();
+                scaled_hover(resp, k, widgets::one_line(&title).into_owned());
             }
         }
         // Over its neighbours, and only painted: hits stay with the resting rows.
@@ -5154,5 +5176,363 @@ mod tests {
                 assert_eq!(fonts(&rig, &format!("t{row:05}")), [size, big], "{case}");
             }
         }
+    }
+
+    /// A title no row is wide enough for.
+    fn long_title(i: usize) -> String {
+        format!("t{i:05} {}", "a very long title ".repeat(12))
+    }
+
+    fn long_rig(rows: usize, size: f32, zoom: f32) -> Rig {
+        let mut rig = Rig::new(rows, size, zoom);
+        for (i, t) in rig.app.playlists[0].tracks.iter_mut().enumerate() {
+            t.title = Some(long_title(i));
+        }
+        rig.settle();
+        rig
+    }
+
+    /// The painted texts of the last frame whose job is `text`: width, cut, and line box.
+    fn galleys(rig: &Rig, text: &str) -> Vec<(f32, bool, Rect)> {
+        rig.shapes
+            .iter()
+            .filter_map(|c| match &c.shape {
+                egui::Shape::Text(t) if t.galley.text() == text => Some((
+                    t.galley.size().x,
+                    t.galley.elided,
+                    t.galley.rect.translate(t.pos.to_vec2()),
+                )),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Titles of the removal tests: row 2 is queued first and row 4 second.
+    fn queued_rig() -> Rig {
+        let mut rig = long_rig(8, 12.0, 1.0);
+        for row in [2, 4] {
+            rig.app.playlists[0].selected = [row].into();
+            rig.app.enqueue_selected();
+        }
+        rig.app.playlists[0].selected.clear();
+        rig.settle();
+        rig
+    }
+
+    /// `(width, cut)` of every painted title of rows 0 to 7 in the last frame, each the same
+    /// as `rest` has it; how many were seen.
+    #[track_caller]
+    fn same_cut(rig: &Rig, rest: &[(f32, bool)], at: &str) -> usize {
+        let mut seen = 0;
+        for (i, &(width, cut)) in rest.iter().enumerate() {
+            for (w, c, _) in galleys(rig, &long_title(i)) {
+                assert_eq!((w, c), (width, cut), "row {i}, {at}");
+                seen += 1;
+            }
+        }
+        seen
+    }
+
+    #[test]
+    fn a_removal_does_not_move_the_cut() {
+        let mut rig = queued_rig();
+        let rest: Vec<(f32, bool)> = (0..8)
+            .map(|i| {
+                let found = galleys(&rig, &long_title(i));
+                assert_eq!(found.len(), 1, "row {i}");
+                (found[0].0, found[0].1)
+            })
+            .collect();
+        assert!(rest.iter().all(|r| r.1), "{rest:?}");
+        assert!(rest[2].0 < rest[0].0, "the queue mark takes room: {rest:?}");
+        for (name, gone) in [("removal", vec![2, 3]), ("clear", (0..8).collect())] {
+            rig.remove(gone.clone());
+            let mut ghost_frames = 0;
+            for f in 0..12 {
+                rig.frame(Vec::new());
+                let seen = same_cut(&rig, &rest, &format!("{name}, frame {f}"));
+                assert!(seen >= 8 - gone.len());
+                if !galleys(&rig, &long_title(2)).is_empty() {
+                    ghost_frames += 1;
+                    assert!(!galleys(&rig, "[1]").is_empty(), "{name}, frame {f}");
+                }
+            }
+            assert!(
+                ghost_frames >= 2,
+                "{name}: {ghost_frames} frames with a ghost"
+            );
+            assert!(galleys(&rig, &long_title(2)).is_empty(), "{name}: it ended");
+            let ctx = rig.ctx.clone();
+            rig.app.dispatch(&ctx, Action::UndoRemove);
+            rig.settle();
+            assert_eq!(same_cut(&rig, &rest, &format!("{name}, undone")), 8);
+        }
+    }
+
+    #[test]
+    fn titles_are_cut_before_what_follows_them() {
+        for (size, zoom) in SIZES.iter().flat_map(|&s| ZOOMS.map(|z| (s, z))) {
+            for (duration, queued) in [(None, false), (Some(36_000_000), true)] {
+                let mut rig = long_rig(3, size, zoom);
+                let tracks = &mut rig.app.playlists[0].tracks;
+                tracks[1].title = Some("short".into());
+                tracks.iter_mut().for_each(|t| t.duration_ms = duration);
+                if queued {
+                    rig.app.playlists[0].selected = [0].into();
+                    rig.app.enqueue_selected();
+                }
+                for lens in [false, true] {
+                    let at = format!("size {size}, zoom {zoom}, {duration:?}, lens {lens}");
+                    if lens {
+                        rig.app.playlists[0].cursor = Some(0);
+                        rig.app.ui.cursor_moved = Some(0);
+                        rig.frame(Vec::new());
+                    } else {
+                        rig.settle();
+                    }
+                    let found = galleys(&rig, &long_title(0));
+                    assert_eq!(found.len(), 1 + usize::from(lens), "{at}");
+                    let list = rig.background();
+                    for (_, cut, line) in found {
+                        assert!(cut, "{at}");
+                        let next = rig
+                            .shapes
+                            .iter()
+                            .filter_map(|c| match &c.shape {
+                                egui::Shape::Text(t) => {
+                                    Some(t.galley.rect.translate(t.pos.to_vec2()))
+                                }
+                                _ => None,
+                            })
+                            .filter(|r| {
+                                (r.center().y - line.center().y).abs() < 1.0
+                                    && r.left() > line.left()
+                            })
+                            .map(|r| r.left())
+                            .fold(list.right() - 6.0, f32::min);
+                        assert!(line.right() <= next - 7.0, "{at}: {line:?} and {next}");
+                    }
+                    let short = galleys(&rig, "short");
+                    assert!(!short.is_empty() && short.iter().all(|s| !s.1), "{at}");
+                }
+                // A narrower window cuts sooner, on the same frame.
+                rig.settle();
+                let wide = galleys(&rig, &long_title(0))[0].0;
+                rig.width = 300.0;
+                rig.frame(Vec::new());
+                let narrow = galleys(&rig, &long_title(0))[0].0;
+                assert!(narrow < wide - 100.0, "size {size}: {narrow} of {wide}");
+            }
+        }
+    }
+
+    /// The painted tooltip texts that are a title: whole, where the row's own is cut.
+    fn tips(rig: &Rig) -> Vec<String> {
+        rig.shapes
+            .iter()
+            .filter_map(|c| match &c.shape {
+                egui::Shape::Text(t) if !t.galley.elided => {
+                    let text = t.galley.text();
+                    text.contains("very long title").then(|| text.to_owned())
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The middle of the name of row `row`.
+    fn name_at(rig: &mut Rig, row: usize) -> egui::Pos2 {
+        let (top, bottom) = rig.inside_long(row);
+        pos2(200.0, (top + bottom) / 2.0)
+    }
+
+    impl Rig {
+        fn inside_long(&mut self, row: usize) -> (f32, f32) {
+            self.frame(Vec::new());
+            let found = galleys(self, &long_title(row));
+            let line = found.first().unwrap_or_else(|| panic!("no row {row}")).2;
+            (line.top(), line.bottom())
+        }
+
+        /// Lets the pointer rest past the tooltip delay.
+        fn rest(&mut self) {
+            self.frame(Vec::new());
+            self.time += 2.0;
+            self.settle();
+        }
+
+        fn point(&mut self, pos: egui::Pos2) {
+            self.frame(vec![egui::Event::PointerMoved(pos)]);
+            self.rest();
+        }
+
+        fn act(&mut self, action: Action) {
+            let ctx = self.ctx.clone();
+            self.app.dispatch(&ctx, action);
+            self.rest();
+        }
+    }
+
+    #[test]
+    fn a_cut_title_shows_in_full_on_hover() {
+        let mut rig = long_rig(40, 12.0, 1.0);
+        rig.app.playlists[0].tracks[1].title = Some("short one".into());
+        rig.app.playlists[0].tracks[3].title = Some(long_title(3).replacen(' ', "\n\t", 1));
+        rig.settle();
+        let first = name_at(&mut rig, 0);
+        let step = band(12.0);
+        rig.point(first);
+        assert_eq!(tips(&rig), [long_title(0)]);
+        rig.point(first + vec2(0.0, step));
+        assert_eq!(tips(&rig), Vec::<String>::new(), "the title fits");
+        assert_eq!(galleys(&rig, "short one").len(), 1);
+        rig.point(first + vec2(0.0, 3.0 * step));
+        let flat = long_title(3).replacen(' ', "  ", 1);
+        assert_eq!(
+            galleys(&rig, &flat).len(),
+            2,
+            "row and tooltip, one line each"
+        );
+
+        // Pressed, and dragged.
+        rig.point(first);
+        rig.frame(vec![button(first, true)]);
+        rig.rest();
+        let mut shown = vec![("pressed", tips(&rig).len())];
+        rig.point(first + vec2(12.0, 1.0));
+        shown.push(("dragged in its row", tips(&rig).len()));
+        rig.point(first + vec2(12.0, 2.0 * step));
+        shown.push(("dragged over another row", tips(&rig).len()));
+        let want = [
+            ("pressed", 0),
+            ("dragged in its row", 0),
+            ("dragged over another row", 0),
+        ];
+        assert_eq!(shown, want);
+        rig.frame(vec![button(first + vec2(12.0, 2.0 * step), false)]);
+        rig.settle();
+
+        // With the menu open.
+        let mut rig = long_rig(40, 12.0, 1.0);
+        rig.point(first);
+        assert_eq!(tips(&rig).len(), 1);
+        click_button(&mut rig, first, egui::PointerButton::Secondary);
+        rig.rest();
+        assert_eq!(tips(&rig), Vec::<String>::new(), "menu open");
+        rig.point(first + vec2(4.0, 0.0));
+        assert_eq!(tips(&rig), Vec::<String>::new(), "menu open, pointer moved");
+    }
+
+    #[test]
+    fn no_title_for_a_row_that_came_under_a_resting_pointer() {
+        let mut rig = long_rig(200, 12.0, 1.0);
+        let first = name_at(&mut rig, 0);
+        let none = Vec::<String>::new();
+        rig.point(first);
+        assert_eq!(tips(&rig), [long_title(0)]);
+
+        // The wheel is the pointer's own.
+        rig.frame(vec![egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: vec2(0.0, -5.0 * band(12.0)),
+            phase: egui::TouchPhase::Move,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+        rig.settle();
+        rig.rest();
+        let row = (rig.offset() / band(12.0)).round() as usize;
+        assert!(row > 0);
+        assert_eq!(tips(&rig), [long_title(row)], "wheel");
+
+        // The keyboard's scroll.
+        rig.app.playlists[0].cursor = Some(row);
+        rig.act(Action::Cursor(Move::Page(1), false));
+        rig.act(Action::Cursor(Move::Page(1), false));
+        assert_ne!((rig.offset() / band(12.0)).round() as usize, row);
+        assert_eq!(tips(&rig), none, "page down");
+        rig.point(first + vec2(1.0, 0.0));
+        assert_eq!(tips(&rig).len(), 1, "moved");
+
+        // A removal, then an undo.
+        rig.app.playlists[0].selected = [(rig.offset() / band(12.0)).round() as usize].into();
+        rig.act(Action::RemoveSelected);
+        assert_eq!(tips(&rig), none, "removal");
+        rig.point(first + vec2(2.0, 0.0));
+        assert_eq!(tips(&rig).len(), 1, "moved after the removal");
+        rig.act(Action::UndoRemove);
+        assert_eq!(tips(&rig), none, "undo");
+
+        // Playback scrolls to the track that now plays.
+        rig.point(first + vec2(3.0, 0.0));
+        rig.app.ui.scroll_to = Some((150, ScrollMode::Nearest));
+        rig.rest();
+        assert!(rig.offset() > 100.0 * band(12.0));
+        assert_eq!(tips(&rig), none, "another track");
+    }
+
+    #[test]
+    fn a_title_cut_only_in_the_lens_has_no_tooltip() {
+        let mut rig = Rig::new(3, 12.0, 1.0);
+        // Fits at rest, not at the lens's size.
+        let title = "w".repeat(60);
+        rig.app.playlists[0].tracks[0].title = Some(title.clone());
+        rig.settle();
+        let line = galleys(&rig, &title)[0].2;
+        rig.app.playlists[0].cursor = Some(0);
+        rig.app.ui.cursor_moved = Some(0);
+        rig.frame(Vec::new());
+        let found = galleys(&rig, &title);
+        assert_eq!(found.len(), 2);
+        assert!(!found[0].1 && found[1].1, "{found:?}");
+        rig.frame(vec![egui::Event::PointerMoved(line.center())]);
+        rig.frame(Vec::new());
+        rig.time += 0.6;
+        for _ in 0..3 {
+            rig.app.ui.cursor_moved = Some(0);
+            rig.frame(Vec::new());
+        }
+        assert_eq!(galleys(&rig, &title).len(), 2, "no tooltip");
+    }
+
+    #[test]
+    fn a_row_with_no_room_for_its_title_still_has_a_tooltip() {
+        let mut rig = long_rig(3, 24.0, 1.0);
+        rig.app.playlists[0].tracks[0].duration_ms = Some(360_000_000);
+        rig.app.playlists[0].selected = [0].into();
+        rig.app.enqueue_selected();
+        rig.width = 150.0;
+        rig.settle();
+        assert_eq!(
+            galleys(&rig, &long_title(0)),
+            [],
+            "nothing over the duration"
+        );
+        let y = galleys(&rig, "[1]")[0].2.center().y;
+        rig.point(pos2(75.0, y));
+        assert_eq!(tips(&rig), [long_title(0)]);
+    }
+
+    #[test]
+    fn a_longer_list_costs_no_more_per_frame() {
+        let [small, large] = [100, 10_000].map(|n| {
+            let (mut app, _ports) = App::for_test(crate::config::Config::default(), None);
+            app.playlists = vec![Playlist::new("Default")];
+            app.active = 0;
+            app.playlists[0].tracks = numbered(n);
+            for (i, t) in app.playlists[0].tracks.iter_mut().enumerate() {
+                t.title = Some(long_title(i));
+            }
+            let ctx = egui::Context::default();
+            app.theme.apply(&ctx);
+            let out = frames(&mut app, &ctx, vec2(560.0, 400.0), 3);
+            let titles = crate::ui::painted_texts(&out)
+                .iter()
+                .filter(|(t, _)| t.contains("very long title"))
+                .count();
+            out.drop_without_applying_deltas();
+            assert!(titles <= 400 / 17 + 2, "{n} rows: {titles} titles painted");
+            ctx.fonts(|f| f.num_galleys_in_cache())
+        });
+        assert!(small.abs_diff(large) <= 2, "{small} and {large} galleys");
     }
 }

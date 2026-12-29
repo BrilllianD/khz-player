@@ -102,6 +102,12 @@ impl Removed {
     pub fn is_empty(&self) -> bool {
         self.rows.is_empty()
     }
+
+    /// Place in the queue, from 0, that row `row` had before the removal.
+    pub fn queue_place(&self, row: usize) -> Option<usize> {
+        let queued = self.queue.iter().find(|&&(_, r)| r == row);
+        queued.map(|&(place, _)| place)
+    }
 }
 
 #[derive(Debug, Clone, Default)]

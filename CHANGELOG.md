@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- A title too long for its row in the playlist or the library ends in "…" and shows in full when
+  the pointer rests on it. Tooltips of library lines no longer appear for a line that the keyboard
+  or a rescan brought under a resting pointer.
 - "Copy path" and "Open folder" in the playlist's row menu and in File info.
 - A link that cannot be opened now says so also when the opener fails.
 - Row, tree and footer menus show keys at the right edge of the menu. The footer buttons ADD, REM,

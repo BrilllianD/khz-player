@@ -1,8 +1,9 @@
 //! Custom-painted Winamp-style widgets.
 
+use egui::text::{LayoutJob, TextWrapping};
 use egui::{
-    Align2, Color32, CornerRadius, FontId, IntoAtoms, Pos2, Rect, Response, Sense, Stroke,
-    StrokeKind, Ui, Vec2, pos2, vec2,
+    Align2, AsId, Color32, CornerRadius, FontId, IntoAtoms, Painter, Pos2, Rect, Response, Sense,
+    Stroke, StrokeKind, Ui, Vec2, pos2, vec2,
 };
 
 use crate::audio::spectrum::BARS;
@@ -263,7 +264,6 @@ pub fn digits(ui: &mut Ui, rect: Rect, text: &str, theme: &Theme) -> Response {
     resp
 }
 
-/// Scrolling title. Scrolls only when the text does not fit.
 /// `text` with each control character (a line break, a tab) replaced by a space, so a title
 /// with a line break still scrolls on one line.
 pub(super) fn one_line(text: &str) -> std::borrow::Cow<'_, str> {
@@ -277,6 +277,58 @@ pub(super) fn one_line(text: &str) -> std::borrow::Cow<'_, str> {
     }
 }
 
+/// Paints `text` on one line from `left_center`, at most `width` wide, ending in "…" when it is
+/// cut; true when it was cut. Without room for one character nothing is painted.
+pub(super) fn elided(
+    p: &Painter,
+    left_center: Pos2,
+    width: f32,
+    text: &str,
+    font: FontId,
+    color: Color32,
+) -> bool {
+    // egui paints its "…" also where there is no room for it.
+    if width < p.fonts_mut(|f| f.glyph_width(&font, '…')) {
+        return !text.is_empty();
+    }
+    let mut job = LayoutJob::simple_singleline(one_line(text).into_owned(), font, color);
+    job.wrap = TextWrapping::truncate_at_width(width);
+    let galley = p.layout_job(job);
+    let cut = galley.elided;
+    let at = pos2(left_center.x, left_center.y - galley.size().y / 2.0);
+    p.galley(at, galley, color);
+    cut
+}
+
+/// Whether the row `key` under the pointer may show its tooltip now: only a row the pointer
+/// reached by moving, or by turning the wheel, not one that came under it while it rested.
+pub(super) fn row_tip(resp: &Response, key: impl AsId) -> bool {
+    if !resp.hovered() {
+        return false;
+    }
+    let slot = egui::Id::new("row-tip");
+    let (down, moved) = resp.ctx.input(|i| {
+        let moved = i.pointer.time_since_last_movement() < TIP_REACH
+            || i.time_since_last_scroll() < TIP_REACH;
+        (i.pointer.any_down(), moved)
+    });
+    let key = egui::Id::new(key);
+    resp.ctx.data_mut(|d| {
+        if down {
+            d.remove::<egui::Id>(slot);
+            return false;
+        }
+        if moved {
+            d.insert_temp(slot, key);
+        }
+        d.get_temp::<egui::Id>(slot) == Some(key)
+    })
+}
+
+/// Seconds after a movement or a wheel turn in which the row under the pointer counts as reached.
+const TIP_REACH: f32 = 0.2;
+
+/// Scrolling title. Scrolls only when the text does not fit.
 pub fn marquee(ui: &mut Ui, rect: Rect, text: &str, elapsed: f32, theme: &Theme) {
     let text = one_line(text);
     lcd(ui, rect, theme);
@@ -866,5 +918,119 @@ mod tests {
                 assert!(gap < seg, "{ppp}: {seg} {gap}");
             }
         }
+    }
+
+    /// One frame painting `text` through `elided` from x = 100: what it returns and the painted
+    /// shapes as `(job text, cut, visual rect)`.
+    fn cut_text(
+        ctx: &egui::Context,
+        text: &str,
+        width: f32,
+        font: &FontId,
+    ) -> (bool, Vec<(String, bool, Rect)>) {
+        let mut cut = false;
+        let out = ctx.run_ui(Default::default(), |ui| {
+            let at = pos2(100.0, 50.0);
+            cut = elided(ui.painter(), at, width, text, font.clone(), Color32::WHITE);
+        });
+        let shapes = out
+            .shapes
+            .iter()
+            .filter_map(|c| match &c.shape {
+                egui::Shape::Text(t) => Some((
+                    t.galley.text().to_owned(),
+                    t.galley.elided,
+                    t.visual_bounding_rect(),
+                )),
+                _ => None,
+            })
+            .collect();
+        out.drop_without_applying_deltas();
+        (cut, shapes)
+    }
+
+    #[test]
+    fn elided_cuts_only_what_does_not_fit() {
+        let ctx = egui::Context::default();
+        cut_text(&ctx, "", 10.0, &FontId::monospace(12.0));
+        // Narrow and wide letters: a count of characters would judge them wrong.
+        for font in [FontId::monospace(12.0), FontId::proportional(12.0)] {
+            for text in ["iiiiiiiiiiii", "WWWWWWWWWWWW"] {
+                let width_of = |text: &str| {
+                    let text = text.to_owned();
+                    ctx.fonts_mut(|f| f.layout_no_wrap(text, font.clone(), Color32::WHITE))
+                        .size()
+                        .x
+                };
+                let fits = width_of(text);
+                let (cut, shapes) = cut_text(&ctx, text, fits, &font);
+                assert!(
+                    !cut && !shapes[0].1,
+                    "{text} {font:?} at {fits}: {shapes:?}"
+                );
+                let longer = format!("{text}{}", &text[..1]);
+                let (cut, shapes) = cut_text(&ctx, &longer, fits, &font);
+                assert!(
+                    cut && shapes[0].1,
+                    "{longer} {font:?} at {fits}: {shapes:?}"
+                );
+                assert!(shapes[0].2.right() <= 100.0 + fits + 0.5, "{shapes:?}");
+                for width in [0.0, -20.0, 2.0] {
+                    let (cut, shapes) = cut_text(&ctx, text, width, &font);
+                    assert!(cut && shapes.is_empty(), "width {width}: {shapes:?}");
+                    let (cut, shapes) = cut_text(&ctx, "", width, &font);
+                    assert!(!cut && shapes.is_empty(), "width {width}: {shapes:?}");
+                }
+            }
+        }
+        let font = FontId::monospace(12.0);
+        let (cut, shapes) = cut_text(&ctx, "a\nb\tc", 200.0, &font);
+        assert!(!cut);
+        assert_eq!(shapes[0].0, "a b c");
+        assert!(shapes[0].2.height() < 20.0, "one line: {shapes:?}");
+    }
+
+    #[test]
+    fn row_tip_only_for_a_row_the_pointer_reached() {
+        let ctx = egui::Context::default();
+        let mut time = 0.0;
+        let mut frame = |key: &str, events: Vec<egui::Event>, wait: f64| {
+            time += wait;
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(200.0, 100.0))),
+                time: Some(time),
+                events,
+                ..Default::default()
+            };
+            let mut tip = false;
+            ctx.run_ui(input, |ui| {
+                let rect = Rect::from_min_size(Pos2::ZERO, vec2(200.0, 20.0));
+                let resp = ui.interact(rect, egui::Id::new("row"), Sense::click());
+                tip = row_tip(&resp, key);
+            })
+            .drop_without_applying_deltas();
+            tip
+        };
+        let to = |x: f32, y: f32| vec![egui::Event::PointerMoved(pos2(x, y))];
+        let press = |pressed| {
+            vec![egui::Event::PointerButton {
+                pos: pos2(10.0, 10.0),
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            }]
+        };
+        frame("a", Vec::new(), 0.1);
+        assert!(!frame("a", Vec::new(), 1.0), "the pointer is nowhere");
+        frame("a", to(10.0, 10.0), 0.02);
+        assert!(frame("a", Vec::new(), 0.02));
+        assert!(frame("a", Vec::new(), 5.0), "it rests on the row");
+        assert!(!frame("b", Vec::new(), 1.0), "another row came under it");
+        assert!(frame("a", Vec::new(), 1.0));
+        assert!(!frame("a", press(true), 0.02));
+        assert!(!frame("a", press(false), 1.0), "gone until it moves");
+        frame("a", to(12.0, 10.0), 0.02);
+        assert!(frame("a", Vec::new(), 1.0));
+        assert!(!frame("a", to(10.0, 60.0), 0.02) && !frame("a", Vec::new(), 1.0));
     }
 }

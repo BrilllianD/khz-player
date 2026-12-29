@@ -42,6 +42,8 @@ pub struct Ghost {
     /// Index before the removal.
     pub old: usize,
     pub track: Track,
+    /// Place in the queue before the removal, from 0.
+    pub queue: Option<usize>,
 }
 
 /// One removal on its way from the old picture to the new one.
@@ -87,6 +89,7 @@ impl Fade {
                 at: old - a - k,
                 old: *old,
                 track: track.clone(),
+                queue: None,
             })
             .collect()
         };
@@ -105,6 +108,13 @@ impl Fade {
             base,
             far,
         })
+    }
+
+    /// Gives each ghost its place in the queue: `place` is asked for the old index.
+    pub fn set_queue(&mut self, place: impl Fn(usize) -> Option<usize>) {
+        for g in &mut self.ghosts {
+            g.queue = place(g.old);
+        }
     }
 
     /// Scroll offset after the removal.
