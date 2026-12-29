@@ -37,7 +37,7 @@ fn xorshift(x: &mut u64) -> u64 {
 }
 
 /// Stereo noise at half scale: a lost or moved frame shows and nothing clips.
-fn noise(seed: u64, frames: usize) -> Vec<i16> {
+pub(super) fn noise(seed: u64, frames: usize) -> Vec<i16> {
     let mut x = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
     (0..frames * 2)
         .map(|_| (xorshift(&mut x) >> 48) as i16 / 2)
@@ -45,7 +45,7 @@ fn noise(seed: u64, frames: usize) -> Vec<i16> {
 }
 
 /// Writes interleaved stereo samples as a 16-bit WAV.
-fn write_pcm(path: &Path, rate: u32, samples: &[i16]) {
+pub(super) fn write_pcm(path: &Path, rate: u32, samples: &[i16]) {
     let frames = (samples.len() / 2) as u32;
     crate::audio::decoder::fixtures::write_wav_ch(path, frames, rate, 2);
     let mut bytes = std::fs::read(path).unwrap();
@@ -64,7 +64,7 @@ fn tracks(dir: &Path, pair: (u32, u32)) -> [PathBuf; 2] {
 }
 
 /// The samples a 16-bit track decodes to.
-fn input(seed: u64, frames: usize) -> Vec<f32> {
+pub(super) fn input(seed: u64, frames: usize) -> Vec<f32> {
     noise(seed, frames)
         .iter()
         .map(|&s| f32::from(s) / 32768.0)
@@ -181,7 +181,7 @@ impl Rig {
         e.handle(Command::SetSpeedMode(mode));
         e.handle(Command::SetSpeed(speed));
         e.load(a.to_path_buf(), true, ReplayGain::default(), 1);
-        e.cur.as_mut().expect("loaded").decoder = open(a).unwrap();
+        e.cur.as_mut().expect("loaded").decoder = Reader::spawn(open(a).unwrap(), &e.released);
         let mut rig = Rig {
             e,
             events,
@@ -214,11 +214,17 @@ impl Rig {
             }
             while self.e.pending.is_some() {
                 let (generation, path, result) = recv_prefetch(&self.e);
-                let result = result.and_then(|_| (self.open)(&path));
+                let result = result
+                    .and_then(|_| (self.open)(&path))
+                    .map(|d| Reader::spawn(d, &self.e.released));
                 self.e.prefetched((generation, path, result));
             }
             if self.e.state != PlayerState::Playing {
                 return;
+            }
+            if self.e.waiting() {
+                let a = self.e.answers().recv_timeout(Duration::from_secs(10));
+                self.e.answered(a.ok());
             }
             self.e.fill();
             if self.e.ring.slots() < 2 || self.e.drained() {

@@ -2,6 +2,7 @@ mod chain;
 pub mod decoder;
 pub mod dsp;
 pub mod engine;
+mod lent;
 mod mp4;
 pub mod output;
 pub mod resample;

@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- A disk or network mount that stops answering during a track no longer blocks the player: another
+  track can be picked at once, and after 10 seconds it says so and stops.
+
 ## 0.7.2 — 2026-12-29
 
 - In a window narrower than 820 points the library no longer squeezes the player: when the window

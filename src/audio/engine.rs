@@ -10,6 +10,7 @@ use crossbeam_channel::{Receiver, Sender, select};
 
 use crate::audio::chain::Chain;
 use crate::audio::decoder::{Decoder, TrackInfo};
+use crate::audio::lent::{self, Answer, Reader, Released};
 use crate::audio::shared::Shared;
 use crate::audio::{
     Command, Event, LoadToken, PlayerState, SpeedMode, frames_to_time, snap_speed, time_to_frames,
@@ -31,6 +32,10 @@ const STALL_TIMEOUT: Duration = Duration::from_secs(1);
 const OPEN_DEADLINE: Duration = Duration::from_secs(10);
 /// Open threads that may be stuck before a folder gets no second one.
 const MAX_OPENS: usize = 8;
+/// How long the engine waits on the spot for a file's thread; the ring holds 0.3 s.
+const CALL_WAIT: Duration = Duration::from_millis(50);
+/// What a file that did not answer within `OPEN_DEADLINE` is reported with.
+const NO_ANSWER: &str = "no answer, its disk or network mount may be down";
 
 /// Notices an output whose callback stopped without reporting an error.
 struct StallWatch {
@@ -65,8 +70,8 @@ impl StallWatch {
     }
 }
 
-/// Result of a background open: (generation, path, decoder).
-type Prefetched = (u64, PathBuf, anyhow::Result<Decoder>);
+/// Result of a background open: (generation, path, reader).
+type Prefetched = (u64, PathBuf, anyhow::Result<Reader>);
 
 /// A picked file that is being opened on its own thread.
 /// Gain and token are `last_gain`, `last_token`; `then` is the state to enter once open.
@@ -81,11 +86,11 @@ struct Opening {
     started: bool,
 }
 
-/// Result of opening a picked file: (id of the pick, path, decoder).
-type Opened = (u64, PathBuf, anyhow::Result<Decoder>);
+/// Result of opening a picked file: (id of the pick, path, reader).
+type Opened = (u64, PathBuf, anyhow::Result<Reader>);
 
 struct Current {
-    decoder: Decoder,
+    decoder: Reader,
     /// Tags of this track; `Shared` turns them into a factor on every `fill`.
     gain: ReplayGain,
     chain: Chain,
@@ -131,9 +136,15 @@ struct Engine {
     opened_rx: Receiver<Opened>,
     /// Paths of the running open threads, picks and successors.
     opens: Vec<PathBuf>,
+    /// Threads of files that were let go; the stuck ones count toward `MAX_OPENS`.
+    released: Released,
+    /// Commands that need the decoder, held while a call is out.
+    held: VecDeque<Command>,
+    /// `CALL_WAIT`; tests set their own.
+    call_wait: Duration,
     /// Seam for reopening `last_path` in the gapless window.
     reopen: fn(&Path) -> anyhow::Result<Decoder>,
-    next: Option<(PathBuf, Decoder, ReplayGain, LoadToken)>,
+    next: Option<(PathBuf, Reader, ReplayGain, LoadToken)>,
     /// Background opens report here; results whose generation is not
     /// `prefetch_gen` were superseded and are dropped.
     prefetch_tx: Sender<Prefetched>,
@@ -184,14 +195,16 @@ pub fn run(
     let opened = e.opened_rx.clone();
     loop {
         // Only playback (or a gapless mark still to cross, for `PAUSE_SETTLE` after a
-        // pause) and a file being opened need ticks; otherwise nothing changes until a
-        // command or a finished open arrives. A mark crossed after the settle window is
+        // pause), a file being opened and a call without an answer need ticks; otherwise
+        // nothing changes until a command or a finished open arrives. A mark crossed after the settle window is
         // announced by the next command's `check_progress`.
+        let answers = e.answers();
         let wake = if e.needs_tick(Instant::now()) {
             select! {
                 recv(rx) -> c => Wake::Command(c.ok()),
                 recv(prefetched) -> r => Wake::Prefetched(r.ok()),
                 recv(opened) -> r => Wake::Opened(r.ok()),
+                recv(answers) -> a => Wake::Answered(a.ok()),
                 default(IDLE_WAIT) => Wake::Tick,
             }
         } else {
@@ -199,6 +212,7 @@ pub fn run(
                 recv(rx) -> c => Wake::Command(c.ok()),
                 recv(prefetched) -> r => Wake::Prefetched(r.ok()),
                 recv(opened) -> r => Wake::Opened(r.ok()),
+                recv(answers) -> a => Wake::Answered(a.ok()),
             }
         };
         match wake {
@@ -223,6 +237,7 @@ pub fn run(
                     e.opened(r);
                 }
             }
+            Wake::Answered(a) => e.answered(a),
             Wake::Tick => {}
         }
         if e.state == PlayerState::Playing {
@@ -230,6 +245,7 @@ pub fn run(
         }
         e.check_progress();
         e.check_open(Instant::now());
+        e.check_answer(Instant::now());
         e.check_stall(Instant::now());
     }
 }
@@ -239,6 +255,8 @@ enum Wake {
     Command(Option<Command>),
     Prefetched(Option<Prefetched>),
     Opened(Option<Opened>),
+    /// `None` when the thread of the current file is gone.
+    Answered(Option<Answer>),
     Tick,
 }
 
@@ -251,6 +269,7 @@ impl Engine {
     fn needs_tick(&self, now: Instant) -> bool {
         self.state == PlayerState::Playing
             || self.opening.is_some()
+            || self.waiting()
             || (!self.transitions.is_empty()
                 && now.saturating_duration_since(self.state_since) < PAUSE_SETTLE)
     }
@@ -299,6 +318,9 @@ impl Engine {
             opened_tx,
             opened_rx,
             opens: Vec::new(),
+            released: Released::default(),
+            held: VecDeque::new(),
+            call_wait: CALL_WAIT,
             reopen: Decoder::open,
             next: None,
             prefetch_tx,
@@ -409,7 +431,13 @@ impl Engine {
     }
 
     /// Returns false on shutdown.
-    fn handle(&mut self, cmd: Command) -> bool {
+    fn handle(&mut self, mut cmd: Command) -> bool {
+        if self.waiting() {
+            match self.hold(cmd) {
+                Some(now) => cmd = now,
+                None => return true,
+            }
+        }
         // While a file opens, these act on that pick.
         if let Some(o) = self.opening.as_mut() {
             match cmd {
@@ -509,6 +537,120 @@ impl Engine {
         true
     }
 
+    /// A call to the current file's thread has no answer yet.
+    fn waiting(&self) -> bool {
+        self.cur.as_ref().is_some_and(|c| c.decoder.out().is_some())
+    }
+
+    /// Where the late answer arrives; never ready while no call is out.
+    fn answers(&self) -> Receiver<Answer> {
+        match self.cur.as_ref() {
+            Some(c) if c.decoder.out().is_some() => c.decoder.answers().clone(),
+            _ => crossbeam_channel::never(),
+        }
+    }
+
+    /// While a call is out: returns a command that acts at once, and keeps one that needs
+    /// the decoder for `run_held`.
+    fn hold(&mut self, cmd: Command) -> Option<Command> {
+        let cmd = match cmd {
+            Command::Load { .. } | Command::Resume { .. } | Command::Stop => {
+                self.abandon();
+                return Some(cmd);
+            }
+            Command::Pause | Command::Shutdown => return Some(cmd),
+            // Play on a playing track restarts it.
+            Command::Play if self.state == PlayerState::Playing => Command::Seek(Duration::ZERO),
+            Command::Play => return Some(cmd),
+            Command::SeekRelMs(ms) => {
+                let pos = self.sought_position().as_millis() as i64 + ms;
+                Command::Seek(Duration::from_millis(pos.max(0) as u64))
+            }
+            Command::Seek(_)
+            | Command::PrefetchNext(_)
+            | Command::SetOutput { .. }
+            | Command::SetSpeed(_)
+            | Command::SetSpeedMode(_) => cmd,
+        };
+        // The newest target wins.
+        if matches!(cmd, Command::Seek(_)) {
+            self.held.retain(|c| !matches!(c, Command::Seek(_)));
+        }
+        self.held.push_back(cmd);
+        None
+    }
+
+    /// The held seek target, else the position heard: the base of a relative seek.
+    fn sought_position(&mut self) -> Duration {
+        let held = self.held.iter().find_map(|c| match c {
+            Command::Seek(pos) => Some(*pos),
+            _ => None,
+        });
+        held.unwrap_or_else(|| self.heard_position())
+    }
+
+    /// Lets go of the current file, whose thread keeps the call that is out. Held output
+    /// and speed changes apply; held seeks and prefetches were meant for that file.
+    fn abandon(&mut self) {
+        self.cur = None;
+        for cmd in std::mem::take(&mut self.held) {
+            if matches!(
+                cmd,
+                Command::SetOutput { .. } | Command::SetSpeed(_) | Command::SetSpeedMode(_)
+            ) {
+                self.handle(cmd);
+            }
+        }
+    }
+
+    /// Takes the late answer of the current file, then the held commands.
+    fn answered(&mut self, a: Option<Answer>) {
+        let Some(cur) = self.cur.as_mut() else {
+            return;
+        };
+        match cur.decoder.returned(a) {
+            Answer::Read { frames, more, .. } => self.decoded(frames, more),
+            // `Reader::seek` waits for its own answer.
+            Answer::Sought(..) => debug_assert!(false, "a late seek"),
+        }
+        // In order, until one sends a new call.
+        while !self.waiting() {
+            let Some(cmd) = self.held.pop_front() else {
+                break;
+            };
+            self.handle(cmd);
+        }
+    }
+
+    /// Reports a file whose call got no answer within `OPEN_DEADLINE` and stops.
+    fn check_answer(&mut self, now: Instant) {
+        let Some(cur) = self.cur.as_ref() else {
+            return;
+        };
+        let Some((_, since)) = cur.decoder.out() else {
+            return;
+        };
+        if now.saturating_duration_since(since) < OPEN_DEADLINE {
+            return;
+        }
+        let path = cur.decoder.info.path.clone();
+        if !self.transitions.is_empty() {
+            // The app does not know the stuck track yet: its predecessor plays out first.
+            if self.buf_pos < self.buf.len() || self.consumed() < self.pushed_total {
+                return;
+            }
+            // A carried chain marks the successor past the frames it still holds, which
+            // only the successor's read would push out.
+            while let Some((_, info, gain, token)) = self.transitions.pop_front() {
+                self.advanced(info, gain, token);
+            }
+        }
+        self.abandon();
+        self.stop();
+        // Never skips on: the next file is likely on the same mount.
+        self.load_failed(path, NO_ANSWER.into(), false);
+    }
+
     fn position(&self) -> Duration {
         frames_to_time(
             self.shared.position_frames() as i64,
@@ -528,7 +670,7 @@ impl Engine {
         frames_to_time(frames, self.out_rate, self.speed)
     }
 
-    fn open_current(&mut self, decoder: Decoder, gain: ReplayGain) -> anyhow::Result<()> {
+    fn open_current(&mut self, decoder: Reader, gain: ReplayGain) -> anyhow::Result<()> {
         let chain = Chain::new(
             decoder.info.sample_rate,
             self.out_rate,
@@ -579,7 +721,10 @@ impl Engine {
     /// True below `MAX_OPENS`, and past it for a folder with no open running:
     /// a dead mount must not hold back healthy folders.
     fn may_open(&self, path: &Path) -> bool {
-        self.opens.len() < MAX_OPENS || !self.opens.iter().any(|p| p.parent() == path.parent())
+        // A thread stuck in a read or a close holds its file like a stuck open does.
+        let stuck = self.released.stuck(CALL_WAIT);
+        self.opens.len() + stuck.len() < MAX_OPENS
+            || !(self.opens.iter().chain(&stuck)).any(|p| p.parent() == path.parent())
     }
 
     /// Reports a pick that got no answer within `OPEN_DEADLINE`, and starts
@@ -591,9 +736,8 @@ impl Engine {
         if now.saturating_duration_since(o.since) >= OPEN_DEADLINE {
             let path = o.path.clone();
             self.opening = None;
-            let msg = "no answer, its disk or network mount may be down";
             // Never skips on: the next file is likely on the same mount.
-            self.load_failed(path, msg.into(), false);
+            self.load_failed(path, NO_ANSWER.into(), false);
             return;
         }
         if o.started || !self.may_open(&o.path) {
@@ -668,20 +812,19 @@ impl Engine {
         });
     }
 
-    /// Opens `path` on a short-lived thread named `name` and hands the result to `done`.
+    /// Opens `path` on a thread named `name`, hands the result to `done`, and leaves the
+    /// thread to serve the file.
     fn spawn_open(
         &mut self,
         name: &str,
         path: PathBuf,
-        done: impl FnOnce(PathBuf, anyhow::Result<Decoder>) + Send + 'static,
+        done: impl FnOnce(PathBuf, anyhow::Result<Reader>) + Send + 'static,
     ) -> std::io::Result<()> {
         let listed = path.clone();
+        let released = self.released.clone();
         std::thread::Builder::new()
             .name(name.into())
-            .spawn(move || {
-                let r = guard(|| Decoder::open(&path));
-                done(path, r);
-            })?;
+            .spawn(move || lent::open_and_serve(path, &released, done))?;
         self.opens.push(listed);
         Ok(())
     }
@@ -710,7 +853,14 @@ impl Engine {
             self.seek(pos);
             return;
         };
-        let mut d = match guard(|| (self.reopen)(&path)) {
+        let reopened = guard(|| (self.reopen)(&path)).and_then(|d| {
+            let (reader, serve) = lent::pair(d, &self.released);
+            std::thread::Builder::new()
+                .name("track-reopen".into())
+                .spawn(move || serve.run())?;
+            Ok(reader)
+        });
+        let mut d = match reopened {
             Ok(d) => d,
             Err(e) => {
                 tracing::warn!("reopen {}: {e:#}", path.display());
@@ -719,7 +869,7 @@ impl Engine {
             }
         };
         let target = seek_target(pos, d.info.duration);
-        let reached = match guard(|| d.seek(target)) {
+        let reached = match d.seek(target) {
             Ok(reached) => reached,
             Err(e) => {
                 self.emit_seek_error(&e);
@@ -757,7 +907,7 @@ impl Engine {
         };
         let target = seek_target(pos, cur.decoder.info.duration);
         // Before any flush: a failed seek must leave the ring playing.
-        let reached = match guard(|| cur.decoder.seek(target)) {
+        let reached = match cur.decoder.seek(target) {
             Ok(reached) => reached,
             Err(e) => {
                 self.emit_seek_error(&e);
@@ -1087,6 +1237,10 @@ impl Engine {
             if !self.push_buf() {
                 return;
             }
+            // No drain and no switch before the answer: the track has not ended.
+            if self.waiting() {
+                return;
+            }
             if self.eof {
                 // A held chain is drained unless the prefetched successor can
                 // carry it on.
@@ -1111,53 +1265,68 @@ impl Engine {
             let Some(cur) = self.cur.as_mut() else {
                 return;
             };
-            let g = self.shared.rg_factor(&cur.gain);
             self.scratch.clear();
-            match guard(|| cur.decoder.next_frames(&mut self.scratch)) {
-                Ok(true) => {
-                    // Chained streams may change rate mid-track: flush the
-                    // old rate's tail, then rebuild the chain at the new rate.
-                    if cur.decoder.info.sample_rate != cur.chain.in_rate() {
-                        let rebuilt = cur.chain.drain(&mut self.buf).and_then(|()| {
-                            cur.chain = Chain::new(
-                                cur.decoder.info.sample_rate,
-                                self.out_rate,
-                                self.speed,
-                                self.mode,
-                            )?;
-                            Ok(())
-                        });
-                        if let Err(e) = rebuilt {
-                            tracing::warn!("resampler rebuild: {e:#}");
-                            self.eof = true;
-                            continue;
-                        }
-                    }
-                    if let Err(e) = cur.chain.process(&mut self.scratch, g, &mut self.buf) {
-                        tracing::warn!("resampler: {e:#}");
-                        self.eof = true;
-                    }
-                }
-                Ok(false) => {
-                    // A held tail is drained once the successor question is
-                    // settled, in the `eof` branch above.
-                    cur.chain.finish();
-                    self.eof = true;
-                }
-                Err(e) => {
-                    let path = cur.decoder.info.path.clone();
-                    tracing::warn!("decode {}: {e:#}", path.display());
-                    // The resampler or stretcher still holds good frames: the
-                    // `eof` branch drains or carries them.
-                    cur.chain.finish();
-                    self.emit(Event::Error {
-                        path: Some(path),
-                        msg: format!("{e:#}"),
+            let frames = std::mem::take(&mut self.scratch);
+            match cur.decoder.read(frames, self.call_wait) {
+                Some(Answer::Read { frames, more, .. }) => self.decoded(frames, more),
+                Some(Answer::Sought(..)) => debug_assert!(false, "a read answered as a seek"),
+                None => return,
+            }
+        }
+    }
+
+    /// Takes what the current file read: into `buf`, or the end of the track. `frames` is
+    /// `scratch` on its way back.
+    fn decoded(&mut self, mut frames: Vec<f32>, more: anyhow::Result<bool>) {
+        let Some(cur) = self.cur.as_mut() else {
+            return;
+        };
+        let g = self.shared.rg_factor(&cur.gain);
+        match more {
+            Ok(true) => {
+                // Chained streams may change rate mid-track: flush the
+                // old rate's tail, then rebuild the chain at the new rate.
+                let mut rebuilt = Ok(());
+                if cur.decoder.info.sample_rate != cur.chain.in_rate() {
+                    rebuilt = cur.chain.drain(&mut self.buf).and_then(|()| {
+                        cur.chain = Chain::new(
+                            cur.decoder.info.sample_rate,
+                            self.out_rate,
+                            self.speed,
+                            self.mode,
+                        )?;
+                        Ok(())
                     });
+                }
+                if let Err(e) = rebuilt {
+                    tracing::warn!("resampler rebuild: {e:#}");
+                    self.eof = true;
+                } else if let Err(e) = cur.chain.process(&mut frames, g, &mut self.buf) {
+                    tracing::warn!("resampler: {e:#}");
                     self.eof = true;
                 }
             }
+            Ok(false) => {
+                // A held tail is drained once the successor question is
+                // settled, in the `eof` branch of `fill`.
+                cur.chain.finish();
+                self.eof = true;
+            }
+            Err(e) => {
+                let path = cur.decoder.info.path.clone();
+                tracing::warn!("decode {}: {e:#}", path.display());
+                // The resampler or stretcher still holds good frames: the
+                // `eof` branch drains or carries them.
+                cur.chain.finish();
+                self.emit(Event::Error {
+                    path: Some(path),
+                    msg: format!("{e:#}"),
+                });
+                self.eof = true;
+            }
         }
+        frames.clear();
+        self.scratch = frames;
     }
 
     fn switch_to_next(&mut self) {
@@ -1260,6 +1429,8 @@ impl Engine {
         }
         let consumed = self.consumed();
         if self.state == PlayerState::Playing
+            // A wait is not an end of track.
+            && !self.waiting()
             && self.drained()
             // A mark crossed since `announce_heard` is announced first.
             && self.transitions.is_empty()
@@ -1286,10 +1457,11 @@ fn seek_target(pos: Duration, duration: Option<Duration>) -> Duration {
     }
 }
 
-/// Runs a decoder call and turns a panic into an error, so one bad file cannot end the engine thread.
-fn guard<T>(f: impl FnOnce() -> anyhow::Result<T>) -> anyhow::Result<T> {
+/// Runs a decoder call and turns a panic into an error, so one bad file cannot end the thread
+/// that makes it.
+pub(super) fn guard<T>(f: impl FnOnce() -> anyhow::Result<T>) -> anyhow::Result<T> {
     // AssertUnwindSafe is sound: after a panic the caller's `Err` arm drops the decoder or ends the track.
-    // `seek` is the exception: its `Err` arm keeps the possibly broken decoder current, and the next guarded `fill` ends the track.
+    // `seek` is the exception: its `Err` arm keeps the possibly broken decoder current, and the next guarded read ends the track.
     // A candidate reopened in the gapless window is dropped on error instead.
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
         Ok(r) => r,
@@ -1588,8 +1760,19 @@ mod tests {
         let shared = Arc::new(Shared::new(1.0, 0.0));
         let (ring, ring_rx) = rtrb::RingBuffer::new(TEST_RING);
         let (ev_tx, ev_rx) = crossbeam_channel::unbounded();
-        let e = Engine::new(ev_tx, shared, ring, egui::Context::default());
+        let mut e = Engine::new(ev_tx, shared, ring, egui::Context::default());
+        // A busy machine must not make a healthy call late.
+        e.call_wait = Duration::from_secs(10);
         (e, ev_rx, ring_rx)
+    }
+
+    /// A source opened as `path`, behind its own thread.
+    fn lent_source(
+        released: &Released,
+        path: &Path,
+        source: Box<dyn symphonia::core::io::MediaSource>,
+    ) -> anyhow::Result<Reader> {
+        Decoder::open_source(path, source).map(|d| Reader::spawn(d, released))
     }
 
     /// Delivers the answers of the opens, as the run loop would, until no pick is left.
@@ -6215,8 +6398,12 @@ mod tests {
         let bytes = std::fs::read(&p).unwrap();
         let (mut e, events, mut ring) = test_engine();
         e.load(p.clone(), true, ReplayGain::default(), 1);
-        e.cur.as_mut().unwrap().decoder =
-            Decoder::open_source(&p, Box::new(TestSource::new(bytes, Some(65536), false))).unwrap();
+        e.cur.as_mut().unwrap().decoder = lent_source(
+            &e.released,
+            &p,
+            Box::new(TestSource::new(bytes, Some(65536), false)),
+        )
+        .unwrap();
         consume(&e, &mut ring, 0);
         events.try_iter().for_each(drop);
         let evs = run_to_end(&mut e, &events, &mut ring);
@@ -6260,7 +6447,7 @@ mod tests {
         e.load(a.clone(), true, ReplayGain::default(), 1);
         consume(&e, &mut ring, 0);
         prefetch_now(&mut e, b.clone());
-        e.next.as_mut().unwrap().1 = failing();
+        e.next.as_mut().unwrap().1 = Reader::spawn(failing(), &e.released);
         events.try_iter().for_each(drop);
         let evs = run_to_end(&mut e, &events, &mut ring);
         let errors = evs.iter().filter(|ev| matches!(ev, Event::Error { .. }));
@@ -6317,7 +6504,8 @@ mod tests {
         let bytes = std::fs::read(&p).unwrap();
         let (mut e, events, mut ring) = test_engine();
         e.load(p.clone(), true, ReplayGain::default(), 1);
-        e.cur.as_mut().unwrap().decoder = Decoder::open_source(
+        e.cur.as_mut().unwrap().decoder = lent_source(
+            &e.released,
             &p,
             Box::new(PanicSource {
                 cur: std::io::Cursor::new(bytes),
@@ -6492,8 +6680,12 @@ mod tests {
         let bytes = std::fs::read(&p).unwrap();
         let (mut e, events, mut ring) = test_engine();
         e.load(p.clone(), true, ReplayGain::default(), 1);
-        e.cur.as_mut().unwrap().decoder =
-            Decoder::open_source(&p, Box::new(TestSource::new(bytes, None, false))).unwrap();
+        e.cur.as_mut().unwrap().decoder = lent_source(
+            &e.released,
+            &p,
+            Box::new(TestSource::new(bytes, None, false)),
+        )
+        .unwrap();
         consume(&e, &mut ring, 0);
         for _ in 0..5000 {
             if e.consumed() >= played {
