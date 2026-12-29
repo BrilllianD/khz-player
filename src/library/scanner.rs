@@ -108,7 +108,7 @@ fn walk_dir(dir: &Path, above: &[PathBuf]) -> RootWalk {
             Ok(e)
                 if e.path_is_symlink()
                     && e.file_type().is_dir()
-                    && std::fs::canonicalize(e.path()).is_ok_and(|c| above.contains(&c)) =>
+                    && leads_above(e.path(), above) =>
             {
                 let error = format!(
                     "File system loop found: {} points to a folder above it",
@@ -133,6 +133,21 @@ fn walk_dir(dir: &Path, above: &[PathBuf]) -> RootWalk {
         }
     }
     walk
+}
+
+/// Whether `path`, followed, is one of the folders of `above`; the caller checks that it is a
+/// link to a folder.
+pub(crate) fn leads_above(path: &Path, above: &[PathBuf]) -> bool {
+    std::fs::canonicalize(path).is_ok_and(|c| above.contains(&c))
+}
+
+/// The canonical paths of the folders over `path`, up to and with `root`.
+pub(crate) fn folders_above(path: &Path, root: &Path) -> Vec<PathBuf> {
+    path.ancestors()
+        .skip(1)
+        .take_while(|dir| dir.starts_with(root))
+        .filter_map(|dir| std::fs::canonicalize(dir).ok())
+        .collect()
 }
 
 /// Writes one scan result; returns 1 when a row was updated.
@@ -289,7 +304,7 @@ fn scan_paths(
 
 /// `path` spelled as a full scan of its deepest root spells it, with that root; `None` outside
 /// every root.
-fn under_root<'a>(roots: &'a [PathBuf], path: &Path) -> Option<(PathBuf, &'a Path)> {
+pub(crate) fn under_root<'a>(roots: &'a [PathBuf], path: &Path) -> Option<(PathBuf, &'a Path)> {
     let root = roots
         .iter()
         .filter(|root| path.starts_with(root))
@@ -339,13 +354,7 @@ fn find_paths(roots: &[PathBuf], list: &[PathBuf]) -> Found {
                 found.keep.push(path.clone());
             }
             Ok(m) if m.is_dir() => {
-                let above: Vec<PathBuf> = path
-                    .ancestors()
-                    .skip(1)
-                    .take_while(|dir| dir.starts_with(root))
-                    .filter_map(|dir| std::fs::canonicalize(dir).ok())
-                    .collect();
-                let walk = walk_dir(path, &above);
+                let walk = walk_dir(path, &folders_above(path, root));
                 if walk.prunable() {
                     found.prune.push(path.clone());
                     found.keep.extend(walk.error_paths);
