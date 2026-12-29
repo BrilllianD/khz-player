@@ -1674,6 +1674,156 @@ mod tests {
         }
     }
 
+    /// Each switch twice, then the other zoom and back. None of it is a choice of a size, so the
+    /// saved ones stay.
+    fn go_through(app: &mut App, window: &mut FakeWindow, ctx: &egui::Context, state: &str) {
+        use crate::shortcuts::Action::{ToggleEq, ToggleLibrary, TogglePlaylist};
+        let saved = saved_all(app);
+        for switch in [ToggleEq, ToggleLibrary, TogglePlaylist] {
+            for turn in 1..=2 {
+                app.dispatch(ctx, switch);
+                settled(app, window, ctx);
+                assert_eq!(saved_all(app), saved, "{state}: {switch:?} {turn}");
+            }
+        }
+        let zoom = app.cfg.ui_scale;
+        for to in [3.0 - zoom, zoom] {
+            app.cfg.ui_scale = to;
+            settled(app, window, ctx);
+            assert_eq!(saved_all(app), saved, "{state}: zoom {to}");
+        }
+    }
+
+    /// The app as the next start finds it: from the file that `app` saved.
+    fn restarted(app: &App, file: &Path) -> (App, crate::app::TestPorts) {
+        app.cfg.save_to(file).unwrap();
+        let (cfg, error) = Config::load_from(file);
+        assert_eq!(error, None);
+        App::for_test(cfg, None)
+    }
+
+    #[test]
+    fn only_a_chosen_size_is_saved_floating() {
+        let file = test_dir("persist-chosen-floating").join("config.toml");
+        let monitor = Some(egui::vec2(5000.0, 2000.0));
+        const CHOSEN: [Option<f32>; 3] = [None, Some(300.0), Some(700.0)];
+        // The window's width, then `w` and `library_shown` for each of `CHOSEN`. Under 820 points
+        // the library is in place and the values are those of the 1100 points before.
+        type Saved = (f32, Option<f32>);
+        let in_place: [Saved; 3] = [(680.0, None), (800.0, None), (560.0, Some(540.0))];
+        let s = |w, shown: f32| (w, Some(shown));
+        let n = |w| (w, None);
+        let table: [(f32, [Saved; 3]); 9] = [
+            (560.0, in_place),
+            (700.0, in_place),
+            (819.0, in_place),
+            (820.0, [s(560.0, 260.0); 3]),
+            (859.0, [s(560.0, 299.0); 3]),
+            (860.0, [s(560.0, 300.0), n(560.0), s(560.0, 300.0)]),
+            (980.0, [n(560.0), n(680.0), s(560.0, 420.0)]),
+            (1260.0, [n(840.0), n(960.0), n(560.0)]),
+            (1400.0, [n(980.0), n(1100.0), n(700.0)]),
+        ];
+        for zoom in [1.0, 2.0] {
+            for show_library in [true, false] {
+                for (width, row) in table {
+                    // Left out at zoom 2 to keep the test short.
+                    if zoom == 2.0 && [859.0, 1260.0].contains(&width) {
+                        continue;
+                    }
+                    for (library_w, beside) in CHOSEN.into_iter().zip(row) {
+                        let state = format!(
+                            "zoom {zoom}, library {show_library} {library_w:?}, width {width}"
+                        );
+                        let (w, shown) = if show_library { beside } else { (width, None) };
+                        let expected = [Some(w), Some(734.0), library_w, shown];
+                        let mut cfg = Config {
+                            ui_scale: zoom,
+                            show_library,
+                            ..Default::default()
+                        };
+                        cfg.window.library_w = library_w;
+                        let (mut app, _ports) = App::for_test(cfg, None);
+                        let (mut window, ctx) = FakeWindow::start(&mut app, monitor, None);
+                        settled(&mut app, &mut window, &ctx);
+                        for size in [egui::vec2(1100.0, 800.0), egui::vec2(width, 734.0)] {
+                            window.px = size * zoom;
+                            window.run(&mut app, &ctx, Instant::now());
+                        }
+                        let px = window.px;
+                        // In place, the first switch moves the window to its saved width.
+                        let keeps_px = !show_library || width >= 820.0;
+                        assert_eq!(saved_all(&app), expected, "{state}");
+                        // No restart yet: nothing is held, the wait alone protects the values.
+                        go_through(&mut app, &mut window, &ctx, &state);
+                        if keeps_px {
+                            assert_eq!(window.px, px, "{state}");
+                        }
+
+                        let (mut app, _ports) = restarted(&app, &file);
+                        let (mut window, ctx) = FakeWindow::start(&mut app, monitor, None);
+                        settled(&mut app, &mut window, &ctx);
+                        assert_eq!(saved_all(&app), expected, "{state}: restart");
+                        if keeps_px {
+                            assert_eq!(window.px, px, "{state}: restart");
+                        }
+                        go_through(&mut app, &mut window, &ctx, &state);
+                        if keeps_px {
+                            assert_eq!(window.px, px, "{state}: after the restart");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn only_a_chosen_size_is_saved_tiled() {
+        let file = test_dir("persist-chosen-tiled").join("config.toml");
+        // Width of a tile 1040 points high, or None for a floating window on a small monitor.
+        let windows = [400.0, 560.0, 819.0, 820.0, 900.0, 980.0, 1211.0, 1400.0]
+            .map(Some)
+            .into_iter()
+            .chain([None]);
+        for width in windows {
+            for show_library in [true, false] {
+                for zoom in [1.0, 2.0] {
+                    let state = format!("tile {width:?}, library {show_library}, zoom {zoom}");
+                    let monitor = Some(match width {
+                        Some(_) => egui::vec2(5000.0, 2200.0),
+                        None => egui::vec2(1000.0, 900.0),
+                    });
+                    let tile = width.map(|w| egui::vec2(w, 1040.0) * zoom);
+                    let mut cfg = Config {
+                        ui_scale: zoom,
+                        show_library,
+                        ..config_with_saved_window()
+                    };
+                    cfg.window.library_shown = Some(300.0);
+                    let (mut app, _ports) = App::for_test(cfg, None);
+                    let mut expected = [Some(611.0), Some(734.0), Some(600.0), Some(300.0)];
+                    let (mut window, ctx) = FakeWindow::start(&mut app, monitor, tile);
+                    settled(&mut app, &mut window, &ctx);
+                    assert_eq!(saved_all(&app), expected, "{state}");
+
+                    if width == Some(900.0) && show_library {
+                        // The one choice: 340 points of library are shown, dragged to 270.
+                        drag_edge(&mut app, &mut window, &ctx, Instant::now(), 561.0, 630.0);
+                        expected = [Some(630.0), Some(734.0), Some(270.0), None];
+                        assert_eq!(saved_all(&app), expected, "{state}: drag");
+                    }
+                    go_through(&mut app, &mut window, &ctx, &state);
+
+                    let (mut app, _ports) = restarted(&app, &file);
+                    let (mut window, ctx) = FakeWindow::start(&mut app, monitor, tile);
+                    settled(&mut app, &mut window, &ctx);
+                    assert_eq!(saved_all(&app), expected, "{state}: restart");
+                    go_through(&mut app, &mut window, &ctx, &state);
+                }
+            }
+        }
+    }
+
     #[test]
     fn zoom_settles_on_size_or_deadline() {
         let t0 = Instant::now();
