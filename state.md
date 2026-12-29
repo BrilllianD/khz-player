@@ -7,7 +7,7 @@ Plan approved by the user 2026-12-29, run without the user: /home/bronnikov/.cla
 ## Unchecked results
 - Slice 2: fix wave 967372f gated, pushed, re-review approved. Codex run 2 ruled on (end of slice-2-second-2.md); slice 2 is complete.
 - Slice 3 done: bbf55fd, 3f2781d, 3099f3a, a6ea66d merged to main and pushed, both reviews ruled on, 262 closed, worktree removed; the merged branch `262-lent` is left (deleting it needs the user).
-- Slice 4 (286, 263): Task 1 implementer started 2026-12-29 in the main checkout, base a6ea66d; report slice-4-task-1-report.md. Then Tasks 2 and 3, review with codex run 1 over a6ea66d..HEAD.
+- Slice 4 (286, 263): Task 1 = 9388d37, gated, pushed. Task 2 implementer started 2026-12-29 in the main checkout; report slice-4-task-2-report.md. Then Task 3, review with codex run 1 over a6ea66d..HEAD. 286 and 263 are closed after the review.
 
 ## Next steps
 4. Slices 4 (286, 263), 5 (289), 6 (269; its load runs must not overlap builds or slice 3 runs). Implementers run no yman commands.
