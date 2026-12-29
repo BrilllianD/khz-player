@@ -1309,6 +1309,7 @@ mod tests {
     use super::*;
     use std::sync::atomic::AtomicBool;
 
+    mod baseline;
     mod stall;
 
     /// Simulates the realtime callback at roughly 4x real time.

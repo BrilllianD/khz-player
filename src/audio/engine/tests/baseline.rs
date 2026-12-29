@@ -1,0 +1,807 @@
+//! What a healthy file sounds like: every sample and every event of the engine, pinned
+//! against values made here, so that a change of the thread that reads cannot alter them.
+//!
+//! Where the audio passes unchanged (48 kHz file, speed 1) the expectation is the input
+//! itself; elsewhere `want` calls `Decoder` and `Chain` directly.
+
+use super::*;
+
+/// Makes a decoder for the engine.
+type Open = fn(&Path) -> anyhow::Result<Decoder>;
+
+const RATE: u32 = 48000;
+/// Frames the ring holds.
+const RING: usize = TEST_RING / 2;
+/// Frames of the two tracks.
+const A: usize = 96_000;
+const B: usize = 48_000;
+/// File rates of a predecessor and its successor.
+const PAIRS: [(u32, u32); 3] = [(44100, 44100), (44100, 48000), (48000, 44100)];
+/// Settings that do not pass the audio unchanged.
+const SETTINGS: [(SpeedMode, f32); 4] = [
+    (SpeedMode::Varispeed, 1.0),
+    (SpeedMode::Varispeed, 1.5),
+    (SpeedMode::Tempo, 0.75),
+    (SpeedMode::Tempo, 1.5),
+];
+
+const SEC: Duration = Duration::from_secs(1);
+const HALF: Duration = Duration::from_millis(500);
+
+/// A step of an xorshift generator; `x` must not be zero.
+fn xorshift(x: &mut u64) -> u64 {
+    *x ^= *x << 13;
+    *x ^= *x >> 7;
+    *x ^= *x << 17;
+    *x
+}
+
+/// Stereo noise at half scale: a lost or moved frame shows and nothing clips.
+fn noise(seed: u64, frames: usize) -> Vec<i16> {
+    let mut x = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+    (0..frames * 2)
+        .map(|_| (xorshift(&mut x) >> 48) as i16 / 2)
+        .collect()
+}
+
+/// Writes interleaved stereo samples as a 16-bit WAV.
+fn write_pcm(path: &Path, rate: u32, samples: &[i16]) {
+    let frames = (samples.len() / 2) as u32;
+    crate::audio::decoder::fixtures::write_wav_ch(path, frames, rate, 2);
+    let mut bytes = std::fs::read(path).unwrap();
+    bytes.truncate(44);
+    bytes.extend(samples.iter().flat_map(|s| s.to_le_bytes()));
+    std::fs::write(path, bytes).unwrap();
+}
+
+/// The two tracks of `dir` at the rates of `pair`.
+fn tracks(dir: &Path, pair: (u32, u32)) -> [PathBuf; 2] {
+    let a = dir.join(format!("a{}.wav", pair.0));
+    let b = dir.join(format!("b{}.wav", pair.1));
+    write_pcm(&a, pair.0, &noise(1, A));
+    write_pcm(&b, pair.1, &noise(2, B));
+    [a, b]
+}
+
+/// The samples a 16-bit track decodes to.
+fn input(seed: u64, frames: usize) -> Vec<f32> {
+    noise(seed, frames)
+        .iter()
+        .map(|&s| f32::from(s) / 32768.0)
+        .collect()
+}
+
+struct Want {
+    samples: Vec<f32>,
+    /// Output frame at which each track after the first takes over.
+    marks: Vec<usize>,
+}
+
+impl Want {
+    fn frames(&self) -> usize {
+        self.samples.len() / 2
+    }
+}
+
+/// The reference: `tracks`, each from its start position, decoded and processed in the
+/// engine's order of calls. `change` is a tempo change in place, made before the first
+/// packet read once more than that many frames were made.
+fn want(
+    mode: SpeedMode,
+    speed: f32,
+    tracks: &[(&Path, Duration)],
+    mut change: Option<(usize, f32)>,
+) -> Want {
+    let new_chain = |rate, speed| Chain::new(rate, RATE, speed, mode).unwrap();
+    let mut speed = speed;
+    let mut samples = Vec::new();
+    let mut marks = Vec::new();
+    let mut scratch = Vec::new();
+    let mut held: Option<Chain> = None;
+    for (i, &(path, at)) in tracks.iter().enumerate() {
+        let mut d = Decoder::open(path).unwrap();
+        if !at.is_zero() {
+            d.seek(at).unwrap();
+        }
+        let rate = d.info.sample_rate;
+        let mut chain = match held.take() {
+            Some(mut c) if c.can_carry(rate) => {
+                let mark = (samples.len() / 2) as i64 + c.carry();
+                marks.push(mark as usize);
+                c
+            }
+            old => {
+                if let Some(mut c) = old.filter(Chain::held) {
+                    c.drain(&mut samples).unwrap();
+                }
+                if i > 0 {
+                    marks.push(samples.len() / 2);
+                }
+                new_chain(rate, speed)
+            }
+        };
+        loop {
+            if let Some((after, to)) = change
+                && samples.len() / 2 > after
+            {
+                assert!(chain.change_speed(to).is_some(), "no change in place");
+                speed = to;
+                change = None;
+            }
+            scratch.clear();
+            if !d.next_frames(&mut scratch).unwrap() {
+                break;
+            }
+            if d.info.sample_rate != chain.in_rate() {
+                chain.drain(&mut samples).unwrap();
+                chain = new_chain(d.info.sample_rate, speed);
+            }
+            chain.process(&mut scratch, 1.0, &mut samples).unwrap();
+        }
+        chain.finish();
+        held = Some(chain);
+    }
+    if let Some(mut c) = held.filter(Chain::held) {
+        c.drain(&mut samples).unwrap();
+    }
+    assert!(change.is_none(), "the change was never reached");
+    Want { samples, marks }
+}
+
+/// How many frames `play` takes at a time.
+#[derive(Clone, Copy, Debug)]
+enum Steps {
+    Fixed,
+    /// 1 to 2,000 frames, from this seed.
+    Random(u64),
+}
+
+/// An engine driven by hand. It takes frames, sends commands and notes events only once
+/// the engine has settled, so nothing depends on which thread reads the file.
+struct Rig {
+    e: Engine,
+    events: Receiver<Event>,
+    ring: rtrb::Consumer<f32>,
+    /// Makes every decoder.
+    open: Open,
+    heard: Vec<f32>,
+    /// (frames heard, event)
+    log: Vec<(usize, String)>,
+    /// Frames heard at the last load, seek or join, and the clock there; `None` once the
+    /// clock is only corrected at the next mark.
+    clock: Option<(usize, i64)>,
+    steps: Steps,
+}
+
+impl Rig {
+    /// Loads `a` to play.
+    fn new(open: Open, mode: SpeedMode, speed: f32, a: &Path) -> Rig {
+        let (mut e, events, ring) = test_engine();
+        e.reopen = open;
+        e.handle(Command::SetSpeedMode(mode));
+        e.handle(Command::SetSpeed(speed));
+        e.load(a.to_path_buf(), true, ReplayGain::default(), 1);
+        e.cur.as_mut().expect("loaded").decoder = open(a).unwrap();
+        let mut rig = Rig {
+            e,
+            events,
+            ring,
+            open,
+            heard: Vec::new(),
+            log: Vec::new(),
+            clock: Some((0, 0)),
+            steps: Steps::Fixed,
+        };
+        rig.settle();
+        rig.note();
+        rig
+    }
+
+    fn frames(&self) -> usize {
+        self.heard.len() / 2
+    }
+
+    /// The only place that waits for data or an answer.
+    fn settle(&mut self) {
+        let start = Instant::now();
+        loop {
+            // As the callback acknowledges a flush.
+            if self.e.shared.flush.load(Ordering::Acquire) {
+                let n = self.ring.slots();
+                self.ring.read_chunk(n).unwrap().commit_all();
+                self.e.shared.play_until.store(u64::MAX, Ordering::Release);
+                self.e.shared.flush.store(false, Ordering::Release);
+            }
+            while self.e.pending.is_some() {
+                let (generation, path, result) = recv_prefetch(&self.e);
+                let result = result.and_then(|_| (self.open)(&path));
+                self.e.prefetched((generation, path, result));
+            }
+            if self.e.state != PlayerState::Playing {
+                return;
+            }
+            self.e.fill();
+            if self.e.ring.slots() < 2 || self.e.drained() {
+                return;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(10),
+                "the engine did not settle"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// Notes the events sent so far and checks the clock.
+    fn note(&mut self) {
+        let at = self.frames();
+        let name = |p: &Path| p.file_name().unwrap().to_string_lossy().into_owned();
+        for event in self.events.try_iter() {
+            let text = match event {
+                Event::Loaded { info, token } => {
+                    self.clock = self.clock.map(|_| (at, 0));
+                    format!("Loaded {} {token}", name(&info.path))
+                }
+                Event::Advanced { info, token } => {
+                    self.clock = self.clock.map(|_| (at, 0));
+                    format!("Advanced {} {token}", name(&info.path))
+                }
+                Event::Seeked { pos, token } => {
+                    let frames = time_to_frames(pos, RATE, self.e.speed);
+                    self.clock = self.clock.map(|_| (at, frames));
+                    format!("Seeked {pos:?} {token}")
+                }
+                Event::StateChanged(s) => format!("StateChanged {s:?}"),
+                Event::TrackEnded { token } => format!("TrackEnded {token}"),
+                other => format!("{other:?}"),
+            };
+            self.log.push((at, text));
+        }
+        if let Some((from, pos)) = self.clock
+            && self.e.state == PlayerState::Playing
+        {
+            assert_eq!(
+                self.e.shared.position_frames() as i64,
+                pos + (at - from) as i64,
+                "clock at frame {at}"
+            );
+        }
+    }
+
+    /// Takes up to `n` frames, as one callback does.
+    fn take(&mut self, n: usize) -> usize {
+        let shared = &self.e.shared;
+        let consumed = shared.consumed.load(Ordering::Acquire);
+        let seen = shared.play_until.load(Ordering::Acquire);
+        let limit = shared
+            .play_limit()
+            .map_or(usize::MAX, |l| l.saturating_sub(consumed) as usize);
+        let n = n.min(self.ring.slots() / 2).min(limit);
+        let end = shared.commit(seen, consumed + n as u64);
+        let n = end.saturating_sub(consumed) as usize;
+        let chunk = self.ring.read_chunk(n * 2).unwrap();
+        let (first, second) = chunk.as_slices();
+        self.heard.extend_from_slice(first);
+        self.heard.extend_from_slice(second);
+        chunk.commit_all();
+        shared.consumed.fetch_add(n as u64, Ordering::AcqRel);
+        n
+    }
+
+    /// Plays until `end` frames were heard, or until the track ends.
+    fn play(&mut self, end: usize) {
+        let mut idle = 0;
+        loop {
+            self.settle();
+            self.e.check_progress();
+            self.note();
+            let at = self.frames();
+            if at >= end || self.log.iter().any(|(_, l)| l.starts_with("TrackEnded")) {
+                return;
+            }
+            let step = match &mut self.steps {
+                Steps::Fixed => 777,
+                Steps::Random(seed) => 1 + (xorshift(seed) % 2000) as usize,
+            };
+            // Never past a mark, so that its event is noted exactly there.
+            let n = self
+                .e
+                .transitions
+                .iter()
+                .map(|t| t.0)
+                .chain(self.e.speed_marks.iter().map(|m| m.mark))
+                .filter(|&mark| mark > at as i64)
+                .fold(step.min(end - at), |n, mark| n.min(mark as usize - at));
+            idle = if self.take(n) == 0 { idle + 1 } else { 0 };
+            assert!(idle < 3, "nothing to hear at frame {at}");
+        }
+    }
+
+    fn send(&mut self, c: Command) {
+        assert!(self.e.handle(c));
+    }
+
+    /// Prefetches `b` under token 2.
+    fn next(&mut self, b: &Path) {
+        self.send(Command::PrefetchNext(Some((
+            b.to_path_buf(),
+            ReplayGain::default(),
+            2,
+        ))));
+    }
+
+    /// Compares every sample put out, their number and the log.
+    #[track_caller]
+    fn check(&self, case: &str, samples: &[f32], log: &[(usize, String)]) {
+        if let Some(i) = self
+            .heard
+            .iter()
+            .zip(samples)
+            .position(|(a, b)| a.to_bits() != b.to_bits())
+        {
+            panic!(
+                "{case}: frame {} channel {}: {} instead of {}",
+                i / 2,
+                i % 2,
+                self.heard[i],
+                samples[i]
+            );
+        }
+        assert_eq!(self.frames(), samples.len() / 2, "{case}: frames");
+        assert_eq!(self.log, log, "{case}");
+    }
+}
+
+/// The log of a track loaded to play.
+fn loaded(a: &Path) -> Vec<(usize, String)> {
+    let name = a.file_name().unwrap().to_string_lossy();
+    vec![
+        (0, format!("Loaded {name} 1")),
+        (0, "StateChanged Playing".into()),
+    ]
+}
+
+fn seeked(at: usize, pos: Duration) -> (usize, String) {
+    (at, format!("Seeked {pos:?} 1"))
+}
+
+fn advanced(at: usize, b: &Path) -> (usize, String) {
+    let name = b.file_name().unwrap().to_string_lossy();
+    (at, format!("Advanced {name} 2"))
+}
+
+fn ended(at: usize, token: LoadToken) -> [(usize, String); 2] {
+    [
+        (at, "StateChanged Stopped".into()),
+        (at, format!("TrackEnded {token}")),
+    ]
+}
+
+/// Interleaved frames `range` of `samples`.
+fn frames(samples: &[f32], range: std::ops::Range<usize>) -> &[f32] {
+    &samples[range.start * 2..range.end * 2]
+}
+
+fn case_one_track(open: Open, dir: &Path) {
+    let [a, _] = tracks(dir, (RATE, RATE));
+    let mut rig = Rig::new(open, SpeedMode::Varispeed, 1.0, &a);
+    rig.play(usize::MAX);
+    let mut log = loaded(&a);
+    log.extend(ended(A, 1));
+    rig.check("one track", &input(1, A), &log);
+}
+
+fn case_seek(open: Open, dir: &Path) {
+    let [a, _] = tracks(dir, (RATE, RATE));
+    let src = input(1, A);
+    let samples = [frames(&src, 0..10_000), frames(&src, RATE as usize..A)].concat();
+    let mut log = loaded(&a);
+    log.push(seeked(10_000, SEC));
+    log.extend(ended(10_000 + A - RATE as usize, 1));
+    for steps in [Steps::Fixed, Steps::Random(7)] {
+        let mut rig = Rig::new(open, SpeedMode::Varispeed, 1.0, &a);
+        rig.steps = steps;
+        rig.play(10_000);
+        rig.send(Command::Seek(SEC));
+        rig.play(usize::MAX);
+        rig.check(&format!("seek, {steps:?}"), &samples, &log);
+    }
+}
+
+/// The second of two seeks with nothing played between them counts.
+fn case_two_seeks(open: Open, dir: &Path) {
+    let [a, _] = tracks(dir, (RATE, RATE));
+    let src = input(1, A);
+    let mut rig = Rig::new(open, SpeedMode::Varispeed, 1.0, &a);
+    rig.play(10_000);
+    rig.send(Command::Seek(HALF));
+    rig.send(Command::Seek(SEC));
+    rig.play(usize::MAX);
+    let samples = [frames(&src, 0..10_000), frames(&src, RATE as usize..A)].concat();
+    let mut log = loaded(&a);
+    log.extend([seeked(10_000, HALF), seeked(10_000, SEC)]);
+    log.extend(ended(10_000 + A - RATE as usize, 1));
+    rig.check("two seeks", &samples, &log);
+}
+
+fn case_pause(open: Open, dir: &Path) {
+    let [a, _] = tracks(dir, (RATE, RATE));
+    let mut rig = Rig::new(open, SpeedMode::Varispeed, 1.0, &a);
+    rig.play(10_000);
+    rig.send(Command::Pause);
+    rig.settle();
+    rig.note();
+    rig.send(Command::Play);
+    rig.play(usize::MAX);
+    let mut log = loaded(&a);
+    log.push((10_000, "StateChanged Paused".into()));
+    log.push((10_000, "StateChanged Playing".into()));
+    log.extend(ended(A, 1));
+    rig.check("pause", &input(1, A), &log);
+}
+
+fn case_join(open: Open, dir: &Path) {
+    let [a, b] = tracks(dir, (RATE, RATE));
+    let samples = [input(1, A), input(2, B)].concat();
+    let mut log = loaded(&a);
+    log.push(advanced(A, &b));
+    log.extend(ended(A + B, 2));
+    for steps in [Steps::Fixed, Steps::Random(11)] {
+        let mut rig = Rig::new(open, SpeedMode::Varispeed, 1.0, &a);
+        rig.steps = steps;
+        rig.next(&b);
+        rig.play(usize::MAX);
+        rig.check(&format!("join, {steps:?}"), &samples, &log);
+    }
+}
+
+fn case_seek_in_join(open: Open, dir: &Path) {
+    let [a, b] = tracks(dir, (RATE, RATE));
+    let (src_a, src_b) = (input(1, A), input(2, B));
+    let mut rig = Rig::new(open, SpeedMode::Varispeed, 1.0, &a);
+    rig.next(&b);
+    rig.play(90_000);
+    assert!(!rig.e.transitions.is_empty(), "not inside the join");
+    rig.send(Command::Seek(HALF));
+    rig.play(usize::MAX);
+    let from = RATE as usize / 2;
+    let samples = [frames(&src_a, 0..90_000), frames(&src_a, from..A), &src_b].concat();
+    let mark = 90_000 + A - from;
+    let mut log = loaded(&a);
+    log.push(seeked(90_000, HALF));
+    log.push(advanced(mark, &b));
+    log.extend(ended(mark + B, 2));
+    rig.check("seek in join", &samples, &log);
+}
+
+fn case_revoke(open: Open, dir: &Path) {
+    let [a, b] = tracks(dir, (RATE, RATE));
+    let mut rig = Rig::new(open, SpeedMode::Varispeed, 1.0, &a);
+    rig.next(&b);
+    rig.play(90_000);
+    assert!(!rig.e.transitions.is_empty(), "not inside the join");
+    rig.send(Command::PrefetchNext(None));
+    rig.play(usize::MAX);
+    let mut log = loaded(&a);
+    log.extend(ended(A, 1));
+    rig.check("revoke", &input(1, A), &log);
+}
+
+/// A revoke after the callback has taken frames of the successor: it stays.
+fn case_late_revoke(open: Open, dir: &Path) {
+    let [a, b] = tracks(dir, (RATE, RATE));
+    let mut rig = Rig::new(open, SpeedMode::Varispeed, 1.0, &a);
+    rig.next(&b);
+    rig.play(A - 100);
+    // Straight from the ring: the engine does not see the mark pass.
+    assert_eq!(rig.take(777), 777);
+    rig.clock = None;
+    rig.send(Command::PrefetchNext(None));
+    rig.play(usize::MAX);
+    let mut log = loaded(&a);
+    log.push(advanced(A - 100 + 777, &b));
+    log.extend(ended(A + B, 2));
+    rig.check("late revoke", &[input(1, A), input(2, B)].concat(), &log);
+}
+
+/// A name, the maker of decoders, the setting, the two tracks, the reference of their
+/// join and a rig that has the second one prefetched.
+type Case = fn(&str, Open, (SpeedMode, f32), [&Path; 2], &Want, Rig);
+
+/// Runs `case` for every setting and pair of rates that does not pass the audio unchanged.
+fn resampled(open: Open, dir: &Path, case: Case) {
+    for pair in PAIRS {
+        let [a, b] = tracks(dir, pair);
+        for (mode, speed) in SETTINGS {
+            let name = format!("{mode:?} {speed}, {pair:?}");
+            let join = want(
+                mode,
+                speed,
+                &[(&a, Duration::ZERO), (&b, Duration::ZERO)],
+                None,
+            );
+            let mut rig = Rig::new(open, mode, speed, &a);
+            rig.next(&b);
+            case(&name, open, (mode, speed), [&a, &b], &join, rig);
+        }
+    }
+}
+
+fn case_resampled_join(open: Open, dir: &Path) {
+    resampled(open, dir, |name, _, _, [a, b], join, mut rig| {
+        rig.play(usize::MAX);
+        let mut log = loaded(a);
+        log.push(advanced(join.marks[0], b));
+        log.extend(ended(join.frames(), 2));
+        rig.check(name, &join.samples, &log);
+    });
+}
+
+/// A seek to `pos` once `at` frames of the join were heard.
+fn seek_resampled(
+    name: &str,
+    (mode, speed): (SpeedMode, f32),
+    [a, b]: [&Path; 2],
+    join: &Want,
+    mut rig: Rig,
+    at: usize,
+    pos: Duration,
+) {
+    rig.play(at);
+    rig.send(Command::Seek(pos));
+    rig.play(usize::MAX);
+    let rest = want(mode, speed, &[(a, pos), (b, Duration::ZERO)], None);
+    let samples = [frames(&join.samples, 0..at), &rest.samples].concat();
+    let mut log = loaded(a);
+    log.push(seeked(at, pos));
+    log.push(advanced(at + rest.marks[0], b));
+    log.extend(ended(at + rest.frames(), 2));
+    rig.check(name, &samples, &log);
+}
+
+fn case_resampled_seek(open: Open, dir: &Path) {
+    resampled(open, dir, |name, _, setting, paths, join, rig| {
+        seek_resampled(name, setting, paths, join, rig, 10_000, SEC);
+    });
+}
+
+fn case_resampled_seek_in_join(open: Open, dir: &Path) {
+    resampled(open, dir, |name, _, setting, paths, join, mut rig| {
+        let at = join.marks[0] - 4000;
+        rig.play(at);
+        assert!(!rig.e.transitions.is_empty(), "{name}: not inside the join");
+        seek_resampled(name, setting, paths, join, rig, at, HALF);
+    });
+}
+
+fn case_resampled_revoke(open: Open, dir: &Path) {
+    resampled(
+        open,
+        dir,
+        |name, open, (mode, speed), [a, b], join, mut rig| {
+            let mark = join.marks[0];
+            let mut log = loaded(a);
+            log.extend(ended(mark, 1));
+            // Well inside the join, the ring holding all of A.
+            rig.play(mark - 1000);
+            rig.send(Command::PrefetchNext(None));
+            rig.play(usize::MAX);
+            rig.check(name, frames(&join.samples, 0..mark), &log);
+            // With the last frame of A not yet in the ring: a carried chain has switched
+            // to B by then, and that frame waits in `buf`.
+            let mut rig = Rig::new(open, mode, speed, a);
+            rig.next(b);
+            rig.play(mark - RING - 1);
+            rig.send(Command::PrefetchNext(None));
+            rig.play(usize::MAX);
+            rig.check(
+                &format!("{name}, early"),
+                frames(&join.samples, 0..mark),
+                &log,
+            );
+        },
+    );
+}
+
+fn case_tempo_change(open: Open, dir: &Path) {
+    let [a, _] = tracks(dir, (44100, 44100));
+    let mut rig = Rig::new(open, SpeedMode::Tempo, 1.5, &a);
+    rig.play(9_000);
+    rig.clock = None;
+    rig.send(Command::SetSpeed(1.25));
+    rig.play(usize::MAX);
+    let w = want(
+        SpeedMode::Tempo,
+        1.5,
+        &[(&a, Duration::ZERO)],
+        Some((9_000 + RING, 1.25)),
+    );
+    let mut log = loaded(&a);
+    log.extend(ended(w.frames(), 1));
+    rig.check("tempo change", &w.samples, &log);
+}
+
+/// In Varispeed a change of speed restarts from the position heard.
+fn case_varispeed_change(open: Open, dir: &Path) {
+    let [a, _] = tracks(dir, (44100, 44100));
+    let mut rig = Rig::new(open, SpeedMode::Varispeed, 1.5, &a);
+    rig.play(9_600);
+    rig.send(Command::SetSpeed(1.25));
+    rig.play(usize::MAX);
+    // 9,600 frames at 1.5 and 48 kHz.
+    let pos = Duration::from_millis(300);
+    let before = want(SpeedMode::Varispeed, 1.5, &[(&a, Duration::ZERO)], None);
+    let after = want(SpeedMode::Varispeed, 1.25, &[(&a, pos)], None);
+    let samples = [frames(&before.samples, 0..9_600), &after.samples].concat();
+    let mut log = loaded(&a);
+    log.push(seeked(9_600, pos));
+    log.extend(ended(9_600 + after.frames(), 1));
+    rig.check("varispeed change", &samples, &log);
+}
+
+/// Two Vorbis links of 1 s, at 44.1 and then 48 kHz; `None` without ffmpeg.
+fn chained_ogg() -> Option<PathBuf> {
+    crate::audio::decoder::fixtures::chained_fixture(
+        &[("libvorbis", 44100, "1"), ("libvorbis", 48000, "1")],
+        "chain.ogg",
+    )
+}
+
+fn case_chained(open: Open, _dir: &Path) {
+    let Some(path) = chained_ogg() else {
+        return;
+    };
+    let mut rig = Rig::new(open, SpeedMode::Varispeed, 1.0, &path);
+    rig.play(usize::MAX);
+    let w = want(SpeedMode::Varispeed, 1.0, &[(&path, Duration::ZERO)], None);
+    let mut log = loaded(&path);
+    log.extend(ended(w.frames(), 1));
+    rig.check("chained", &w.samples, &log);
+}
+
+/// From the second link back into the first, which opens the file again.
+fn case_chained_seek_back(open: Open, _dir: &Path) {
+    let Some(path) = chained_ogg() else {
+        return;
+    };
+    let pos = Duration::from_millis(200);
+    let mut rig = Rig::new(open, SpeedMode::Varispeed, 1.0, &path);
+    rig.play(60_000);
+    rig.send(Command::Seek(pos));
+    rig.play(usize::MAX);
+    let whole = want(SpeedMode::Varispeed, 1.0, &[(&path, Duration::ZERO)], None);
+    let rest = want(SpeedMode::Varispeed, 1.0, &[(&path, pos)], None);
+    let samples = [frames(&whole.samples, 0..60_000), &rest.samples].concat();
+    let mut log = loaded(&path);
+    log.push(seeked(60_000, pos));
+    log.extend(ended(60_000 + rest.frames(), 1));
+    rig.check("chained seek back", &samples, &log);
+}
+
+#[test]
+fn a_reference_at_speed_1_is_the_input() {
+    let dir = crate::config::test_dir("engine-base-reference");
+    let [a, _] = tracks(&dir, (RATE, RATE));
+    let w = want(SpeedMode::Varispeed, 1.0, &[(&a, Duration::ZERO)], None);
+    assert_eq!(w.samples.len(), A * 2);
+    assert!(w.samples == input(1, A), "the reference altered the input");
+}
+
+#[test]
+fn one_track() {
+    case_one_track(
+        Decoder::open,
+        &crate::config::test_dir("engine-base-one-track"),
+    );
+}
+
+#[test]
+fn a_seek_forward() {
+    case_seek(Decoder::open, &crate::config::test_dir("engine-base-seek"));
+}
+
+#[test]
+fn the_second_of_two_seeks_counts() {
+    case_two_seeks(
+        Decoder::open,
+        &crate::config::test_dir("engine-base-two-seeks"),
+    );
+}
+
+#[test]
+fn pause_and_resume() {
+    case_pause(Decoder::open, &crate::config::test_dir("engine-base-pause"));
+}
+
+#[test]
+fn a_join() {
+    case_join(Decoder::open, &crate::config::test_dir("engine-base-join"));
+}
+
+#[test]
+fn a_seek_inside_the_join() {
+    case_seek_in_join(
+        Decoder::open,
+        &crate::config::test_dir("engine-base-seek-in-join"),
+    );
+}
+
+#[test]
+fn a_revoke_before_the_mark() {
+    case_revoke(
+        Decoder::open,
+        &crate::config::test_dir("engine-base-revoke"),
+    );
+}
+
+#[test]
+fn a_late_revoke() {
+    case_late_revoke(
+        Decoder::open,
+        &crate::config::test_dir("engine-base-late-revoke"),
+    );
+}
+
+#[test]
+fn resampled_joins() {
+    case_resampled_join(
+        Decoder::open,
+        &crate::config::test_dir("engine-base-resampled-join"),
+    );
+}
+
+#[test]
+fn resampled_seeks() {
+    case_resampled_seek(
+        Decoder::open,
+        &crate::config::test_dir("engine-base-resampled-seek"),
+    );
+}
+
+#[test]
+fn resampled_seeks_inside_the_join() {
+    case_resampled_seek_in_join(
+        Decoder::open,
+        &crate::config::test_dir("engine-base-resampled-seek-in-join"),
+    );
+}
+
+#[test]
+fn resampled_revokes() {
+    case_resampled_revoke(
+        Decoder::open,
+        &crate::config::test_dir("engine-base-resampled-revoke"),
+    );
+}
+
+#[test]
+fn a_tempo_change_in_place() {
+    case_tempo_change(
+        Decoder::open,
+        &crate::config::test_dir("engine-base-tempo-change"),
+    );
+}
+
+#[test]
+fn a_varispeed_change() {
+    case_varispeed_change(
+        Decoder::open,
+        &crate::config::test_dir("engine-base-varispeed-change"),
+    );
+}
+
+#[test]
+fn a_chained_ogg() {
+    case_chained(
+        Decoder::open,
+        &crate::config::test_dir("engine-base-chained"),
+    );
+}
+
+#[test]
+fn a_seek_back_over_a_link() {
+    case_chained_seek_back(
+        Decoder::open,
+        &crate::config::test_dir("engine-base-chained-seek"),
+    );
+}
