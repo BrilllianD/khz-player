@@ -143,8 +143,19 @@ fn library_size(panel: Panel, saved: f32, pinned: bool) -> Panel {
     }
 }
 
+/// Keeps tooltips inside a window narrower than egui's tooltip width; the frame of a tooltip
+/// takes 4 points on each side.
+fn fit_tooltips(ctx: &egui::Context) {
+    let widest = egui::Spacing::default().tooltip_width;
+    let width = widest.min(ctx.content_rect().width() - 8.0);
+    if ctx.global_style().spacing.tooltip_width != width {
+        ctx.all_styles_mut(|s| s.spacing.tooltip_width = width);
+    }
+}
+
 pub fn show(app: &mut App, ui: &mut egui::Ui) {
     let ctx = ui.ctx().clone();
+    fit_tooltips(&ctx);
 
     let mut library_rect = None;
     let cap_id = Id::new("khz.library.cap");
@@ -3331,6 +3342,59 @@ mod tests {
         let found = dialog_texts(found, "Jump to file");
         assert!(!has(&found, "0"), "{found:?}");
         assert!(!has(&found, &long), "{found:?}");
+    }
+
+    #[test]
+    fn tooltips_fit_a_narrow_window() {
+        let long = "a very long invented title ".repeat(5).trim().to_owned();
+        let track = || {
+            let mut t = Track::from_path("/m/a.mp3".into());
+            t.title = Some(long.clone());
+            t
+        };
+        // In turn: widened, the tooltip takes its usual width again.
+        let (mut app, _ports) = strip_app(true, false, "window-narrow-tips-dl");
+        app.update_cfg(|c| c.library_view = LibraryView::TrackList);
+        app.library = vec![track()];
+        app.playlists[app.active].add(vec![track()]);
+        let ctx = themed(&mut app, vec2(1000.0, 706.0), 1.0);
+        for (width, jump) in [
+            (1000.0, false),
+            (400.0, false),
+            (400.0, true),
+            (1000.0, true),
+        ] {
+            let size = vec2(width, 706.0);
+            settle(&mut app, &ctx, size, vec![Event::PointerGone], SETTLED);
+            if jump {
+                app.open_jump();
+                settle(&mut app, &ctx, size, Vec::new(), SETTLED);
+            }
+            let texts = |app: &mut App, events, frames| {
+                let found = settle(app, &ctx, size, events, frames);
+                if jump {
+                    dialog_texts(found, "Jump to file")
+                } else {
+                    found
+                }
+            };
+            let rows = texts(&mut app, Vec::new(), 1);
+            // The library stands below or right of the playlist, so its row is the last.
+            let row = rows.iter().rfind(|(t, _)| t.contains(&long));
+            let at = row.unwrap_or_else(|| panic!("{width}, {jump}: {rows:?}")).1;
+            let to = pos2(at.left() + 20.0, at.center().y);
+            let found = texts(&mut app, vec![Event::PointerMoved(to)], 60);
+            let tip = found
+                .iter()
+                .find(|(t, r)| t.contains(&long) && r.height() > 1.5 * at.height())
+                .unwrap_or_else(|| panic!("{width}, {jump}: no tooltip in {found:?}"));
+            assert!(
+                tip.1.left() >= 0.0 && tip.1.right() <= width,
+                "{width}, {jump}: {:?}",
+                tip.1
+            );
+            assert_eq!(tip.1.width() > 400.0, width > 400.0, "{:?}", tip.1);
+        }
     }
 
     #[test]
