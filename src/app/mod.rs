@@ -710,12 +710,11 @@ impl App {
 
     /// Puts the absolute path on the clipboard and says so; false when it is not valid text.
     pub fn copy_path(&mut self, ctx: &egui::Context, path: &Path) -> bool {
-        let full = absolute(path);
-        let Some(text) = full.to_str() else {
+        let Some(text) = path_text(path) else {
             self.toast(PATH_NOT_TEXT);
             return false;
         };
-        ctx.copy_text(text.to_string());
+        ctx.copy_text(text);
         self.notice("Path copied");
         true
     }
@@ -1045,6 +1044,12 @@ fn absolute(path: &Path) -> PathBuf {
     std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
+/// The absolute form of `path` as the clipboard can hold it; `None` when it is not valid
+/// text.
+pub(crate) fn path_text(path: &Path) -> Option<String> {
+    absolute(path).into_os_string().into_string().ok()
+}
+
 /// Whether an opener that failed after `ran` is worth a message. A later failure is that
 /// of a file manager being closed.
 fn reports_exit(ran: Duration) -> bool {
@@ -1057,9 +1062,10 @@ fn run_opener(opener: &Path, target: &Target, fail: impl FnOnce(String)) {
     match target {
         Target::Folder(folder) => {
             use std::io::ErrorKind::{NotADirectory, NotFound};
-            match std::fs::metadata(folder) {
-                Ok(m) if m.is_dir() => {}
-                Ok(_) => return fail(FOLDER_MISSING.into()),
+            // Listed, not just looked up: a file manager shows nothing of a folder it
+            // cannot read.
+            match std::fs::read_dir(folder) {
+                Ok(_) => {}
                 Err(e) if matches!(e.kind(), NotFound | NotADirectory) => {
                     return fail(FOLDER_MISSING.into());
                 }
@@ -2051,19 +2057,45 @@ mod tests {
     }
 
     #[test]
+    fn open_folder_says_when_the_folder_cannot_be_listed() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // Root lists every folder, so there is nothing to check for it.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let (mut app, _ports) = App::for_test(Config::default(), None);
+        let closed = crate::config::test_dir("open-folder-unlisted").join("closed");
+        std::fs::create_dir(&closed).unwrap();
+        let mode = |m| std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(m));
+        // Reached but not read: the file manager could show nothing of it.
+        mode(0o111).unwrap();
+        app.link_opener = "true".into();
+        let mut said = None;
+        run_opener(&app.link_opener, &Target::Folder(closed.clone()), |m| {
+            said = Some(m)
+        });
+        mode(0o755).unwrap();
+        let said = said.expect("a folder that cannot be listed gives a message");
+        assert!(
+            said.starts_with("Cannot open the folder: ") && said.contains("os error"),
+            "{said}"
+        );
+    }
+
+    #[test]
     fn open_folder_is_silent_when_the_opener_succeeds_and_never_waits_for_it() {
         let (mut app, _ports) = App::for_test(Config::default(), None);
         let dir = crate::config::test_dir("open-folder-true");
-        app.link_opener = "true".into();
-        app.open_folder(&dir.join("a.mp3"));
+        // On this thread, so the opener has ended when the call returns.
+        let mut said = None;
+        run_opener(Path::new("true"), &Target::Folder(dir), |m| said = Some(m));
+        assert_eq!(said, None);
         app.link_opener = "sleep".into();
         let start = Instant::now();
         // As a link, "2" keeps "sleep" running: the call must not wait for it.
         app.open_link("2");
         assert!(start.elapsed() < Duration::from_secs(1));
-        std::thread::sleep(Duration::from_millis(300));
-        app.handle_opener();
-        assert!(app.ui.toasts.is_empty());
     }
 
     #[test]

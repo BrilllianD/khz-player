@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use egui::{Button, Id, Modal, RichText, TextStyle, TextWrapMode, WidgetText, vec2};
 
-use crate::app::{App, PATH_NOT_TEXT};
+use crate::app::{App, PATH_NOT_TEXT, path_text};
 use crate::library::{Track, format_duration};
 use crate::ui::{settings, widgets};
 
@@ -72,7 +72,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
             let text = if copied { "Copied" } else { "Copy path" };
             let button = Button::new(text).min_size(vec2(width, 0.0));
             copy = ui
-                .add_enabled(path.to_str().is_some(), button)
+                .add_enabled(path_text(&path).is_some(), button)
                 .on_disabled_hover_text(PATH_NOT_TEXT)
                 .clicked();
             if ui.button("Open folder").clicked() {

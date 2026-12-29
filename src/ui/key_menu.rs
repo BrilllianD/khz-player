@@ -466,7 +466,9 @@ mod tests {
         let home = (Modifiers::NONE, Key::Home);
         let end = (Modifiers::NONE, Key::End);
         // The entries: Play, Queue, File info, Copy path, Open folder, Remove.
-        let cases: [(&[(Modifiers, Key)], usize); 9] = [
+        let cases: [(&[(Modifiers, Key)], usize); 11] = [
+            (&[down, down, down], 3),
+            (&[up, up], 4),
             (&[down], 1),
             (&[tab], 1),
             (&[up], 5),
@@ -481,6 +483,13 @@ mod tests {
             for together in [false, true] {
                 for activate in [Key::Enter, Key::Space] {
                     let mut rig = Rig::on(5, 2);
+                    // "Open folder" needs a folder that exists and an opener that tells.
+                    let opener = (entry == 4).then(|| {
+                        let folder = crate::config::test_dir("walk-folder");
+                        rig.app.playlists[0].tracks[2].path = folder.join("a.mp3");
+                        let out = opener_probe::record(&mut rig.app, "walk-probe");
+                        (folder, out)
+                    });
                     rig.shift_f10();
                     let mut keys = walk.to_vec();
                     keys.push((Modifiers::NONE, activate));
@@ -500,9 +509,12 @@ mod tests {
                         !rig.copied.is_empty(),
                         rig.len() == 4,
                     ];
-                    // No walk ends on "Open folder", the fifth entry.
+                    // "Open folder", the fifth entry, shows only in what the opener got.
                     let want: [bool; 5] = std::array::from_fn(|i| [0, 1, 2, 3, 5][i] == entry);
                     assert_eq!(did, want, "{walk:?} {activate:?} together: {together}");
+                    if let Some((folder, out)) = opener {
+                        assert_eq!(opener_probe::opened(&mut rig.app, &out), folder);
+                    }
                 }
             }
         }
@@ -1071,10 +1083,17 @@ mod tests {
     #[test]
     fn menu_keys_are_readable() {
         let info = crate::shortcuts::key_of(Action::FileInfo);
-        for theme in Theme::test_palettes() {
+        let palettes = Theme::test_palettes();
+        // A menu of its own, opened in `theme`.
+        let open = |theme: &Theme| {
             let mut rig = Rig::on(5, 2);
             theme.apply(&rig.ctx);
-            rig.app.theme = theme;
+            rig.app.theme = theme.clone();
+            let found = rig.shift_f10();
+            (rig, found)
+        };
+        for (i, theme) in palettes.iter().enumerate() {
+            let (mut rig, found) = open(theme);
             let readable = |rig: &Rig, state: &str| {
                 let (name, ground) = colours(rig, "File info");
                 let (key, under) = colours(rig, &info);
@@ -1083,7 +1102,6 @@ mod tests {
                 assert!(ratio >= Theme::TEXT_CONTRAST, "{state}: {ratio}");
                 ground
             };
-            let found = rig.shift_f10();
             let rest = readable(&rig, "at rest");
             rig.rest_pointer(rect_of(&found, "File info").center());
             assert_ne!(readable(&rig, "hovered"), rest);
@@ -1091,6 +1109,15 @@ mod tests {
             rig.press(Key::ArrowDown);
             rig.press(Key::ArrowDown);
             assert_ne!(readable(&rig, "focused"), rest);
+
+            // The theme changes with the menu open: it looks as one opened in the new theme.
+            let next = &palettes[(i + 1) % palettes.len()];
+            let (mut rig, _) = open(theme);
+            next.apply(&rig.ctx);
+            rig.app.theme = next.clone();
+            rig.settle();
+            readable(&rig, "theme changed");
+            assert_eq!(colours(&rig, &info), colours(&open(next).0, &info));
         }
     }
 
