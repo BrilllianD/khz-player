@@ -1231,6 +1231,127 @@ mod tests {
         }
     }
 
+    #[test]
+    fn library_in_place_at_every_width() {
+        const HEIGHT: f32 = 706.0;
+        let mut down: Vec<f32> = (0..27).map(|i| 1400.0 - 20.0 * i as f32).collect();
+        down.extend((780..=860).rev().map(|w| w as f32));
+        down.extend((0..25).map(|i| 760.0 - 20.0 * i as f32));
+        // The window starts at 1400 and holds that width until it changes.
+        let mut widths = down[1..].to_vec();
+        widths.extend(down.iter().rev().skip(1));
+        widths.extend([819.0, 819.4, 819.5, 819.75, 820.0, 820.25, 1400.0]);
+
+        let states = (0..48).map(|i| {
+            let on = [i & 1 != 0, i & 2 != 0, i & 4 != 0];
+            (on, [None, Some(300.0), Some(700.0)][i / 8 % 3], 1 + i / 24)
+        });
+        for ([show_eq, show_playlist, show_library], library_w, zoom) in states {
+            let state = format!(
+                "eq {show_eq}, playlist {show_playlist}, library {show_library} \
+                 {library_w:?}, zoom {zoom}"
+            );
+            let mut cfg = Config {
+                show_eq,
+                show_playlist,
+                show_library,
+                ui_scale: zoom as f32,
+                ..Default::default()
+            };
+            cfg.window.library_w = library_w;
+            let (mut app, _ports) = App::for_test(cfg, None);
+            app.playlists = vec![list("A", 9)];
+            app.active = 0;
+            // An empty library paints a second "Rescan", under its hint.
+            app.library = vec![Track::from_path(PathBuf::from("/m/0.mp3"))];
+            let size = |w: f32| egui::vec2(w, HEIGHT) * zoom as f32;
+            let monitor = Some(egui::vec2(3000.0, 1600.0));
+            let (mut window, ctx) = FakeWindow::start(&mut app, monitor, Some(size(1400.0)));
+            settled(&mut app, &mut window, &ctx);
+            let now = Instant::now() + LATER;
+            let player_h = crate::ui::MAIN_H + if show_eq { crate::ui::EQ_H } else { 0.0 };
+
+            for &width in &widths {
+                let state = format!("{state}, width {width}");
+                let in_place = show_library && width.round() < 820.0;
+                let seen = show_playlist && !in_place;
+                window.px = size(width);
+                app.ui.playlist_focus = show_playlist;
+                app.ui.library_focus = false;
+                app.playlists[0].cursor = Some(4);
+                let before = format!("{:?}", app.cfg.window);
+                let up = key_press(egui::Key::ArrowUp, egui::Modifiers::NONE);
+                let found = window.frame(&mut app, &ctx, now, vec![up]);
+
+                let main = egui::PanelState::load(&ctx, egui::Id::new("main")).expect("the player");
+                let main_w = main.outer_rect.width();
+                if in_place || !show_library {
+                    assert!((main_w - width).abs() <= 0.6, "{state}: player {main_w}");
+                } else {
+                    assert!(main_w >= 560.0 - 0.6, "{state}: player {main_w}");
+                }
+                let rescan: Vec<f32> = found
+                    .iter()
+                    .filter(|(t, _)| t == "Rescan")
+                    .map(|(_, r)| r.top())
+                    .collect();
+                assert_eq!(
+                    rescan.len(),
+                    usize::from(show_library),
+                    "{state}: library painted"
+                );
+                if let Some(&top) = rescan.first() {
+                    let place = if in_place {
+                        top >= player_h
+                    } else {
+                        top < crate::ui::MAIN_H
+                    };
+                    assert!(place, "{state}: library at {top}");
+                }
+                assert_eq!(
+                    found.iter().any(|(t, _)| t == "LIST"),
+                    seen,
+                    "{state}: playlist painted"
+                );
+                assert_eq!(
+                    app.playlists[0].cursor,
+                    Some(if seen { 3 } else { 4 }),
+                    "{state}: cursor"
+                );
+                assert_eq!(
+                    (app.cfg.show_eq, app.cfg.show_playlist, app.cfg.show_library),
+                    (show_eq, show_playlist, show_library),
+                    "{state}: switches"
+                );
+                assert_eq!(
+                    app.cfg.window.library_w, library_w,
+                    "{state}: library width"
+                );
+                let after = format!("{:?}", app.cfg.window);
+                if in_place {
+                    assert_eq!(after, before, "{state}: saved window");
+                } else if !show_library && width.round() >= 560.0 {
+                    assert_eq!(
+                        app.cfg.window.w,
+                        Some(width.round()),
+                        "{state}: saved width"
+                    );
+                }
+            }
+
+            if show_library {
+                window.run(&mut app, &ctx, now);
+                let library =
+                    egui::PanelState::load(&ctx, egui::Id::new("library")).expect("the library");
+                assert_eq!(
+                    library.outer_rect.width().round(),
+                    library_w.unwrap_or(420.0_f32).min(840.0),
+                    "{state}: library after the sweep"
+                );
+            }
+        }
+    }
+
     /// A library saved at 600 points in a tiled window of 950 points at scale 2, settled: shown 390
     /// wide, which leaves the main panel 560.
     fn squeezed_library() -> (App, FakeWindow, egui::Context, Instant) {
