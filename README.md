@@ -220,7 +220,7 @@ keys to the player.
 
 - Double-click a track to play it; right-click for its menu.
 - A title too long for its row ends in "…". Rest the pointer on it to see it in full: in the
-  playlist the title, in the library the title above the album and path.
+  playlist the title, in the library the title above what the tooltip shows anyway.
 - "Copy path" and "Open folder" in a playlist row's menu, and in File info, act on that track: the
   first puts its full path on the clipboard, the second opens its folder in the file manager.
 - Double-click a library track (or right-click > Play now) to replace the active playlist with it and play it; right-click > Add to playlist appends it instead.
