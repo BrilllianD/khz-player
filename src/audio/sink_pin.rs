@@ -721,60 +721,308 @@ mod tests {
         fake.wait_for("second move", |w| w.moves > 1);
     }
 
-    fn pactl(args: &[&str]) -> String {
-        let out = process::Command::new("pactl")
-            .env("LC_ALL", "C")
-            .args(args)
-            .output()
-            .expect("run pactl");
-        assert!(out.status.success(), "pactl {args:?}: {out:?}");
-        String::from_utf8(out.stdout).expect("utf-8")
+    /// The commands of the live tests. They change sinks and defaults, so they
+    /// are reachable only through `Private`.
+    mod live {
+        use std::fs;
+        use std::path::PathBuf;
+        use std::process;
+        use std::thread;
+        use std::time::Duration;
+
+        use super::*;
+
+        /// Proof that the server is the private one; the only way to it.
+        pub(super) struct Private(());
+
+        /// What the environment says about the server. The paths are canonical,
+        /// so a link shows where it really leads.
+        struct Env {
+            /// `KHZ_PRIVATE_PULSE`.
+            flag: Option<String>,
+            /// `XDG_RUNTIME_DIR`.
+            runtime: Option<PathBuf>,
+            /// A variable points some connection elsewhere.
+            redirected: bool,
+            /// The socket the test's own connections use.
+            socket: Option<PathBuf>,
+        }
+
+        /// Why this is not the private session, or None. `ask` runs `pactl`, and
+        /// only once the environment has passed.
+        fn refusal(env: &Env, mut ask: impl FnMut(&[&str]) -> String) -> Option<&'static str> {
+            if env.flag.as_deref() != Some("1") {
+                return Some("KHZ_PRIVATE_PULSE is not 1");
+            }
+            if env.redirected {
+                return Some("a variable points to another server");
+            }
+            let runtime = match &env.runtime {
+                Some(dir) if !dir.starts_with("/run/user") => dir,
+                _ => return Some("XDG_RUNTIME_DIR is not a private directory"),
+            };
+            let socket = runtime.join("pulse/native");
+            if env.socket.as_ref() != Some(&socket) {
+                return Some("the socket is not in the private directory");
+            }
+            let info = ask(&["info"]);
+            let server = info.lines().find_map(|l| l.strip_prefix("Server String: "));
+            if server.map(Path::new) != Some(socket.as_path()) {
+                return Some("pactl talks to another server");
+            }
+            let list = ask(&["list", "short", "sinks"]);
+            let mut names: Vec<String> = sink_list(&list).into_iter().map(|(_, n)| n).collect();
+            names.sort();
+            if names != ["A", "B", "C"] {
+                return Some("the sinks are not A, B and C");
+            }
+            None
+        }
+
+        /// `(id, name)` of every sink of `list short sinks`.
+        fn sink_list(list: &str) -> Vec<(String, String)> {
+            list.lines()
+                .filter_map(|l| {
+                    let mut f = l.split('\t');
+                    Some((f.next()?.to_owned(), f.next()?.to_owned()))
+                })
+                .collect()
+        }
+
+        /// `pactl` itself. Private: everyone else goes through `Private`.
+        fn run(args: &[&str]) -> String {
+            let out = process::Command::new("pactl")
+                .env("LC_ALL", "C")
+                .args(args)
+                .output()
+                .expect("run pactl");
+            assert!(out.status.success(), "pactl {args:?}: {out:?}");
+            String::from_utf8(out.stdout).expect("utf-8")
+        }
+
+        impl Private {
+            /// Panics unless this is a private server with exactly the null
+            /// sinks A, B and C.
+            pub(super) fn enter() -> Private {
+                let canonical = |path: PathBuf| fs::canonicalize(path).ok();
+                let env = Env {
+                    flag: std::env::var("KHZ_PRIVATE_PULSE").ok(),
+                    runtime: std::env::var_os("XDG_RUNTIME_DIR").and_then(|d| canonical(d.into())),
+                    redirected: [
+                        "PULSE_SERVER",
+                        "PULSE_RUNTIME_PATH",
+                        "PIPEWIRE_REMOTE",
+                        "PIPEWIRE_RUNTIME_DIR",
+                    ]
+                    .iter()
+                    .any(|name| std::env::var_os(name).is_some()),
+                    socket: socket_path_from_env().and_then(canonical),
+                };
+                if let Some(why) = refusal(&env, run) {
+                    panic!("not a private session: {why}");
+                }
+                Private(())
+            }
+
+            pub(super) fn pactl(&self, args: &[&str]) -> String {
+                run(args)
+            }
+
+            fn sinks(&self) -> Vec<(String, String)> {
+                sink_list(&self.pactl(&["list", "short", "sinks"]))
+            }
+
+            /// The index of our newest stream and the name of its sink.
+            pub(super) fn our_stream(&self) -> (u32, String) {
+                let name = format!("application.name = \"cpal-pulseaudio-{}\"", process::id());
+                let (index, sink) = self
+                    .pactl(&["list", "sink-inputs"])
+                    .split("Sink Input #")
+                    .filter(|block| block.contains(&name))
+                    .map(|block| {
+                        let index: u32 = block
+                            .lines()
+                            .next()
+                            .and_then(|l| l.parse().ok())
+                            .expect("id");
+                        let sink = block.lines().find_map(|l| l.trim().strip_prefix("Sink: "));
+                        (index, sink.expect("sink").to_owned())
+                    })
+                    .max()
+                    .expect("our stream");
+                let sink = self.sinks().into_iter().find(|(id, _)| *id == sink);
+                (index, sink.map(|(_, name)| name).unwrap_or_default())
+            }
+
+            pub(super) fn default_to(&self, sink: &str) {
+                self.pactl(&["set-default-sink", sink]);
+            }
+
+            /// Our stream is on `want` a second after `step`.
+            pub(super) fn check(&self, step: &str, want: &str) {
+                thread::sleep(Duration::from_secs(1));
+                assert_eq!(self.our_stream().1, want, "after {step}");
+            }
+        }
+
+        #[test]
+        fn only_the_private_session() {
+            const SOCKET: &str = "/tmp/x/run/pulse/native";
+            const INFO: &[&str] = &["info"];
+            const SINKS: &[&str] = &["list", "short", "sinks"];
+
+            let good = || Env {
+                flag: Some("1".into()),
+                runtime: Some("/tmp/x/run".into()),
+                redirected: false,
+                socket: Some(SOCKET.into()),
+            };
+            let info = |server: &str| {
+                format!("Server Protocol Version: 35\nServer String: {server}\nCookie: 0:1\n")
+            };
+            let list = |names: &[&str]| -> String {
+                names
+                    .iter()
+                    .enumerate()
+                    .map(|(i, name)| {
+                        let id = 50 + i;
+                        format!("{id}\t{name}\tPipeWire\tfloat32le 2ch 48000Hz\tRUNNING\n")
+                    })
+                    .collect()
+            };
+            // The commands asked, for an environment and the server's answers.
+            let look = |env: &Env, info: &str, list: &str| {
+                let mut asked: Vec<Vec<String>> = Vec::new();
+                let why = refusal(env, |args| {
+                    asked.push(args.iter().map(|a| a.to_string()).collect());
+                    if args == INFO { info } else { list }.to_owned()
+                });
+                (why, asked)
+            };
+            let right_info = info(SOCKET);
+            let right_list = list(&["A", "B", "C"]);
+
+            let flag = "KHZ_PRIVATE_PULSE is not 1";
+            let dir = "XDG_RUNTIME_DIR is not a private directory";
+            let socket = "the socket is not in the private directory";
+            let environments = [
+                (
+                    "flag missing",
+                    Env {
+                        flag: None,
+                        ..good()
+                    },
+                    flag,
+                ),
+                (
+                    "flag empty",
+                    Env {
+                        flag: Some(String::new()),
+                        ..good()
+                    },
+                    flag,
+                ),
+                (
+                    "flag 0",
+                    Env {
+                        flag: Some("0".into()),
+                        ..good()
+                    },
+                    flag,
+                ),
+                (
+                    "no runtime directory",
+                    Env {
+                        runtime: None,
+                        ..good()
+                    },
+                    dir,
+                ),
+                (
+                    "the user's runtime directory",
+                    Env {
+                        runtime: Some("/run/user/1000".into()),
+                        socket: Some("/run/user/1000/pulse/native".into()),
+                        ..good()
+                    },
+                    dir,
+                ),
+                (
+                    "inside the user's runtime directory",
+                    Env {
+                        runtime: Some("/run/user/1000/x".into()),
+                        socket: Some("/run/user/1000/x/pulse/native".into()),
+                        ..good()
+                    },
+                    dir,
+                ),
+                (
+                    "redirected",
+                    Env {
+                        redirected: true,
+                        ..good()
+                    },
+                    "a variable points to another server",
+                ),
+                (
+                    "no socket",
+                    Env {
+                        socket: None,
+                        ..good()
+                    },
+                    socket,
+                ),
+                (
+                    "a link out of the directory",
+                    Env {
+                        socket: Some("/run/user/1000/pulse/native".into()),
+                        ..good()
+                    },
+                    socket,
+                ),
+            ];
+            for (name, env, why) in environments {
+                let got = look(&env, &right_info, &right_list);
+                assert_eq!(got, (Some(why), Vec::new()), "{name}");
+            }
+
+            let servers = [
+                ("the user's server", info("/run/user/1000/pulse/native")),
+                ("a longer name", info("/tmp/x/run2/pulse/native")),
+                ("no server string", "Cookie: 0:1\n".to_owned()),
+            ];
+            for (name, answer) in servers {
+                let (why, asked) = look(&good(), &answer, &right_list);
+                assert_eq!(why, Some("pactl talks to another server"), "{name}");
+                assert_eq!(asked, [INFO], "{name}");
+            }
+
+            let sinks: [&[&str]; 5] = [
+                &["A", "B"],
+                &["A", "B", "C", "D"],
+                &["alsa_output.pci-0000_00_1f.3.analog-stereo"],
+                &[],
+                &["A", "A", "B", "C"],
+            ];
+            for names in sinks {
+                let (why, asked) = look(&good(), &right_info, &list(names));
+                assert_eq!(why, Some("the sinks are not A, B and C"), "{names:?}");
+                assert_eq!(asked, [INFO, SINKS], "{names:?}");
+            }
+
+            for names in [["A", "B", "C"], ["C", "A", "B"]] {
+                let (why, asked) = look(&good(), &right_info, &list(&names));
+                assert_eq!(why, None, "{names:?}");
+                assert_eq!(asked, [INFO, SINKS], "{names:?}");
+            }
+        }
     }
 
-    /// `(id, name)` of every sink.
-    fn sinks() -> Vec<(String, String)> {
-        pactl(&["list", "short", "sinks"])
-            .lines()
-            .filter_map(|l| {
-                let mut f = l.split('\t');
-                Some((f.next()?.to_owned(), f.next()?.to_owned()))
-            })
-            .collect()
-    }
-
-    /// The index of our newest stream and the name of its sink.
-    fn our_stream() -> (u32, String) {
-        let name = format!("application.name = \"cpal-pulseaudio-{}\"", process::id());
-        let (index, sink) = pactl(&["list", "sink-inputs"])
-            .split("Sink Input #")
-            .filter(|block| block.contains(&name))
-            .map(|block| {
-                let index: u32 = block
-                    .lines()
-                    .next()
-                    .and_then(|l| l.parse().ok())
-                    .expect("id");
-                let sink = block.lines().find_map(|l| l.trim().strip_prefix("Sink: "));
-                (index, sink.expect("sink").to_owned())
-            })
-            .max()
-            .expect("our stream");
-        let sink = sinks().into_iter().find(|(id, _)| *id == sink);
-        (index, sink.map(|(_, name)| name).unwrap_or_default())
-    }
-
-    fn check(step: &str, want: &str) {
-        thread::sleep(Duration::from_secs(1));
-        assert_eq!(our_stream().1, want, "after {step}");
-    }
+    use live::Private;
 
     fn open_output(device: Option<&str>) -> OutputParts {
         let shared = Arc::new(Shared::new(0.8, 0.0));
         output::open(shared, egui::Context::default(), device).expect("open")
-    }
-
-    fn default_to(sink: &str) {
-        pactl(&["set-default-sink", sink]);
     }
 
     /// Changes sinks and defaults: it refuses to run against anything but a
@@ -782,49 +1030,42 @@ mod tests {
     #[test]
     #[ignore = "needs a private pulse server"]
     fn named_output_stays() {
-        assert_eq!(
-            std::env::var("KHZ_PRIVATE_PULSE").as_deref(),
-            Ok("1"),
-            "not a private session"
-        );
-        let mut names: Vec<String> = sinks().into_iter().map(|(_, name)| name).collect();
-        names.sort();
-        assert_eq!(names, ["A", "B", "C"], "not a private session");
+        let server = Private::enter();
         assert_eq!(cpal::default_host().id(), cpal::HostId::PulseAudio);
 
-        default_to("A");
+        server.default_to("A");
         let out = open_output(Some("pulseaudio:A"));
-        check("open", "A");
+        server.check("open", "A");
         for sink in ["B", "C", "A", "B"] {
-            default_to(sink);
-            check(&format!("default {sink}"), "A");
+            server.default_to(sink);
+            server.check(&format!("default {sink}"), "A");
         }
-        pactl(&["move-sink-input", &our_stream().0.to_string(), "C"]);
-        check("mixer move to C", "C");
+        server.pactl(&["move-sink-input", &server.our_stream().0.to_string(), "C"]);
+        server.check("mixer move to C", "C");
         for sink in ["A", "B"] {
-            default_to(sink);
-            check(&format!("mixer move, default {sink}"), "C");
+            server.default_to(sink);
+            server.check(&format!("mixer move, default {sink}"), "C");
         }
 
         output::retire(out.output);
         let out = open_output(Some("pulseaudio:A"));
-        check("reopen", "A");
-        let modules = pactl(&["list", "short", "modules"]);
+        server.check("reopen", "A");
+        let modules = server.pactl(&["list", "short", "modules"]);
         let module = modules
             .lines()
             .find(|l| l.split_whitespace().any(|word| word == "sink_name=A"))
             .and_then(|l| l.split('\t').next())
             .expect("the module of A");
-        pactl(&["unload-module", module]);
-        check("unload A", "B");
+        server.pactl(&["unload-module", module]);
+        server.check("unload A", "B");
         output::retire(out.output);
-        pactl(&["load-module", "module-null-sink", "sink_name=A"]);
+        server.pactl(&["load-module", "module-null-sink", "sink_name=A"]);
 
-        default_to("A");
+        server.default_to("A");
         let out = open_output(None);
-        check("system default, open", "A");
-        default_to("B");
-        check("system default, default B", "B");
+        server.check("system default, open", "A");
+        server.default_to("B");
+        server.check("system default, default B", "B");
         output::retire(out.output);
     }
 }
