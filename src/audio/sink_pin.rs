@@ -1051,12 +1051,16 @@ mod tests {
             server.default_to(sink);
             server.check(&format!("default {sink}"), "A");
         }
-        server.pactl(&["move-sink-input", &server.our_stream().0.to_string(), "C"]);
+        // The mixer stays connected: a busy server can lose the move of a
+        // client that leaves at once, as `pactl` does.
+        let mut mixer = Mover::connect(&server);
+        mixer.move_to(server.our_stream().0, "C");
         server.check("mixer move to C", "C");
         for sink in ["A", "B"] {
             server.default_to(sink);
             server.check(&format!("mixer move, default {sink}"), "C");
         }
+        drop(mixer);
 
         output::retire(out.output);
         let out = open_output(Some("pulseaudio:A"));

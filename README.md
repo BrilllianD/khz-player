@@ -19,9 +19,11 @@ A Winamp-classic style music player for Linux, written in Rust.
 - ReplayGain (track, album or auto) with preamp and a gain for untagged tracks; peaks are never clipped (a track without a peak tag is never boosted above unity).
 - Output device choice (Settings, Audio): any PulseAudio sink, or the system default.
   A named device keeps the sound when the system default changes. A mixer move can be undone if its target
-  becomes the default within half a second before or after the move. Video sound is mpv's own
-  stream: it follows the default while the named device is the default;
-  `wpctl settings --save linking.follow-default-target false` stops that for all programs.
+  becomes the default within half a second before or after the move. In tests on one busy computer
+  with silent null sinks, PipeWire lost some moves made by a single `pactl move-sink-input`; if a
+  move does not hold, repeat it. Video sound is mpv's own stream: it follows the default while the
+  named device is the default; `wpctl settings --save linking.follow-default-target false` stops
+  that for all programs.
 - MPRIS, so media keys and desktop widgets can control it, with cover art.
 - File info dialog (Alt+3 or right-click): tags, format, ReplayGain and cover, with buttons to
   copy the path and to open the folder.
