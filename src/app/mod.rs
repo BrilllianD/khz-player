@@ -802,6 +802,12 @@ impl App {
                 self.cfg.show_eq = !self.cfg.show_eq;
                 self.resize_window(ctx);
             }
+            // The library stands where the playlist would show: closing it shows the list.
+            Action::TogglePlaylist if self.library_in_place(ctx) => {
+                self.cfg.show_library = false;
+                self.cfg.show_playlist = true;
+                self.resize_window(ctx);
+            }
             Action::TogglePlaylist => {
                 self.cfg.show_playlist = !self.cfg.show_playlist;
                 if !self.cfg.show_playlist {
@@ -979,7 +985,13 @@ impl App {
 
     /// The window size to ask for, in points.
     fn target_size(&self) -> egui::Vec2 {
-        self.fit_monitor(window_size(&self.cfg))
+        let mut size = window_size(&self.cfg);
+        // A window the monitor keeps narrow gets the height to show the library below the player.
+        let width = self.fit_monitor(size).x;
+        if ui::library_in_place(&self.cfg, egui::vec2(width, f32::INFINITY)) {
+            size.y = size.y.max(ui::in_place_h(&self.cfg));
+        }
+        self.fit_monitor(size)
     }
 
     /// The minimum window size to ask for, in points.

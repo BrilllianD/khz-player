@@ -154,7 +154,11 @@ impl App {
     pub(crate) fn window_too_small(&self, ctx: &egui::Context) -> bool {
         // The same 2 points of tolerance as `zoom_settled`.
         let room = ctx.content_rect().size() + egui::Vec2::splat(2.0);
-        let need = needed_size(&self.cfg);
+        let mut need = needed_size(&self.cfg);
+        // In the playlist's place the library needs no width beside the player.
+        if !self.cfg.show_playlist && self.library_in_place(ctx) {
+            need.x = ui::MAIN_W;
+        }
         zoom(&self.cfg) > 1.0 && (room.x < need.x || room.y < need.y)
     }
 
@@ -523,13 +527,14 @@ mod tests {
     }
 
     impl FakeWindow {
+        /// One frame; every text it painted, with the rect of its glyphs.
         fn frame(
             &mut self,
             app: &mut App,
             ctx: &egui::Context,
             now: Instant,
             events: Vec<egui::Event>,
-        ) {
+        ) -> Vec<(String, egui::Rect)> {
             let zoom = ctx.zoom_factor();
             let mut input = egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, self.px / zoom)),
@@ -559,7 +564,9 @@ mod tests {
                     _ => {}
                 }
             }
+            let painted = crate::ui::painted_texts(&out);
             out.drop_without_applying_deltas();
+            painted
         }
 
         /// Enough frames for a zoom change to reach the window, all at `now`.
@@ -1020,7 +1027,7 @@ mod tests {
         let (mut app, _ports) = App::for_test(Config::default(), None);
         let ctx = egui::Context::default();
         let need = crate::app::needed_size(&app.cfg);
-        let mut small = |size: egui::Vec2, scale: f32| {
+        let small_app = |app: &mut App, size: egui::Vec2, scale: f32| {
             app.cfg.ui_scale = scale;
             let input = egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
@@ -1031,10 +1038,197 @@ mod tests {
                 .drop_without_applying_deltas();
             out
         };
+        let mut small = |size, scale| small_app(&mut app, size, scale);
         assert!(!small(egui::vec2(200.0, 100.0), 1.0), "made small by hand");
         assert!(!small(need - egui::vec2(2.0, 2.0), 1.5));
         assert!(small(need - egui::vec2(3.0, 0.0), 1.5));
         assert!(small(need - egui::vec2(0.0, 3.0), 1.5));
+
+        // The library in the playlist's place: only the playlist, if on, still needs width.
+        app.cfg.show_library = true;
+        let narrow = egui::vec2(700.0, crate::ui::in_place_h(&app.cfg));
+        for (show_playlist, too_small) in [(false, false), (true, true)] {
+            app.cfg.show_playlist = show_playlist;
+            assert_eq!(
+                small_app(&mut app, narrow, 1.5),
+                too_small,
+                "playlist shown: {show_playlist}"
+            );
+        }
+    }
+
+    /// Settles a window after a request, which waits on the real clock. The frames at `now` come
+    /// first: past the deadline at once, the settle would end at the old size and save it.
+    fn settled(app: &mut App, window: &mut FakeWindow, ctx: &egui::Context) {
+        let now = Instant::now();
+        window.run(app, ctx, now);
+        window.run(app, ctx, now + LATER);
+        assert!(!app.window_settling());
+    }
+
+    /// A tiled window of `size`, which ignores size requests, settled, and the saved sizes set.
+    fn tiled(
+        show_playlist: bool,
+        show_library: bool,
+        size: egui::Vec2,
+    ) -> (App, FakeWindow, egui::Context) {
+        let cfg = Config {
+            show_playlist,
+            show_library,
+            ..config_with_saved_window()
+        };
+        let (mut app, _ports) = App::for_test(cfg, None);
+        let monitor = Some(egui::vec2(1920.0, 1080.0));
+        let (mut window, ctx) = FakeWindow::start(&mut app, monitor, Some(size));
+        settled(&mut app, &mut window, &ctx);
+        (app, window, ctx)
+    }
+
+    /// Whether the playlist and the library are painted.
+    fn painted_panels(app: &mut App, window: &mut FakeWindow, ctx: &egui::Context) -> (bool, bool) {
+        let found = window.frame(app, ctx, Instant::now(), Vec::new());
+        let has = |text: &str| found.iter().any(|(t, _)| t == text);
+        (has("LIST"), has("Rescan"))
+    }
+
+    #[test]
+    fn switches_act_on_what_is_on_the_screen() {
+        use crate::shortcuts::Action::{
+            FocusLibrarySearch as Search, ToggleLibrary as Lib, TogglePlaylist as Pl,
+        };
+        let h = crate::ui::in_place_h(&Config::default());
+        let wide = egui::vec2(1000.0, h);
+        let narrow = egui::vec2(400.0, h);
+        let low = egui::vec2(400.0, h - 1.0);
+        let t = true;
+        let f = false;
+        // Window, (playlist, library) at the start, switches, flags after, painted after.
+        let rows: &[(_, _, &[_], _, _)] = &[
+            (wide, (t, t), &[Pl], (f, t), (f, t)),
+            (wide, (t, t), &[Lib], (t, f), (t, f)),
+            (wide, (t, f), &[Pl], (f, f), (f, f)),
+            (wide, (f, t), &[Lib], (f, f), (f, f)),
+            (narrow, (t, t), &[Pl], (t, f), (t, f)),
+            (narrow, (t, t), &[Lib], (t, f), (t, f)),
+            (narrow, (f, t), &[Pl], (t, f), (t, f)),
+            (narrow, (f, t), &[Lib], (f, f), (f, f)),
+            (narrow, (t, f), &[Pl], (f, f), (f, f)),
+            (narrow, (f, f), &[Pl], (t, f), (t, f)),
+            (narrow, (t, f), &[Lib], (t, t), (f, t)),
+            (narrow, (t, f), &[Search], (t, t), (f, t)),
+            (narrow, (t, t), &[Pl, Pl], (f, f), (f, f)),
+            (low, (t, t), &[Pl], (f, t), (f, t)),
+            (low, (t, t), &[Lib], (t, f), (t, f)),
+        ];
+        for &(size, start, switches, flags, painted) in rows {
+            let state = format!("{size:?}, {start:?}, {switches:?}");
+            let (mut app, mut window, ctx) = tiled(start.0, start.1, size);
+            let saved = format!("{:?}", app.cfg.window);
+            for &a in switches {
+                app.dispatch(&ctx, a);
+                settled(&mut app, &mut window, &ctx);
+            }
+            assert_eq!(
+                (app.cfg.show_playlist, app.cfg.show_library),
+                flags,
+                "{state}"
+            );
+            assert_eq!(
+                painted_panels(&mut app, &mut window, &ctx),
+                painted,
+                "{state}"
+            );
+            assert_eq!(format!("{:?}", app.cfg.window), saved, "{state}");
+        }
+    }
+
+    #[test]
+    fn a_switch_while_the_window_settles_goes_by_its_size() {
+        let h = crate::ui::in_place_h(&Config::default());
+        let (mut app, mut window, ctx) = tiled(true, true, egui::vec2(1000.0, h));
+        app.dispatch(&ctx, crate::shortcuts::Action::ToggleEq);
+        window.px.x = 400.0;
+        window.frame(&mut app, &ctx, Instant::now(), Vec::new());
+        assert!(app.window_settling());
+        app.dispatch(&ctx, crate::shortcuts::Action::TogglePlaylist);
+        assert_eq!((app.cfg.show_playlist, app.cfg.show_library), (true, false));
+    }
+
+    #[test]
+    fn closing_the_library_in_place_gives_the_keys_back() {
+        let h = crate::ui::in_place_h(&Config::default());
+        let narrow = egui::vec2(400.0, h);
+
+        // The playlist keeps its focus under the library.
+        let (mut app, mut window, ctx) = tiled(true, false, narrow);
+        app.ui.playlist_focus = true;
+        for _ in 0..2 {
+            app.dispatch(&ctx, crate::shortcuts::Action::ToggleLibrary);
+            settled(&mut app, &mut window, &ctx);
+        }
+        assert!(!app.cfg.show_library && app.ui.playlist_focus);
+
+        // PL clicked while the search field has the keyboard.
+        let (mut app, mut window, ctx) = tiled(true, false, narrow);
+        app.dispatch(&ctx, crate::shortcuts::Action::FocusLibrarySearch);
+        settled(&mut app, &mut window, &ctx);
+        assert!(app.ui.library_focus && ctx.egui_wants_keyboard_input());
+        let found = window.frame(&mut app, &ctx, Instant::now(), Vec::new());
+        let pl = found
+            .iter()
+            .find(|(t, _)| t == "PL")
+            .expect("PL")
+            .1
+            .center();
+        let button = |pressed| egui::Event::PointerButton {
+            pos: pl,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        for events in [
+            vec![egui::Event::PointerMoved(pl)],
+            vec![button(true)],
+            vec![button(false)],
+        ] {
+            window.frame(&mut app, &ctx, Instant::now(), events);
+        }
+        settled(&mut app, &mut window, &ctx);
+        assert!(!app.cfg.show_library && !app.ui.library_focus);
+        assert!(!ctx.egui_wants_keyboard_input());
+        let shuffle = app.cfg.shuffle;
+        let key = key_press(egui::Key::S, egui::Modifiers::NONE);
+        window.frame(&mut app, &ctx, Instant::now(), vec![key]);
+        assert_ne!(app.cfg.shuffle, shuffle);
+    }
+
+    #[test]
+    fn a_narrow_monitor_gets_the_height_for_the_library() {
+        let in_place_h = crate::ui::in_place_h(&Config::default());
+        // Monitor, playlist on, the window after the library opens, in place.
+        for (monitor, show_playlist, size, in_place) in [
+            ((1920.0, 1080.0), true, Some((980.0, 734.0)), false),
+            ((768.0, 1366.0), false, Some((768.0, in_place_h)), true),
+            ((768.0, 380.0), false, Some((768.0, 380.0)), false),
+        ] {
+            let state = format!("{monitor:?}");
+            let mut cfg = Config {
+                show_playlist,
+                ..Default::default()
+            };
+            cfg.window.h = Some(734.0);
+            let (mut app, _ports) = App::for_test(cfg, None);
+            let monitor = Some(egui::Vec2::from(monitor));
+            let (mut window, ctx) = FakeWindow::start(&mut app, monitor, None);
+            settled(&mut app, &mut window, &ctx);
+            app.dispatch(&ctx, crate::shortcuts::Action::ToggleLibrary);
+            settled(&mut app, &mut window, &ctx);
+            assert_eq!(Some(window.px.into()), size, "{state}");
+            assert_eq!(app.library_in_place(&ctx), in_place, "{state}");
+            app.dispatch(&ctx, crate::shortcuts::Action::ToggleLibrary);
+            settled(&mut app, &mut window, &ctx);
+            assert_eq!(app.cfg.window.h, Some(734.0), "{state}");
+        }
     }
 
     /// A library saved at 600 points in a tiled window of 950 points at scale 2, settled: shown 390

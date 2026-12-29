@@ -180,7 +180,7 @@ only the Arch package, with no Docker, from a dirty or untagged tree.
 | `Ctrl+S` | Start / cancel the sleep timer (fades out over 10 s, then pauses) |
 | `Ctrl+D` | Double size (toggle) |
 | `Ctrl+0` | Interface scale back to 1, double size off |
-| `Alt+G` / `Alt+E` / `Alt+L` | Show or hide equalizer / playlist / library |
+| `Alt+G` / `Alt+E` / `Alt+L` | Show or hide equalizer / playlist / library (while the library stands in the playlist's place, `Alt+E` closes it to show the playlist) |
 | `Alt+V` | Raise the video window |
 | `Alt+3` | File info of the cursor track (or the playing one) |
 | `F1` | About window: version, licence, tool versions and the main keys |

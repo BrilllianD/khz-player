@@ -391,7 +391,9 @@ pub fn show(app: &mut App, ui: &mut Ui) {
             {
                 toggle_actions.push(Action::ToggleLibrary);
             }
-            if widgets::led_toggle(ui, app.cfg.show_playlist, "PL", &theme)
+            // Off while the library stands where the playlist would show.
+            let playlist = app.cfg.show_playlist && !app.library_in_place(ui.ctx());
+            if widgets::led_toggle(ui, playlist, "PL", &theme)
                 .on_hover_text(hint("Playlist", Action::TogglePlaylist))
                 .clicked()
             {

@@ -795,6 +795,49 @@ mod tests {
         found.iter().any(|(t, _)| t == text)
     }
 
+    /// The fill of the light of the PL switch in a window `width` points wide.
+    fn pl_light(width: f32, show_playlist: bool, show_library: bool) -> egui::Color32 {
+        let (mut app, _ports) = strip_app(show_library, false, "ui-pl-light");
+        app.update_cfg(|c| c.show_playlist = show_playlist);
+        let size = vec2(width, in_place_h(&app.cfg));
+        let ctx = themed(&mut app, size, 1.0);
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+            ..Default::default()
+        };
+        let out = ctx.run_ui(input, |ui| show(&mut app, ui));
+        let label = painted_texts(&out)
+            .into_iter()
+            .find(|(t, _)| t == "PL")
+            .expect("PL")
+            .1;
+        let light = out
+            .shapes
+            .iter()
+            .find_map(|c| match &c.shape {
+                egui::Shape::Rect(r)
+                    if r.rect.size() == vec2(5.0, 5.0)
+                        && (0.0..12.0).contains(&(label.left() - r.rect.right()))
+                        && (r.rect.center().y - label.center().y).abs() < 4.0 =>
+                {
+                    Some(r.fill)
+                }
+                _ => None,
+            })
+            .expect("the light of PL");
+        out.drop_without_applying_deltas();
+        light
+    }
+
+    #[test]
+    fn pl_light_is_off_while_the_library_stands_in_its_place() {
+        let off = pl_light(400.0, false, false);
+        let on = pl_light(400.0, true, false);
+        assert_ne!(on, off);
+        assert_eq!(pl_light(400.0, true, true), off, "in place");
+        assert_eq!(pl_light(1000.0, true, true), on, "beside");
+    }
+
     /// The painted shapes of the time readout, its texts (the state glyph) aside.
     fn lcd(app: &mut App, ctx: &egui::Context, size: Vec2) -> Vec<String> {
         let digits = Rect::from_min_size(egui::pos2(8.0, 26.0), vec2(180.0, 60.0));
