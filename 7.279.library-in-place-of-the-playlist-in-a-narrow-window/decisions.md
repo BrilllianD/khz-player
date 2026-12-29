@@ -14,3 +14,11 @@ why: Opening the library in a floating window passes through in-place frames; cl
 evidence: measured: trial, focus kept after a floating window widened, keys never reached the hidden list
 result: open
 
+## 2026-12-29T14:41:00Z — Bronnikov Aleksandr
+
+phase: -
+decision: The library is drawn under one fixed egui id in both places
+why: Otherwise the focused search field changes its id at 820 points, loses focus, and typed letters act as shortcuts
+evidence: measured: trial, typing went on across the limit both ways
+result: open
+
