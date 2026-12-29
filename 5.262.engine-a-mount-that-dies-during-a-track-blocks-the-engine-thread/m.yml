@@ -1,4 +1,4 @@
-status: doing
+status: done
 tags:
 - bug
 - audio
@@ -11,3 +11,4 @@ related:
 - '234'
 - '290'
 type: bug
+closed: 2026-12-29T20:26:01Z

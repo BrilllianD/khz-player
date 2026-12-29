@@ -161,3 +161,7 @@ new5 load 8.09>8.84: audible 0.02-64.17 s; recorded 64.2 s; 1 gaps, 1045.8 ms; (
 
 Decision on the finding: accepted. A revoke that meets a late first read of the successor ends the predecessor with its own drained tail, by the drain that existed before; same length, no baseline value changed.
 
+## 2026-12-29T20:26:01Z — Bronnikov Aleksandr
+
+Fixed in bbf55fd, 3f2781d, 3099f3a, a6ea66d, merged to main. A file that stops answering no longer blocks the engine: Stop, Pause and another pick act at once, and after 10 s without an answer the player stops and says so. Limits: while paused, or while no audio output opens, the report about a gapless successor waits. A real network mount was not tried.
+
