@@ -49,3 +49,7 @@ Rounds 0 to 6 hold 3 of the 29 losses, rounds 7 to 14 hold 26. Series 0 was the 
 
 Result 1 of the plan: the pin is cleared. The connection that leaves at once loses the move. An earlier series is not counted: its reader of `target.object` was faulty under load; its counts give the same result. The cause inside pipewire-pulse is inferred, not measured; one machine, null sinks only.
 
+## 2026-12-29T22:09:25Z — Bronnikov Aleksandr
+
+Closed with result 1: kHz is not at fault. Commits fb026b8, 0843875, 6b3a958, 85360ef. A move made by a connection that leaves at once, as `pactl` does, can be lost on a busy computer; the README says to repeat it. With a connection that stays open the live test lost 0 of 60 moves under load. The live test still fails under load at a later step, `system default, open` (25 of 60, older than this work): task 294. Details: /mem/projects/khz-player/notes/one-shot-pulse-moves.md. Reviewer and second review: approved, no open findings.
+
