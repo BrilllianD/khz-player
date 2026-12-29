@@ -132,6 +132,13 @@ impl Track {
     }
 }
 
+/// How often a file was played. `last_played` is in unix seconds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PlayStat {
+    pub plays: u32,
+    pub last_played: i64,
+}
+
 /// Library grouping and sort key: trimmed, lowercase.
 pub fn group_key(s: &str) -> String {
     s.trim().to_lowercase()

@@ -280,6 +280,10 @@ unchecked, only the audio is downloaded, in the site's own codec (no transcode).
 | `~/.local/share/khz-player/library.db` | Library, playlists, per-track AUTO presets |
 | `~/.cache/khz-player/art` | Embedded cover cache (Settings > Library > Clear cover cache) |
 
+A newer version may upgrade `library.db` at its first start, after which older versions refuse
+it (0.8 upgrades the file of 0.7). To be able to go back, copy `library.db`, and
+`library.db-wal` if there is one, while the player is closed and before the update.
+
 The three directories follow `XDG_CONFIG_HOME`, `XDG_DATA_HOME` and `XDG_CACHE_HOME` when set.
 
 A pre-rename `~/.config/rmp` or `~/.local/share/rmp` is moved to the new

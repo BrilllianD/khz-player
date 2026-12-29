@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use rusqlite::types::ValueRef;
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
 
-use super::{Meta, ReplayGain, Track, tags};
+use super::{Meta, PlayStat, ReplayGain, Track, tags};
 use crate::playlist::Playlist;
 
 const SCHEMA_V1: &str = "
@@ -108,17 +108,18 @@ fn enable_wal(conn: &Connection) -> rusqlite::Result<()> {
     result
 }
 
-const SCHEMA_VERSION: i64 = 7;
+const SCHEMA_VERSION: i64 = 8;
 
 type StepBody = fn(&Connection) -> rusqlite::Result<()>;
 
 // Every step runs through `locked_step`.
-const STEPS: [(i64, StepBody); 5] = [
+const STEPS: [(i64, StepBody); 6] = [
     (1, migrate_v1),
     (4, migrate_v4),
     (5, migrate_v5),
     (6, migrate_v6),
     (7, migrate_v7),
+    (8, migrate_v8),
 ];
 
 fn migrate(conn: &Connection) -> rusqlite::Result<()> {
@@ -209,6 +210,16 @@ fn migrate_v7(conn: &Connection) -> rusqlite::Result<()> {
         conn.execute_batch("ALTER TABLE tracks ADD COLUMN added_at INTEGER;")?;
     }
     conn.execute_batch("UPDATE tracks SET added_at = mtime WHERE added_at IS NULL AND mtime <> -1;")
+}
+
+/// Body of the v8 step; runs inside `locked_step`. Adds `play_stats` and `library_state`, which
+/// have no tie to `tracks`.
+fn migrate_v8(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS play_stats \
+         (path BLOB PRIMARY KEY, plays INTEGER NOT NULL, last_played INTEGER NOT NULL); \
+         CREATE TABLE IF NOT EXISTS library_state (key TEXT PRIMARY KEY, value INTEGER NOT NULL);",
+    )
 }
 
 fn has_column(conn: &Connection, table: &str, col: &str) -> rusqlite::Result<bool> {
@@ -528,6 +539,59 @@ pub fn eq_auto_set(conn: &Connection, path: &Path, preset: Option<&str>) -> rusq
     Ok(())
 }
 
+// --- play statistics ---
+
+/// Counts one play of `path` at `now` (unix seconds). The later time is kept.
+#[cfg_attr(not(test), expect(dead_code, reason = "used from Slice 4"))]
+pub fn count_play(conn: &Connection, path: &Path, now: i64) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT INTO play_stats (path, plays, last_played) VALUES (?1, 1, ?2) \
+         ON CONFLICT(path) DO UPDATE SET plays = plays + 1, \
+         last_played = MAX(last_played, excluded.last_played)",
+        params![path_bytes(path), now],
+    )?;
+    Ok(())
+}
+
+#[cfg_attr(not(test), expect(dead_code, reason = "used from Slice 4"))]
+pub fn load_play_stats(conn: &Connection) -> rusqlite::Result<HashMap<PathBuf, PlayStat>> {
+    let mut stmt = conn.prepare("SELECT path, plays, last_played FROM play_stats")?;
+    stmt.query_map([], |r| {
+        let stat = PlayStat {
+            plays: r.get(1)?,
+            last_played: r.get(2)?,
+        };
+        Ok((get_path(r, 0)?, stat))
+    })?
+    .collect()
+}
+
+// --- scan marker ---
+
+/// The marker of an unfinished full scan: its force flag, or `None` when no scan is open.
+#[cfg_attr(not(test), expect(dead_code, reason = "used from Slice 3"))]
+pub fn open_scan(conn: &Connection) -> rusqlite::Result<Option<bool>> {
+    conn.query_row(
+        "SELECT value FROM library_state WHERE key = 'scan_open'",
+        [],
+        |r| r.get(0),
+    )
+    .optional()
+}
+
+#[cfg_attr(not(test), expect(dead_code, reason = "used from Slice 2"))]
+pub fn set_open_scan(conn: &Connection, open: Option<bool>) -> rusqlite::Result<()> {
+    match open {
+        Some(force) => conn.execute(
+            "INSERT INTO library_state (key, value) VALUES ('scan_open', ?1) \
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            [force],
+        )?,
+        None => conn.execute("DELETE FROM library_state WHERE key = 'scan_open'", [])?,
+    };
+    Ok(())
+}
+
 /// Test helper: a v5 database holding one track row with the given stamp.
 #[cfg(test)]
 pub(crate) fn write_v5_db(path: &Path, track: &Path, stamp: (i64, i64)) {
@@ -539,6 +603,27 @@ pub(crate) fn write_v5_db(path: &Path, track: &Path, stamp: (i64, i64)) {
     )
     .unwrap();
     conn.execute_batch("PRAGMA user_version = 5;").unwrap();
+}
+
+/// Brings an empty database to `version` with the real steps, as an older build left it.
+#[cfg(test)]
+pub(crate) fn migrate_to(conn: &Connection, version: i64) {
+    for (target, body) in STEPS {
+        if target <= version {
+            locked_step(conn, target, body).unwrap();
+        }
+    }
+}
+
+/// Every row of `sql`, every column with its storage type.
+#[cfg(test)]
+pub(crate) fn rows(conn: &Connection, sql: &str) -> Vec<Vec<rusqlite::types::Value>> {
+    let mut stmt = conn.prepare(sql).unwrap();
+    let columns = stmt.column_count();
+    stmt.query_map([], |r| (0..columns).map(|i| r.get(i)).collect())
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap()
 }
 
 #[cfg(test)]
@@ -641,6 +726,109 @@ mod tests {
     }
 
     #[test]
+    fn v7_migrates_to_v8_keeping_every_row() {
+        let conn = Connection::open_in_memory().unwrap();
+        migrate_to(&conn, 7);
+        conn.execute_batch(
+            "INSERT INTO tracks (path, mtime, size, title, rg_track_gain, added_at) \
+             VALUES (CAST('/m/a.mp3' AS BLOB), 7, 2, 'A', -6.5, 99); \
+             INSERT INTO tracks (path, mtime, size) VALUES (CAST('/m/b.mp3' AS BLOB), -1, 3); \
+             INSERT INTO playlists (id, name, position) VALUES (1, 'P', 0), (2, 'Q', 1); \
+             INSERT INTO playlist_items (playlist_id, position, path) \
+             VALUES (1, 0, CAST('/m/a.mp3' AS BLOB)), (1, 1, CAST('/away/c.mp3' AS BLOB)), \
+             (2, 0, CAST('/m/b.mp3' AS BLOB)); \
+             INSERT INTO eq_auto (path, preset) \
+             VALUES (CAST('/m/a.mp3' AS BLOB), 'Rock'), (CAST('/away/c.mp3' AS BLOB), 'Pop');",
+        )
+        .unwrap();
+        let queries = [
+            "SELECT * FROM tracks ORDER BY 1, 2",
+            "SELECT * FROM playlists ORDER BY 1, 2",
+            "SELECT * FROM playlist_items ORDER BY 1, 2",
+            "SELECT * FROM eq_auto ORDER BY 1, 2",
+            "SELECT name, sql FROM sqlite_master \
+             WHERE tbl_name IN ('tracks','playlists','playlist_items','eq_auto') ORDER BY name",
+        ];
+        let before = queries.map(|q| rows(&conn, q));
+        migrate(&conn).unwrap();
+        for (query, old) in queries.iter().zip(&before) {
+            assert_eq!(&rows(&conn, query), old, "{query}");
+        }
+        let v: i64 = conn
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(v, 8);
+        assert!(rows(&conn, "SELECT * FROM play_stats").is_empty());
+        assert!(rows(&conn, "SELECT * FROM library_state").is_empty());
+    }
+
+    #[test]
+    fn v8_step_keeps_tables_that_exist() {
+        let conn = Connection::open_in_memory().unwrap();
+        migrate_to(&conn, 7);
+        conn.execute_batch(
+            "CREATE TABLE play_stats \
+             (path BLOB PRIMARY KEY, plays INTEGER NOT NULL, last_played INTEGER NOT NULL); \
+             INSERT INTO play_stats VALUES (CAST('/m/a.mp3' AS BLOB), 3, 100);",
+        )
+        .unwrap();
+        let before = rows(&conn, "SELECT * FROM play_stats");
+        migrate(&conn).unwrap();
+        let v: i64 = conn
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(v, 8);
+        assert_eq!(rows(&conn, "SELECT * FROM play_stats"), before);
+        assert!(rows(&conn, "SELECT * FROM library_state").is_empty());
+    }
+
+    #[test]
+    fn count_play_adds_one_and_keeps_the_later_time() {
+        let conn = open_memory().unwrap();
+        assert!(load_play_stats(&conn).unwrap().is_empty());
+        let a = Path::new("/m/a.mp3");
+        let bad = PathBuf::from(OsString::from_vec(b"/elsewhere/bad\xff.wav".to_vec()));
+        count_play(&conn, &bad, 50).unwrap();
+        let once = PlayStat {
+            plays: 1,
+            last_played: 50,
+        };
+        for (now, plays, last_played) in [(100, 1, 100), (200, 2, 200), (150, 3, 200)] {
+            count_play(&conn, a, now).unwrap();
+            let stats = load_play_stats(&conn).unwrap();
+            assert_eq!(stats.len(), 2);
+            assert_eq!(stats[a], PlayStat { plays, last_played }, "at {now}");
+            assert_eq!(stats[&bad], once);
+        }
+    }
+
+    #[test]
+    fn open_scan_marker_round_trips() {
+        let dir = crate::config::test_dir("db-open-scan");
+        let path = dir.join("library.db");
+        let conn = open(&path).unwrap();
+        assert_eq!(open_scan(&conn).unwrap(), None);
+        set_open_scan(&conn, Some(false)).unwrap();
+        assert_eq!(open_scan(&conn).unwrap(), Some(false));
+        set_open_scan(&conn, Some(true)).unwrap();
+        assert_eq!(open_scan(&conn).unwrap(), Some(true));
+        drop(conn);
+        let conn = open(&path).unwrap();
+        assert_eq!(open_scan(&conn).unwrap(), Some(true));
+        conn.execute(
+            "INSERT INTO library_state (key, value) VALUES ('other', 5)",
+            [],
+        )
+        .unwrap();
+        for _ in 0..2 {
+            set_open_scan(&conn, None).unwrap();
+            assert_eq!(open_scan(&conn).unwrap(), None);
+        }
+        let other = rows(&conn, "SELECT value FROM library_state WHERE key = 'other'");
+        assert_eq!(other, [[rusqlite::types::Value::Integer(5)]]);
+    }
+
+    #[test]
     fn first_insert_sets_added_at_to_now() {
         let now = || {
             std::time::SystemTime::now()
@@ -724,7 +912,7 @@ mod tests {
     #[test]
     fn concurrent_first_open_succeeds() {
         use std::sync::{Arc, Barrier};
-        for case in ["fresh", "v3", "v6"] {
+        for case in ["fresh", "v3", "v6", "v7"] {
             for i in 0..10 {
                 let dir = crate::config::test_dir(&format!("db-race-{case}-{i}"));
                 let path = dir.join("library.db");
@@ -757,6 +945,16 @@ mod tests {
                     )
                     .unwrap();
                 }
+                if case == "v7" {
+                    let conn = Connection::open(&path).unwrap();
+                    migrate_to(&conn, 7);
+                    conn.execute_batch(
+                        "INSERT INTO playlists (id, name, position) VALUES (1, 'P', 0); \
+                         INSERT INTO playlist_items (playlist_id, position, path) \
+                         VALUES (1, 0, CAST('/m/a.mp3' AS BLOB));",
+                    )
+                    .unwrap();
+                }
                 let barrier = Arc::new(Barrier::new(2));
                 let handles: Vec<_> = (0..2)
                     .map(|_| {
@@ -780,6 +978,14 @@ mod tests {
                     .pragma_query_value(None, "user_version", |r| r.get(0))
                     .unwrap();
                 assert_eq!(v, SCHEMA_VERSION, "{case} round {i}");
+                assert!(
+                    load_play_stats(&conn).unwrap().is_empty(),
+                    "{case} round {i}"
+                );
+                if case == "v7" {
+                    let items = rows(&conn, "SELECT * FROM playlist_items");
+                    assert_eq!(items.len(), 1, "{case} round {i}");
+                }
                 if case == "v3" {
                     let items: i64 = conn
                         .query_row("SELECT COUNT(*) FROM playlist_items", [], |r| r.get(0))
