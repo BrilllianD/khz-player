@@ -321,7 +321,13 @@ pub(super) fn row_tip(resp: &Response, key: impl AsId) -> bool {
         if moved {
             d.insert_temp(slot, key);
         }
-        d.get_temp::<egui::Id>(slot) == Some(key)
+        let reached = d.get_temp::<egui::Id>(slot) == Some(key);
+        // Another row came under the resting pointer: the reached one is forgotten, so it
+        // shows nothing when it comes back.
+        if !reached {
+            d.remove::<egui::Id>(slot);
+        }
+        reached
     })
 }
 
@@ -1026,6 +1032,8 @@ mod tests {
         assert!(frame("a", Vec::new(), 0.02));
         assert!(frame("a", Vec::new(), 5.0), "it rests on the row");
         assert!(!frame("b", Vec::new(), 1.0), "another row came under it");
+        assert!(!frame("a", Vec::new(), 1.0), "the first one came back");
+        frame("a", to(11.0, 10.0), 0.02);
         assert!(frame("a", Vec::new(), 1.0));
         assert!(!frame("a", press(true), 0.02));
         assert!(!frame("a", press(false), 1.0), "gone until it moves");

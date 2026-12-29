@@ -5390,20 +5390,53 @@ mod tests {
         }
     }
 
+    /// Every painted title of row 0, `count` of them, is cut and ends before what follows it
+    /// on its line; `(width, cut)` of each.
+    #[track_caller]
+    fn cut_before_next(rig: &Rig, count: usize, at: &str) -> Vec<(f32, bool)> {
+        let found = galleys(rig, &long_title(0));
+        assert_eq!(found.len(), count, "{at}");
+        let list = rig.background();
+        for &(_, cut, line) in &found {
+            assert!(cut, "{at}");
+            let next = rig
+                .shapes
+                .iter()
+                .filter_map(|c| match &c.shape {
+                    egui::Shape::Text(t) => Some(t.galley.rect.translate(t.pos.to_vec2())),
+                    _ => None,
+                })
+                .filter(|r| (r.center().y - line.center().y).abs() < 1.0 && r.left() > line.left())
+                .map(|r| r.left())
+                .fold(list.right() - 6.0, f32::min);
+            assert!(line.right() <= next - 7.0, "{at}: {line:?} and {next}");
+        }
+        found.iter().map(|g| (g.0, g.1)).collect()
+    }
+
     #[test]
     fn titles_are_cut_before_what_follows_them() {
         for (size, zoom) in SIZES.iter().flat_map(|&s| ZOOMS.map(|z| (s, z))) {
-            for (duration, queued) in [(None, false), (Some(36_000_000), true)] {
-                let mut rig = long_rig(3, size, zoom);
-                let tracks = &mut rig.app.playlists[0].tracks;
-                tracks[1].title = Some("short".into());
-                tracks.iter_mut().for_each(|t| t.duration_ms = duration);
-                if queued {
-                    rig.app.playlists[0].selected = [0].into();
+            // One rig for the four: a new one costs more than the change.
+            let mut rig = long_rig(3, size, zoom);
+            rig.app.playlists[0].tracks[1].title = Some("short".into());
+            for (duration, queued) in [
+                (None, false),
+                (Some(36_000_000), false),
+                (Some(36_000_000), true),
+                (None, true),
+            ] {
+                let pl = &mut rig.app.playlists[0];
+                pl.tracks.iter_mut().for_each(|t| t.duration_ms = duration);
+                pl.cursor = None;
+                if pl.queue_pos(0).is_some() != queued {
+                    pl.selected = [0].into();
                     rig.app.enqueue_selected();
                 }
                 for lens in [false, true] {
-                    let at = format!("size {size}, zoom {zoom}, {duration:?}, lens {lens}");
+                    let at = format!(
+                        "size {size}, zoom {zoom}, {duration:?}, queued {queued}, lens {lens}"
+                    );
                     if lens {
                         rig.app.playlists[0].cursor = Some(0);
                         rig.app.ui.cursor_moved = Some(0);
@@ -5411,39 +5444,38 @@ mod tests {
                     } else {
                         rig.settle();
                     }
-                    let found = galleys(&rig, &long_title(0));
-                    assert_eq!(found.len(), 1 + usize::from(lens), "{at}");
-                    let list = rig.background();
-                    for (_, cut, line) in found {
-                        assert!(cut, "{at}");
-                        let next = rig
-                            .shapes
-                            .iter()
-                            .filter_map(|c| match &c.shape {
-                                egui::Shape::Text(t) => {
-                                    Some(t.galley.rect.translate(t.pos.to_vec2()))
-                                }
-                                _ => None,
-                            })
-                            .filter(|r| {
-                                (r.center().y - line.center().y).abs() < 1.0
-                                    && r.left() > line.left()
-                            })
-                            .map(|r| r.left())
-                            .fold(list.right() - 6.0, f32::min);
-                        assert!(line.right() <= next - 7.0, "{at}: {line:?} and {next}");
-                    }
+                    assert_eq!(galleys(&rig, "[1]").is_empty(), !queued, "{at}");
+                    cut_before_next(&rig, 1 + usize::from(lens), &at);
                     let short = galleys(&rig, "short");
                     assert!(!short.is_empty() && short.iter().all(|s| !s.1), "{at}");
                 }
-                // A narrower window cuts sooner, on the same frame.
-                rig.settle();
-                let wide = galleys(&rig, &long_title(0))[0].0;
-                rig.width = 300.0;
-                rig.frame(Vec::new());
-                let narrow = galleys(&rig, &long_title(0))[0].0;
-                assert!(narrow < wide - 100.0, "size {size}: {narrow} of {wide}");
             }
+            // A narrower window, another text size and another zoom cut anew on the same frame.
+            rig.app.playlists[0].cursor = None;
+            rig.settle();
+            let wide = galleys(&rig, &long_title(0))[0].0;
+            rig.width = 300.0;
+            rig.frame(Vec::new());
+            let narrow = galleys(&rig, &long_title(0))[0].0;
+            assert!(narrow < wide - 100.0, "size {size}: {narrow} of {wide}");
+            let other = if size == 24.0 { 9.0 } else { 24.0 };
+            let ctx = rig.ctx.clone();
+            rig.app.set_playlist_text_size(&ctx, other);
+            rig.frame(Vec::new());
+            let at = format!("size {size} to {other}, zoom {zoom}");
+            let first = cut_before_next(&rig, 1, &at);
+            rig.settle();
+            assert_eq!(cut_before_next(&rig, 1, &at), first, "{at}: at rest");
+            let other_zoom = if zoom == 1.0 { 1.25 } else { 1.0 };
+            rig.ctx.set_zoom_factor(other_zoom);
+            rig.frame(Vec::new());
+            let at = format!("size {other}, zoom {zoom} to {other_zoom}");
+            let first = cut_before_next(&rig, 1, &at);
+            // The same window, in the new points: egui converts them on the frame of the change.
+            rig.width *= zoom / other_zoom;
+            rig.panel *= zoom / other_zoom;
+            rig.settle();
+            assert_eq!(cut_before_next(&rig, 1, &at), first, "{at}: at rest");
         }
     }
 
@@ -5589,6 +5621,28 @@ mod tests {
         rig.rest();
         assert!(rig.offset() > 100.0 * band(12.0));
         assert_eq!(tips(&rig), none, "another track");
+
+        // Away and back again, without a move.
+        let mut rig = long_rig(200, 12.0, 1.0);
+        rig.point(first);
+        assert_eq!(tips(&rig), [long_title(0)]);
+        rig.app.playlists[0].selected = [0].into();
+        rig.act(Action::RemoveSelected);
+        rig.act(Action::UndoRemove);
+        let undone = tips(&rig);
+        rig.point(first + vec2(1.0, 0.0));
+        assert_eq!(tips(&rig), [long_title(0)]);
+        rig.app.playlists[0].cursor = Some(0);
+        for _ in 0..2 {
+            rig.act(Action::Cursor(Move::Page(1), false));
+        }
+        assert!(rig.offset() > 0.0);
+        for _ in 0..2 {
+            rig.act(Action::Cursor(Move::Page(-1), false));
+        }
+        assert_eq!(rig.offset(), 0.0);
+        let paged = tips(&rig);
+        assert_eq!((undone, paged), (none.clone(), none), "undo, page back");
     }
 
     #[test]
