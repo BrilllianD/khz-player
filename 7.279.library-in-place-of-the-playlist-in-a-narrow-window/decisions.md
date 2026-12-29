@@ -22,3 +22,11 @@ why: Otherwise the focused search field changes its id at 820 points, loses focu
 evidence: measured: trial, typing went on across the limit both ways
 result: open
 
+## 2026-12-29T14:41:00Z — Bronnikov Aleksandr
+
+phase: -
+decision: PL and Alt+E in place also turn show_playlist on
+why: The user decided that they show the playlist again; with it switched off, only closing the library would leave an empty area
+evidence: inferred: from the user decision of 2026-12-29
+result: open
+
