@@ -2620,7 +2620,8 @@ mod tests {
         stand_in_kept_for_a_track: u32,
         stand_in_kept_for_a_target: u32,
         playing_list_undone: u32,
-        name_taken: u32,
+        new_name_taken: u32,
+        undone_name_taken: u32,
         empty_list_deleted: u32,
         oldest_pushed_out: u32,
         dropped_add_after_undo: u32,
@@ -2711,13 +2712,14 @@ mod tests {
         }
 
         /// The name a list that asked for `want` got: `want`, with a number only when taken.
-        fn check_name(&self, got: &str, want: &str, met: &mut Met) {
+        /// `met_taken` counts the taken ones.
+        fn check_name(&self, got: &str, want: &str, met_taken: &mut u32) {
             let taken = |n: &str| self.lists.iter().any(|l| l.name == n);
             if !taken(want) {
                 assert_eq!(got, want);
                 return;
             }
-            met.name_taken += 1;
+            *met_taken += 1;
             let number = got
                 .strip_prefix(want)
                 .and_then(|rest| rest.strip_prefix(' '))
@@ -2813,7 +2815,7 @@ mod tests {
                         }
                     }
                     let got = app.playlists[at].name.clone();
-                    self.check_name(&got, &list.name, met);
+                    self.check_name(&got, &list.name, &mut met.undone_name_taken);
                     list.name = got;
                     self.active = list.uid;
                     met.playing_list_undone += u32::from(was_playing);
@@ -2875,6 +2877,26 @@ mod tests {
             saved(lists).into_iter().map(|(_, n, p)| (n, p)).collect()
         };
         assert_eq!(but_ids(&stored), but_ids(&app.playlists), "stored");
+    }
+
+    /// Lists are saved one by one and their names are unique in the database: the undone list
+    /// takes a name that the row of a renamed, not yet saved list still holds.
+    #[test]
+    fn an_undone_list_saves_over_a_name_not_yet_given_up() {
+        let (mut app, _ports) = App::for_test(Config::default(), Some(db::open_memory().unwrap()));
+        app.new_playlist("R".into());
+        app.new_playlist("Other".into());
+        app.save_now();
+        app.delete_playlist(1);
+        app.rename_playlist(1, "R".into());
+        app.save_now();
+        app.rename_playlist(1, "S".into());
+        app.undo_removal();
+
+        let told: Vec<&str> = app.ui.toasts.iter().map(|t| t.0.as_str()).collect();
+        assert_eq!(told, Vec::<&str>::new());
+        assert!(app.playlists.iter().all(|p| !p.dirty));
+        assert_stored(&app);
     }
 
     #[derive(Debug, Clone, Copy)]
@@ -2982,7 +3004,7 @@ mod tests {
                         };
                         app.new_playlist(want.clone());
                         let got = app.playlists.last().unwrap().name.clone();
-                        m.check_name(&got, &want, &mut met);
+                        m.check_name(&got, &want, &mut met.new_name_taken);
                         let uid = m.next();
                         m.lists.push(ModelList {
                             uid,
@@ -3187,7 +3209,8 @@ mod tests {
             met.stand_in_kept_for_a_track,
             met.stand_in_kept_for_a_target,
             met.playing_list_undone,
-            met.name_taken,
+            met.new_name_taken,
+            met.undone_name_taken,
             met.empty_list_deleted,
             met.oldest_pushed_out,
             met.dropped_add_after_undo,

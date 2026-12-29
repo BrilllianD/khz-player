@@ -243,25 +243,35 @@ pub(super) fn save_lists(
 }
 
 /// Saves dirty lists; `dirty` is cleared only on Ok. Returns (any saved, last error text).
+///
+/// Names are unique in the database, so a list can fail only because the row of a list saved
+/// after it still holds its new name. The failed lists are tried again while a pass saves any,
+/// and only the error of the last pass is returned.
 pub(super) fn save_dirty<E: std::fmt::Display>(
     playlists: &mut [Playlist],
     mut save: impl FnMut(&mut Playlist, usize) -> Result<(), E>,
 ) -> (bool, Option<String>) {
     let mut saved = false;
-    let mut error = None;
-    for (i, p) in playlists.iter_mut().enumerate() {
-        if !p.dirty {
-            continue;
-        }
-        match save(p, i) {
-            Ok(()) => {
-                p.dirty = false;
-                saved = true;
+    loop {
+        let mut progress = false;
+        let mut error = None;
+        for (i, p) in playlists.iter_mut().enumerate() {
+            if !p.dirty {
+                continue;
             }
-            Err(e) => error = Some(format!("Could not save playlist {}: {e}", p.name)),
+            match save(p, i) {
+                Ok(()) => {
+                    p.dirty = false;
+                    progress = true;
+                }
+                Err(e) => error = Some(format!("Could not save playlist {}: {e}", p.name)),
+            }
+        }
+        saved |= progress;
+        if error.is_none() || !progress {
+            return (saved, error);
         }
     }
-    (saved, error)
 }
 
 /// The message to toast once per failure streak, or None (success, nothing to
@@ -1148,7 +1158,8 @@ mod tests {
         });
         assert_eq!((saved, err), (true, None));
         assert!(!ls[0].dirty && !ls[1].dirty);
-        assert_eq!(calls, [0, 1]);
+        // List 0 is tried again after list 1 was saved, and no more once nothing is.
+        assert_eq!(calls, [0, 1, 0]);
         assert_eq!(calls2, [0]);
     }
 

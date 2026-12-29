@@ -34,6 +34,8 @@
   closed. A message says so after the deletion.
 - The question before a playlist is deleted or cleared has Cancel first, and the other button names
   what it does and has the warning colour.
+- A playlist renamed to the old name of another renamed playlist is saved. Before, when both were
+  renamed within a second, the save could fail with an error and wait for the next change.
 
 ## 0.7.1 — 2026-12-28
 
