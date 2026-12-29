@@ -5,7 +5,7 @@
 - In a window narrower than 820 points the library no longer squeezes the player: when the window
   is high enough, it takes the playlist's place below the player and the equalizer. There PL and
   Alt+E close the library to show the playlist, and the PL light is off. A window that the monitor
-  keeps narrow is made high enough for the library.
+  keeps narrow is made high enough for the library, as far as the monitor allows.
 - The row numbers of the playlist and their dots are no longer cut at the left. Titles start a
   little further right for it.
 - An empty library says what to do, with a button to add a music folder, to rescan or to open the

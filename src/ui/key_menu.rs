@@ -1844,6 +1844,19 @@ mod tests {
             rig.settle();
             resized(&mut rig, WIDE);
             assert_eq!(rig.paths() == before, narrowed);
+
+            let kept = rig.paths();
+            rig.frame(vec![Event::PointerMoved(from)]);
+            rig.frame(vec![button(from, true)]);
+            rig.frame(vec![button(from, false)]);
+            rig.settle();
+            assert_eq!(rig.paths(), kept, "a press and release moved a row");
+
+            rig.frame(vec![button(from, true)]);
+            rig.frame(vec![Event::PointerMoved(to)]);
+            rig.frame(vec![button(to, false)]);
+            rig.settle();
+            assert_ne!(rig.paths(), kept, "a fresh drag moved nothing");
         }
     }
 

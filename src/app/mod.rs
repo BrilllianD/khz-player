@@ -236,7 +236,10 @@ pub fn window_size(cfg: &Config) -> egui::Vec2 {
     let main_w = cfg.window.w.map_or(ui::MAIN_W, |w| w.max(ui::MAIN_W));
     let w = main_w
         + if cfg.show_library {
-            cfg.window.library_w.unwrap_or(ui::LIBRARY_W).max(260.0)
+            cfg.window
+                .library_w
+                .unwrap_or(ui::LIBRARY_W)
+                .max(ui::LIBRARY_MIN_W)
         } else {
             0.0
         };
@@ -263,7 +266,7 @@ pub fn zoom(cfg: &Config) -> f32 {
 pub fn needed_size(cfg: &Config) -> egui::Vec2 {
     let mut size = egui::vec2(ui::MAIN_W, ui::MAIN_H);
     if cfg.show_library {
-        size.x += 260.0;
+        size.x += ui::LIBRARY_MIN_W;
     }
     if cfg.show_eq {
         size.y += ui::EQ_H;

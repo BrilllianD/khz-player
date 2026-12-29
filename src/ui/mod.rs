@@ -112,7 +112,7 @@ fn library_pinned(settling: bool, was_settling: bool) -> bool {
 /// library held there while the chosen width is larger is not the user's choice.
 fn library_w_to_save(w: f32, saved: Option<f32>, pinned: bool, cap: f32) -> Option<f32> {
     let capped = (w - cap).abs() <= 0.5 && saved.unwrap_or(LIBRARY_W) > cap;
-    (!pinned && !capped && w >= 260.0 && Some(w) != saved).then_some(w)
+    (!pinned && !capped && w >= LIBRARY_MIN_W && Some(w) != saved).then_some(w)
 }
 
 /// The library's contents, under one id wherever they are drawn: the search field, the tree and

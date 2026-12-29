@@ -209,9 +209,9 @@ the accent color and the playlist loses it). Ctrl+F also focuses the library tre
 so after Esc leaves the search field the arrows drive the tree. Clicking anywhere
 else or hiding the panel returns the arrows to volume. In a window narrower than
 820 points and high enough, the library takes the playlist's place below the
-player: the arrows then change the volume until the library is clicked. Holding a key repeats only
-seek, volume and cursor or block moves; toggles and one-shot keys fire once per
-press.
+player: the arrows then change the volume until the library has the focus (a click
+or Ctrl+F). Holding a key repeats only seek, volume and cursor or block moves;
+toggles and one-shot keys fire once per press.
 
 `Tab` / `Shift+Tab` move keyboard focus through the widgets. While a widget reached this way
 holds focus, the global keys wait, so arrows move a focused slider and `Space` / `Enter` press a

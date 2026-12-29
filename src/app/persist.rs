@@ -128,7 +128,7 @@ impl App {
                 .window
                 .library_w
                 .unwrap_or(ui::LIBRARY_W)
-                .max(260.0)
+                .max(ui::LIBRARY_MIN_W)
         } else {
             0.0
         };
@@ -1280,6 +1280,7 @@ mod tests {
                 app.ui.library_focus = false;
                 app.playlists[0].cursor = Some(4);
                 let before = format!("{:?}", app.cfg.window);
+                let saved_w = app.cfg.window.w;
                 let up = key_press(egui::Key::ArrowUp, egui::Modifiers::NONE);
                 let found = window.frame(&mut app, &ctx, now, vec![up]);
 
@@ -1336,6 +1337,8 @@ mod tests {
                         Some(width.round()),
                         "{state}: saved width"
                     );
+                } else if !show_library {
+                    assert_eq!(app.cfg.window.w, saved_w, "{state}: last valid width");
                 }
             }
 
