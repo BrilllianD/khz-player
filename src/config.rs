@@ -197,6 +197,8 @@ pub const PLAYLIST_TEXT_DEFAULT: f32 = 12.0;
 #[serde(default)]
 pub struct Config {
     pub library_roots: Vec<PathBuf>,
+    /// Watch the library folders, so that new files appear by themselves (Settings, Library).
+    pub watch_library: bool,
     pub font_path: Option<PathBuf>,
     pub volume: f32,
     pub balance: f32,
@@ -261,6 +263,7 @@ impl Default for Config {
             .or_else(|| directories::BaseDirs::new().map(|b| b.home_dir().join("Music")));
         Self {
             library_roots: music.into_iter().collect(),
+            watch_library: true,
             font_path: None,
             volume: 0.8,
             balance: 0.0,
@@ -1242,6 +1245,7 @@ mod tests {
             "video.enabled",
             "visualization",
             "volume",
+            "watch_library",
             "window.h",
             "window.library_shown",
             "window.library_w",
@@ -1274,6 +1278,7 @@ mod tests {
         bands[2] = 3.5;
         let orig = Config {
             library_roots: vec![PathBuf::from("/m/a")],
+            watch_library: false,
             font_path: Some(PathBuf::from("/f.ttf")),
             volume: 0.5,
             balance: -0.25,
@@ -1612,6 +1617,18 @@ mod tests {
                     .starts_with(".config.toml.")
             );
         }
+    }
+
+    #[test]
+    fn watch_library_is_on_unless_saved_off() {
+        let path = test_dir("config-watch").join("config.toml");
+        std::fs::write(&path, "library_roots = []\n").unwrap();
+        let (mut cfg, err) = Config::load_from(&path);
+        assert_eq!(err, None);
+        assert!(cfg.watch_library, "a file without the key");
+        cfg.watch_library = false;
+        cfg.save_to(&path).unwrap();
+        assert!(!Config::load_from(&path).0.watch_library);
     }
 
     #[test]

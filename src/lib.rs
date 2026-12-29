@@ -9,7 +9,6 @@ mod eq_presets;
 mod fonts;
 mod job;
 mod library;
-#[cfg_attr(not(test), expect(dead_code, reason = "used from yman 255, task 2"))]
 mod library_watch;
 mod m3u;
 mod mpris;

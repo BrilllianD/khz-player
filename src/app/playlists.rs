@@ -786,6 +786,10 @@ impl App {
     /// Starts a scan, or merges it into the one that waits for the running scan. A quiet scan
     /// shows nothing unless it fails.
     pub fn request_scan(&mut self, request: ScanRequest, quiet: bool) {
+        // Any full scan does the work of the one that waits for the watcher.
+        if matches!(request, ScanRequest::Full { .. }) {
+            self.start_scan = None;
+        }
         let ask = ScanAsk { request, quiet };
         if self.scan.is_some() {
             self.scan_queued = Some(match self.scan_queued.take() {
@@ -807,6 +811,10 @@ impl App {
         self.scan_quiet = quiet;
         self.scan_progress = (!quiet).then_some((0, 0));
         self.scan_roots = roots.clone();
+        #[cfg(test)]
+        {
+            self.scans_started += 1;
+        }
         self.scan = Some(scanner::start(
             roots,
             self.db_path.clone(),

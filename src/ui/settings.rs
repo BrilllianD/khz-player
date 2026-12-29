@@ -314,6 +314,8 @@ fn library(app: &mut App, ui: &mut egui::Ui) {
     let mut rescan = false;
     let mut reread = false;
     let mut clear_covers = false;
+    let mut watch = app.cfg.watch_library;
+    let mut watch_toggled = false;
 
     form(ui, "settings-library", |ui| {
         if app.cfg.library_roots.is_empty() {
@@ -334,6 +336,7 @@ fn library(app: &mut App, ui: &mut egui::Ui) {
                 add_folder = true;
             }
         });
+        watch_toggled = row_check(ui, "Watch folders", &mut watch);
         row(ui, "Scan", |ui| {
             if ui
                 .add_enabled(!scanning, egui::Button::new("Rescan now"))
@@ -365,6 +368,9 @@ fn library(app: &mut App, ui: &mut egui::Ui) {
     }
     if add_folder {
         app.open_dialog(Purpose::LibraryRoot);
+    }
+    if watch_toggled {
+        app.set_watch_library(watch);
     }
     if rescan {
         app.rescan();
@@ -1058,6 +1064,33 @@ mod tests {
             let at = Pos2::new(hint.left() + 6.0, label.center().y);
             click(&mut app, &ctx, at);
             assert_eq!(app.cfg.row_effects, on);
+        }
+    }
+
+    #[test]
+    fn watch_folders_switch() {
+        // No folders, so that the watcher turned on again watches nothing of the user's.
+        let cfg = crate::config::Config {
+            library_roots: Vec::new(),
+            ..Default::default()
+        };
+        let (mut app, _ports) = App::for_test(cfg, None);
+        let ctx = ctx();
+        app.ui.modals.settings_open = true;
+        ctx.data_mut(|d| d.insert_temp(Id::new("settings-section"), Section::Library));
+        for _ in 0..4 {
+            settings_frame(&mut app, &ctx, SCREEN, Vec::new());
+        }
+        assert!(app.cfg.watch_library);
+        for on in [false, true] {
+            let found = settings_frame(&mut app, &ctx, SCREEN, Vec::new());
+            let label = find(&found, "Watch folders").expect("the row label");
+            // The box starts the control column, as the word for no folders does.
+            let none = find(&found, "None").expect("no folders");
+            let at = Pos2::new(none.left() + 6.0, label.center().y);
+            click(&mut app, &ctx, at);
+            assert_eq!(app.cfg.watch_library, on);
+            assert_eq!(app.watching(), (on, on), "watcher, start scan");
         }
     }
 

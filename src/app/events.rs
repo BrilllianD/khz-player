@@ -5,6 +5,9 @@ use crate::library::art;
 use crate::playlist::Repeat;
 use transport::Backend;
 
+/// The longest a start waits for the watcher before it scans.
+const START_SCAN_WAIT: Duration = Duration::from_secs(10);
+
 pub(super) const DEVICE_FALLBACK_MSG: &str = "Output device not found, using the system default";
 pub(super) const ENGINE_STOPPED_MSG: &str = "Audio engine stopped";
 
@@ -468,6 +471,92 @@ impl App {
                     self.end_scan(false);
                 }
             }
+        }
+    }
+
+    /// The one scan of a start, and the watcher. A scan that was cut off, or one the library
+    /// needs, starts at once; otherwise a watched library gets a quiet one when the watcher is
+    /// ready, for what changed while the player was closed.
+    pub(super) fn start_library(&mut self) {
+        let roots = self.library_roots();
+        let cut_off = self
+            .db
+            .as_ref()
+            .filter(|_| !roots.is_empty())
+            .and_then(|db| {
+                db::open_scan(db).unwrap_or_else(|e| {
+                    tracing::error!("database: {e}");
+                    None
+                })
+            });
+        let force =
+            cut_off.or_else(|| needs_rescan(&self.library, || live_roots(&roots)).then_some(false));
+        if let Some(force) = force {
+            self.request_scan(ScanRequest::Full { force }, false);
+        }
+        if self.cfg.watch_library {
+            self.watch_library(force.is_none());
+        }
+    }
+
+    /// Starts watching the library folders; with `scan`, one quiet full scan follows.
+    fn watch_library(&mut self, scan: bool) {
+        self.watch_roots = self.cfg.library_roots.clone();
+        self.library_watch = library_watch::start(self.library_roots(), self.ctx.clone());
+        self.start_scan =
+            (scan && self.library_watch.is_some()).then(|| Instant::now() + START_SCAN_WAIT);
+    }
+
+    /// The "Watch folders" switch.
+    pub fn set_watch_library(&mut self, on: bool) {
+        self.update_cfg(|c| c.watch_library = on);
+        if on {
+            self.watch_library(true);
+        } else {
+            self.library_watch = None;
+            self.start_scan = None;
+        }
+    }
+
+    /// Gives the watcher a changed folder list and scans what it reports.
+    pub(super) fn handle_library_watch(&mut self, now: Instant) {
+        let Some(watcher) = &self.library_watch else {
+            return;
+        };
+        if self.cfg.library_roots != self.watch_roots {
+            self.watch_roots = self.cfg.library_roots.clone();
+            watcher.set_roots(self.library_roots());
+        }
+        let events: Vec<WatchEvent> = watcher.events.try_iter().collect();
+        // First, so that changes reported with `Ready` wait for this scan.
+        let ready = events.contains(&WatchEvent::Ready);
+        if self.start_scan.is_some_and(|latest| ready || now >= latest) {
+            self.request_scan(ScanRequest::Full { force: false }, true);
+        }
+        for event in events {
+            match event {
+                WatchEvent::Ready => {}
+                WatchEvent::Changed(paths) => self.request_scan(ScanRequest::Paths(paths), true),
+                WatchEvent::Overflow => self.request_scan(ScanRequest::Full { force: false }, true),
+                WatchEvent::Limited(limit) => self.tell_watch_limit(limit),
+            }
+        }
+    }
+
+    fn tell_watch_limit(&mut self, limit: Limit) {
+        if std::mem::replace(&mut self.watch_limit_told, true) {
+            return;
+        }
+        match limit {
+            Limit::Inotify => self.notice(
+                "Not all music folders can be watched (system limit): \
+                 new files may need Rescan in Settings, Library",
+            ),
+            Limit::NoEvents(root) => self.notice(format!(
+                "{} is a network folder: files added by another computer may need \
+                 Rescan in Settings, Library",
+                root.display()
+            )),
         }
     }
 
@@ -2337,6 +2426,294 @@ mod tests {
                 assert_eq!(pl.len(), if changed { 1 } else { 2 }, "{what}");
             }
         }
+    }
+
+    /// An app with its own database, whose only music folder is an empty one in `name`.
+    fn app_with_library(name: &str) -> (App, crate::app::TestPorts, PathBuf) {
+        let dir = test_dir(name);
+        let root = dir.join("music");
+        std::fs::create_dir(&root).unwrap();
+        let (mut app, ports) = app_with_roots(vec![root.clone()]);
+        app.db_path = dir.join("library.db");
+        (app, ports, root)
+    }
+
+    /// Puts a watcher that the test drives in place of a real one.
+    fn fake_watch(
+        app: &mut App,
+    ) -> (
+        crossbeam_channel::Sender<WatchEvent>,
+        crossbeam_channel::Receiver<Vec<PathBuf>>,
+    ) {
+        let (watcher, events, roots) = library_watch::fake();
+        app.library_watch = Some(watcher);
+        app.watch_roots = app.cfg.library_roots.clone();
+        (events, roots)
+    }
+
+    fn quiet_full() -> Option<ScanAsk> {
+        full(false).map(|a| ScanAsk { quiet: true, ..a })
+    }
+
+    fn quiet_paths(paths: &[PathBuf]) -> Option<ScanAsk> {
+        Some(ScanAsk {
+            request: ScanRequest::Paths(paths.to_vec()),
+            quiet: true,
+        })
+    }
+
+    #[test]
+    fn one_scan_at_a_start() {
+        let dir = test_dir("start-table");
+        let root = dir.join("music");
+        std::fs::create_dir(&root).unwrap();
+        let mut case = 0;
+        for marker in [None, Some(false), Some(true)] {
+            for filled in [false, true] {
+                for switch in [false, true] {
+                    for folders in [true, false] {
+                        let what = format!(
+                            "marker {marker:?}, filled {filled}, switch {switch}, folders {folders}"
+                        );
+                        case += 1;
+                        let start = |running: bool| {
+                            let db_path = dir.join(format!("{case}-{running}.db"));
+                            let db = db::open(&db_path).unwrap();
+                            db::set_open_scan(&db, marker).unwrap();
+                            let cfg = Config {
+                                library_roots: folders.then(|| root.clone()).into_iter().collect(),
+                                watch_library: switch,
+                                ..Config::default()
+                            };
+                            let (mut app, ports) = App::for_test(cfg, Some(db));
+                            app.db_path = db_path;
+                            if filled {
+                                app.library = vec![Track {
+                                    path: root.join("a.wav"),
+                                    ..Default::default()
+                                }];
+                            }
+                            let job = running.then(crate::job::fake::<ScanEvent>);
+                            let (tx, job) = job.unzip();
+                            app.scan = job;
+                            app.start_library();
+                            (app, ports, tx)
+                        };
+                        let flag = marker.filter(|_| folders);
+                        let force = flag.or((!filled).then_some(false));
+
+                        // Behind a running scan, the request of the start can be read.
+                        let (app, _ports, _tx) = start(true);
+                        let asked = force.and_then(full);
+                        assert_eq!(app.scan_queued, asked, "{what}");
+
+                        let (mut app, _ports, _tx) = start(false);
+                        assert_eq!(app.library_watch.is_some(), switch, "{what}");
+                        let waits = switch && force.is_none();
+                        let waiting = app.start_scan.is_some();
+                        let now = usize::from(folders && force.is_some());
+                        assert_eq!(app.scans_started, now, "{what}");
+                        assert!(!app.scan_quiet, "{what}");
+                        let told = usize::from(!folders && force.is_some());
+                        assert_eq!(app.ui.toasts.len(), told, "{what}");
+
+                        // Past the latest time, still one scan in all.
+                        if app.scan.is_some() {
+                            assert!(app.wait_for_scan(), "{what}");
+                        }
+                        app.scan = None;
+                        app.handle_library_watch(Instant::now() + Duration::from_secs(11));
+                        let all = usize::from(folders && (force.is_some() || switch));
+                        assert_eq!(app.scans_started, all, "{what}");
+                        assert_eq!(waiting, waits, "{what}");
+                        assert_eq!(app.scan_quiet, folders && waits, "{what}");
+                        assert_eq!(app.start_scan, None, "{what}");
+                        if app.scan.is_some() {
+                            assert!(app.wait_for_scan(), "{what}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_start_scan_waits_10_s_for_the_watcher() {
+        let (mut app, _ports, _root) = app_with_library("start-wait");
+        app.zoom_settle = None;
+        assert_eq!(app.repaint_delay(false), None);
+        let before = Instant::now();
+        app.watch_library(true);
+        let latest = app.start_scan.unwrap();
+        assert!(latest >= before + Duration::from_secs(10));
+        assert!(latest <= Instant::now() + Duration::from_secs(10));
+        assert_eq!(app.repaint_delay(false), Some(Duration::from_millis(250)));
+
+        let (_events, _roots) = fake_watch(&mut app);
+        app.handle_library_watch(latest - Duration::from_millis(1));
+        assert_eq!(app.scans_started, 0);
+        app.handle_library_watch(latest);
+        assert_eq!((app.scans_started, app.scan_quiet), (1, true));
+        assert_eq!(app.start_scan, None);
+        assert!(app.wait_for_scan());
+    }
+
+    #[test]
+    fn ready_starts_the_scan_before_the_changes_of_its_frame() {
+        let (mut app, _ports, root) = app_with_library("watch-ready");
+        let (events, _roots) = fake_watch(&mut app);
+        let now = Instant::now();
+        app.start_scan = Some(now + Duration::from_secs(10));
+        let file = root.join("a.wav");
+        events.send(WatchEvent::Ready).unwrap();
+        events
+            .send(WatchEvent::Changed(vec![file.clone()]))
+            .unwrap();
+        app.handle_library_watch(now);
+        assert_eq!((app.scans_started, app.scan_quiet), (1, true));
+        assert_eq!(app.scan_queued, quiet_paths(&[file]));
+        assert!(app.wait_for_scan());
+
+        // With no start scan waiting, `Ready` asks for nothing.
+        app.scan = None;
+        app.scan_queued = None;
+        events.send(WatchEvent::Ready).unwrap();
+        app.handle_library_watch(now);
+        assert!(app.scan.is_none() && app.scan_queued.is_none());
+    }
+
+    #[test]
+    fn reported_changes_are_scanned_quietly() {
+        let (mut app, _ports, root) = app_with_library("watch-changes");
+        let (events, _roots) = fake_watch(&mut app);
+        let file = root.join("a.wav");
+        crate::library::scanner::tests::write_wav(&file, 800);
+        events
+            .send(WatchEvent::Changed(vec![file.clone()]))
+            .unwrap();
+        app.handle_library_watch(Instant::now());
+        assert_eq!((app.scans_started, app.scan_quiet), (1, true));
+        pump(&mut app, |a| a.scan.is_none());
+        let found: Vec<&Path> = app.library.iter().map(|t| t.path.as_path()).collect();
+        assert_eq!(found, [file.as_path()]);
+
+        for (event, asked) in [
+            (
+                WatchEvent::Changed(vec![file.clone()]),
+                quiet_paths(&[file]),
+            ),
+            (WatchEvent::Overflow, quiet_full()),
+        ] {
+            let (_tx, job) = crate::job::fake::<ScanEvent>();
+            app.scan = Some(job);
+            app.scan_queued = None;
+            events.send(event).unwrap();
+            app.handle_library_watch(Instant::now());
+            assert_eq!(app.scan_queued, asked);
+            assert!(app.ui.toasts.is_empty(), "no notice of a quiet scan");
+        }
+
+        app.scan = None;
+        app.scan_queued = None;
+        events.send(WatchEvent::Overflow).unwrap();
+        app.handle_library_watch(Instant::now());
+        assert_eq!((app.scans_started, app.scan_quiet), (2, true));
+        assert!(app.wait_for_scan());
+    }
+
+    #[test]
+    fn a_full_scan_asked_for_before_ready_is_the_start_scan() {
+        for how in ["rescan", "pick"] {
+            let (mut app, _ports, _root) = app_with_library(&format!("watch-early-{how}"));
+            let (events, roots) = fake_watch(&mut app);
+            app.start_scan = Some(Instant::now() + Duration::from_secs(10));
+            if how == "rescan" {
+                app.rescan();
+            } else {
+                let added = test_dir("watch-early-added");
+                pick(&mut app, vec![added.clone()]);
+                app.handle_library_watch(Instant::now());
+                assert_eq!(roots.try_recv().unwrap().last(), Some(&added), "{how}");
+            }
+            events.send(WatchEvent::Ready).unwrap();
+            app.handle_library_watch(Instant::now() + Duration::from_secs(11));
+            assert_eq!((app.scans_started, app.scan_quiet), (1, false), "{how}");
+            assert_eq!(app.scan_queued, None, "{how}");
+            assert!(app.wait_for_scan(), "{how}");
+        }
+    }
+
+    #[test]
+    fn a_removed_folder_reaches_the_watcher() {
+        let (kept, gone) = (test_dir("watch-kept"), test_dir("watch-gone"));
+        let (mut app, _ports) = app_with_roots(vec![kept.clone(), gone]);
+        let (_events, roots) = fake_watch(&mut app);
+        app.handle_library_watch(Instant::now());
+        assert!(roots.try_recv().is_err(), "nothing changed");
+        // What "Remove" in Settings does.
+        app.update_cfg(|c| {
+            c.library_roots.remove(1);
+        });
+        app.handle_library_watch(Instant::now());
+        assert_eq!(roots.try_recv().ok(), Some(vec![kept]));
+        app.handle_library_watch(Instant::now());
+        assert!(roots.try_recv().is_err(), "sent once");
+        assert_eq!(app.scans_started, 0);
+    }
+
+    #[test]
+    fn a_watch_limit_is_told_once() {
+        for (limit, text) in [
+            (
+                Limit::Inotify,
+                "Not all music folders can be watched (system limit): \
+                 new files may need Rescan in Settings, Library",
+            ),
+            (
+                Limit::NoEvents("/net/music".into()),
+                "/net/music is a network folder: files added by another computer may need \
+                 Rescan in Settings, Library",
+            ),
+        ] {
+            let (mut app, _ports) = app_with_roots(Vec::new());
+            let (events, _roots) = fake_watch(&mut app);
+            events.send(WatchEvent::Limited(limit.clone())).unwrap();
+            events.send(WatchEvent::Limited(Limit::Inotify)).unwrap();
+            app.handle_library_watch(Instant::now());
+            app.set_watch_library(false);
+            app.set_watch_library(true);
+            let (events, _roots) = fake_watch(&mut app);
+            events.send(WatchEvent::Limited(limit)).unwrap();
+            app.handle_library_watch(Instant::now());
+            let told: Vec<(&str, Severity)> =
+                app.ui.toasts.iter().map(|t| (t.0.as_str(), t.2)).collect();
+            assert_eq!(told, [(text, Severity::Notice)]);
+        }
+    }
+
+    #[test]
+    fn the_switch_drops_the_start_scan_and_asks_for_a_new_one() {
+        let (mut app, _ports, _root) = app_with_library("watch-switch");
+        let (_events, _roots) = fake_watch(&mut app);
+        app.start_scan = Some(Instant::now() + Duration::from_secs(10));
+        app.set_watch_library(false);
+        assert!(!app.cfg.watch_library && app.cfg_changed.is_some());
+        assert!(app.library_watch.is_none());
+        app.handle_library_watch(Instant::now() + Duration::from_secs(11));
+        assert_eq!(app.scans_started, 0);
+
+        app.set_watch_library(true);
+        assert!(app.cfg.watch_library && app.library_watch.is_some());
+        let latest = app.start_scan.unwrap();
+        let start = Instant::now();
+        while app.scans_started == 0 {
+            assert!(start.elapsed() < Duration::from_secs(10), "no `Ready`");
+            // Before the latest time, so only `Ready` can start it.
+            app.handle_library_watch(latest - Duration::from_secs(1));
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!((app.scans_started, app.scan_quiet), (1, true));
+        assert!(app.wait_for_scan());
     }
 
     #[test]

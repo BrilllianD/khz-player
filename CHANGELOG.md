@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- New, changed, renamed and removed files in the music folders reach the library by themselves,
+  without a rescan, and a start looks once for changes made while the player was closed. On by
+  default; switch it off in Settings, Library, "Watch folders" (`watch_library`).
+- A library scan that was cut off, for example by closing the player, is made up at the next
+  start.
 - A rescan that finds nothing new keeps the selection in the library. Before, every rescan
   cleared it.
 - The equalizer preset that AUTO remembers for a track is kept when a scan does not find the

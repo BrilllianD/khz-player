@@ -17,6 +17,7 @@ use crate::job::{Job, Poll};
 use crate::library::adder::{self, AddEvent};
 use crate::library::scanner::{self, ScanEvent, ScanRequest};
 use crate::library::{Meta, Track, db, tags};
+use crate::library_watch::{self, LibraryWatcher, Limit, WatchEvent};
 use crate::mpris::{self, Caps, Mpris, MprisAction, MprisUpdate};
 use crate::playlist::{Playlist, Removed};
 use crate::shortcuts::{self, Action};
@@ -195,6 +196,17 @@ pub struct App {
     scan_quiet: bool,
     /// Roots of the running scan.
     scan_roots: Vec<PathBuf>,
+    /// Watches the library folders; `None` while the switch is off.
+    library_watch: Option<LibraryWatcher>,
+    /// `cfg.library_roots` as last given to the watcher.
+    watch_roots: Vec<PathBuf>,
+    /// A quiet full scan waits for the watcher; it starts at the latest at this time.
+    start_scan: Option<Instant>,
+    /// The one notice about folders that cannot be watched was shown.
+    watch_limit_told: bool,
+    /// Scans started, for tests.
+    #[cfg(test)]
+    pub(crate) scans_started: usize,
     pub scan_progress: Option<(usize, usize)>,
     /// An EQ slider is still held from before the track changed: its drag must not erase the new preset.
     eq_hold: bool,
@@ -422,6 +434,12 @@ impl App {
             scan_queued: None,
             scan_quiet: false,
             scan_roots: Vec::new(),
+            library_watch: None,
+            watch_roots: Vec::new(),
+            start_scan: None,
+            watch_limit_told: false,
+            #[cfg(test)]
+            scans_started: 0,
             dialog: None,
             scan_progress: None,
             eq_hold: false,
@@ -456,6 +474,12 @@ impl App {
     pub(crate) fn wait_for_scan(&mut self) -> bool {
         let wait = Duration::from_secs(10);
         self.scan.as_mut().is_some_and(|s| s.wait_finished(wait))
+    }
+
+    /// Whether there is a watcher, and a scan that waits for it.
+    #[cfg(test)]
+    pub(crate) fn watching(&self) -> (bool, bool) {
+        (self.library_watch.is_some(), self.start_scan.is_some())
     }
 
     #[cfg(test)]
@@ -618,10 +642,7 @@ impl App {
             });
             app.start_next_add();
         }
-        let roots = app.library_roots();
-        if needs_rescan(&app.library, || live_roots(&roots)) {
-            app.rescan();
-        }
+        app.start_library();
         app
     }
 
@@ -1046,6 +1067,8 @@ impl App {
             || !self.ui.toasts.is_empty()
             // The settle deadline needs a frame, or a later resize by the user is held.
             || self.window_settling()
+            // So does the latest time of the start scan.
+            || self.start_scan.is_some()
         {
             Some(Duration::from_millis(250))
         } else {
@@ -1251,6 +1274,7 @@ impl eframe::App for App {
         self.handle_download_events();
         self.handle_opener();
         self.handle_dialog();
+        self.handle_library_watch(now);
         self.handle_mpris(ctx);
         self.handle_theme(ctx);
         self.handle_drops(ctx);

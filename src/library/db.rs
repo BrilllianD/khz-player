@@ -570,7 +570,6 @@ pub fn load_play_stats(conn: &Connection) -> rusqlite::Result<HashMap<PathBuf, P
 // --- scan marker ---
 
 /// The marker of an unfinished full scan: its force flag, or `None` when no scan is open.
-#[cfg_attr(not(test), expect(dead_code, reason = "used from Slice 3"))]
 pub fn open_scan(conn: &Connection) -> rusqlite::Result<Option<bool>> {
     conn.query_row(
         "SELECT value FROM library_state WHERE key = 'scan_open'",

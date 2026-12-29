@@ -8,8 +8,8 @@ A Winamp-classic style music player for Linux, written in Rust.
 - 10-band equalizer with presets (built-in and your own) and AUTO mode, which
   remembers the preset chosen for each track.
 - Several playlists, stored in SQLite; M3U import and export; a play queue (Q).
-- Media library scanned from your music folders, with a search box; an empty library says what
-  to do.
+- Media library scanned from your music folders, with a search box; new files appear in it by
+  themselves; an empty library says what to do.
 - Gapless playback (can be turned off); MP3 (and MP1/MP2), FLAC, Ogg Vorbis, Opus (`.opus`, and
   Opus in `.webm`), AAC and ALAC in M4A/MP4, WAV and AIFF. WavPack, APE and Musepack are not supported.
 - Download from YouTube and other sites with yt-dlp (Ctrl+L): audio keeps its original codec
@@ -305,6 +305,8 @@ fractions.
 Useful keys in `config.toml`:
 
 - `library_roots`: folders to scan (defaults to your music folder).
+- `watch_library`: `true` (default) watches those folders, so that new files appear by
+  themselves; also in Settings > Library > Watch folders.
 - `font_path`: font file to use. khz-player looks for JetBrainsMono (or CaskaydiaMono)
   Nerd Font in `~/.local/share/fonts`, `~/.fonts` and the system font folders, then asks
   fontconfig, and uses its icons when found. Titles in Japanese (and, with a pan-CJK font
@@ -334,7 +336,7 @@ Useful keys in `config.toml`:
   player's own engine).
 
 `Ctrl+P` (or the gear in the title bar) opens the settings window. It has five
-sections: Library (library folders, rescan, re-read all tags, clear cover cache), Playback (speed, speed mode, gapless, sleep timer, "Play video in a separate window", "Notify on track change"), Audio (ReplayGain, output device), Appearance (theme,
+sections: Library (library folders, watch folders, rescan, re-read all tags, clear cover cache), Playback (speed, speed mode, gapless, sleep timer, "Play video in a separate window", "Notify on track change"), Audio (ReplayGain, output device), Appearance (theme,
 animation frame rate, remaining-time display, show cover, visualization, interface scale, double size, font file)
 and Downloads (folder, keep video default, highest resolution, whole playlists, tool versions).
 
@@ -342,6 +344,18 @@ A music folder added in Settings is scanned at once, or right after the scan tha
 tracks of a removed folder leave the library with the next scan that finds music. An empty library
 offers "Add music folder…", or "Rescan" and "Music folders…" when folders are set, and a search
 without hits offers "Clear search".
+
+While "Watch folders" is on, the music folders and the folders in them are watched: a file that
+is added, changed, renamed or removed there reaches the library within seconds. A start also
+looks once for the changes made while the player was closed. A scan that was cut off is made up
+at the next start, also with the switch off. Limits:
+
+- On a network folder, files added by another computer are not reported: use Rescan.
+- When the last file of a folder is deleted, its track stays until a full scan (a start or
+  Rescan).
+- A full scan drops the tracks of a drive that is mounted *inside* a listed folder and is away at
+  that moment, also when the player starts that scan itself. List such a drive as a folder of its
+  own to keep its tracks.
 
 A rescan reads only files whose size or modification time (whole seconds) changed. After a tag
 editor that keeps the file time, use Settings > Library > Re-read all tags.
