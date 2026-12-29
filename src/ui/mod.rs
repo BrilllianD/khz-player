@@ -22,6 +22,7 @@ use egui::text::LayoutJob;
 use egui::{Button, Frame, Id, Margin, Panel, Pos2, Rect, Sense, pos2, vec2};
 
 use crate::app::{App, Severity};
+use crate::config::Config;
 
 pub const MAIN_W: f32 = 560.0;
 pub const MAIN_H: f32 = 206.0;
@@ -30,6 +31,21 @@ pub const PLAYLIST_H: f32 = 330.0;
 /// Least height of the playlist section at text sizes up to 15; see `playlist_panel::min_height`.
 pub const PLAYLIST_MIN_H: f32 = 200.0;
 pub const LIBRARY_W: f32 = 420.0;
+/// The least width of the library panel.
+pub const LIBRARY_MIN_W: f32 = 260.0;
+
+/// Least window height, in points, for the library below the player and the equalizer.
+pub fn in_place_h(cfg: &Config) -> f32 {
+    MAIN_H + if cfg.show_eq { EQ_H } else { 0.0 } + PLAYLIST_MIN_H
+}
+
+/// True when the library takes the playlist's place: it is on, the window is too narrow for it
+/// beside the player and high enough for it below. `room` is the content size of the whole window
+/// in points at the current zoom.
+pub fn library_in_place(cfg: &Config, room: egui::Vec2) -> bool {
+    // Rounded as `remember_window` rounds, so that both see the same width.
+    cfg.show_library && room.x.round() < MAIN_W + LIBRARY_MIN_W && room.y.round() >= in_place_h(cfg)
+}
 
 /// Icon glyphs: Font Awesome codepoints from the Nerd Font when present,
 /// plain Unicode otherwise.
@@ -99,6 +115,25 @@ fn library_w_to_save(w: f32, saved: Option<f32>, pinned: bool, cap: f32) -> Opti
     (!pinned && !capped && w >= 260.0 && Some(w) != saved).then_some(w)
 }
 
+/// The library's contents, under one id wherever they are drawn: the search field, the tree and
+/// the scrolling survive a move between the two places.
+fn library(app: &mut App, ui: &mut egui::Ui) {
+    let builder = egui::UiBuilder::new().id(Id::new("khz.library"));
+    ui.scope_builder(builder, |ui| library_panel::show(app, ui));
+}
+
+/// The frame of the library, in the accent colour while it has the keys.
+fn library_frame(app: &App) -> Frame {
+    let border = if app.ui.library_focus {
+        app.theme.accent
+    } else {
+        app.theme.frame
+    };
+    section_frame(app)
+        .inner_margin(Margin::same(4))
+        .stroke(egui::Stroke::new(1.0, border))
+}
+
 /// Applies the saved width: exact while pinned, default otherwise.
 fn library_size(panel: Panel, saved: f32, pinned: bool) -> Panel {
     if pinned {
@@ -113,7 +148,8 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
 
     let mut library_rect = None;
     let cap_id = Id::new("khz.library.cap");
-    if app.cfg.show_library {
+    let in_place = library_in_place(&app.cfg, ctx.content_rect().size());
+    if app.cfg.show_library && !in_place {
         let settling_id = Id::new("khz.library.settling");
         let was_settling = ctx
             .data(|d| d.get_temp::<bool>(settling_id))
@@ -121,7 +157,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         let settling = app.window_settling();
         ctx.data_mut(|d| d.insert_temp(settling_id, settling));
         // The widest library that leaves the main panel `MAIN_W`.
-        let cap = (ui.available_width() - MAIN_W).max(260.0);
+        let cap = (ui.available_width() - MAIN_W).max(LIBRARY_MIN_W);
         // egui keeps a width it had to clamp, so a new cap pins the panel for a frame. The cap
         // is stored only then: a window resized in small steps adds up to a new one.
         let last_cap = ctx.data(|d| d.get_temp::<f32>(cap_id));
@@ -130,23 +166,18 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             ctx.data_mut(|d| d.insert_temp(cap_id, cap));
         }
         let pinned = library_pinned(settling, was_settling) || new_cap;
-        let saved = app.cfg.window.library_w.unwrap_or(LIBRARY_W).max(260.0);
-        let border = if app.ui.library_focus {
-            app.theme.accent
-        } else {
-            app.theme.frame
-        };
+        let saved = app
+            .cfg
+            .window
+            .library_w
+            .unwrap_or(LIBRARY_W)
+            .max(LIBRARY_MIN_W);
         let panel = Panel::right("library")
             .resizable(true)
-            .min_size(260.0)
+            .min_size(LIBRARY_MIN_W)
             .max_size(cap)
-            .frame(
-                section_frame(app)
-                    .inner_margin(Margin::same(4))
-                    .stroke(egui::Stroke::new(1.0, border)),
-            );
-        let resp =
-            library_size(panel, saved.min(cap), pinned).show(ui, |ui| library_panel::show(app, ui));
+            .frame(library_frame(app));
+        let resp = library_size(panel, saved.min(cap), pinned).show(ui, |ui| library(app, ui));
         library_rect = Some(resp.response.rect);
         let w = resp.response.rect.width().round();
         // egui registers a panel's resize handle under this id (`resize_widget_id`).
@@ -183,18 +214,31 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             .show(ui, |ui| eq_panel::show(app, ui));
     }
 
-    let border = if app.ui.playlist_focus {
-        app.theme.accent
+    let playlist_painted = app.cfg.show_playlist && !in_place;
+    let frame = if in_place {
+        library_frame(app)
     } else {
-        app.theme.frame
+        let border = if app.ui.playlist_focus {
+            app.theme.accent
+        } else {
+            app.theme.frame
+        };
+        section_frame(app).stroke(egui::Stroke::new(1.0, border))
     };
-    let central = egui::CentralPanel::default()
-        .frame(section_frame(app).stroke(egui::Stroke::new(1.0, border)))
-        .show(ui, |ui| {
-            if app.cfg.show_playlist {
-                playlist_panel::show(app, ui);
-            }
-        });
+    let central = egui::CentralPanel::default().frame(frame).show(ui, |ui| {
+        if in_place {
+            library(app, ui);
+        } else if app.cfg.show_playlist {
+            playlist_panel::show(app, ui);
+        }
+    });
+    if in_place {
+        library_rect = Some(central.response.rect);
+    }
+    if !playlist_painted {
+        // Or an effect not yet painted would start when the list is shown again.
+        app.ui.row_motion = Default::default();
+    }
     // No list took the request: it must not open a menu in a later frame.
     app.ui.key_menu.take_ask();
     let press = ctx.input(|i| {
@@ -204,7 +248,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             .flatten()
     });
     if let Some(pos) = press {
-        app.ui.playlist_focus = app.cfg.show_playlist && central.response.rect.contains(pos);
+        app.ui.playlist_focus = playlist_painted && central.response.rect.contains(pos);
         app.ui.library_focus = library_rect.is_some_and(|r| r.contains(pos));
     }
     if !app.cfg.show_playlist {
@@ -483,10 +527,71 @@ mod tests {
         (app, ports, ctx)
     }
 
+    fn main_width(ctx: &egui::Context) -> f32 {
+        let state = egui::PanelState::load(ctx, Id::new("main")).expect("the player");
+        state.outer_rect.width().round()
+    }
+
+    #[test]
+    fn library_in_place_below_820_points_with_room_for_it() {
+        for (show_eq, h) in [(true, 606.0), (false, 406.0)] {
+            let mut cfg = Config {
+                show_eq,
+                show_library: true,
+                ..Config::default()
+            };
+            assert_eq!(in_place_h(&cfg), h);
+            for (w, narrow) in [(819.0, true), (819.4, true), (819.5, false), (820.0, false)] {
+                assert_eq!(library_in_place(&cfg, vec2(w, h)), narrow, "{w}, {show_eq}");
+                assert!(!library_in_place(&cfg, vec2(w, h - 1.0)), "{w}, {show_eq}");
+            }
+            cfg.show_library = false;
+            assert!(!library_in_place(&cfg, vec2(400.0, h)), "library off");
+        }
+    }
+
+    #[test]
+    fn narrow_library_stands_below_the_player() {
+        let size = vec2(400.0, 706.0);
+        for (show_eq, show_playlist) in [(true, true), (true, false), (false, true), (false, false)]
+        {
+            let state = format!("equalizer {show_eq}, playlist {show_playlist}");
+            let (mut app, _ports) = strip_app(true, false, "library-in-place");
+            app.update_cfg(|c| {
+                c.show_eq = show_eq;
+                c.show_playlist = show_playlist;
+                // The default is the user's own music folder, which no test may scan.
+                c.library_roots = Vec::new();
+                c.window.library_w = Some(300.0);
+            });
+            let saved = format!("{:?}", app.cfg.window);
+            let ctx = egui::Context::default();
+            app.theme.apply(&ctx);
+            let below = MAIN_H + if show_eq { EQ_H } else { 0.0 };
+            // The first frame of a narrow start already.
+            let first = texts(&mut app, &ctx, size, Vec::new());
+            resize(&mut app, &ctx, size.x, 3);
+            let settled = texts(&mut app, &ctx, size, Vec::new());
+            for found in [first, settled] {
+                let rescan = found.iter().find(|(t, _)| t == "Rescan").expect(&state);
+                assert!(rescan.1.top() > below, "{state}: {rescan:?}");
+                assert!(has(&found, "Add music folder…"), "{state}: {found:?}");
+                assert!(!has(&found, "LIST"), "{state}: {found:?}");
+            }
+            assert_eq!(main_width(&ctx), 400.0, "{state}");
+            assert_eq!(format!("{:?}", app.cfg.window), saved, "{state}");
+        }
+
+        let (mut app, _ports) = strip_app(false, false, "library-in-place-off");
+        let ctx = themed(&mut app, size, 1.0);
+        let found = settle(&mut app, &ctx, size, Vec::new(), 3);
+        assert!(has(&found, "LIST") && !has(&found, "Rescan"), "{found:?}");
+    }
+
     #[test]
     fn library_leaves_the_main_panel_its_width() {
         for saved in [Some(420.0), None] {
-            for (width, library) in [(560.0, 260.0), (820.0, 260.0), (980.0, 420.0)] {
+            for (width, library) in [(820.0, 260.0), (980.0, 420.0)] {
                 let (app, _ports, ctx) = with_library(saved, width, "library-cap");
                 assert_eq!(library_width(&ctx), library, "{saved:?}, window {width}");
                 assert_eq!(app.cfg.window.library_w, saved, "window {width}");
@@ -510,7 +615,9 @@ mod tests {
                 library_width(&ctx)
             };
             assert_eq!(at(&mut app, 1400.0), chosen);
-            assert_eq!(at(&mut app, 560.0), 260.0);
+            // Here the library stands below the player.
+            resize(&mut app, &ctx, 560.0, 3);
+            assert_eq!(main_width(&ctx), 560.0);
             assert_eq!(at(&mut app, 1400.0), chosen);
 
             // Half a point a frame, as a drag of the window's edge at scale 2.
@@ -521,14 +628,18 @@ mod tests {
             assert!((library_width(&ctx) - chosen).abs() <= 1.0, "{saved:?}");
 
             // Hidden at one size and shown at another: right from the first frame.
-            for (hidden_at, shown_at, library) in [(1400.0, 560.0, 260.0), (560.0, 1400.0, chosen)]
-            {
-                at(&mut app, hidden_at);
+            for (hidden_at, shown_at) in [(1400.0, 560.0), (560.0, 1400.0)] {
+                resize(&mut app, &ctx, hidden_at, 3);
                 app.update_cfg(|c| c.show_library = false);
-                at(&mut app, shown_at);
+                resize(&mut app, &ctx, shown_at, 3);
                 app.update_cfg(|c| c.show_library = true);
                 texts(&mut app, &ctx, vec2(shown_at, 606.0), Vec::new());
-                assert_eq!(library_width(&ctx), library, "{saved:?}, at {shown_at}");
+                let (got, want) = if shown_at == 560.0 {
+                    (main_width(&ctx), 560.0)
+                } else {
+                    (library_width(&ctx), chosen)
+                };
+                assert_eq!(got, want, "{saved:?}, at {shown_at}");
             }
             assert_eq!(app.cfg.window.library_w.unwrap_or(LIBRARY_W), chosen);
         }
@@ -1663,7 +1774,7 @@ mod tests {
             );
             let end = at("x").map(|r| r.center().x + 14.0).unwrap_or_default();
             assert_eq!(
-                library,
+                library && !app.library_in_place(&ctx),
                 end < size.x - 100.0,
                 "panel ends at {end}, {state}"
             );

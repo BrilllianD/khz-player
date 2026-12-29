@@ -1703,4 +1703,180 @@ mod tests {
             assert!(has(&found, &tip), "{tip}: {found:?}");
         }
     }
+
+    /// Wide enough for the library beside the player.
+    const WIDE: Vec2 = vec2(1000.0, 706.0);
+    /// The library takes the playlist's place.
+    const NARROW: Vec2 = vec2(400.0, 706.0);
+
+    fn resized(rig: &mut Rig, size: Vec2) -> Texts {
+        rig.size = size;
+        rig.settle()
+    }
+
+    /// Three playlist rows, the second under the cursor, beside a library of two albums.
+    fn both_panels(size: Vec2) -> Rig {
+        let mut rig = Rig::library(two_groups());
+        rig.app.playlists[0].tracks = tracks(3);
+        rig.cursor(1);
+        rig.app.ui.library_focus = false;
+        rig.app.ui.playlist_focus = true;
+        resized(&mut rig, size);
+        rig
+    }
+
+    fn tree_at(rig: &mut Rig) -> Vec<usize> {
+        let cache = &rig.app.ui.library_cache;
+        cache.sel.tracks(cache)
+    }
+
+    #[test]
+    fn search_typing_goes_on_across_the_two_places() {
+        let mut rig = both_panels(WIDE);
+        rig.keys(&[(Modifiers::CTRL, Key::F)]);
+        rig.settle();
+        let shuffle = rig.app.cfg.shuffle;
+        for (n, size) in [NARROW, WIDE, NARROW].into_iter().enumerate() {
+            rig.size = size;
+            for k in 0..3 {
+                rig.frame(vec![
+                    Event::ModifiersChanged(Modifiers::NONE),
+                    key(Modifiers::NONE, Key::S, true),
+                    Event::Text("s".into()),
+                    key(Modifiers::NONE, Key::S, false),
+                ]);
+                assert_eq!(rig.app.ui.library_search, "s".repeat(3 * n + k + 1));
+                assert_eq!(rig.actions, [], "no shortcut fires");
+            }
+        }
+        assert_eq!(rig.app.cfg.shuffle, shuffle);
+    }
+
+    #[test]
+    fn removal_while_the_library_is_in_place_runs_no_effect() {
+        for narrowed in [false, true] {
+            let mut rig = both_panels(WIDE);
+            if narrowed {
+                resized(&mut rig, NARROW);
+            }
+            rig.app.dispatch(&rig.ctx.clone(), Action::RemoveSelected);
+            rig.frame(Vec::new());
+            rig.size = WIDE;
+            rig.frame(Vec::new());
+            assert_eq!(rig.len(), 2);
+            assert_eq!(rig.app.ui.row_motion.fade.is_none(), narrowed);
+        }
+    }
+
+    #[test]
+    fn unseen_playlist_takes_no_row_key() {
+        let mut rig = both_panels(WIDE);
+        resized(&mut rig, NARROW);
+        let volume = rig.app.cfg.volume;
+        rig.press(Key::ArrowDown);
+        assert!(rig.app.cfg.volume < volume, "Down is the volume's");
+        rig.press(Key::Delete);
+        assert_eq!(rig.len(), 3);
+        assert_eq!(rig.cursor_row(), Some(1));
+        assert!(rig.app.ui.playlist_focus, "kept for the wide window");
+        resized(&mut rig, WIDE);
+        rig.press(Key::ArrowDown);
+        assert_eq!(rig.cursor_row(), Some(2));
+    }
+
+    #[test]
+    fn click_on_the_library_in_place_gives_it_the_keys() {
+        let mut rig = both_panels(NARROW);
+        assert_eq!(rig.shift_f10().iter().find(|(t, _)| t == "Play"), None);
+        assert!(!tree_menu(&rig.settle()), "not focused");
+
+        let at = rect_of(&rig.settle(), "4 tracks").center();
+        assert!(at.y > crate::ui::MAIN_H + crate::ui::EQ_H);
+        rig.button(at, PointerButton::Primary);
+        assert!(rig.app.ui.library_focus);
+        assert!(!rig.app.ui.playlist_focus);
+        let accent = rig.app.theme.accent;
+        let bordered = rig.shapes.iter().any(|c| {
+            matches!(&c.shape, egui::Shape::Rect(r) if r.stroke.color == accent
+                && r.rect.width() > 390.0 && r.rect.top() >= 405.0)
+        });
+        assert!(bordered, "no accent border around the library");
+
+        rig.press(Key::ArrowDown);
+        assert!(!tree_at(&mut rig).is_empty());
+        assert_eq!(rig.cursor_row(), Some(1));
+        assert!(tree_menu(&rig.shift_f10()));
+    }
+
+    #[test]
+    fn playlist_menu_closes_when_the_window_narrows() {
+        let mut rig = both_panels(WIDE);
+        assert_eq!(menu_row(&rig.shift_f10()), Some(1));
+        rig.size = NARROW;
+        rig.frame(Vec::new());
+        let found = rig.frame(Vec::new());
+        assert_eq!(menu_row(&found), None);
+        assert!(!rig.app.ui.key_menu.keys(&rig.ctx.clone()));
+    }
+
+    #[test]
+    fn row_drag_across_the_narrowing_moves_nothing() {
+        for narrowed in [false, true] {
+            let mut rig = both_panels(WIDE);
+            let found = rig.settle();
+            let from = rect_of(&found, "t00").center();
+            let row = rect_of(&found, "t01").center().y - from.y;
+            let to = pos2(from.x, from.y + 2.0 * row);
+            let button = |pos, pressed| Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            };
+            let before = rig.paths();
+            rig.frame(vec![Event::PointerMoved(from)]);
+            rig.frame(vec![button(from, true)]);
+            rig.frame(vec![Event::PointerMoved(to)]);
+            if narrowed {
+                resized(&mut rig, NARROW);
+            }
+            rig.frame(vec![button(to, false)]);
+            rig.settle();
+            resized(&mut rig, WIDE);
+            assert_eq!(rig.paths() == before, narrowed);
+        }
+    }
+
+    #[test]
+    fn tree_keeps_keys_and_cursor_across_the_two_places() {
+        let mut rig = both_panels(NARROW);
+        rig.app.ui.playlist_focus = false;
+        rig.app.ui.library_focus = true;
+        rig.press(Key::ArrowDown);
+        rig.press(Key::ArrowDown);
+        let at = tree_at(&mut rig);
+        assert!(!at.is_empty());
+        for size in [WIDE, NARROW] {
+            resized(&mut rig, size);
+            assert!(rig.app.ui.library_focus);
+            assert_eq!(tree_at(&mut rig), at);
+        }
+        rig.press(Key::ArrowUp);
+        assert_ne!(tree_at(&mut rig), at);
+        assert_eq!(rig.cursor_row(), Some(1));
+    }
+
+    #[test]
+    fn jump_in_place_plays_and_the_list_shows_the_row_later() {
+        let mut rig = both_panels(NARROW);
+        rig.app.playlists[0].tracks = tracks(60);
+        rig.app.open_jump();
+        rig.settle();
+        rig.keys(&[(Modifiers::CTRL, Key::End)]);
+        rig.press(Key::Enter);
+        assert!(rig.app.ui.modals.jump.is_none());
+        assert_eq!(rig.app.playlists[0].current, Some(59));
+        let found = resized(&mut rig, WIDE);
+        assert!(has(&found, "t59"), "{found:?}");
+    }
 }

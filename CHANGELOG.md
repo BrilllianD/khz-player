@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- In a window narrower than 820 points the library no longer squeezes the player: when the window
+  is high enough, it takes the playlist's place below the player and the equalizer.
 - The row numbers of the playlist and their dots are no longer cut at the left. Titles start a
   little further right for it.
 - An empty library says what to do, with a button to add a music folder, to rescan or to open the

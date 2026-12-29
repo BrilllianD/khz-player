@@ -132,9 +132,10 @@ impl Default for UiState {
 }
 
 impl UiState {
-    /// `frame_actions`' focus flag: the playlist or the library tree takes the row keys.
-    pub fn rows_focus(&self) -> bool {
-        self.playlist_focus || self.library_focus
+    /// `frame_actions`' focus flag: the playlist or the library tree takes the row keys. A
+    /// playlist that is not painted takes none, though it keeps its focus.
+    pub fn rows_focus(&self, playlist_shown: bool) -> bool {
+        self.library_focus || self.playlist_focus && playlist_shown
     }
 }
 
@@ -215,7 +216,7 @@ mod tests {
         assert!(!ui.prompt_keep_video);
         assert!(!ui.playlist_focus);
         assert!(!ui.library_focus);
-        assert!(!ui.rows_focus());
+        assert!(!ui.rows_focus(true));
         assert!(!ui.library_search_focus);
         assert!(!ui.key_nav);
         assert!(!ui.modals.any_open());

@@ -913,10 +913,16 @@ impl App {
         }
     }
 
+    /// True while the library stands in the playlist's place, at the window's size of this frame.
+    pub(crate) fn library_in_place(&self, ctx: &egui::Context) -> bool {
+        ui::library_in_place(&self.cfg, ctx.content_rect().size())
+    }
+
     /// One frame of global keys behind the modal gate.
     pub(crate) fn frame_keys(&mut self, ctx: &egui::Context) -> Vec<Action> {
         let modal = self.ui.modals.any_open();
-        let focus = self.ui.rows_focus();
+        let shown = self.cfg.show_playlist && !self.library_in_place(ctx);
+        let focus = self.ui.rows_focus(shown);
         // A menu opened by the keyboard takes the keys, as a dialog does.
         let menu = !modal && self.ui.key_menu.keys(ctx);
         shortcuts::frame_actions(ctx, modal || menu, &mut self.ui.key_nav, focus)
@@ -1424,7 +1430,7 @@ mod tests {
         };
         let mut actions = Vec::new();
         ctx.run_ui(input, |ui| {
-            actions = shortcuts::collect(ui.ctx(), ui_state.rows_focus());
+            actions = shortcuts::collect(ui.ctx(), ui_state.rows_focus(true));
         })
         .drop_without_applying_deltas();
         let mut keys = Vec::new();
@@ -1577,7 +1583,7 @@ mod tests {
         );
 
         let ui = UiState::default();
-        assert!(!ui.rows_focus());
+        assert!(!ui.rows_focus(true));
         assert_eq!(
             route(&ui, Modifiers::NONE, Key::ArrowUp),
             (vec![], vec![Action::VolumeDelta(0.02)])

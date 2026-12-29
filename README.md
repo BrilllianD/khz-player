@@ -207,7 +207,9 @@ Clicking the playlist gives it keyboard focus (its border turns the accent
 color); clicking the library gives the tree focus the same way (its border turns
 the accent color and the playlist loses it). Ctrl+F also focuses the library tree,
 so after Esc leaves the search field the arrows drive the tree. Clicking anywhere
-else or hiding the panel returns the arrows to volume. Holding a key repeats only
+else or hiding the panel returns the arrows to volume. In a window narrower than
+820 points and high enough, the library takes the playlist's place below the
+player: the arrows then change the volume until the library is clicked. Holding a key repeats only
 seek, volume and cursor or block moves; toggles and one-shot keys fire once per
 press.
 

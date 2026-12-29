@@ -71,7 +71,7 @@ src/
   m3u.rs             parse/write M3U/M3U8 (#EXTM3U/#EXTINF, relative paths)
   mpris.rs           thread: mpris-server Player, zbus::block_on, `MprisAction` sender + async_channel updates, desktop notification on track change (org.freedesktop.Notifications)
   shortcuts.rs       key map -> Action
-  ui/mod.rs          layout root: main / eq / playlist stack, library SidePanel::right
+  ui/mod.rs          layout root: main / eq / playlist stack, library panel at the right or in the playlist's place
   ui/main_panel.rs   title strip, digits, marquee, spectrum, kbps/kHz, seek, vol/bal, transport, toggles
   ui/widgets.rs      custom painters: lcd, digits (seven-segment LCD), marquee, spectrum, scope, led_toggle, button, bar, small_label
   ui/eq_panel.rs     ON/AUTO, preamp + 10 vertical sliders, presets ComboBox, save/delete preset
@@ -175,8 +175,9 @@ Main 560×206 (always)
 EQ 560×200 (toggle Alt+G / EQ): [ON][AUTO] preamp vslider | 10 vsliders | Presets ComboBox
 Playlist 560×fill min 200, more at large playlist text (toggle Alt+E / PL): tabs [Default][Rock][+] scrolling left of the search button (jump dialog) at the right end; ScrollArea rows
   "1. Artist - Title   3:45" (a long title ends in "…"); [ADD v][REM v][SEL v][MISC v][LIST v]  total
-Library SidePanel::right 420 (Alt+L): search, rescan + ProgressBar, Artist > Album > Track tree (when empty: a hint with buttons)
+Library right panel 420, or below EQ in the playlist's place (Alt+L): search, rescan + ProgressBar, Artist > Album > Track tree (when empty: a hint with buttons)
 ```
+The library stands in the playlist's place while it is on, the window is narrower than `MAIN_W` + `LIBRARY_MIN_W` (820 points) and there is room for it below the player and equalizer (`in_place_h`: their height plus 200); `ui::library_in_place` computes this each frame from the config and the window's size. In a lower window it stays at the right. In the playlist's place the playlist is not painted and takes no keys, though it keeps its focus flag for a wider window; a click or Ctrl+F gives the library the keys, as at the right. Nothing is saved by it: the panel switches and the saved sizes stay as they are.
 While a file takes longer than 300 ms to open, the title line reads `Opening:` and its name, and time, kbps, kHz and the seek bar are blank and inert.
 Viewport: `with_inner_size(size).with_min_inner_size(min).with_decorations(false).with_app_id("khz-player")`. `size` comes from `window_size(cfg)` (the saved `[window]` w/h/library_w, else the `ui/mod.rs` constants), `min` is always `MAIN_W`×`MAIN_H`, and `app::initial_viewport` multiplies both by the zoom.
 Zoom: `app::zoom` = `ui_scale` (Settings, Appearance; 0.75 to 2.0 in steps of 0.05, applied on release) times 2.0 with double size (Ctrl+D); Ctrl+0 returns to scale 1 with double size off; keyboard zoom off. `App::sync_zoom` applies a change. Sizes are saved in 1x points; `app::initial_viewport` multiplies the creation sizes (`main.rs` only calls it), while viewport commands take points. A size the window took by itself after a start, a zoom change or a panel toggle (tiled, clamped, rounded to whole pixels) is held and not saved until the user changes that axis or drags the library edge. No size above the monitor is requested; when the shown panels do not fit at a zoom above 1, a notice and a line in Settings say so.
