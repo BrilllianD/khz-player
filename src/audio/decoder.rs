@@ -772,9 +772,11 @@ fn ticks_to_frames(ticks: i64, tb: Option<TimeBase>, rate: u32) -> i64 {
 
 #[cfg(test)]
 pub(crate) mod fixtures {
+    use std::cell::OnceCell;
     use std::io::{Cursor, Read, Seek, SeekFrom};
     use std::path::{Path, PathBuf};
     use std::process::{Command, Stdio};
+    use std::sync::atomic::{AtomicU32, Ordering};
 
     use symphonia::core::io::MediaSource;
 
@@ -863,12 +865,30 @@ pub(crate) mod fixtures {
         std::fs::write(path, b).unwrap();
     }
 
-    /// Runs ffmpeg with `args` writing `name` in a per-process temp dir.
+    /// The directory of the fixtures of one test, removed when that test ends.
+    fn fixture_dir() -> PathBuf {
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        thread_local! {
+            static DIR: OnceCell<PathBuf> = const { OnceCell::new() };
+        }
+        DIR.with(|dir| {
+            dir.get_or_init(|| {
+                let n = NEXT.fetch_add(1, Ordering::Relaxed);
+                let dir =
+                    std::env::temp_dir().join(format!("khz-fixture-{}-{n}", std::process::id()));
+                let _ = std::fs::remove_dir_all(&dir);
+                std::fs::create_dir_all(&dir).unwrap();
+                crate::config::remove_at_test_end(&dir);
+                dir
+            })
+            .clone()
+        })
+    }
+
+    /// Runs ffmpeg with `args` writing `name` in the test's fixture directory.
     /// `None` (skip) only when the ffmpeg binary is missing; a failing ffmpeg panics.
     pub(crate) fn ffmpeg_fixture(args: &[&str], name: &str) -> Option<PathBuf> {
-        let dir = std::env::temp_dir().join(format!("khz-fixture-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let out = dir.join(name);
+        let out = fixture_dir().join(name);
         let res = Command::new("ffmpeg")
             .args(["-nostdin", "-hide_banner", "-loglevel", "error", "-y"])
             .args(args)
@@ -891,8 +911,7 @@ pub(crate) mod fixtures {
     /// mp4 with aac 4.0 s, h264 3.5 s, a two-chapter text track over 0-1.0 s and a png cover.
     /// `None` only when ffmpeg is missing.
     pub(crate) fn mp4_extra_tracks(name: &str) -> Option<PathBuf> {
-        let dir = std::env::temp_dir().join(format!("khz-fixture-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = fixture_dir();
         let cover_args = [
             "-f",
             "lavfi",

@@ -2987,8 +2987,8 @@ mod tests {
             self.w - if self.library { 260.0 } else { 0.0 }
         }
 
-        fn app(self, text_size: f32) -> (App, crate::app::TestPorts) {
-            let (mut app, ports) = strip_app(self.library, true, "window-smallest-dl");
+        fn app(self, dir: &str, text_size: f32) -> (App, crate::app::TestPorts) {
+            let (mut app, ports) = strip_app(self.library, true, dir);
             app.update_cfg(|c| {
                 c.show_eq = self.eq;
                 c.show_playlist = self.playlist;
@@ -3203,7 +3203,7 @@ mod tests {
                         let state =
                             format!("{window:?}, zoom {zoom}, text {text_size}, {tracks} tracks");
                         let size = window.size(text_size);
-                        let (mut app, _ports) = window.app(text_size);
+                        let (mut app, _ports) = window.app("window-smallest-dl", text_size);
                         app.playlists[app.active].add((0..tracks).map(|i| Track {
                             title: Some(format!("{i} {}", "long title ".repeat(20))),
                             ..Track::from_path(format!("/nonexistent/khz/{i}.mp3").into())
@@ -3216,7 +3216,7 @@ mod tests {
                 for case in dialog_cases() {
                     let state = format!("{} over {window:?}, zoom {zoom}", case.title);
                     let size = window.size(case.text_size);
-                    let (mut app, _ports) = window.app(case.text_size);
+                    let (mut app, _ports) = window.app("window-smallest-dl", case.text_size);
                     let ctx = themed(&mut app, size, zoom);
                     (case.open)(&mut app);
                     let found = settle(&mut app, &ctx, size, Vec::new(), 5);
@@ -3837,7 +3837,7 @@ mod tests {
         for window in small_windows().into_iter().chain([large]) {
             for zoom in [0.75, 1.0, 2.0] {
                 let size = window.size(12.0);
-                let (mut app, _ports) = window.app(12.0);
+                let (mut app, _ports) = window.app("window-toasts-dl", 12.0);
                 let ctx = themed(&mut app, size, zoom);
                 app.toast(FAILURE);
                 app.notice(NOTICE);
@@ -4182,7 +4182,7 @@ mod tests {
         zoom: f32,
     ) -> (App, crate::app::TestPorts, egui::Context, Vec2) {
         let size = window.size(12.0);
-        let (mut app, ports) = window.app(12.0);
+        let (mut app, ports) = window.app("window-details-click-dl", 12.0);
         app.update_cfg(|c| c.video.enabled = false);
         app.playlists[app.active].add(some_tracks(40));
         // An artist per track: the rows of the library tree fill its height.

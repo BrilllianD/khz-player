@@ -1717,7 +1717,7 @@ exit 0"#,
                     echo 'ERROR: first' >&2\n\
                     echo 'ERROR: [youtube] x: Read timed out' >&2\n\
                     exit 1";
-        let (evs, _b, _r) = run_fake("retry", body);
+        let (evs, _b, _r) = run_fake("fake-retry", body);
         assert!(evs.contains(&DownloadEvent::Retrying(
             "[youtube] jNQXAC9IVRw: Read timed out. (read timeout=20.0). Retrying (1/3)...".into()
         )));

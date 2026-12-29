@@ -882,13 +882,45 @@ fn write_via(
     Ok(())
 }
 
-/// A fresh empty directory for tests.
+/// A fresh empty directory for tests, removed when the calling test ends. Call it on the test's
+/// own thread, with a name no other test uses.
 #[cfg(test)]
 pub fn test_dir(name: &str) -> PathBuf {
+    use std::collections::BTreeMap;
+    use std::sync::{Mutex, PoisonError};
+    use std::thread::{self, ThreadId};
+
+    static USERS: Mutex<BTreeMap<String, ThreadId>> = Mutex::new(BTreeMap::new());
+    let me = thread::current().id();
+    let user = *USERS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .entry(name.to_owned())
+        .or_insert(me);
+    assert!(user == me, "two tests use test_dir({name:?})");
     let d = std::env::temp_dir().join(format!("khz-test-{}-{name}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d).unwrap();
+    remove_at_test_end(&d);
     d
+}
+
+/// Removes `dir` when the calling thread ends. The test harness runs each test on a thread of
+/// its own and joins it, also with `--test-threads=1`.
+#[cfg(test)]
+pub(crate) fn remove_at_test_end(dir: &Path) {
+    struct Dirs(std::cell::RefCell<Vec<PathBuf>>);
+    impl Drop for Dirs {
+        fn drop(&mut self) {
+            for d in self.0.get_mut() {
+                let _ = std::fs::remove_dir_all(d);
+            }
+        }
+    }
+    thread_local! {
+        static DIRS: Dirs = const { Dirs(std::cell::RefCell::new(Vec::new())) };
+    }
+    DIRS.with(|t| t.0.borrow_mut().push(dir.to_owned()));
 }
 
 #[cfg(test)]
@@ -899,6 +931,30 @@ mod tests {
     fn tests_never_use_the_user_dirs() {
         assert!(project_dirs().is_none());
         assert!(Config::path().starts_with(std::env::temp_dir()));
+    }
+
+    #[test]
+    fn test_dir_is_removed_with_its_thread() {
+        let dir = std::thread::spawn(|| {
+            let dir = test_dir("dir-removed");
+            std::fs::write(dir.join("f"), "x").unwrap();
+            let again = test_dir("dir-removed");
+            assert_eq!(std::fs::read_dir(&again).unwrap().count(), 0);
+            std::fs::write(again.join("f"), "x").unwrap();
+            again
+        })
+        .join()
+        .unwrap();
+        assert!(!dir.exists());
+    }
+
+    #[test]
+    fn test_dir_refuses_the_name_of_another_test() {
+        let file = test_dir("dir-claimed").join("f");
+        std::fs::write(&file, "x").unwrap();
+        let other = std::thread::spawn(|| test_dir("dir-claimed")).join();
+        assert!(other.is_err());
+        assert!(file.exists());
     }
 
     #[test]
