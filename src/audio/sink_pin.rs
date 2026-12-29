@@ -1031,7 +1031,7 @@ mod tests {
 
     use live::Private;
 
-    fn open_output(device: Option<&str>) -> OutputParts {
+    fn open_output(_: &Private, device: Option<&str>) -> OutputParts {
         let shared = Arc::new(Shared::new(0.8, 0.0));
         output::open(shared, egui::Context::default(), device).expect("open")
     }
@@ -1045,7 +1045,7 @@ mod tests {
         assert_eq!(cpal::default_host().id(), cpal::HostId::PulseAudio);
 
         server.default_to("A");
-        let out = open_output(Some("pulseaudio:A"));
+        let out = open_output(&server, Some("pulseaudio:A"));
         server.check("open", "A");
         for sink in ["B", "C", "A", "B"] {
             server.default_to(sink);
@@ -1063,7 +1063,7 @@ mod tests {
         drop(mixer);
 
         output::retire(out.output);
-        let out = open_output(Some("pulseaudio:A"));
+        let out = open_output(&server, Some("pulseaudio:A"));
         server.check("reopen", "A");
         let modules = server.pactl(&["list", "short", "modules"]);
         let module = modules
@@ -1077,7 +1077,7 @@ mod tests {
         server.pactl(&["load-module", "module-null-sink", "sink_name=A"]);
 
         server.default_to("A");
-        let out = open_output(None);
+        let out = open_output(&server, None);
         server.check("system default, open", "A");
         server.default_to("B");
         server.check("system default, default B", "B");
@@ -1111,7 +1111,7 @@ mod tests {
     }
 
     /// A silent cpal stream on the sink `sink`, without a pin.
-    fn bare_stream(sink: &str) -> cpal::Stream {
+    fn bare_stream(_: &Private, sink: &str) -> cpal::Stream {
         let host = cpal::default_host();
         let id = format!("pulseaudio:{sink}");
         let device = host
@@ -1177,7 +1177,7 @@ mod tests {
     fn one_move(server: &Private, case: &MoveCase) -> (String, Option<&'static str>) {
         let second = Duration::from_secs(1);
         server.default_to("C");
-        let stream = bare_stream("A");
+        let stream = bare_stream(server, "A");
         thread::sleep(second);
         server.default_to("B");
         thread::sleep(second);
