@@ -14,3 +14,11 @@ why: its drive may have been mounted since the last scan, and equal paths never 
 evidence: inferred: slice-7.md, Task 2
 result: open
 
+## 2026-12-29T13:38:59Z — claude
+
+phase: -
+decision: A scan cut off by closing the player is not resumed at the next start, as today
+why: smallest change; Rescan picks up the rest, and folder watching (255) comes in 0.8.0
+evidence: inferred: slice-7.md, Task 2
+result: open
+
