@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.7.3 — 2026-12-30
+
 - A disk or network mount that stops answering during a track or a seek no longer blocks the
   player: another track can be picked at once, and after 10 seconds it says so and stops.
 - A window of 820 points or wider in which the library has less room than its chosen width opens
