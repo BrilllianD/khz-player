@@ -366,9 +366,7 @@ fn subtree_range(root: &Path) -> (Vec<u8>, Vec<u8>) {
     (lo, hi)
 }
 
-/// Deletes tracks (and the auto-EQ rows of those tracks) that lie under none of `roots`.
-/// Auto-EQ rows for paths not in `tracks` (files added from outside the library) are kept.
-/// With no roots nothing is deleted.
+/// Deletes tracks that lie under none of `roots`. With no roots nothing is deleted.
 pub fn delete_outside_roots(conn: &Connection, roots: &[PathBuf]) -> rusqlite::Result<usize> {
     if roots.is_empty() {
         return Ok(0);
@@ -388,10 +386,6 @@ pub fn delete_outside_roots(conn: &Connection, roots: &[PathBuf]) -> rusqlite::R
         args.push(lo);
         args.push(hi);
     }
-    conn.execute(
-        &format!("DELETE FROM eq_auto WHERE path IN (SELECT path FROM tracks WHERE NOT ({cond}))"),
-        rusqlite::params_from_iter(args.iter()),
-    )?;
     conn.execute(
         &format!("DELETE FROM tracks WHERE NOT ({cond})"),
         rusqlite::params_from_iter(args.iter()),
@@ -425,11 +419,9 @@ pub fn mark_seen_under(conn: &Connection, paths: &[PathBuf]) -> rusqlite::Result
     Ok(())
 }
 
+/// Deletes only library rows. `eq_auto` has no tie to `tracks`, as the file may only be away
+/// (unmounted drive, folder list lost).
 pub fn delete_unseen(conn: &Connection) -> rusqlite::Result<usize> {
-    conn.execute(
-        "DELETE FROM eq_auto WHERE path IN (SELECT path FROM tracks WHERE seen = 0)",
-        [],
-    )?;
     conn.execute("DELETE FROM tracks WHERE seen = 0", [])
 }
 
@@ -951,7 +943,7 @@ mod tests {
     }
 
     #[test]
-    fn delete_outside_roots_scopes_eq_auto_to_pruned_tracks() {
+    fn delete_outside_roots_keeps_eq_auto_rows() {
         let mut conn = open_memory().unwrap();
         let tx = conn.transaction().unwrap();
         for p in ["/m/a/x.mp3", "/n/z.mp3"] {
@@ -970,6 +962,7 @@ mod tests {
             delete_outside_roots(&conn, &[PathBuf::from("/m/a/")]).unwrap(),
             1
         );
+        assert!(get_track(&conn, Path::new("/n/z.mp3")).unwrap().is_none());
         let mut stmt = conn
             .prepare("SELECT path FROM eq_auto ORDER BY path")
             .unwrap();
@@ -980,7 +973,11 @@ mod tests {
             .collect();
         assert_eq!(
             rows,
-            [b"/elsewhere/free.mp3".to_vec(), b"/m/a/x.mp3".to_vec()]
+            [
+                b"/elsewhere/free.mp3".to_vec(),
+                b"/m/a/x.mp3".to_vec(),
+                b"/n/z.mp3".to_vec()
+            ]
         );
     }
 
@@ -1286,7 +1283,7 @@ mod tests {
     }
 
     #[test]
-    fn delete_unseen_drops_eq_auto_rows() {
+    fn delete_unseen_keeps_eq_auto_rows() {
         let mut conn = open_memory().unwrap();
         let tx = conn.transaction().unwrap();
         upsert_track(&tx, &track("/m/a.mp3", "A")).unwrap();
@@ -1299,7 +1296,11 @@ mod tests {
         mark_seen(&tx, Path::new("/m/b.mp3")).unwrap();
         tx.commit().unwrap();
         assert_eq!(delete_unseen(&conn).unwrap(), 1);
-        assert_eq!(eq_auto_get(&conn, Path::new("/m/a.mp3")).unwrap(), None);
+        let a = Path::new("/m/a.mp3");
+        assert!(get_track(&conn, a).unwrap().is_none());
+        assert_eq!(eq_auto_get(&conn, a).unwrap().as_deref(), Some("Rock"));
+        upsert_one(&conn, &track("/m/a.mp3", "A")).unwrap();
+        assert_eq!(eq_auto_get(&conn, a).unwrap().as_deref(), Some("Rock"));
         assert_eq!(
             eq_auto_get(&conn, Path::new("/m/b.mp3"))
                 .unwrap()

@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- The equalizer preset that AUTO remembers for a track is kept when a scan does not find the
+  file, for example while its drive is not connected. Before, it was forgotten.
+
 ## 0.7.3 — 2026-12-30
 
 - A disk or network mount that stops answering during a track or a seek no longer blocks the
