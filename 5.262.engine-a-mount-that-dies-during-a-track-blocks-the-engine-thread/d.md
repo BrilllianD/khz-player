@@ -68,3 +68,7 @@ No load gave gaps, so the highest (8) was used. Five runs, gaps: lowest 0, media
 
 Limit of this base: it is zero, so it shows that 8 loops on 2 CPUs do not starve the unchanged player, not how close it is to starving. Slice 3 uses the same binding and alternates a build of 42cac6b with its own binary.
 
+## 2026-12-29T18:35:07Z — Bronnikov Aleksandr
+
+The dropout counts posted for the base have a limit: the script reports 0 gaps for a recording without sound and does not count silence at its ends. The calibration run did hear the player, the load runs were not checked for it. Slice 3 measures the base again with that check, and only those runs are compared.
+
