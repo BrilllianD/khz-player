@@ -6,3 +6,11 @@ why: Telling them apart needs disk probing per frame; the scan's own message alr
 evidence: inferred: start_scan and scanner.rs read at 4b107d6
 result: open
 
+## 2026-12-29T13:38:59Z — claude
+
+phase: -
+decision: A folder inside a listed one is added and scanned; only the same folder counts as already covered
+why: its drive may have been mounted since the last scan, and equal paths never double
+evidence: inferred: slice-7.md, Task 2
+result: open
+
