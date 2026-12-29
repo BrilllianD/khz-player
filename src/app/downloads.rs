@@ -459,6 +459,16 @@ impl App {
         self.dl.tools = Some(tools);
     }
 
+    /// The download started last fails with `reason`.
+    #[cfg(test)]
+    pub(crate) fn fail_download(&mut self, reason: &str) {
+        let last = self.dl.started.last().expect("a started download");
+        last.tx
+            .send(DownloadEvent::Failed(reason.to_owned()))
+            .unwrap();
+        self.handle_download_events();
+    }
+
     /// Cancels the running download on exit; the job thread stops its process group.
     pub(super) fn cancel_running_download(&self) {
         if let Some(r) = &self.dl.running {
@@ -521,7 +531,7 @@ impl App {
                 match item {
                     Poll::Event(ev) => {
                         if let DownloadEvent::Failed(m) = &ev {
-                            self.download_failed(m);
+                            self.download_failed(id, m);
                         }
                         self.dl.queue.apply(id, &ev);
                         if let DownloadEvent::File { path, track } = ev {
@@ -530,7 +540,7 @@ impl App {
                     }
                     Poll::Lost => {
                         self.dl.queue.lost(id);
-                        self.download_failed("stopped unexpectedly");
+                        self.download_failed(id, "stopped unexpectedly");
                     }
                 }
             }
@@ -1253,27 +1263,85 @@ mod tests {
             let toasts = app.ui.toasts.iter();
             toasts.map(|(m, _, s)| (m.clone(), *s)).collect()
         };
-        let told = |sentence: &str| {
+        let told = |id, sentence: &str| {
             let text = format!("Download failed: {sentence}");
-            (text, Severity::DownloadFailed)
+            (text, Severity::DownloadFailed(id))
         };
         let raw = "[generic] x: Unable to download webpage: HTTP Error 502: Bad Gateway";
         app.start_download("https://e/1", false);
         send(&mut app, 0, DownloadEvent::Failed(raw.into()));
-        assert_eq!(messages(&app), [told("the server did not answer")]);
+        assert_eq!(messages(&app), [told(1, "the server did not answer")]);
         assert_eq!(app.downloads()[0].state, DownloadState::Failed(raw.into()));
 
         app.ui.toasts.clear();
         app.start_download("https://e/2", false);
+        // Waits behind it, so the lost row is not the newest one.
+        app.start_download("https://e/3", false);
         // The download thread is lost: its sender is gone without a last event.
         drop(app.dl.started.pop());
         app.handle_download_events();
-        assert_eq!(messages(&app), [told("yt-dlp stopped unexpectedly")]);
+        assert_eq!(messages(&app), [told(2, "yt-dlp stopped unexpectedly")]);
 
         app.ui.toasts.clear();
-        app.start_download("https://e/3", false);
         send(&mut app, 1, DownloadEvent::Cancelled);
         assert_eq!(messages(&app), []);
+
+        // Row 1 fails again after a retry: both messages lead to it.
+        app.retry_download(1);
+        send(&mut app, 2, DownloadEvent::Failed(raw.into()));
+        app.retry_download(1);
+        send(&mut app, 3, DownloadEvent::Failed(raw.into()));
+        let twice = told(1, "the server did not answer");
+        assert_eq!(messages(&app), [twice.clone(), twice]);
+    }
+
+    #[test]
+    fn open_jobs_at_only_for_rows_that_matter() {
+        let dir = crate::config::test_dir("dl-open-at");
+        let mut app = app_abc(&dir, 0);
+        for i in 1..=5 {
+            app.start_download(&format!("https://e/{i}"), false);
+        }
+        // Row 1 fails, row 2 ends, row 3 runs, row 4 waits and row 5 is cancelled while waiting.
+        send(&mut app, 0, DownloadEvent::Failed("x".into()));
+        send(&mut app, 1, DownloadEvent::Done { files: vec![] });
+        app.cancel_download(5);
+        let states: Vec<DownloadState> = app.downloads().iter().map(|r| r.state.clone()).collect();
+        assert!(
+            matches!(
+                states.as_slice(),
+                [
+                    DownloadState::Failed(_),
+                    DownloadState::Done,
+                    DownloadState::Running { .. },
+                    DownloadState::Queued,
+                    DownloadState::Cancelled
+                ]
+            ),
+            "{states:?}"
+        );
+        for (id, row) in [
+            (1, Some(1)),
+            (2, None),
+            (3, Some(3)),
+            (4, Some(4)),
+            (5, None),
+            (9, None),
+        ] {
+            app.ui.modals.jobs_open = false;
+            app.open_jobs_at(id);
+            assert!(app.ui.modals.jobs_open, "row {id}");
+            assert_eq!(app.ui.modals.jobs_row, row, "row {id}");
+        }
+        // A retried row waits behind the running one and is still scrolled to.
+        app.retry_download(1);
+        assert_eq!(app.downloads()[0].state, DownloadState::Queued);
+        app.open_jobs_at(1);
+        assert_eq!(app.ui.modals.jobs_row, Some(1));
+        // A dialog closed before the scroll is done leaves nothing for the next opening.
+        app.ui.modals.jobs_open = false;
+        app.open_jobs();
+        assert_eq!(app.ui.modals.jobs_row, None);
     }
 
     #[test]

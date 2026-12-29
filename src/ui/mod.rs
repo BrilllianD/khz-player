@@ -287,17 +287,17 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     jobs_dialog::show(app, &ctx);
     settings::show(app, &ctx);
     about_dialog::show(app, &ctx);
-    if toasts(app, &ctx) {
-        app.open_jobs();
+    if let Some(id) = toasts(app, &ctx) {
+        app.open_jobs_at(id);
     }
     resize_grip(&ctx, &app.theme);
 }
 
 /// The messages, newest lowest, at the bottom right and over the panels. Only the "Details" of a
-/// failed download takes the pointer; true when one of them was clicked.
-fn toasts(app: &App, ctx: &egui::Context) -> bool {
+/// failed download takes the pointer; the row id of the clicked one.
+fn toasts(app: &App, ctx: &egui::Context) -> Option<u64> {
     if app.ui.toasts.is_empty() {
-        return false;
+        return None;
     }
     let screen = ctx.content_rect();
     let room = Rect::from_min_max(
@@ -305,7 +305,7 @@ fn toasts(app: &App, ctx: &egui::Context) -> bool {
         screen.max - vec2(12.0, 8.0),
     );
     if !room.is_positive() {
-        return false;
+        return None;
     }
     // A non-interactable area lets clicks through. A button therefore has an area of its own,
     // exactly its size, kept above this one.
@@ -313,15 +313,17 @@ fn toasts(app: &App, ctx: &egui::Context) -> bool {
         .fixed_pos(room.min)
         .interactable(false)
         .show(ctx, |ui| paint_toasts(app, ui, room));
-    let mut clicked = false;
-    for (at, pos) in messages.inner {
+    let mut clicked = None;
+    for (at, pos, id) in messages.inner {
         let button = egui::Area::new(Id::new(("toast-details", at)))
             .fixed_pos(pos)
             .sense(Sense::hover())
             .movable(false)
             .show(ctx, |ui| ui.add(details_button()).clicked());
         ctx.set_sublayer(messages.response.layer_id, button.response.layer_id);
-        clicked |= button.inner;
+        if button.inner {
+            clicked = Some(id);
+        }
     }
     clicked
 }
@@ -333,8 +335,8 @@ fn details_button() -> Button<'static> {
 }
 
 /// Paints the newest messages that fit `room`; returns where the buttons go, each with the time
-/// of its message.
-fn paint_toasts(app: &App, ui: &mut egui::Ui, room: Rect) -> Vec<(Instant, Pos2)> {
+/// of its message and the row id of its download.
+fn paint_toasts(app: &App, ui: &mut egui::Ui, room: Rect) -> Vec<(Instant, Pos2, u64)> {
     // Between the text and the edge of its frame, the stroke included.
     const PAD: egui::Vec2 = vec2(7.0, 2.0);
     const GAP: f32 = 6.0;
@@ -351,7 +353,7 @@ fn paint_toasts(app: &App, ui: &mut egui::Ui, room: Rect) -> Vec<(Instant, Pos2)
         let (border, beside) = match severity {
             Severity::Failure => (app.theme.warn, 0.0),
             Severity::Notice => (app.theme.frame, 0.0),
-            Severity::DownloadFailed => (app.theme.warn, GAP + button.x),
+            Severity::DownloadFailed(_) => (app.theme.warn, GAP + button.x),
         };
         let mut job = LayoutJob::simple(
             msg.clone(),
@@ -383,10 +385,10 @@ fn paint_toasts(app: &App, ui: &mut egui::Ui, room: Rect) -> Vec<(Instant, Pos2)
             egui::StrokeKind::Inside,
         );
         let text = Rect::from_min_size(frame.min + PAD, galley.size());
-        if *severity == Severity::DownloadFailed {
+        if let Severity::DownloadFailed(id) = *severity {
             let line = galley.rows.first().map_or(0.0, |r| r.height());
             let x = frame.right() - PAD.x - button.x;
-            buttons.push((*at, pos2(x, text.top() + (line - button.y) / 2.0)));
+            buttons.push((*at, pos2(x, text.top() + (line - button.y) / 2.0), id));
         }
         ui.put(text, egui::Label::new(galley));
         bottom = frame.top() - 1.0;
@@ -3898,7 +3900,7 @@ mod tests {
         assert_eq!(ctx.memory(|m| m.area_rect(Id::new("toasts"))), None);
 
         // Two one-line messages leave the title, the time, the volume and the seek bar free.
-        app.download_failed("Network is unreachable");
+        app.download_failed(0, "Network is unreachable");
         app.notice("Saved list");
         let frames = message_frames(&mut app, &ctx, small);
         for r in &frames {
@@ -3983,7 +3985,7 @@ mod tests {
         assert_eq!(buttons(&found), []);
 
         app.ui.toasts.clear();
-        app.download_failed("HTTP Error 502");
+        app.download_failed(0, "HTTP Error 502");
         let found = settle(&mut app, &ctx, size, Vec::new(), 20);
         assert_eq!(buttons(&found).len(), 1);
         // The button lies on its message and is painted over it.
@@ -4004,7 +4006,7 @@ mod tests {
         assert!(app.ui.modals.jobs_open);
 
         app.ui.modals.jobs_open = false;
-        app.download_failed("Unsupported URL: x");
+        app.download_failed(0, "Unsupported URL: x");
         for moved in [false, true] {
             if moved {
                 app.notice("Saved list");
@@ -4138,7 +4140,7 @@ mod tests {
     fn key_check_messages_let_the_transport_work() {
         use crate::audio::PlayerState::{Paused, Playing};
         for zoom in [0.75, 1.0, 2.0] {
-            for severity in [Severity::Notice, Severity::DownloadFailed] {
+            for severity in [Severity::Notice, Severity::DownloadFailed(0)] {
                 let messages = messages_over_the_transport(zoom, severity);
                 for (button, state) in [Paused, Playing, Playing].into_iter().enumerate() {
                     // What the clicks send and leave behind, with `messages` over the button or
@@ -4184,7 +4186,7 @@ mod tests {
     /// Four messages about failed downloads.
     fn four_failures() -> Vec<(String, Severity)> {
         let text = "Download failed: the server did not answer";
-        vec![(text.to_owned(), Severity::DownloadFailed); 4]
+        vec![(text.to_owned(), Severity::DownloadFailed(0)); 4]
     }
 
     /// A window of `small_windows` that plays a track of its playlist, settled.
@@ -4262,6 +4264,124 @@ mod tests {
         )
     }
 
+    /// Ten failed downloads in the lowest window, with a message each. The rows are taller than
+    /// the list and their reasons wrap anew when the scroll bar takes its room.
+    fn ten_failures(zoom: f32, dir: &str) -> (App, crate::app::TestPorts, egui::Context, Vec2) {
+        let size = vec2(MAIN_W, MAIN_H);
+        let (mut app, ports) = strip_app(false, false, dir);
+        for i in 0..10 {
+            app.start_download(&format!("https://e/{i}"), false);
+            app.fail_download(&format!("HTTP Error 502 {}", "word ".repeat(40 + i)));
+        }
+        let ctx = themed(&mut app, size, zoom);
+        settle(&mut app, &ctx, size, Vec::new(), 20);
+        (app, ports, ctx, size)
+    }
+
+    /// Clicks the "Details" at `button`, the highest first; the four are of rows 6 to 9.
+    fn open_details(
+        app: &mut App,
+        ctx: &egui::Context,
+        size: Vec2,
+        button: usize,
+    ) -> Vec<(String, Rect)> {
+        let boxes = details_boxes(app, ctx, size);
+        assert_eq!(boxes.len(), 4);
+        click(app, ctx, size, boxes[button].center());
+        settle(app, ctx, size, Vec::new(), 20)
+    }
+
+    /// How far below the title of Downloads the address of download `row` is, inside its list.
+    fn row_place(app: &App, found: Vec<(String, Rect)>, row: usize) -> f32 {
+        assert_eq!(app.ui.modals.jobs_row, None, "row {row}: still scrolling");
+        let dialog = dialog_texts(found, "Downloads");
+        let (title, close) = (rect_of(&dialog, "Downloads"), rect_of(&dialog, "Close"));
+        let address = rect_of(&dialog, &format!("https://e/{row}"));
+        assert!(
+            address.top() >= title.bottom() && address.bottom() <= close.top(),
+            "row {row} at {address:?} is not between {title:?} and {close:?}"
+        );
+        address.top() - title.top()
+    }
+
+    #[test]
+    fn details_shows_its_download() {
+        for zoom in [1.0, 2.0] {
+            let mut places = Vec::new();
+            for button in 0..4 {
+                let (mut app, _ports, ctx, size) = ten_failures(zoom, "ui-details-row");
+                let found = open_details(&mut app, &ctx, size, button);
+                places.push(row_place(&app, found, 6 + button));
+            }
+            assert!(
+                places.iter().all(|p| (p - places[0]).abs() <= 1.0),
+                "zoom {zoom}: {places:?}"
+            );
+        }
+
+        // Opened again in the same window: up and down from where the list was left.
+        let (mut app, _ports, ctx, size) = ten_failures(1.0, "ui-details-again");
+        let mut places = Vec::new();
+        for button in [3, 0, 3] {
+            let found = open_details(&mut app, &ctx, size, button);
+            places.push(row_place(&app, found, 6 + button));
+            app.ui.modals.jobs_open = false;
+            settle(&mut app, &ctx, size, Vec::new(), 20);
+        }
+        assert!(
+            places.iter().all(|p| (p - places[0]).abs() <= 1.0),
+            "{places:?}"
+        );
+
+        // All rows fit: nothing to scroll.
+        let size = vec2(1000.0, 900.0);
+        let (mut app, _ports) = strip_app(false, false, "ui-details-fit");
+        for i in 0..2 {
+            app.start_download(&format!("https://e/{i}"), false);
+            app.fail_download("HTTP Error 502");
+        }
+        let ctx = themed(&mut app, size, 1.0);
+        settle(&mut app, &ctx, size, Vec::new(), 20);
+        let boxes = details_boxes(&mut app, &ctx, size);
+        click(&mut app, &ctx, size, boxes[1].center());
+        let found = settle(&mut app, &ctx, size, Vec::new(), 20);
+        let dialog = dialog_texts(found, "Downloads");
+        for text in ["https://e/0", "https://e/1", "yt-dlp"] {
+            assert!(has(&dialog, text), "{text}: {dialog:?}");
+        }
+        assert_eq!(app.ui.modals.jobs_row, None);
+    }
+
+    #[test]
+    fn downloads_scroll_stays_with_the_user() {
+        let (mut app, _ports, ctx, size) = ten_failures(1.0, "ui-details-wheel");
+        let found = open_details(&mut app, &ctx, size, 0);
+        row_place(&app, found, 6);
+        let shown = |found: &[(String, Rect)]| has(found, "https://e/6");
+        let found = wheel_down(&mut app, &ctx, size);
+        assert!(!shown(&found), "the wheel did nothing: {found:?}");
+        let found = settle(&mut app, &ctx, size, Vec::new(), 20);
+        assert!(!shown(&found), "the list went back: {found:?}");
+
+        // The end of the list: its last text and where that is.
+        let last = |found: Vec<(String, Rect)>| {
+            let dialog = dialog_texts(found, "Downloads");
+            let close = dialog.iter().position(|(t, _)| t == "Close").unwrap();
+            dialog[close - 1].clone()
+        };
+        let left = last(found);
+        app.ui.modals.jobs_open = false;
+        settle(&mut app, &ctx, size, Vec::new(), 5);
+        app.open_jobs();
+        let again = last(settle(&mut app, &ctx, size, Vec::new(), 20));
+        assert_eq!(again.0, left.0);
+        assert!(
+            (again.1.min - left.1.min).length() <= 0.5,
+            "{left:?} is now at {:?}",
+            again.1
+        );
+    }
+
     #[test]
     fn key_check_details_takes_only_its_own_clicks() {
         let mut reached = Vec::new();
@@ -4278,7 +4398,7 @@ mod tests {
         };
         for window in small_windows().into_iter().chain([tiled]) {
             let messages = if window.w < 300.0 {
-                vec![("failed".to_owned(), Severity::DownloadFailed); 4]
+                vec![("failed".to_owned(), Severity::DownloadFailed(0)); 4]
             } else {
                 four_failures()
             };

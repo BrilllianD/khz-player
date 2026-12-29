@@ -25,7 +25,9 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     let tools = tool_lines(app.tool_status());
     let rows: Vec<DownloadRow> = app.downloads().to_vec();
 
+    let jobs_row = app.ui.modals.jobs_row;
     let mut close = false;
+    let mut scrolled = true;
     let mut action: Option<(u64, RowButton)> = None;
     let resp = Modal::new(Id::new("jobs")).show(ctx, |ui| {
         let room = settings::room(ui.ctx());
@@ -37,7 +39,10 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
             .max_height(body_h)
             // Without it the body gets the height of the last frame and grows line by line.
             .min_scrolled_height(body_h);
-        widgets::scroll_body(ui, &theme, area, |ui| {
+        let width = ui.available_width();
+        let mut row_y = None;
+        let out = widgets::scroll_body(ui, &theme, area, |ui| {
+            let top = ui.cursor().top();
             tools_ui(ui, &tools[..2], &theme);
             ui.separator();
             if rows.is_empty() {
@@ -47,11 +52,17 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 if i > 0 {
                     ui.separator();
                 }
+                if jobs_row == Some(r.id) {
+                    row_y = Some(ui.cursor().top() - top);
+                }
                 if let Some(button) = row_ui(ui, r, &theme) {
                     action = Some((r.id, button));
                 }
             }
         });
+        if let Some(y) = row_y {
+            scrolled = widgets::scroll_to_line(ui, out, y, width);
+        }
         if ui.button("Close").clicked() {
             close = true;
         }
@@ -61,6 +72,9 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
             RowButton::Cancel => app.cancel_download(id),
             RowButton::Retry => app.retry_download(id),
         }
+    }
+    if scrolled {
+        app.ui.modals.jobs_row = None;
     }
     if close || resp.should_close() {
         app.ui.modals.jobs_open = false;

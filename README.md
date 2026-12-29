@@ -258,7 +258,7 @@ unchecked, only the audio is downloaded, in the site's own codec (no transcode).
   it, or use ADD > "Downloads…", which always works, for the list with Cancel and the yt-dlp and
   ffmpeg versions.
 - A failed download says why in a message at the bottom of the window; its "Details" opens that
-  list, where the whole text and Retry are.
+  list at this download, where the whole text and Retry are.
 - Destination: `[download] folder`, else `<first library folder>/Downloads`, else
   `~/Music/Downloads`. A file inside a library folder goes into the library; every file is
   appended to the playlist that was open when the download was requested, never started (to the

@@ -122,6 +122,35 @@ pub(super) fn scroll_body<R>(
     out
 }
 
+/// Scrolls an area shown by `scroll_body` in `width` points so that the line starting `y` points
+/// below the top of its content is the first in view, as far as the content allows. True once it
+/// is there and the layout is final: not in a measuring pass, and with the bar at full width.
+/// Until then lines can wrap anew, so call it again in the next frame.
+pub(super) fn scroll_to_line<R>(
+    ui: &Ui,
+    out: egui::scroll_area::ScrollAreaOutput<R>,
+    y: f32,
+    width: f32,
+) -> bool {
+    let view = out.inner_rect.size();
+    // The same comparison as egui's own for showing the bar.
+    let bar = if out.content_size.y > view.y.ceil() {
+        egui::style::ScrollStyle::solid().allocated_width()
+    } else {
+        0.0
+    };
+    let end = (out.content_size.y - view.y).max(0.0);
+    let offset = (y - ui.spacing().item_spacing.y).clamp(0.0, end);
+    let there = (out.state.offset.y - offset).abs() < 0.5;
+    if !there {
+        let mut state = out.state;
+        state.offset.y = offset;
+        state.store(ui.ctx(), out.id);
+        ui.ctx().request_repaint();
+    }
+    there && !ui.is_sizing_pass() && (width - view.x - bar).abs() < 0.5
+}
+
 /// Paints the one fill of a list row, if its state has one, over the list background `base`,
 /// and returns the opaque ground the row's text then lies on, for `Theme::readable`.
 pub fn row_ground(

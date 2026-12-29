@@ -7,6 +7,8 @@
 - A window of 820 points or wider in which the library has less room than its chosen width opens
   as wide as it was closed, and a panel switch or a scale change no longer widens it.
 - In a tiled window the library's edge can be dragged right after a panel switch.
+- "Details" in the message about a failed download opens Downloads at that download, also when
+  the list is longer than the window. Before, it opened the list where it was last left.
 
 ## 0.7.2 — 2026-12-29
 

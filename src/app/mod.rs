@@ -622,13 +622,13 @@ impl App {
     }
 
     /// A failed download: `raw` is logged at warn, the message names its cause in plain words
-    /// and offers Downloads.
-    pub(super) fn download_failed(&mut self, raw: &str) {
+    /// and offers Downloads at row `id`.
+    pub(super) fn download_failed(&mut self, id: u64, raw: &str) {
         tracing::warn!("Download failed: {raw}");
         let msg = format!("Download failed: {}", crate::download::plain_cause(raw));
         self.ui
             .toasts
-            .push((msg, Instant::now(), Severity::DownloadFailed));
+            .push((msg, Instant::now(), Severity::DownloadFailed(id)));
     }
 
     /// A non-failure message: shown like a toast, logged at info.
@@ -710,6 +710,16 @@ impl App {
     /// Opens the downloads dialog.
     pub fn open_jobs(&mut self) {
         self.ui.modals.jobs_open = true;
+        self.ui.modals.jobs_row = None;
+    }
+
+    /// Opens the downloads dialog at row `id`, unless that download is done, cancelled or unknown.
+    pub(crate) fn open_jobs_at(&mut self, id: u64) {
+        self.open_jobs();
+        let wanted = self.downloads().iter().any(|r| {
+            r.id == id && !matches!(r.state, DownloadState::Done | DownloadState::Cancelled)
+        });
+        self.ui.modals.jobs_row = wanted.then_some(id);
     }
 
     /// Opens the About dialog.

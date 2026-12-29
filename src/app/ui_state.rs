@@ -25,6 +25,8 @@ pub struct Modals {
     pub(crate) settings_section: Option<Section>,
     /// The downloads dialog.
     pub jobs_open: bool,
+    /// The download row Downloads still has to scroll to; `None` leaves its list where it is.
+    pub(crate) jobs_row: Option<u64>,
     /// The About dialog.
     pub about_open: bool,
 }
@@ -41,6 +43,7 @@ impl Modals {
             settings_open,
             settings_section: _,
             jobs_open,
+            jobs_row: _,
             about_open,
         } = self;
         prompt.is_some()
@@ -144,8 +147,8 @@ impl UiState {
 pub enum Severity {
     Failure,
     Notice,
-    /// A failed download: a failure that also offers the way to Downloads.
-    DownloadFailed,
+    /// A failed download: a failure that also offers the way to Downloads, at the `id` of its row.
+    DownloadFailed(u64),
 }
 
 /// Where a scrolled-to row lands in the view.
