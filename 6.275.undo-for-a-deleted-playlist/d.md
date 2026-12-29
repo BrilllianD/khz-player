@@ -18,3 +18,7 @@ Slice 5 of the 0.7.2 plan, Task 1.
 
 Done in ba210a3..3356f95 and reviewed; the re-review of the fixes approved them. Second review: UNREVIEWED (no credential for codex).
 
+## 2026-12-29T13:56:20Z — claude
+
+Second review by codex done later: one real fault, a restored list can stay unsaved when another list has just been renamed from its name. Fixed as a follow-up commit; brief: ~/.claude/plans/khz-0.7.2/slice-5-second-findings.md
+
