@@ -42,3 +42,29 @@ Failing tests, committed ignored (cargo test --lib tests::stall:: -- --ignored),
 
 Not covered: chained Ogg seeks into another link use File::open past any source; a kernel that hangs in lseek or close is only imitated.
 
+## 2026-12-29T18:25:32Z — Bronnikov Aleksandr
+
+Output of healthy files pinned (yman 262, part 2). Commit 42cac6b (tests only): 17 tests in audio::engine::tests::baseline, green 3 times in a row, expected values computed inside the test (bit comparison of every sample, frame count, event log).
+
+Dropouts of the base under CPU load, release build of 42cac6b, private sound session (session.sh of the plan's appendix, `load N`), headless, no build or test running beside it.
+
+Command, per run: `D=$D BIN=$D/khz-player taskset -c 4,5 dbus-run-session -- bash $D/session.sh load N [stop]`
+CPUs 4 and 5 (two physical cores; the whole session, loops and recorder bound to them; checked: Cpus_allowed_list 4-5, no realtime scheduling). N is the number of busy `sh` loops. SECS=60. Machine: 32 threads, other work of the user running.
+
+Calibration `load 0 stop` (player stopped for 1 s): 64.2 s recorded, 1 gap, 1045.8 ms (repeated at the end: 1 gap, 1046.2 ms). Machine load average before/after: 10.12 53.82 107.20 / 7.00 42.44 98.79.
+
+| run | loops | recorded s | gaps | total ms | load average before | after |
+|---|---|---|---|---|---|---|
+| probe | 2 | 58.7 | 0 | 0.0 | 5.52 34.09 91.49 | 10.67 29.63 85.77 |
+| probe | 4 | 58.0 | 0 | 0.0 | 10.67 29.63 85.77 | 10.77 25.90 80.40 |
+| probe | 8 | 58.7 | 0 | 0.0 | 10.77 25.90 80.40 | 10.45 22.37 74.93 |
+| 1 | 8 | 58.7 | 0 | 0.0 | 10.45 22.37 74.93 | 10.36 19.58 69.87 |
+| 2 | 8 | 58.0 | 0 | 0.0 | 10.36 19.58 69.87 | 11.55 18.07 65.69 |
+| 3 | 8 | 58.7 | 0 | 0.0 | 11.55 18.07 65.69 | 10.88 16.30 61.37 |
+| 4 | 8 | 58.7 | 0 | 0.0 | 10.88 16.30 61.37 | 10.75 14.95 57.39 |
+| 5 | 8 | 58.7 | 0 | 0.0 | 10.75 14.95 57.39 | 10.65 14.00 53.97 |
+
+No load gave gaps, so the highest (8) was used. Five runs, gaps: lowest 0, median 0, highest 0; total ms: 0.0, 0.0, 0.0.
+
+Limit of this base: it is zero, so it shows that 8 loops on 2 CPUs do not starve the unchanged player, not how close it is to starving. Slice 3 uses the same binding and alternates a build of 42cac6b with its own binary.
+
