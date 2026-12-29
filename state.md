@@ -2,11 +2,11 @@
 Plan approved by the user 2026-12-29, run without the user: /home/bronnikov/.claude/plans/4d-groovy-hanrahan-of-d8bb929f-9a5c-45b2-bd2e-28bae239c2c9.md (0.7.2, 0.7.3, 0.8.0, 0.9.0, then a loop spike for 218; the agent releases each version itself). Pipeline: `orchestrate` skill, second review by codex on each slice.
 - 0.7.2 is released: tag v0.7.2 (5148e0f), GitHub release, Arch package in ~/pkgs.
 - 0.7.3 is released: tag v0.7.3 (d9be3d1), GitHub release, Arch package in ~/pkgs, epic 290 closed. Plans and reports: ~/.claude/plans/khz-0.7.3/ (box tools for a manual test: uibox/ there).
-- 0.8.0 (epic 247), folder ~/.claude/plans/khz-0.8.0/: request.md, outline.md (5 slices, 14 tasks), outline-constraints.md. Read and accepted, rulings at its end. Slice 1 (291, schema v8) done, HEAD 22926b4 pushed, both reviews ruled on, task closed. Slice 2 (254), claimed: slice-2.md read and accepted, rulings at its end and in outline-constraints.md; base 22926b4, all 3 tasks done (cd014ad, 645861f, 5f2e977, gated, pushed); both reviews ruled on, fix 64b13d7 gated and pushed, scoped re-review and codex run 2 (slice-2-second-review-2.md) run. Slice 3 (255): slice-3-map.md done, the designer writes slice-3.md. The audio baseline tests are load-sensitive (299, not in 0.8.0).
+- 0.8.0 (epic 247), folder ~/.claude/plans/khz-0.8.0/: request.md, outline.md (5 slices, 14 tasks), outline-constraints.md. Read and accepted, rulings at its end. Slice 1 (291, schema v8) done, HEAD 22926b4 pushed, both reviews ruled on, task closed. Slice 2 (254) done, HEAD 64b13d7 pushed, both reviews ruled on, task closed. Slice 3 (255), claimed: slice-3-map.md done, the designer writes slice-3.md. The audio baseline tests are load-sensitive (299, not in 0.8.0).
 
 
 ## Next steps
-1. Rule on the re-review and codex run 2 of slice 2, close 254, then implementers one at a time (`orchestrate`), reviews, slices 2 to 5, release 0.8.0 (schema release: migrate a copy of the real library.db, compare counts, back up the original to ~/khz-backup-<date>/).
+1. Read slice-3.md, add rulings, implementers one at a time from base 64b13d7, implementers one at a time (`orchestrate`), reviews, slices 2 to 5, release 0.8.0 (schema release: migrate a copy of the real library.db, compare counts, back up the original to ~/khz-backup-<date>/).
    The `manual-tester` role takes only web stacks; for the player give the brief to a general-purpose agent (sonnet), as for 0.7.3.
 2. 0.9.0 (248), loop spike for 218, then stop and report.
 
@@ -19,7 +19,7 @@ Final report to the user names:
 - 0.7.3 manual test: no critical finding; 295, 296, 297 filed, all old; its report lists what was not checked (sound by ear, keyboard seek and pause under a stall, stall below 1x speed, playlist rename, M3U, shuffle, repeat, video, double size); 269: the lost moves are not the player's fault, 294 open;
 - a failed quiet scan of paths is not retried;
 - 0.8.0 has no automatic backup before the database upgrade (README says how to copy); codex minors of slice 1 not taken: S1, S2 (run 1), S1 to S3 (run 2);
-- codex minors of 0.8.0 slice 2 not taken: S2 to S5 (run 1);
+- codex findings of 0.8.0 slice 2 not taken: S1 to S5 (run 1), S1 to S4 (run 2; S2: nested folders with an odd spelling in a hand-edited config can list a file twice until the next full scan);
 - codex minors of 0.7.3 not taken: slice 2 S7 (run 1), S8 (run 2); slice 3 S3, S5 (run 1), S4 to S6 (run 2); slice 4 S1 (run 1), S1 to S3 (run 2); slice 5 S2 (run 1); slice 6 S1 to S4, S6 (run 1);
 
 ## Blocked / open questions
