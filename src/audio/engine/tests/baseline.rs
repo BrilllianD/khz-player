@@ -6,7 +6,7 @@
 
 use super::stall::{open_delaying, open_stalling, stall};
 use super::*;
-use crate::audio::lent::CALLS;
+use crate::audio::lent::{CALLS, REOPENS};
 use std::cell::Cell;
 
 /// Makes a decoder for the engine.
@@ -858,8 +858,20 @@ fn a_join() {
 fn a_seek_inside_the_join() {
     let dir = crate::config::test_dir("engine-base-seek-in-join");
     case_seek_in_join(Decoder::open, &dir);
+    REOPENS.set((0, 0));
     with_delays(case_seek_in_join, &dir);
     with_real_wait(case_seek_in_join, &dir);
+    // Those waits are shorter than a delayed open. With the wait of the player, delays of
+    // 0 to 1 ms leave the reopen in time.
+    WAIT.set(Some(CALL_WAIT));
+    case_seek_in_join(open_delaying::<1, 1>, &dir);
+    case_seek_in_join(open_delaying::<2, 1>, &dir);
+    WAIT.set(None);
+    let (reopens, late) = REOPENS.get();
+    assert!(
+        0 < late && late < reopens,
+        "{late} late of {reopens} reopens"
+    );
 }
 
 #[test]

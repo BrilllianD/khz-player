@@ -557,7 +557,7 @@ impl Engine {
     }
 
     /// While a call is out: returns a command that acts at once, and keeps one that needs
-    /// the decoder for `run_held`.
+    /// the decoder for `answered`.
     fn hold(&mut self, cmd: Command) -> Option<Command> {
         let cmd = match cmd {
             Command::Load { .. } | Command::Resume { .. } | Command::Stop => {
@@ -578,11 +578,15 @@ impl Engine {
             | Command::SetSpeed(_)
             | Command::SetSpeedMode(_) => cmd,
         };
-        // The newest target wins.
-        if matches!(cmd, Command::Seek(_)) {
-            self.held.retain(|c| !matches!(c, Command::Seek(_)));
+        // The newest target wins and takes the place of the held one.
+        let older = self
+            .held
+            .iter_mut()
+            .find(|c| matches!((c, &cmd), (Command::Seek(_), Command::Seek(_))));
+        match older {
+            Some(older) => *older = cmd,
+            None => self.held.push_back(cmd),
         }
-        self.held.push_back(cmd);
         None
     }
 
@@ -675,7 +679,14 @@ impl Engine {
             let path = cur.decoder.info.path.clone();
             if !self.transitions.is_empty() {
                 // The app does not know the stuck track yet: its predecessor plays out first.
-                if self.buf_pos < self.buf.len() || self.consumed() < self.pushed_total {
+                // With an output change held the old ring is gone and nothing more sounds.
+                let replaced = self
+                    .held
+                    .iter()
+                    .any(|c| matches!(c, Command::SetOutput { .. }));
+                if !replaced
+                    && (self.buf_pos < self.buf.len() || self.consumed() < self.pushed_total)
+                {
                     return;
                 }
                 // A carried chain marks the successor past the frames it still holds, which
@@ -894,6 +905,11 @@ impl Engine {
             self.seek(pos, None);
             return;
         };
+        if !self.may_open(&path) {
+            tracing::debug!("reopen {}: too many opens waiting", path.display());
+            self.seek(pos, None);
+            return;
+        }
         let reopen = match lent::reopen(path.clone(), pos, self.reopen, &self.released) {
             Ok(r) => r,
             Err(e) => {
@@ -902,7 +918,10 @@ impl Engine {
                 return;
             }
         };
-        match reopen.answers.recv_timeout(self.call_wait) {
+        let answer = reopen.answers.recv_timeout(self.call_wait);
+        #[cfg(test)]
+        lent::count(&lent::REOPENS, &answer);
+        match answer {
             Ok(Answer::Reopened(a)) => self.reopened(&path, pos, a),
             // Not received yet, or a dead thread, which `answered` reports.
             _ => self.reopening = Some(reopen),

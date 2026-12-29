@@ -18,6 +18,21 @@ const ENDED: &str = "the thread of the file ended";
 thread_local! {
     /// Calls sent from this thread, and those of them whose answer came late.
     pub(super) static CALLS: std::cell::Cell<(usize, usize)> = Default::default();
+    /// The same for reopens.
+    pub(super) static REOPENS: std::cell::Cell<(usize, usize)> = Default::default();
+}
+
+/// Adds one wait for an answer to `counter`.
+#[cfg(test)]
+pub(super) fn count(
+    counter: &'static std::thread::LocalKey<std::cell::Cell<(usize, usize)>>,
+    answer: &Result<Answer, RecvTimeoutError>,
+) {
+    counter.with(|c| {
+        let (all, late) = c.get();
+        let timed_out = matches!(answer, Err(RecvTimeoutError::Timeout));
+        c.set((all + 1, late + usize::from(timed_out)));
+    });
 }
 
 enum Job {
@@ -141,11 +156,7 @@ impl Reader {
         }
         let answer = self.answers.recv_timeout(wait);
         #[cfg(test)]
-        CALLS.with(|c| {
-            let (calls, late) = c.get();
-            let timed_out = matches!(answer, Err(RecvTimeoutError::Timeout));
-            c.set((calls + 1, late + usize::from(timed_out)));
-        });
+        count(&CALLS, &answer);
         match answer {
             Ok(a) => Some(self.returned(Some(a))),
             Err(RecvTimeoutError::Timeout) => None,

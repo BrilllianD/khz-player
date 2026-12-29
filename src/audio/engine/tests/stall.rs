@@ -935,28 +935,36 @@ fn no_switch_before_the_predecessors_read_is_answered() {
     assert!(b.heard == want, "the join lost or added frames");
 }
 
+/// `a.wav` of `frames` frames with `b.wav` prefetched, turned until the first read of `b`
+/// hangs: `b` is current and was not heard. The path is that of `b`.
+fn unheard_successor(name: &str, rate: u32, frames: usize) -> (Behind, PathBuf, Stall, StallGuard) {
+    let mut b = Behind::with(name, rate, frames);
+    let next = b.track("b.wav", rate, 2);
+    let (stall_b, guard) = stall(&next);
+    b.send(Command::PrefetchNext(Some((
+        next.clone(),
+        ReplayGain::default(),
+        2,
+    ))));
+    let r = recv_prefetch(&b.e);
+    b.e.prefetched(r);
+    b.e.next.as_mut().unwrap().1 = Reader::spawn(open_stalling(&next).unwrap(), &b.e.released);
+    stall_b.cut(Op::Read);
+    b.until("waiting for b", |b| b.e.waiting() && stall_b.stuck());
+    assert!(!b.e.transitions.is_empty());
+    (b, next, stall_b, guard)
+}
+
 /// The successor's first read hangs: the predecessor plays out, then the successor is
 /// announced and reported. At 44.1 kHz the carried resampler puts the mark past the last
 /// frame pushed, so the successor is announced with the report.
 #[test]
 fn an_unheard_successor_that_hangs_is_reported_after_its_predecessor() {
     for rate in [48000, 44100] {
-        let mut b = Behind::with("engine-stall-successor", rate, 24_000);
-        let next = b.track("b.wav", rate, 2);
-        let (stall_b, _guard) = stall(&next);
-        b.send(Command::PrefetchNext(Some((
-            next.clone(),
-            ReplayGain::default(),
-            2,
-        ))));
-        let r = recv_prefetch(&b.e);
-        b.e.prefetched(r);
-        b.e.next.as_mut().unwrap().1 = Reader::spawn(open_stalling(&next).unwrap(), &b.e.released);
-        stall_b.cut(Op::Read);
-        b.until("waiting for b", |b| b.e.waiting() && stall_b.stuck());
+        let (mut b, next, _stall_b, _guard) =
+            unheard_successor("engine-stall-successor", rate, 24_000);
         let late = b.since() + OPEN_DEADLINE;
         // Still sounding: the app does not know the successor yet.
-        assert!(!b.e.transitions.is_empty());
         b.e.check_answer(late);
         assert!(b.e.waiting(), "{rate}: reported while a sounds");
         b.until("silent", |b| b.ring.slots() == 0);
@@ -978,6 +986,57 @@ fn an_unheard_successor_that_hangs_is_reported_after_its_predecessor() {
             "{rate}: {events:?}"
         );
     }
+}
+
+/// A held output change means the old ring is gone: the predecessor cannot play out, so the
+/// stuck successor is announced and reported at once.
+#[test]
+fn a_held_output_change_does_not_hold_back_the_report() {
+    for rate in [48000, 44100] {
+        let (mut b, next, stall_b, _guard) = unheard_successor("engine-stall-output", rate, 24_000);
+        assert!(
+            b.e.consumed() < b.e.pushed_total,
+            "{rate}: the ring is empty"
+        );
+        let (ring, _ring) = rtrb::RingBuffer::new(TEST_RING);
+        b.send(Command::SetOutput {
+            ring,
+            rate: 44100,
+            generation: 0,
+        });
+        b.events();
+        b.e.check_answer(b.since() + OPEN_DEADLINE);
+        let events = b.events();
+        assert!(
+            matches!(
+                &events[..],
+                [
+                    Event::Advanced { token: 2, .. },
+                    Event::StateChanged(PlayerState::Stopped),
+                    Event::LoadFailed { path, play: false, token: 2, .. },
+                ] if *path == next
+            ),
+            "{rate}: {events:?}"
+        );
+        assert_eq!(b.e.out_rate, 44100);
+        assert!(b.e.held.is_empty() && stall_b.stuck());
+    }
+}
+
+/// The newest target takes the place of the held one, so it still runs before a revoke that
+/// came between them.
+#[test]
+fn a_newer_held_seek_keeps_the_place_of_the_older_one() {
+    let (mut b, _, stall_b, _guard) = unheard_successor("engine-stall-seek-order", 48000, LEN / 2);
+    b.send(Command::Seek(Duration::from_secs(2)));
+    b.send(Command::PrefetchNext(None));
+    b.send(Command::Seek(Duration::from_secs(3)));
+    b.events();
+    stall_b.mend();
+    let a = b.e.answers().recv_timeout(Duration::from_secs(5));
+    b.e.answered(Some(a.expect("late answer")));
+    b.until("sought", |b| !b.e.waiting());
+    assert_eq!(seeks(&b.events()), [Duration::from_secs(3)]);
 }
 
 #[test]
@@ -1474,6 +1533,56 @@ impl Window {
 
     fn events(&self) -> Vec<Event> {
         self.events.try_iter().collect()
+    }
+}
+
+/// A seek inside the join starts no reopen in a folder that has `MAX_OPENS` stuck threads;
+/// it seeks the successor, as when the reopen cannot start. Stuck threads elsewhere do not
+/// hold it back.
+#[test]
+fn a_reopen_counts_toward_the_opens_of_its_folder() {
+    for same_folder in [true, false] {
+        let mut w = Window::new(&format!("engine-stall-window-count-{same_folder}"));
+        let dir = w.a.parent().unwrap();
+        let dir = if same_folder {
+            dir.to_path_buf()
+        } else {
+            dir.join("other")
+        };
+        std::fs::create_dir_all(&dir).unwrap();
+        let stuck = dir.join("stuck.wav");
+        write_wav(&stuck, 8000 * 60);
+        let (stall_stuck, _guard) = stall(&stuck);
+        // All opened before the cut: an open reads the file too.
+        let readers: Vec<Reader> = (0..MAX_OPENS)
+            .map(|_| Reader::spawn(open_stalling(&stuck).unwrap(), &w.e.released))
+            .collect();
+        for reader in readers {
+            let_go(reader, &stall_stuck, Op::Read);
+        }
+        std::thread::sleep(CALL_WAIT);
+        w.send(Command::Seek(Duration::from_millis(500)));
+        assert!(!w.e.waiting());
+        let events = w.events();
+        if same_folder {
+            assert_eq!(w.stall.count(During::Reopen), 0, "a ninth thread");
+            assert!(
+                matches!(
+                    &events[..],
+                    [
+                        Event::Advanced { token: 2, .. },
+                        Event::Seeked { token: 2, .. }
+                    ]
+                ),
+                "{events:?}"
+            );
+        } else {
+            assert_eq!(w.stall.count(During::Reopen), 1);
+            assert!(
+                matches!(&events[..], [Event::Seeked { token: 1, .. }]),
+                "{events:?}"
+            );
+        }
     }
 }
 
