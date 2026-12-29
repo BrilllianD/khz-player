@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.7.2 — 2026-12-29
+
 - In a window narrower than 820 points the library no longer squeezes the player: when the window
   is high enough, it takes the playlist's place below the player and the equalizer. There PL and
   Alt+E close the library to show the playlist, and the PL light is off. A window that the monitor
