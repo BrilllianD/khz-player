@@ -4,7 +4,7 @@ Plan approved by the user 2026-12-29, run without the user: /home/bronnikov/.cla
 - 0.7.3 (epic 290), folder P = ~/.claude/plans/khz-0.7.3/ (outline.md, outline-constraints.md, slice-1.md to slice-6.md, all accepted; rulings at the end of each file win). Slices 1 (268), 2 and 3 (262) are done, their tasks closed.
 - Slice 4 (286, 263) done: 9388d37, b993845, 1430445, 63339eb pushed, both reviews ruled on, tasks closed.
 - Slice 5 (289) done: 2c78e32 pushed, both reviews ruled on, no fix wave needed, task closed.
-- Slice 6 (269), base 2c78e32: Task 1 = fb026b8, gated, pushed (the fault showed in 2 of 10 live runs, each the first run of a fresh session, other builds running). Task 2 implementer started 2026-12-30 in the main checkout; report P/slice-6-task-2-report.md. The main agent writes the evidence to 269.
+- Slice 6 (269), base 2c78e32: Task 1 = fb026b8, Task 2 = 0843875, both gated and pushed. Series 1, 60 runs per case: `pactl` lost 15 without a target and 14 with target A, a kept connection lost 0 and 0, so Result 1 (pin cleared); evidence is in 269. Task 3 (Result 1 branch) implementer started 2026-12-30 in the main checkout; report P/slice-6-task-3-report.md. Then reviewer and codex run 1 over 2c78e32..HEAD.
 - 0.8.0 (epic 247), folder ~/.claude/plans/khz-0.8.0/: request.md, outline.md (5 slices, 14 tasks), outline-constraints.md. Read and accepted, rulings at its end.
 
 
