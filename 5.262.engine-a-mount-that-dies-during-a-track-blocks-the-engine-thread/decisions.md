@@ -30,3 +30,11 @@ why: No double loan, no stale answer and no close on the engine thread are possi
 evidence: measured: trial on bed8df7, 298 audio tests pass, 16 healthy cases with random delays bit-equal, 16-25 us more per packet
 result: open
 
+## 2026-12-29T14:53:52Z — Bronnikov Aleksandr
+
+phase: -
+decision: Commands that need the decoder are held while a call is out and run in order after the answer; newest seek replaces older; Load, Resume, Stop, Pause act at once
+why: Same order of effects as today's blocked engine, without blocking a pick
+evidence: measured: trial, pick through run loaded 5 ms after Load with a hung read
+result: open
+
