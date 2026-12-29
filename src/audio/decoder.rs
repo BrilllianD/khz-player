@@ -335,6 +335,18 @@ impl Decoder {
         Self::from_source(path, source, size, None, Vec::new())
     }
 
+    /// Test seam: `open_source` with the links of a chained Ogg at `path`, as `open` finds
+    /// them. A seek into another link opens the file itself, past `source`.
+    #[cfg(test)]
+    pub(crate) fn open_chained_source(
+        path: &Path,
+        source: Box<dyn MediaSource>,
+    ) -> anyhow::Result<Self> {
+        let size = source.byte_len().unwrap_or(0);
+        let chain = scan_chain(&mut File::open(path)?);
+        Self::from_source(path, source, size, chain, Vec::new())
+    }
+
     fn from_source(
         path: &Path,
         source: Box<dyn MediaSource>,

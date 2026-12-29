@@ -1,6 +1,6 @@
 //! A source that stops answering on demand, as a file on a dead mount does (yman 262).
 
-use super::baseline::{input, noise, write_pcm};
+use super::baseline::{input, noise, write_pcm, xorshift};
 use super::*;
 use crate::library::scanner::tests::write_wav;
 use std::collections::BTreeMap;
@@ -30,6 +30,8 @@ struct StallState {
     reads: usize,
     seeks: usize,
     opens: usize,
+    /// Set for a delaying source: the generator state and the longest delay.
+    delay: Option<(u64, Duration)>,
 }
 
 /// The switch of one registered file.
@@ -60,8 +62,25 @@ impl Stall {
         self.0.0.lock().unwrap().held > 0
     }
 
+    /// Sleeps before a read or seek of a delaying source; true for such a source.
+    fn delay(&self, op: Op) -> bool {
+        let wait = {
+            let mut s = self.0.0.lock().unwrap();
+            let Some((x, max)) = s.delay.as_mut() else {
+                return false;
+            };
+            if op == Op::Close {
+                return true;
+            }
+            Duration::from_micros(xorshift(x) % (max.as_micros() as u64 + 1))
+        };
+        std::thread::sleep(wait);
+        true
+    }
+
     /// Every read, seek and close goes through here.
     fn pass(&self, op: Op) -> std::io::Result<()> {
+        self.delay(op);
         let (state, mended) = &*self.0;
         let mut s = state.lock().unwrap();
         match op {
@@ -130,7 +149,12 @@ impl Drop for StallSource {
 impl Read for StallSource {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         self.stall.pass(Op::Read)?;
-        self.cur.read(buf)
+        // A delaying source hands out small pieces, so that more reads reach it.
+        let most = match self.stall.0.0.lock().unwrap().delay {
+            Some(_) => buf.len().min(4096),
+            None => buf.len(),
+        };
+        self.cur.read(&mut buf[..most])
     }
 }
 
@@ -161,6 +185,17 @@ pub(super) fn open_stalling(path: &Path) -> anyhow::Result<Decoder> {
     stall.0.0.lock().unwrap().opens += 1;
     let cur = Cursor::new(std::fs::read(path)?);
     Decoder::open_source(path, Box::new(StallSource { cur, stall }))
+}
+
+/// Opens `path` behind a source that sleeps 0 to `MAX_MS` ms before each read and seek,
+/// drawn from `SEED`. Fits `Engine::reopen`.
+pub(super) fn open_delaying<const SEED: u64, const MAX_MS: u64>(
+    path: &Path,
+) -> anyhow::Result<Decoder> {
+    let stall = Stall::default();
+    stall.0.0.lock().unwrap().delay = Some((SEED, Duration::from_millis(MAX_MS)));
+    let cur = Cursor::new(std::fs::read(path)?);
+    Decoder::open_chained_source(path, Box::new(StallSource { cur, stall }))
 }
 
 /// Where the engine meets the file that stops.
@@ -846,6 +881,26 @@ fn a_pick_applies_the_held_speed_and_output() {
         matches!(&events[..], [Event::Loaded { token: 9, .. }]),
         "{events:?}"
     );
+}
+
+/// Held commands run in the order they came: the last speed counts, and a revoke after a
+/// prefetch revokes it.
+#[test]
+fn held_commands_run_in_order() {
+    let mut b = Behind::new("engine-stall-order");
+    let next = b.track("b.wav", 48000, 2);
+    b.hang();
+    b.send(Command::SetSpeed(1.5));
+    b.send(Command::SetSpeed(1.25));
+    b.send(Command::PrefetchNext(Some((
+        next,
+        ReplayGain::default(),
+        2,
+    ))));
+    b.send(Command::PrefetchNext(None));
+    b.answer();
+    assert_eq!(b.e.speed, 1.25);
+    assert!(b.e.pending.is_none() && b.e.next.is_none(), "not revoked");
 }
 
 /// A successor is opened and kept, but nothing switches to it and nothing ends while a read

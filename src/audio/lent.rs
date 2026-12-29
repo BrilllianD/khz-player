@@ -14,6 +14,12 @@ use crate::audio::engine::{guard, seek_target};
 
 const ENDED: &str = "the thread of the file ended";
 
+#[cfg(test)]
+thread_local! {
+    /// Calls sent from this thread, and those of them whose answer came late.
+    pub(super) static CALLS: std::cell::Cell<(usize, usize)> = Default::default();
+}
+
 enum Job {
     /// Decodes the next packet into the buffer, which comes back with the answer.
     Read(Vec<f32>),
@@ -133,7 +139,14 @@ impl Reader {
         if self.jobs.send(job).is_err() {
             return Some(self.returned(None));
         }
-        match self.answers.recv_timeout(wait) {
+        let answer = self.answers.recv_timeout(wait);
+        #[cfg(test)]
+        CALLS.with(|c| {
+            let (calls, late) = c.get();
+            let timed_out = matches!(answer, Err(RecvTimeoutError::Timeout));
+            c.set((calls + 1, late + usize::from(timed_out)));
+        });
+        match answer {
             Ok(a) => Some(self.returned(Some(a))),
             Err(RecvTimeoutError::Timeout) => None,
             Err(RecvTimeoutError::Disconnected) => Some(self.returned(None)),
