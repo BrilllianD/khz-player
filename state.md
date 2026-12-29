@@ -5,7 +5,7 @@ Plan approved by the user 2026-12-29, run without the user: /home/bronnikov/.cla
 - 0.8.0 (epic 247), folder ~/.claude/plans/khz-0.8.0/: request.md, outline.md (5 slices, 14 tasks), outline-constraints.md. Read and accepted, rulings at its end.
 
 ## Unchecked results
-- Slice 2: fix wave 967372f gated, pushed, re-review approved. Codex run 2 (slice-2-second-2.md) still needs a ruling on its S<n>; no second fix wave.
+- Slice 2: fix wave 967372f gated, pushed, re-review approved. Codex run 2 ruled on (end of slice-2-second-2.md); slice 2 is complete.
 - Slice 3, Task 1: implementer started 2026-12-29 in the worktree /pro/tools/khz-player-262 (branch 262-lent, base 967372f); report slice-3-task-1-report.md.
 
 ## Next steps
