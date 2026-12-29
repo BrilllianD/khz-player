@@ -11,6 +11,7 @@ use crate::config::{Config, LibraryView, TrackSort};
 use crate::library::views::{self, Node};
 use crate::library::{Track, format_duration};
 use crate::playlist::ClickMods;
+use crate::shortcuts::Action;
 use crate::theme::{RowState, Theme};
 use crate::ui::key_menu::{KeyMenu, entry};
 use crate::ui::library_select::{Key, Selection};
@@ -781,7 +782,8 @@ pub fn tree(
                                 return;
                             }
                             selection_menu(ui, ids, cache, line.row, multi, &mut act);
-                            if !multi && entry(ui, ids, "File info (Alt+3)") {
+                            // No key: Alt+3 with the tree focused shows the playlist's track.
+                            if !multi && entry(ui, ids, "File info", None) {
                                 act = Some(Act::Info(i));
                                 ui.close();
                             }
@@ -876,15 +878,15 @@ fn selection_menu(
     } else {
         ("Add to playlist", "Enqueue", "Play (replace playlist)")
     };
-    if entry(ui, ids, add) {
+    if entry(ui, ids, add, Some(Action::PlaySelected)) {
         *act = Some(Act::Add(tracks(cache)));
         ui.close();
     }
-    if entry(ui, ids, enqueue) {
+    if entry(ui, ids, enqueue, Some(Action::EnqueueSelected)) {
         *act = Some(Act::Enqueue(tracks(cache)));
         ui.close();
     }
-    if entry(ui, ids, play) {
+    if entry(ui, ids, play, None) {
         *act = Some(Act::Replace(tracks(cache)));
         ui.close();
     }

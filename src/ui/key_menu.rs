@@ -4,6 +4,8 @@ use egui::{
     Context, Event, FocusDirection, Id, Key, Popup, Rect, Response, SetOpenCommand, Ui, UiKind,
 };
 
+use crate::shortcuts::{Action, key_of};
+
 /// The request for a menu and the menu the keyboard opened. A menu opened with the mouse is
 /// not tracked here.
 #[derive(Default)]
@@ -126,9 +128,21 @@ impl KeyMenu {
     }
 }
 
-/// A menu button that the keyboard can reach; true when clicked.
-pub fn entry(ui: &mut Ui, ids: &mut Vec<Id>, text: &str) -> bool {
-    let resp = ui.button(text);
+/// A menu entry: `text` at the left, the key of `key` at the right edge.
+pub fn menu_button(ui: &Ui, text: &str, key: Option<Action>) -> egui::Button<'static> {
+    let button = egui::Button::new(text.to_owned());
+    match key {
+        // Not `shortcut_text`: its weak colour is hard to read.
+        Some(a) => button
+            .gap(2.0 * ui.spacing().icon_spacing)
+            .right_text(key_of(a)),
+        None => button,
+    }
+}
+
+/// A menu entry that the keyboard can reach; true when clicked.
+pub fn entry(ui: &mut Ui, ids: &mut Vec<Id>, text: &str, key: Option<Action>) -> bool {
+    let resp = ui.add(menu_button(ui, text, key));
     ids.push(resp.id);
     // A menu higher than the window scrolls. Without a scroll area of its own the request
     // would go to the list behind the menu.
@@ -148,8 +162,8 @@ mod tests {
     use std::path::PathBuf;
 
     use egui::{
-        Event, Key, Modifiers, MouseWheelUnit, PointerButton, Pos2, Rect, TouchPhase, Vec2, pos2,
-        vec2,
+        Color32, Event, Key, Modifiers, MouseWheelUnit, PointerButton, Pos2, Rect, TouchPhase,
+        Vec2, pos2, vec2,
     };
 
     use crate::app::ScrollMode;
@@ -158,6 +172,7 @@ mod tests {
     use crate::library::Track;
     use crate::playlist::{ClickMods, Playlist};
     use crate::shortcuts::Action;
+    use crate::theme::{Theme, contrast};
     use crate::ui::library_panel::Row;
     use crate::ui::painted_texts;
 
@@ -174,6 +189,8 @@ mod tests {
         time: f64,
         /// What `frame_keys` returned in the last frame.
         actions: Vec<Action>,
+        /// Shapes of the last frame.
+        shapes: Vec<egui::epaint::ClippedShape>,
         _ports: TestPorts,
     }
 
@@ -203,6 +220,7 @@ mod tests {
                 size,
                 time: 0.0,
                 actions: Vec::new(),
+                shapes: Vec::new(),
                 _ports: ports,
             };
             rig.settle();
@@ -294,6 +312,7 @@ mod tests {
                 crate::ui::show(app, ui);
             });
             let found = painted_texts(&out);
+            self.shapes = out.shapes.clone();
             out.drop_without_applying_deltas();
             found
         }
@@ -814,7 +833,7 @@ mod tests {
             rig.click_line(if open { 4 } else { 1 }, one());
             let found = rig.shift_f10();
             assert!(has(&found, "Add to playlist"), "{found:?}");
-            assert!(!has(&found, "File info (Alt+3)"), "{found:?}");
+            assert!(!has(&found, "File info"), "{found:?}");
             assert_eq!(rig.lines(), lines, "open: {open}");
             rig.press(Key::Enter);
             assert_eq!(rig.added(), ["b1", "b2"], "open: {open}");
@@ -828,11 +847,110 @@ mod tests {
         rig.open_all();
         rig.click_line(3, one());
         let found = rig.shift_f10();
-        assert!(has(&found, "File info (Alt+3)"), "{found:?}");
+        assert!(has(&found, "File info"), "{found:?}");
         rig.press(Key::End);
         rig.press(Key::Enter);
         let info = rig.app.ui.modals.info.as_ref().expect("the dialog is open");
         assert_eq!(info.path, PathBuf::from(format!("{DIR}a2.mp3")));
+    }
+
+    #[test]
+    fn tree_menu_names_the_keys_of_the_tree() {
+        let enter = crate::shortcuts::key_of(Action::PlaySelected);
+        let q = crate::shortcuts::key_of(Action::EnqueueSelected);
+        let info = crate::shortcuts::key_of(Action::FileInfo);
+        let track = || {
+            let mut rig = Rig::library(two_groups());
+            rig.open_all();
+            rig.click_line(3, one());
+            rig
+        };
+        for multi in [false, true] {
+            let mut rig = track();
+            if multi {
+                rig.click_line(6, ctrl());
+            }
+            let found = rig.shift_f10();
+            let names = if multi {
+                ["Add selection to playlist", "Enqueue selection"]
+            } else {
+                ["Add to playlist", "Enqueue"]
+            };
+            for (name, key) in names.into_iter().zip([&enter, &q]) {
+                let (name, key) = (rect_of(&found, name), rect_of(&found, key));
+                assert!((name.center().y - key.center().y).abs() < 3.0, "{found:?}");
+                assert!(key.left() > name.right(), "{found:?}");
+            }
+            assert!(!found.iter().any(|(t, _)| t.contains(&info)), "{found:?}");
+        }
+
+        // The keys do on the focused tree what their entries do.
+        for (at, key) in [Key::Enter, Key::Q].into_iter().enumerate() {
+            let mut by_menu = track();
+            by_menu.shift_f10();
+            for _ in 0..at {
+                by_menu.press(Key::ArrowDown);
+            }
+            by_menu.press(Key::Enter);
+            let mut by_key = track();
+            by_key.press(key);
+            assert_eq!(by_key.added(), ["a2"], "{key:?}");
+            assert_eq!(by_key.added(), by_menu.added(), "{key:?}");
+            assert_eq!(by_key.queued(), by_menu.queued(), "{key:?}");
+        }
+    }
+
+    /// The colour of the text `text` and the fill it is painted on.
+    fn colours(rig: &Rig, text: &str) -> (Color32, Color32) {
+        let (at, shape) = rig
+            .shapes
+            .iter()
+            .enumerate()
+            .find_map(|(i, c)| match &c.shape {
+                egui::Shape::Text(t) if t.galley.text() == text => Some((i, t)),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("{text} not painted"));
+        let own = shape.galley.job.sections[0].format.color;
+        let colour = shape.override_text_color.unwrap_or(match own {
+            Color32::PLACEHOLDER => shape.fallback_color,
+            own => own,
+        });
+        let pos = shape.galley.rect.translate(shape.pos.to_vec2()).center();
+        let ground = rig.shapes[..at]
+            .iter()
+            .filter_map(|c| match &c.shape {
+                egui::Shape::Rect(r) if r.rect.contains(pos) => Some(r.fill),
+                _ => None,
+            })
+            .fold(Color32::TRANSPARENT, |below, fill| below.blend(fill));
+        (colour, ground)
+    }
+
+    #[test]
+    fn menu_keys_are_readable() {
+        let info = crate::shortcuts::key_of(Action::FileInfo);
+        for theme in Theme::test_palettes() {
+            let mut rig = Rig::on(5, 2);
+            theme.apply(&rig.ctx);
+            rig.app.theme = theme;
+            let readable = |rig: &Rig, state: &str| {
+                let (name, ground) = colours(rig, "File info");
+                let (key, under) = colours(rig, &info);
+                assert_eq!((key, under), (name, ground), "{state}");
+                let ratio = contrast(key, ground);
+                assert!(ratio >= Theme::TEXT_CONTRAST, "{state}: {ratio}");
+                ground
+            };
+            let found = rig.shift_f10();
+            let rest = readable(&rig, "at rest");
+            rig.rest_pointer(rect_of(&found, "File info").center());
+            assert_ne!(readable(&rig, "hovered"), rest);
+            rig.frame(vec![Event::PointerGone]);
+            rig.press(Key::ArrowDown);
+            rig.press(Key::ArrowDown);
+            assert_ne!(readable(&rig, "focused"), rest);
+        }
     }
 
     #[test]
@@ -844,7 +962,7 @@ mod tests {
         rig.click_line(6, ctrl());
         let found = rig.shift_f10();
         assert!(has(&found, "Add selection to playlist"), "{found:?}");
-        assert!(!has(&found, "File info (Alt+3)"), "{found:?}");
+        assert!(!has(&found, "File info"), "{found:?}");
         rig.press(Key::Enter);
         assert_eq!(rig.added(), ["a1", "b1"]);
 
@@ -857,7 +975,7 @@ mod tests {
         rig.click_line(3, ctrl());
         let found = rig.shift_f10();
         assert!(has(&found, "Add to playlist"), "{found:?}");
-        assert!(has(&found, "File info (Alt+3)"), "{found:?}");
+        assert!(has(&found, "File info"), "{found:?}");
         let cache = &rig.app.ui.library_cache;
         assert_eq!(cache.sel.len(), 1);
         rig.press(Key::Enter);
@@ -874,7 +992,7 @@ mod tests {
         assert!(!has(&rig.settle(), "t80"), "in view");
         let found = rig.shift_f10();
         let row = rect_of(&found, "t80");
-        let last = rect_of(&found, "File info (Alt+3)");
+        let last = rect_of(&found, "File info");
         let gap = row.top() - last.bottom();
         assert!((0.0..16.0).contains(&gap), "row {row:?}, menu {last:?}");
         rig.press(Key::Enter);

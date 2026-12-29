@@ -241,7 +241,7 @@ a playlist from the library.
 
 ## Download
 
-`Ctrl+L`, or ADD > "Download URL… (Ctrl+L)", opens the URL prompt. Its checkbox "Keep video
+`Ctrl+L`, or ADD > "Download URL…", opens the URL prompt. Its checkbox "Keep video
 (mp4, up to …p)" keeps the video (the best resolution up to `max_height`, H.264 + AAC preferred
 at that resolution; above 1080, and for very wide videos, YouTube may offer only VP9 or AV1);
 unchecked, only the audio is downloaded, in the site's own codec (no transcode).

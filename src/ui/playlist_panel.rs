@@ -18,7 +18,7 @@ use crate::library::{Meta, Track, format_duration};
 use crate::playlist::{ClickMods, Playlist, SortKey};
 use crate::shortcuts::{Action, hint, key_of};
 use crate::theme::{RowState, Theme};
-use crate::ui::key_menu::entry;
+use crate::ui::key_menu::{entry, menu_button};
 
 /// Repaint delay while something in the list moves.
 const FRAME: std::time::Duration = std::time::Duration::from_millis(16);
@@ -151,6 +151,14 @@ fn row_muted(t: &Track, failed: &HashSet<PathBuf>) -> bool {
 
 /// The footer's menus, left to right.
 const MENUS: [&str; 5] = ["ADD", "REM", "SEL", "MISC", "LIST"];
+/// What each of `MENUS` holds, shown when the pointer rests on its button.
+const MENU_HINTS: [&str; 5] = [
+    "Add files, a folder, a download or the whole library",
+    "Remove tracks: selected, missing, duplicate or all",
+    "Select all or none, or invert the selection",
+    "Sort, reverse, randomize",
+    "Playlists: new, rename, import, export, delete",
+];
 /// Gap between the footer's items at text size 12.
 const FOOTER_GAP: f32 = 3.0;
 /// Gap between the totals and the download label at text size 12.
@@ -793,19 +801,21 @@ fn rows(app: &mut App, ui: &mut Ui) {
                             ui.close();
                             return;
                         }
-                        if entry(ui, ids, "Play") {
+                        if entry(ui, ids, "Play", Some(Action::PlaySelected)) {
                             play = Some(row);
                             ui.close();
                         }
-                        if entry(ui, ids, "Queue / unqueue (Q)") {
+                        let key = Some(Action::EnqueueSelected);
+                        if entry(ui, ids, "Queue / unqueue", key) {
                             queue_ctx = true;
                             ui.close();
                         }
-                        if entry(ui, ids, "File info (Alt+3)") {
+                        if entry(ui, ids, "File info", Some(Action::FileInfo)) {
                             info_ctx = Some(row);
                             ui.close();
                         }
-                        if entry(ui, ids, "Remove selected") {
+                        let key = Some(Action::RemoveSelected);
+                        if entry(ui, ids, "Remove selected", key) {
                             remove_ctx = true;
                             ui.close();
                         }
@@ -1137,143 +1147,166 @@ fn footer(app: &mut App, ui: &mut Ui, rows: usize) {
     let mut dl_above = false;
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = FOOTER_GAP * k;
-        ui.menu_button(MENUS[0], |ui| {
+        let menu = ui.menu_button(MENUS[0], |ui| {
             scaled_menu(ui, k, |ui| {
                 let idle = !app.dialog_open();
                 if ui
-                    .add_enabled(idle, egui::Button::new("Add files…"))
+                    .add_enabled(idle, menu_button(ui, "Add files…", Some(Action::AddFiles)))
                     .clicked()
                 {
                     app.open_dialog(Purpose::AddFiles);
                     ui.close();
                 }
                 if ui
-                    .add_enabled(idle, egui::Button::new("Add folder…"))
+                    .add_enabled(idle, menu_button(ui, "Add folder…", None))
                     .clicked()
                 {
                     app.open_dialog(Purpose::AddFolder);
                     ui.close();
                 }
-                if ui.button("Type a path…").clicked() {
+                if ui.add(menu_button(ui, "Type a path…", None)).clicked() {
                     app.open_prompt(PromptKind::AddPath, "");
                     ui.close();
                 }
-                if ui.button("Download URL… (Ctrl+L)").clicked() {
+                if ui
+                    .add(menu_button(ui, "Download URL…", Some(Action::DownloadUrl)))
+                    .clicked()
+                {
                     app.open_prompt(PromptKind::Download, "");
                     ui.close();
                 }
                 let has_rows = !app.downloads().is_empty();
                 if ui
-                    .add_enabled(has_rows, egui::Button::new("Downloads…"))
+                    .add_enabled(has_rows, menu_button(ui, "Downloads…", None))
                     .clicked()
                 {
                     app.open_jobs();
                     ui.close();
                 }
-                if ui.button("Whole library").clicked() {
+                if ui.add(menu_button(ui, "Whole library", None)).clicked() {
                     let all: Vec<usize> = (0..app.library.len()).collect();
                     app.add_library_tracks(&all, false);
                     ui.close();
                 }
             });
         });
+        scaled_hover(menu.response, k, MENU_HINTS[0]);
         let mut remove_sel = false;
         let mut remove_missing = false;
         let mut clear = false;
-        ui.menu_button(MENUS[1], |ui| {
+        let menu = ui.menu_button(MENUS[1], |ui| {
             scaled_menu(ui, k, |ui| {
-                if ui.button("Remove selected (Del)").clicked() {
+                if ui
+                    .add(menu_button(
+                        ui,
+                        "Remove selected",
+                        Some(Action::RemoveSelected),
+                    ))
+                    .clicked()
+                {
                     remove_sel = true;
                     ui.close();
                 }
-                if ui.button("Crop (keep selected)").clicked() {
+                if ui
+                    .add(menu_button(ui, "Crop (keep selected)", None))
+                    .clicked()
+                {
                     app.remove_rows(app.active, Playlist::crop_selected);
                     ui.close();
                 }
-                if ui.button("Remove missing files").clicked() {
+                if ui
+                    .add(menu_button(ui, "Remove missing files", None))
+                    .clicked()
+                {
                     remove_missing = true;
                     ui.close();
                 }
-                if ui.button("Remove duplicates").clicked() {
+                if ui.add(menu_button(ui, "Remove duplicates", None)).clicked() {
                     app.remove_rows(app.active, Playlist::remove_duplicates);
                     ui.close();
                 }
-                let songs = ui.button("Remove duplicate songs (tags)");
+                let songs = ui.add(menu_button(ui, "Remove duplicate songs (tags)", None));
                 let hint = "Same artist and title, length within 2 s; keeps the first";
                 if scaled_hover(songs, k, hint).clicked() {
                     app.remove_rows(app.active, Playlist::remove_duplicate_songs);
                     ui.close();
                 }
                 ui.separator();
-                if ui.button("Clear playlist").clicked() {
+                if ui.add(menu_button(ui, "Clear playlist", None)).clicked() {
                     clear = true;
                     ui.close();
                 }
             });
         });
-        ui.menu_button(MENUS[2], |ui| {
+        scaled_hover(menu.response, k, MENU_HINTS[1]);
+        let menu = ui.menu_button(MENUS[2], |ui| {
             scaled_menu(ui, k, |ui| {
                 let pl = &mut app.playlists[app.active];
-                if ui.button("Select all (Ctrl+A)").clicked() {
+                if ui
+                    .add(menu_button(ui, "Select all", Some(Action::SelectAll)))
+                    .clicked()
+                {
                     pl.select_all();
                     ui.close();
                 }
-                if ui.button("Select none").clicked() {
+                if ui.add(menu_button(ui, "Select none", None)).clicked() {
                     pl.select_none();
                     ui.close();
                 }
-                if ui.button("Invert selection").clicked() {
+                if ui.add(menu_button(ui, "Invert selection", None)).clicked() {
                     pl.invert_selection();
                     ui.close();
                 }
             });
         });
-        ui.menu_button(MENUS[3], |ui| {
+        scaled_hover(menu.response, k, MENU_HINTS[2]);
+        let menu = ui.menu_button(MENUS[3], |ui| {
             scaled_menu(ui, k, |ui| {
-                if ui.button("Sort by title").clicked() {
+                if ui.add(menu_button(ui, "Sort by title", None)).clicked() {
                     app.edit_playlist(app.active, |p| p.sort(SortKey::Title));
                     ui.close();
                 }
-                if ui.button("Sort by artist").clicked() {
+                if ui.add(menu_button(ui, "Sort by artist", None)).clicked() {
                     app.edit_playlist(app.active, |p| p.sort(SortKey::Artist));
                     ui.close();
                 }
-                if ui.button("Sort by album").clicked() {
+                if ui.add(menu_button(ui, "Sort by album", None)).clicked() {
                     app.edit_playlist(app.active, |p| p.sort(SortKey::Album));
                     ui.close();
                 }
-                if ui.button("Sort by path").clicked() {
+                if ui.add(menu_button(ui, "Sort by path", None)).clicked() {
                     app.edit_playlist(app.active, |p| p.sort(SortKey::Path));
                     ui.close();
                 }
                 ui.separator();
-                if ui.button("Reverse").clicked() {
+                if ui.add(menu_button(ui, "Reverse", None)).clicked() {
                     app.edit_playlist(app.active, Playlist::reverse);
                     ui.close();
                 }
-                if ui.button("Randomize").clicked() {
+                if ui.add(menu_button(ui, "Randomize", None)).clicked() {
                     app.edit_playlist(app.active, Playlist::randomize);
                     ui.close();
                 }
             });
         });
-        ui.menu_button(MENUS[4], |ui| {
+        scaled_hover(menu.response, k, MENU_HINTS[3]);
+        let menu = ui.menu_button(MENUS[4], |ui| {
             scaled_menu(ui, k, |ui| {
                 let mut kind = None;
-                if ui.button("New…").clicked() {
+                if ui.add(menu_button(ui, "New…", None)).clicked() {
                     kind = Some(PromptKind::NewPlaylist);
                 }
-                if ui.button("Rename…").clicked() {
+                if ui.add(menu_button(ui, "Rename…", None)).clicked() {
                     kind = Some(PromptKind::RenamePlaylist(app.active));
                 }
-                if ui.button("Import M3U…").clicked() {
+                if ui.add(menu_button(ui, "Import M3U…", None)).clicked() {
                     kind = Some(PromptKind::ImportM3u);
                 }
-                if ui.button("Export M3U…").clicked() {
+                if ui.add(menu_button(ui, "Export M3U…", None)).clicked() {
                     kind = Some(PromptKind::ExportM3u);
                 }
                 ui.separator();
-                if ui.button("Delete playlist").clicked() {
+                if ui.add(menu_button(ui, "Delete playlist", None)).clicked() {
                     app.request_confirm(Confirm::DeletePlaylist(app.active));
                     ui.close();
                 }
@@ -1297,6 +1330,7 @@ fn footer(app: &mut App, ui: &mut Ui, rows: usize) {
                 }
             });
         });
+        scaled_hover(menu.response, k, MENU_HINTS[4]);
         if remove_sel {
             app.remove_selected();
         }
@@ -1337,6 +1371,7 @@ mod tests {
     use super::*;
     use crate::playlist::Move;
     use crate::shortcuts::Action;
+    use egui::Popup;
 
     #[test]
     fn row_muted_from_cached_state_only() {
@@ -1876,7 +1911,8 @@ mod tests {
         time: f64,
         /// Glyph rects of the texts of the last frame.
         ink: Vec<(String, Rect)>,
-        /// Height of the panel.
+        /// Width and height of the panel.
+        width: f32,
         panel: f32,
         /// Shapes of the last frame.
         shapes: Vec<egui::epaint::ClippedShape>,
@@ -1901,6 +1937,7 @@ mod tests {
                 ctx,
                 time: 0.0,
                 ink: Vec::new(),
+                width: 560.0,
                 panel: 400.0,
                 shapes: Vec::new(),
                 commands: Vec::new(),
@@ -1915,7 +1952,7 @@ mod tests {
             let input = egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(
                     egui::Pos2::ZERO,
-                    vec2(560.0, self.panel),
+                    vec2(self.width, self.panel),
                 )),
                 time: Some(self.time),
                 events,
@@ -3609,12 +3646,7 @@ mod tests {
             ("Default", &["Rename…", "Delete"]),
             (
                 "t00000",
-                &[
-                    "Play",
-                    "Queue / unqueue (Q)",
-                    "File info (Alt+3)",
-                    "Remove selected",
-                ],
+                &["Play", "Queue / unqueue", "File info", "Remove selected"],
             ),
             (
                 "ADD",
@@ -3622,7 +3654,7 @@ mod tests {
                     "Add files…",
                     "Add folder…",
                     "Type a path…",
-                    "Download URL… (Ctrl+L)",
+                    "Download URL…",
                     "Downloads…",
                     "Whole library",
                 ],
@@ -3630,7 +3662,7 @@ mod tests {
             (
                 "REM",
                 &[
-                    "Remove selected (Del)",
+                    "Remove selected",
                     "Crop (keep selected)",
                     "Remove missing files",
                     "Remove duplicates",
@@ -3638,10 +3670,7 @@ mod tests {
                     "Clear playlist",
                 ],
             ),
-            (
-                "SEL",
-                &["Select all (Ctrl+A)", "Select none", "Invert selection"],
-            ),
+            ("SEL", &["Select all", "Select none", "Invert selection"]),
             (
                 "MISC",
                 &[
@@ -3695,6 +3724,7 @@ mod tests {
                     scrolled += usize::from(entries.iter().any(hidden));
                     for entry in entries {
                         let pos = reach(&mut rig, menu, entry, &at).center();
+                        assert_key_whole(&rig, entry, &at);
                         rig.frame(vec![egui::Event::PointerGone]);
                         rig.frame(Vec::new());
                         let unlit = highlights(&rig, menu, pos);
@@ -3712,11 +3742,249 @@ mod tests {
                 click_button(&mut rig, pos, egui::PointerButton::Primary);
                 assert_eq!(rig.order(), [2, 1, 0], "{at}");
 
-                let (mut rig, menu) = open("SEL", "Select all (Ctrl+A)");
-                let pos = reach(&mut rig, menu, "Select all (Ctrl+A)", &at).center();
+                let (mut rig, menu) = open("SEL", "Select all");
+                let pos = reach(&mut rig, menu, "Select all", &at).center();
                 assert!(rig.app.playlists[0].selected.is_empty(), "{at}");
                 click_button(&mut rig, pos, egui::PointerButton::Primary);
                 assert_eq!(rig.app.playlists[0].selected.len(), 3, "{at}");
+            }
+        }
+    }
+
+    /// The key that belongs at the right of the entry `name` of the row and footer menus.
+    fn key_on(name: &str) -> Option<String> {
+        let action = match name {
+            "Play" => Action::PlaySelected,
+            "Queue / unqueue" => Action::EnqueueSelected,
+            "File info" => Action::FileInfo,
+            "Remove selected" => Action::RemoveSelected,
+            "Add files…" => Action::AddFiles,
+            "Download URL…" => Action::DownloadUrl,
+            "Select all" => Action::SelectAll,
+            _ => return None,
+        };
+        Some(key_of(action))
+    }
+
+    /// Every painted shape of `text`: its line, its clip rect and the shape itself.
+    fn lines_of<'a>(
+        rig: &'a Rig,
+        text: &'a str,
+    ) -> impl Iterator<Item = (Rect, Rect, &'a egui::epaint::TextShape)> {
+        rig.shapes.iter().filter_map(move |c| match &c.shape {
+            egui::Shape::Text(t) if t.galley.text() == text => {
+                Some((t.galley.rect.translate(t.pos.to_vec2()), c.clip_rect, t))
+            }
+            _ => None,
+        })
+    }
+
+    /// The key beside the entry `name` of the open menu is painted whole and inside the
+    /// window, and the name is not cut short.
+    #[track_caller]
+    fn assert_key_whole(rig: &Rig, name: &str, at: &str) {
+        let Some(key) = key_on(name) else {
+            return;
+        };
+        let (line, _, text) = lines_of(rig, name).next().expect("the name is painted");
+        assert!(!text.galley.elided, "{at}: {name} is cut");
+        let window = Rect::from_min_size(egui::Pos2::ZERO, vec2(rig.width, rig.panel));
+        let beside =
+            lines_of(rig, &key).find(|(k, ..)| k.top() < line.bottom() && k.bottom() > line.top());
+        let (shown, clip, text) = beside.unwrap_or_else(|| panic!("{at}: {name} has no {key}"));
+        assert!(!text.galley.elided, "{at}: {key} is cut");
+        assert!(
+            window.contains_rect(shown) && clip.contains_rect(shown),
+            "{at}: {key} at {shown:?}"
+        );
+        assert!(shown.left() > line.right(), "{at}: {name} runs into {key}");
+    }
+
+    #[test]
+    fn narrow_menu_wraps_the_name_and_keeps_the_key() {
+        const MENUS: [(&str, &[&str]); 4] = [
+            (
+                "t00000",
+                &["Play", "Queue / unqueue", "File info", "Remove selected"],
+            ),
+            ("ADD", &["Add files…", "Download URL…"]),
+            ("REM", &["Remove selected"]),
+            ("SEL", &["Select all"]),
+        ];
+        for zoom in [1.0, 2.0] {
+            let mut wrapped = 0;
+            for (menu, entries) in MENUS {
+                let mut rig = Rig::new(3, 24.0, zoom);
+                rig.width = 200.0;
+                rig.panel = 900.0;
+                open_menu(&mut rig, menu);
+                for entry in entries {
+                    assert_key_whole(&rig, entry, &format!("zoom {zoom}, {menu}"));
+                    let (_, _, text) = lines_of(&rig, entry).next().expect("painted");
+                    wrapped += usize::from(text.galley.rows.len() > 1);
+                }
+            }
+            assert!(wrapped > 0, "zoom {zoom}: no menu was narrow");
+        }
+    }
+
+    #[test]
+    fn menu_keys_stand_at_the_right_edge() {
+        const MENUS: [(&str, &[&str]); 6] = [
+            (
+                "t00000",
+                &["Play", "Queue / unqueue", "File info", "Remove selected"],
+            ),
+            (
+                "ADD",
+                &[
+                    "Add files…",
+                    "Add folder…",
+                    "Type a path…",
+                    "Download URL…",
+                    "Downloads…",
+                    "Whole library",
+                ],
+            ),
+            (
+                "REM",
+                &[
+                    "Remove selected",
+                    "Crop (keep selected)",
+                    "Remove duplicate songs (tags)",
+                    "Clear playlist",
+                ],
+            ),
+            ("SEL", &["Select all", "Select none", "Invert selection"]),
+            ("MISC", &["Sort by title", "Randomize"]),
+            ("LIST", &["New…", "Delete playlist"]),
+        ];
+        let keys: Vec<String> = MENUS
+            .iter()
+            .flat_map(|(_, entries)| entries.iter().filter_map(|e| key_on(e)))
+            .collect();
+        for (size, (menu, entries)) in [12.0, 24.0].into_iter().flat_map(|s| MENUS.map(|m| (s, m)))
+        {
+            let at = format!("size {size}, {menu}");
+            let mut rig = Rig::new(3, size, 1.0);
+            rig.panel = 900.0;
+            let texts = open_menu(&mut rig, menu);
+            let area = menu_area(&rig, &texts, entries[0]);
+            for (t, _) in &texts {
+                let named = keys.iter().any(|k| t.contains(&format!("({k})")));
+                assert!(!named, "{at}: {t}");
+            }
+            let mut lefts = Vec::new();
+            let mut rights = Vec::new();
+            for entry in entries {
+                let (line, ..) = lines_of(&rig, entry).next().expect("the name is painted");
+                lefts.push(line.left());
+                let Some(key) = key_on(entry) else {
+                    continue;
+                };
+                assert_key_whole(&rig, entry, &at);
+                let (shown, ..) = lines_of(&rig, &key)
+                    .find(|(k, ..)| (k.center().y - line.center().y).abs() < 1.0)
+                    .unwrap_or_else(|| panic!("{at}: {entry} has no {key}"));
+                // The entry's rect is what lights up under the pointer.
+                let pos = line.center();
+                rig.frame(vec![egui::Event::PointerMoved(pos)]);
+                rig.frame(Vec::new());
+                let fill = rig.app.theme.selection;
+                let lit = rig.shapes.iter().rev().find_map(|c| match &c.shape {
+                    egui::Shape::Rect(r)
+                        if r.fill == fill && r.rect.contains(pos) && area.contains_rect(r.rect) =>
+                    {
+                        Some(r.rect)
+                    }
+                    _ => None,
+                });
+                let lit = lit.unwrap_or_else(|| panic!("{at}: {entry} does not light up"));
+                // The name stands the button's padding in from the left.
+                let pad = line.left() - lit.left();
+                assert!(
+                    (lit.right() - pad - shown.right()).abs() <= 0.5,
+                    "{at}: {key} ends at {}, {entry} at {}",
+                    shown.right(),
+                    lit.right()
+                );
+                rights.push(shown.right());
+                rig.frame(vec![egui::Event::PointerGone]);
+                rig.frame(Vec::new());
+            }
+            for edges in [lefts, rights] {
+                let off = edges.iter().any(|&x| (x - edges[0]).abs() > 0.5);
+                assert!(!off, "{at}: {edges:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn disabled_entry_dims_its_key_with_its_name() {
+        let mut rig = Rig::new(3, 12.0, 1.0);
+        rig.panel = 900.0;
+        rig.app.open_dialog(Purpose::AddFiles);
+        assert!(rig.app.dialog_open());
+        open_menu(&mut rig, "ADD");
+        let look = |name: &str| {
+            let (_, _, t) = lines_of(&rig, name).next().expect("painted");
+            (t.fallback_color, t.opacity_factor)
+        };
+        let key = key_of(Action::AddFiles);
+        assert_eq!(look("Add files…"), look(&key));
+        assert_ne!(look("Add files…"), look("Type a path…"));
+    }
+
+    #[test]
+    fn footer_buttons_say_what_they_hold() {
+        /// The pointer goes to `pos` and rests past the tooltip delay.
+        fn rest(rig: &mut Rig, pos: egui::Pos2) -> Vec<(String, Rect)> {
+            rig.frame(vec![egui::Event::PointerMoved(pos)]);
+            rig.time += 2.0;
+            rig.settle()
+        }
+        fn hints(texts: &[(String, Rect)]) -> Vec<&str> {
+            texts
+                .iter()
+                .filter_map(|(t, _)| MENU_HINTS.into_iter().find(|h| h == t))
+                .collect()
+        }
+        // The smallest window.
+        let window =
+            Rect::from_min_size(egui::Pos2::ZERO, vec2(crate::ui::MAIN_W, crate::ui::MAIN_H));
+        for (size, zoom) in [12.0, 24.0]
+            .into_iter()
+            .flat_map(|s| [1.0, 2.0].map(|z| (s, z)))
+        {
+            for (i, name) in super::MENUS.into_iter().enumerate() {
+                let at = format!("size {size}, zoom {zoom}, {name}");
+                let mut rig = Rig::new(3, size, zoom);
+                rig.panel = window.height();
+                let texts = rig.settle();
+                let pos = rect_of(&texts, name).center();
+                let other = rect_of(&texts, super::MENUS[(i + 1) % 5]).center();
+
+                let texts = rest(&mut rig, pos);
+                assert_eq!(hints(&texts), [MENU_HINTS[i]], "{at}");
+                let tip = rect_of(&texts, MENU_HINTS[i]);
+                assert!(window.contains_rect(tip), "{at}: {tip:?}");
+
+                click_button(&mut rig, pos, egui::PointerButton::Primary);
+                let texts = rest(&mut rig, pos);
+                assert!(Popup::is_any_open(&rig.ctx), "{at}: no menu");
+                assert!(hints(&texts).is_empty(), "{at}: over its menu {texts:?}");
+                let texts = rest(&mut rig, other);
+                assert!(hints(&texts).is_empty(), "{at}: elsewhere {texts:?}");
+
+                // Closed by a click on its button: nothing until the pointer moves.
+                rig.frame(vec![egui::Event::PointerMoved(pos)]);
+                for pressed in [true, false] {
+                    rig.frame(vec![button(pos, pressed)]);
+                }
+                rig.time += 2.0;
+                let texts = rig.settle();
+                assert!(!Popup::is_any_open(&rig.ctx), "{at}: still open");
+                assert!(hints(&texts).is_empty(), "{at}: after the click {texts:?}");
             }
         }
     }

@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Row, tree and footer menus show keys at the right edge of the menu. The footer buttons ADD, REM,
+  SEL, MISC and LIST have tooltips. The library tree's "File info" no longer names a key, which
+  acted on the playlist's track.
 - Tooltips of the LIB, PL and EQ buttons with their keys; the empty playlist names F1, the list of
   all keys.
 - The new volume is shown over the volume bar while the keys or the wheel change it.
