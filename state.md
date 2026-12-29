@@ -5,11 +5,11 @@ Plan approved by the user 2026-12-29, run without the user: /home/bronnikov/.cla
 - 0.8.0 (epic 247), folder ~/.claude/plans/khz-0.8.0/: request.md, outline.md (5 slices, 14 tasks), outline-constraints.md. Read and accepted, rulings at its end.
 
 ## Unchecked results
-- Slice 2 review over c17cca5..42cac6b started 2026-12-29: findings go to slice-2-findings.md, second review to slice-2-second.md.
+- Slice 2: fix wave 967372f gated, pushed, re-review approved. Codex run 2 (slice-2-second-2.md) still needs a ruling on its S<n>; no second fix wave.
+- Slice 3, Task 1: implementer started 2026-12-29 in the worktree /pro/tools/khz-player-262 (branch 262-lent, base 967372f); report slice-3-task-1-report.md.
 
 ## Next steps
-2. Review slice 2: reviewer over c17cca5..42cac6b, second-review beside it (`sh ~/.claude/scripts/second-review /pro/tools/khz-player c17cca5 42cac6b <slice-2.md> <slice-2-second.md>`); fix wave and re-review if needed.
-3. Slice 3 (262, the fix) in a worktree outside the checkout, branch `262-lent`, merged with --ff-only only after its Task 3 is green; on exit no commit of it stays. Dropout runs bound to two CPUs, base and new in turns.
+3. Slice 3 (262, the fix) in the worktree /pro/tools/khz-player-262, branch `262-lent` (Tasks 1, 2, 3 in order), merged with --ff-only only after its Task 3 is green; on exit no commit of it stays. Dropout runs bound to two CPUs, base and new in turns.
 4. Slices 4 (286, 263), 5 (289), 6 (269; its load runs must not overlap builds or slice 3 runs). Implementers run no yman commands.
 5. Release 0.7.3 by the "Release steps" of the plan (uibox for the manual test: /mem/projects/khz-player/runs/khz-audit-193/tools/uibox/), hand-check list and its task.
 6. 0.8.0 (settle 291 before 255; designers start after tag v0.7.3), 0.9.0 (248), loop spike for 218, then stop and report.
