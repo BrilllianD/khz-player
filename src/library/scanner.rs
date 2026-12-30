@@ -1,6 +1,6 @@
 //! Background library scan: walk roots, read changed files, prune missing ones.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
 
@@ -39,7 +39,38 @@ pub enum ScanRequest {
     /// Every file under every root; `force` ignores the stamps.
     Full { force: bool },
     /// Only what changed at these files and folders.
-    Paths(Vec<PathBuf>),
+    Paths(Changes),
+}
+
+/// What changed in the music folders.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Changes {
+    /// Files and folders that are new, changed or gone.
+    pub paths: Vec<PathBuf>,
+    /// Those seen leaving: the file was deleted, or the file or folder renamed away. What is
+    /// missing for another reason may be on a drive that is away.
+    pub left: Vec<PathBuf>,
+}
+
+impl Changes {
+    /// Adds what was reported after these. A path that is listed again and was not seen leaving
+    /// since is no longer known to have left.
+    pub fn extend(&mut self, later: Self) {
+        let again: HashSet<&PathBuf> = later.paths.iter().collect();
+        self.left.retain(|path| !again.contains(path));
+        self.paths.extend(later.paths);
+        self.left.extend(later.left);
+    }
+}
+
+#[cfg(test)]
+impl From<Vec<PathBuf>> for Changes {
+    fn from(paths: Vec<PathBuf>) -> Self {
+        Self {
+            paths,
+            left: Vec::new(),
+        }
+    }
 }
 
 pub fn start(
@@ -52,7 +83,7 @@ pub fn start(
         let send = |ev| sink.send(ev);
         let done = match request {
             ScanRequest::Full { force } => scan(&roots, &db_path, force, &send),
-            ScanRequest::Paths(list) => scan_paths(&roots, &db_path, &list, &send),
+            ScanRequest::Paths(changes) => scan_paths(&roots, &db_path, &changes, &send),
         };
         match done {
             Ok(ev) => sink.send(ev),
@@ -175,6 +206,10 @@ struct Found {
     keep: Vec<PathBuf>,
     /// Folders of the listed audio files that are on disk.
     beside: BTreeSet<PathBuf>,
+    /// Paths that were seen leaving and are still missing.
+    left: Vec<PathBuf>,
+    /// Rows that go even where `keep` covers them.
+    dropped: Vec<PathBuf>,
     errors: Vec<String>,
 }
 
@@ -218,6 +253,7 @@ fn store(
     let tx = conn.transaction()?;
     db::clear_seen(&tx, &found.prune)?;
     db::mark_seen_under(&tx, &found.keep)?;
+    db::mark_unseen(&tx, &found.dropped)?;
     tx.commit()?;
     let mut updated = 0;
     // Tags are read before the transaction so the write lock is held only for the inserts.
@@ -277,24 +313,27 @@ fn scan(
     })
 }
 
-/// Reads only what changed at the paths of `list`; no root is walked unless it is listed.
+/// Reads only what changed at the paths of `changes`; no root is walked unless it is listed.
 fn scan_paths(
     roots: &[PathBuf],
     db_path: &Path,
-    list: &[PathBuf],
+    changes: &Changes,
     send: &dyn Fn(ScanEvent),
 ) -> anyhow::Result<ScanEvent> {
     let started = std::time::Instant::now();
     let mut conn = db::open(db_path)?;
-    let mut found = find_paths(roots, list);
+    let mut found = find_paths(roots, changes);
     for folder in &found.beside {
         found.prune.extend(missing_in(&conn, roots, folder)?);
+    }
+    for path in &found.left {
+        found.dropped.extend(rows_left(&conn, roots, path)?);
     }
     let (updated, removed) = store(&mut conn, &mut found, false, send)?;
     let tracks = db::load_tracks(&conn)?;
     tracing::info!(
         "library scan of {} paths: {} files, {updated} updated, {removed} removed, {} walk problems in {:.1}s",
-        list.len(),
+        changes.paths.len(),
         found.files.len(),
         found.errors.len(),
         started.elapsed().as_secs_f32()
@@ -325,11 +364,27 @@ fn missing_in(
         return Ok(Vec::new());
     }
     let mut rows = db::paths_under(conn, folder)?;
-    rows.retain(|row| {
-        row.parent() == Some(folder)
-            && std::fs::symlink_metadata(row).is_err_and(|e| e.kind() == ErrorKind::NotFound)
-    });
+    rows.retain(|row| row.parent() == Some(folder) && missing(row));
     Ok(rows)
+}
+
+/// The missing rows at and under `path`, which was seen leaving. Those under a root inside it
+/// stay: that root may be a drive of its own.
+fn rows_left(
+    conn: &rusqlite::Connection,
+    roots: &[PathBuf],
+    path: &Path,
+) -> rusqlite::Result<Vec<PathBuf>> {
+    let inside: Vec<&PathBuf> = roots.iter().filter(|root| root.starts_with(path)).collect();
+    let mut rows = db::paths_under(conn, path)?;
+    rows.push(path.to_path_buf());
+    rows.retain(|row| !inside.iter().any(|root| row.starts_with(root)) && missing(row));
+    Ok(rows)
+}
+
+/// Whether nothing is at `path`, not even a link that leads nowhere.
+pub(crate) fn missing(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_err_and(|e| e.kind() == ErrorKind::NotFound)
 }
 
 /// `path` spelled as a full scan of its deepest root spells it, with that root; `None` outside
@@ -349,8 +404,16 @@ pub(crate) fn under_root<'a>(roots: &'a [PathBuf], path: &Path) -> Option<(PathB
     Some((spelled, root))
 }
 
-fn find_paths(roots: &[PathBuf], list: &[PathBuf]) -> Found {
-    let mut paths: Vec<(PathBuf, &Path)> = list
+fn find_paths(roots: &[PathBuf], changes: &Changes) -> Found {
+    let left: BTreeSet<PathBuf> = changes
+        .left
+        .iter()
+        .filter_map(|path| under_root(roots, path))
+        .filter(|(path, root)| path != root && missing(path))
+        .map(|(path, _)| path)
+        .collect();
+    let mut paths: Vec<(PathBuf, &Path)> = changes
+        .paths
         .iter()
         .filter_map(|path| under_root(roots, path))
         .collect();
@@ -361,6 +424,9 @@ fn find_paths(roots: &[PathBuf], list: &[PathBuf]) -> Found {
     let mut found = Found::default();
     let mut probed = HashMap::new();
     for (path, root) in &paths {
+        if left.contains(path) {
+            continue;
+        }
         match std::fs::symlink_metadata(path) {
             Err(e) if e.kind() == ErrorKind::NotFound => {
                 if gone(path, root, &mut probed) {
@@ -413,6 +479,7 @@ fn find_paths(roots: &[PathBuf], list: &[PathBuf]) -> Found {
             found.keep.push(root.clone());
         }
     }
+    found.left = left.into_iter().collect();
     found
 }
 
@@ -630,7 +697,17 @@ pub(crate) mod tests {
         db: &Path,
         list: &[PathBuf],
     ) -> (Vec<String>, usize, usize) {
-        match scan_paths(roots, db, list, &|_| {}).unwrap() {
+        run_changes(dir, roots, db, &list.to_vec().into())
+    }
+
+    /// The same for `changes`.
+    fn run_changes(
+        dir: &Path,
+        roots: &[PathBuf],
+        db: &Path,
+        changes: &Changes,
+    ) -> (Vec<String>, usize, usize) {
+        match scan_paths(roots, db, changes, &|_| {}).unwrap() {
             ScanEvent::Done {
                 tracks,
                 updated,
@@ -822,7 +899,7 @@ pub(crate) mod tests {
         let db = dir.join("paths.db");
         let conn = db::open(&db).unwrap();
         db::set_open_scan(&conn, Some(true)).unwrap();
-        scan_paths(&roots, &db, &[music.join("a.wav")], &|_| {}).unwrap();
+        scan_paths(&roots, &db, &vec![music.join("a.wav")].into(), &|_| {}).unwrap();
         assert_eq!(db::open_scan(&conn).unwrap(), Some(true));
     }
 
@@ -1245,6 +1322,228 @@ pub(crate) mod tests {
         set_mode(&file("shut"), 0o666);
         let (_, _, removed) = run_paths(&dir, &roots, &db, &[file("shut/new.wav")]);
         assert_eq!(removed, 0, "no search right");
+    }
+
+    #[test]
+    fn what_was_seen_leaving_goes_at_once() {
+        const A: &str = "music/a.wav";
+        const B: &str = "music/box/b.wav";
+        const C: &str = "music/box/c.wav";
+        const D: &str = "music/shelf/disc/d.wav";
+        const E: &str = "music/shelf/disc/e.wav";
+        const ALL: &[&str] = &[A, B, C, D, E];
+        const BOX: &str = "music/box";
+        const DISC: &str = "music/shelf/disc";
+        const SHELF: &str = "music/shelf";
+        const PLAIN: &[&str] = &["music"];
+
+        struct Left {
+            name: &'static str,
+            roots: &'static [&'static str],
+            change: fn(&Path),
+            paths: &'static [&'static str],
+            left: &'static [&'static str],
+            rows: &'static [&'static str],
+        }
+        fn remove(dir: &Path, name: &str) {
+            std::fs::remove_dir_all(dir.join(name)).unwrap();
+        }
+        fn rename(dir: &Path, from: &str, to: &str) {
+            std::fs::rename(dir.join(from), dir.join(to)).unwrap();
+        }
+        fn delete_both(dir: &Path) {
+            delete(dir, B);
+            delete(dir, C);
+        }
+        let lines = [
+            Left {
+                name: "all files moved to another folder",
+                roots: PLAIN,
+                change: |dir| {
+                    rename(dir, B, "music/shelf/b.wav");
+                    rename(dir, C, "music/shelf/c.wav");
+                },
+                paths: &[B, C, "music/shelf/b.wav", "music/shelf/c.wav"],
+                left: &[B, C],
+                rows: &[A, D, E, "music/shelf/b.wav", "music/shelf/c.wav"],
+            },
+            Left {
+                name: "all files deleted, a cover stays",
+                roots: PLAIN,
+                change: |dir| {
+                    delete_both(dir);
+                    std::fs::write(dir.join("music/box/cover.jpg"), "x").unwrap();
+                },
+                paths: &[B, C],
+                left: &[B, C],
+                rows: &[A, D, E],
+            },
+            Left {
+                name: "all files deleted, the folder listed for them",
+                roots: PLAIN,
+                change: delete_both,
+                paths: &[BOX],
+                left: &[B, C],
+                rows: &[A, D, E],
+            },
+            Left {
+                name: "only one of the missing was seen leaving",
+                roots: PLAIN,
+                change: delete_both,
+                paths: &[B, C],
+                left: &[C],
+                rows: &[A, B, D, E],
+            },
+            Left {
+                name: "folder moved out, its parent stays empty",
+                roots: PLAIN,
+                change: |dir| rename(dir, DISC, "disc"),
+                paths: &[DISC],
+                left: &[DISC],
+                rows: &[A, B, C],
+            },
+            Left {
+                name: "folder deleted with its files, its parent stays empty",
+                roots: PLAIN,
+                change: |dir| remove(dir, DISC),
+                paths: &[DISC],
+                left: &[D, E],
+                rows: &[A, B, C],
+            },
+            Left {
+                name: "folder removed after one file left, as that of a drive",
+                roots: PLAIN,
+                change: |dir| remove(dir, DISC),
+                paths: &[DISC],
+                left: &[D],
+                rows: &[A, B, C, E],
+            },
+            Left {
+                name: "written again before the scan",
+                roots: PLAIN,
+                change: |dir| {
+                    delete_both(dir);
+                    write_wav(&dir.join(B), 800);
+                },
+                paths: &[B],
+                left: &[B],
+                rows: &[A, B, D, E],
+            },
+            Left {
+                name: "folder made again before the scan",
+                roots: PLAIN,
+                change: |dir| {
+                    remove(dir, DISC);
+                    std::fs::create_dir(dir.join(DISC)).unwrap();
+                },
+                paths: &[DISC],
+                left: &[DISC],
+                rows: ALL,
+            },
+            Left {
+                name: "a dangling link in its place",
+                roots: PLAIN,
+                change: |dir| {
+                    delete_both(dir);
+                    std::os::unix::fs::symlink("nowhere", dir.join(B)).unwrap();
+                },
+                paths: &[B, C],
+                left: &[B, C],
+                rows: &[A, B, D, E],
+            },
+            Left {
+                name: "a root under a folder moved out",
+                roots: &["music", DISC],
+                change: |dir| {
+                    write_wav(&dir.join("music/shelf/f.wav"), 800);
+                    rename(dir, SHELF, "shelf");
+                },
+                paths: &[SHELF],
+                left: &[SHELF],
+                rows: ALL,
+            },
+            Left {
+                name: "a file of a root under a folder deleted",
+                roots: &["music", DISC],
+                change: |dir| remove(dir, SHELF),
+                paths: &[SHELF],
+                left: &[D],
+                rows: &[A, B, C, E],
+            },
+            Left {
+                name: "a root itself",
+                roots: &["music", DISC],
+                change: |dir| rename(dir, DISC, "disc"),
+                paths: &[DISC],
+                left: &[DISC],
+                rows: ALL,
+            },
+            Left {
+                name: "the last files of the music folder",
+                roots: &["music/box"],
+                change: delete_both,
+                paths: &[B, C],
+                left: &[B, C],
+                rows: &[],
+            },
+            Left {
+                name: "outside every root",
+                roots: &["music/box"],
+                change: |dir| delete(dir, A),
+                paths: &[A],
+                left: &[A],
+                rows: &[A, B, C],
+            },
+        ];
+
+        let mut failed = Vec::new();
+        for (i, line) in lines.iter().enumerate() {
+            let dir = crate::config::test_dir(&format!("scan-left-{i}"));
+            for folder in [BOX, DISC] {
+                std::fs::create_dir_all(dir.join(folder)).unwrap();
+            }
+            for file in ALL {
+                write_wav(&dir.join(file), 800);
+            }
+            let below = |names: &[&str]| names.iter().map(|n| dir.join(n)).collect::<Vec<_>>();
+            let roots = below(line.roots);
+            let db = dir.join("lib.db");
+            run_roots(&roots, &db);
+            let conn = db::open(&db).unwrap();
+            if line.rows.contains(&A) {
+                db::upsert_one(&conn, &tags::read(&dir.join(A))).unwrap();
+            }
+            for file in ALL {
+                db::eq_auto_set(&conn, &dir.join(file), Some("Rock")).unwrap();
+                db::count_play(&conn, &dir.join(file), 100).unwrap();
+            }
+
+            (line.change)(&dir);
+            let changes = Changes {
+                paths: below(line.paths),
+                left: below(line.left),
+            };
+            let before = db::load_tracks(&conn).unwrap().len();
+            let (mut rows, updated, removed) = run_changes(&dir, &roots, &db, &changes);
+            rows.sort();
+            let mut expected: Vec<String> = line.rows.iter().map(|n| n.to_string()).collect();
+            expected.sort();
+            let new = line.rows.iter().filter(|row| !ALL.contains(row)).count();
+            if rows != expected {
+                failed.push(format!("{}: {rows:?}", line.name));
+            } else if before + new - removed != rows.len() || updated < new {
+                failed.push(format!(
+                    "{}: {updated} updated, {removed} removed",
+                    line.name
+                ));
+            }
+            assert_eq!(db::load_play_stats(&conn).unwrap().len(), ALL.len());
+            for file in ALL {
+                let preset = db::eq_auto_get(&conn, &dir.join(file)).unwrap();
+                assert_eq!(preset.as_deref(), Some("Rock"), "{}: {file}", line.name);
+            }
+        }
+        assert!(failed.is_empty(), "\n{}", failed.join("\n"));
     }
 
     /// One line of `a_scan_of_paths_keeps_what_is_only_away`; all names are below its test directory.

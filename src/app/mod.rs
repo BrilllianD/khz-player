@@ -213,6 +213,9 @@ pub struct App {
     /// Scans started, for tests.
     #[cfg(test)]
     pub(crate) scans_started: usize,
+    /// Those of them that were full ones, for tests.
+    #[cfg(test)]
+    full_scans: usize,
     pub scan_progress: Option<(usize, usize)>,
     /// An EQ slider is still held from before the track changed: its drag must not erase the new preset.
     eq_hold: bool,
@@ -457,6 +460,8 @@ impl App {
             watch_limit_told: false,
             #[cfg(test)]
             scans_started: 0,
+            #[cfg(test)]
+            full_scans: 0,
             dialog: None,
             scan_progress: None,
             eq_hold: false,

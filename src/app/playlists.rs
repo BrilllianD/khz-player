@@ -16,17 +16,19 @@ pub(super) struct ScanAsk {
 impl ScanAsk {
     /// Sorts the paths and drops doubles; too many of them become a full scan.
     fn capped(mut self) -> Self {
-        if let ScanRequest::Paths(list) = &mut self.request {
-            list.sort();
-            list.dedup();
-            if list.len() > MAX_SCAN_PATHS {
+        if let ScanRequest::Paths(changes) = &mut self.request {
+            for list in [&mut changes.paths, &mut changes.left] {
+                list.sort();
+                list.dedup();
+            }
+            if changes.paths.len() > MAX_SCAN_PATHS {
                 self.request = ScanRequest::Full { force: false };
             }
         }
         self
     }
 
-    /// One scan that does the work of both; quiet only when both are.
+    /// One scan that does the work of both, `other` being the later one; quiet only when both are.
     fn merge(self, other: Self) -> Self {
         use ScanRequest::{Full, Paths};
         let request = match (self.request, other.request) {
@@ -808,17 +810,19 @@ impl App {
             }
             return;
         }
+        let request = ask.capped().request;
         self.scan_quiet = quiet;
         self.scan_progress = (!quiet).then_some((0, 0));
         self.scan_roots = roots.clone();
         #[cfg(test)]
         {
             self.scans_started += 1;
+            self.full_scans += usize::from(matches!(request, ScanRequest::Full { .. }));
         }
         self.scan = Some(scanner::start(
             roots,
             self.db_path.clone(),
-            ask.capped().request,
+            request,
             self.ctx.clone(),
         ));
     }
@@ -970,7 +974,7 @@ mod tests {
             range.map(|i| format!("/m/{i:04}.wav").into()).collect()
         }
         let full = |force| Full { force };
-        let paths = |range| Paths(names(range));
+        let paths = |range| Paths(names(range).into());
         let mut doubled = names(0..MAX_SCAN_PATHS + 1);
         doubled.push(doubled[0].clone());
         let cases = [
@@ -987,7 +991,7 @@ mod tests {
             ("1001", paths(0..600), paths(600..1001), full(false)),
             (
                 "1001 with a double",
-                Paths(doubled),
+                Paths(doubled.into()),
                 paths(0..1),
                 full(false),
             ),
@@ -1004,6 +1008,70 @@ mod tests {
                     "{what}, quiet {a} {b}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn merged_scan_asks_keep_what_was_seen_leaving() {
+        use crate::library::scanner::Changes;
+        use ScanRequest::{Full, Paths};
+
+        let changes = |paths: &[&str], left: &[&str]| {
+            let list = |names: &[&str]| names.iter().map(PathBuf::from).collect();
+            Paths(Changes {
+                paths: list(paths),
+                left: list(left),
+            })
+        };
+        let many = |range: std::ops::Range<usize>| {
+            let list: Vec<PathBuf> = range.map(|i| format!("/m/{i:04}.wav").into()).collect();
+            Paths(Changes {
+                paths: list.clone(),
+                left: list,
+            })
+        };
+        let full = Full { force: false };
+        let cases = [
+            (
+                "both lists are joined",
+                changes(&["/m/b", "/m/c"], &["/m/b"]),
+                changes(&["/m/a", "/m/d"], &["/m/a"]),
+                changes(&["/m/a", "/m/b", "/m/c", "/m/d"], &["/m/a", "/m/b"]),
+            ),
+            (
+                "seen leaving twice",
+                changes(&["/m/a"], &["/m/a"]),
+                changes(&["/m/a"], &["/m/a"]),
+                changes(&["/m/a"], &["/m/a"]),
+            ),
+            (
+                "came back later",
+                changes(&["/m/a", "/m/b"], &["/m/a", "/m/b"]),
+                changes(&["/m/a"], &[]),
+                changes(&["/m/a", "/m/b"], &["/m/b"]),
+            ),
+            (
+                "left after a change",
+                changes(&["/m/a"], &[]),
+                changes(&["/m/a"], &["/m/a"]),
+                changes(&["/m/a"], &["/m/a"]),
+            ),
+            (
+                "emptied, and its folder removed later",
+                changes(&["/m/x/a.wav"], &["/m/x/a.wav"]),
+                changes(&["/m/x"], &[]),
+                changes(&["/m/x", "/m/x/a.wav"], &["/m/x/a.wav"]),
+            ),
+            ("too many", many(0..600), many(600..1001), full.clone()),
+            ("a full scan first", full.clone(), many(0..1), full.clone()),
+            ("a full scan later", many(0..1), full.clone(), full.clone()),
+        ];
+        for (what, waiting, new, want) in cases {
+            let ask = |request| ScanAsk {
+                request,
+                quiet: true,
+            };
+            assert_eq!(ask(waiting).merge(ask(new)), ask(want), "{what}");
         }
     }
 

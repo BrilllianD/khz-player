@@ -439,6 +439,15 @@ pub fn mark_seen_under(conn: &Connection, paths: &[PathBuf]) -> rusqlite::Result
     Ok(())
 }
 
+/// Lets this scan's prune delete the rows of exactly `paths`, unless the scan sees them.
+pub fn mark_unseen(tx: &Transaction<'_>, paths: &[PathBuf]) -> rusqlite::Result<()> {
+    let mut stmt = tx.prepare_cached("UPDATE tracks SET seen = 0 WHERE path = ?1")?;
+    for path in paths {
+        stmt.execute(params![path_bytes(path)])?;
+    }
+    Ok(())
+}
+
 /// Deletes only library rows. `eq_auto` has no tie to `tracks`, as the file may only be away
 /// (unmounted drive, folder list lost).
 pub fn delete_unseen(conn: &Connection) -> rusqlite::Result<usize> {

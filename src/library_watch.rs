@@ -6,7 +6,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::ffi::OsString;
-use std::io::{self, ErrorKind};
+use std::io;
 use std::os::unix::ffi::OsStringExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -18,7 +18,7 @@ use notify::event::{ModifyKind, RemoveKind, RenameMode};
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use walkdir::WalkDir;
 
-use crate::library::scanner::{folders_above, leads_above, under_root};
+use crate::library::scanner::{Changes, folders_above, leads_above, missing, under_root};
 use crate::library::tags;
 
 /// File systems that report no change made by another computer.
@@ -38,7 +38,7 @@ pub enum WatchEvent {
     /// The first arming ended, whatever its result.
     Ready,
     /// Audio files and folders that are new, changed or gone.
-    Changed(Vec<PathBuf>),
+    Changed(Changes),
     /// Events were lost, so anything may have changed.
     Overflow,
     Limited(Limit),
@@ -205,10 +205,17 @@ impl Default for Times {
     }
 }
 
+/// A change that waits.
+struct Waiting {
+    /// When the path changed last.
+    at: Instant,
+    /// The path was seen leaving and nothing was found there since.
+    left: bool,
+}
+
 /// Changes that wait to be handed over.
 struct Pending {
-    /// Each with the time of its last change.
-    paths: BTreeMap<PathBuf, Instant>,
+    paths: BTreeMap<PathBuf, Waiting>,
     first: Option<Instant>,
     newest: Option<Instant>,
     overflow: bool,
@@ -226,8 +233,19 @@ impl Pending {
         }
     }
 
+    /// A change at `path`, which is on disk or whose drive came or went.
     fn note(&mut self, path: PathBuf, now: Instant) {
-        self.paths.insert(path, now);
+        self.insert(path, now, false);
+    }
+
+    /// Nothing is at `path` any more; `left` when it was seen leaving.
+    fn note_missing(&mut self, path: PathBuf, now: Instant, left: bool) {
+        let before = self.paths.get(&path).is_some_and(|waiting| waiting.left);
+        self.insert(path, now, left || before);
+    }
+
+    fn insert(&mut self, path: PathBuf, now: Instant, left: bool) {
+        self.paths.insert(path, Waiting { at: now, left });
         self.first.get_or_insert(now);
         self.newest = Some(now);
     }
@@ -243,6 +261,13 @@ impl Pending {
         if self.paths.is_empty() && !self.overflow {
             self.first = None;
             self.newest = None;
+        }
+    }
+
+    /// Forgets that a path was seen leaving when it is there again.
+    fn check_left(&mut self) {
+        for (path, waiting) in &mut self.paths {
+            waiting.left = waiting.left && missing(path);
         }
     }
 
@@ -265,27 +290,33 @@ impl Pending {
                     self.paths
                         .range::<PathBuf, _>(*path..)
                         .take_while(|(below, _)| below.starts_with(path))
-                        .any(|(_, at)| fresh(*at))
+                        .any(|(_, waiting)| fresh(waiting.at))
                 })
                 .cloned()
                 .collect()
         } else {
             BTreeSet::new()
         };
-        let mut list: Vec<PathBuf> = self
-            .paths
-            .keys()
-            .filter(|path| !held.contains(*path))
-            .cloned()
-            .collect();
+        let mut changes = Changes::default();
+        for (path, waiting) in &self.paths {
+            if held.contains(path) {
+                continue;
+            }
+            changes.paths.push(path.clone());
+            if waiting.left {
+                changes.left.push(path.clone());
+            }
+        }
         // Sorted, so what lies under a kept path follows it.
-        list.dedup_by(|next, kept| next.starts_with(kept));
+        for list in [&mut changes.paths, &mut changes.left] {
+            list.dedup_by(|next, kept| next.starts_with(kept));
+        }
         self.paths.retain(|path, _| held.contains(path));
         self.first = (!held.is_empty()).then_some(now);
         if std::mem::take(&mut self.overflow) {
             Some(WatchEvent::Overflow)
         } else {
-            (!list.is_empty()).then_some(WatchEvent::Changed(list))
+            (!changes.paths.is_empty()).then_some(WatchEvent::Changed(changes))
         }
     }
 }
@@ -474,7 +505,15 @@ impl<W: Watches> Folders<W> {
                     || kind == EventKind::Remove(RemoveKind::Folder)
             }
         };
-        if changed {
+        if !changed {
+            return;
+        }
+        if missing(path) {
+            // Not `Remove(Folder)`: the folder of a drive is removed after the drive went.
+            let leaves = from || kind == EventKind::Remove(RemoveKind::File);
+            let left = leaves && !self.roots.iter().any(|root| root == path);
+            self.pending.note_missing(path.to_path_buf(), now, left);
+        } else {
             self.pending.note(path.to_path_buf(), now);
         }
     }
@@ -751,6 +790,7 @@ impl<W: Watches, M: FnMut() -> io::Result<Vec<u8>>> State<W, M> {
                 .iter()
                 .any(|gone| real.starts_with(gone) || gone.starts_with(&real))
         });
+        self.folders.pending.check_left();
         match self.folders.pending.take(now) {
             Some(WatchEvent::Overflow) => {
                 // Created folders were lost too, and moved ones keep their watch.
@@ -777,14 +817,11 @@ fn resolved(path: &Path) -> PathBuf {
         .unwrap_or_else(|| path.to_path_buf())
 }
 
-fn missing(path: &Path) -> bool {
-    std::fs::symlink_metadata(path).is_err_and(|e| e.kind() == ErrorKind::NotFound)
-}
-
 #[cfg(test)]
 mod tests {
     use std::cell::RefCell;
     use std::fs;
+    use std::io::ErrorKind;
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::{PermissionsExt, symlink};
     use std::rc::Rc;
@@ -802,9 +839,15 @@ mod tests {
     }
 
     fn changed(paths: &[&str]) -> Option<WatchEvent> {
-        Some(WatchEvent::Changed(
-            paths.iter().map(PathBuf::from).collect(),
-        ))
+        changed_left(paths, &[])
+    }
+
+    fn changed_left(paths: &[&str], left: &[&str]) -> Option<WatchEvent> {
+        let list = |paths: &[&str]| paths.iter().map(PathBuf::from).collect();
+        Some(WatchEvent::Changed(Changes {
+            paths: list(paths),
+            left: list(left),
+        }))
     }
 
     #[test]
@@ -875,6 +918,63 @@ mod tests {
                 assert_eq!(pending.take(ms(base, *at)), *expected, "{name} at {at}");
             }
         }
+    }
+
+    #[test]
+    fn what_was_seen_leaving_goes_with_its_path() {
+        let base = Instant::now();
+        let at = |s: u64| ms(base, s * 1000);
+        let mut pending = Pending::new(Times::default());
+        // The list is cut to its top folders, what was seen leaving only below another such path.
+        for (path, left) in [
+            ("/m/a", false),
+            ("/m/a/1.mp3", true),
+            ("/m/b", true),
+            ("/m/b/2.mp3", true),
+            ("/m/bc.mp3", true),
+            ("/m/d.mp3", false),
+        ] {
+            pending.note_missing(path.into(), at(0), left);
+        }
+        assert_eq!(
+            pending.take(at(2)),
+            changed_left(
+                &["/m/a", "/m/b", "/m/bc.mp3", "/m/d.mp3"],
+                &["/m/a/1.mp3", "/m/b", "/m/bc.mp3"]
+            )
+        );
+
+        // Another report of a path that is missing takes nothing back, one that finds it does.
+        pending.note_missing("/m/a.mp3".into(), at(10), true);
+        pending.note_missing("/m/a.mp3".into(), at(10), false);
+        pending.note_missing("/m/b.mp3".into(), at(10), true);
+        pending.note("/m/b.mp3".into(), at(10));
+        assert_eq!(
+            pending.take(at(12)),
+            changed_left(&["/m/a.mp3", "/m/b.mp3"], &["/m/a.mp3"])
+        );
+
+        // Forced by the latest time: what left just now waits for the next one.
+        pending.note_missing("/m/early.mp3".into(), at(20), true);
+        for s in 21..79 {
+            pending.note("/m/long.mp3".into(), at(s));
+        }
+        pending.note_missing("/m/late.mp3".into(), at(79), true);
+        assert_eq!(
+            pending.take(at(80)),
+            changed_left(&["/m/early.mp3", "/m/long.mp3"], &["/m/early.mp3"])
+        );
+        assert_eq!(
+            pending.take(at(81)),
+            changed_left(&["/m/late.mp3"], &["/m/late.mp3"])
+        );
+
+        // Lost events: a full scan decides, and nothing is remembered.
+        pending.note_missing("/m/a.mp3".into(), at(90), true);
+        pending.overflowed(at(90));
+        assert_eq!(pending.take(at(92)), Some(WatchEvent::Overflow));
+        pending.note_missing("/m/a.mp3".into(), at(93), false);
+        assert_eq!(pending.take(at(95)), changed(&["/m/a.mp3"]));
     }
 
     #[test]
@@ -1013,6 +1113,14 @@ mod tests {
             list
         }
 
+        /// The hand-over of `paths`, of which `left` were seen leaving.
+        fn left(&self, paths: &[&str], left: &[&str]) -> WatchEvent {
+            WatchEvent::Changed(Changes {
+                paths: self.paths(paths),
+                left: self.paths(left),
+            })
+        }
+
         fn log(&mut self) -> Vec<(bool, PathBuf)> {
             std::mem::take(&mut self.state.folders.watches.log)
         }
@@ -1084,6 +1192,167 @@ mod tests {
         bed.event(FROM, "m/new");
         assert_eq!(bed.noted(), bed.paths(&["m/new"]));
         assert_eq!(bed.armed(), bed.paths(&["m"]));
+    }
+
+    #[test]
+    fn deleted_and_renamed_paths_were_seen_leaving() {
+        struct Case {
+            name: &'static str,
+            /// After the events; everything they name is missing before.
+            after: fn(&Bed),
+            events: &'static [(EventKind, &'static str)],
+            paths: &'static [&'static str],
+            left: &'static [&'static str],
+        }
+        let nothing: fn(&Bed) = |_| {};
+        let cases = [
+            Case {
+                name: "deleted",
+                after: nothing,
+                events: &[(REMOVE_FILE, "m/a.wav")],
+                paths: &["m/a.wav"],
+                left: &["m/a.wav"],
+            },
+            Case {
+                name: "renamed, the halves and both",
+                after: nothing,
+                events: &[(FROM, "m/a.wav"), (TO, "m/there.wav"), (BOTH, "m/a.wav")],
+                paths: &["m/a.wav", "m/there.wav"],
+                left: &["m/a.wav"],
+            },
+            Case {
+                name: "folder moved out",
+                after: nothing,
+                events: &[(FROM, "m/album"), (FROM, "m/album")],
+                paths: &["m/album"],
+                left: &["m/album"],
+            },
+            Case {
+                name: "folder deleted with its files",
+                after: nothing,
+                events: &[
+                    (REMOVE_FILE, "m/album/a.wav"),
+                    (REMOVE_FILE, "m/album/b.wav"),
+                    (REMOVE_DIR, "m/album"),
+                ],
+                paths: &["m/album"],
+                left: &["m/album/a.wav", "m/album/b.wav"],
+            },
+            Case {
+                name: "folder removed",
+                after: nothing,
+                events: &[(REMOVE_DIR, "m/album")],
+                paths: &["m/album"],
+                left: &[],
+            },
+            Case {
+                name: "created and gone again",
+                after: nothing,
+                events: &[(CREATE_FILE, "m/a.wav"), (DATA, "m/a.wav")],
+                paths: &["m/a.wav"],
+                left: &[],
+            },
+            Case {
+                name: "back before the hand-over, no event yet",
+                after: |bed| bed.file("m/a.wav"),
+                events: &[(REMOVE_FILE, "m/a.wav")],
+                paths: &["m/a.wav"],
+                left: &[],
+            },
+            Case {
+                name: "a dangling link in its place",
+                after: |bed| symlink("nowhere", bed.path("m/a.wav")).unwrap(),
+                events: &[(REMOVE_FILE, "m/a.wav")],
+                paths: &["m/a.wav"],
+                left: &[],
+            },
+            Case {
+                name: "a root, and a file in it",
+                after: nothing,
+                events: &[(FROM, "m/root"), (REMOVE_FILE, "m/root/a.wav")],
+                paths: &["m/root"],
+                left: &["m/root/a.wav"],
+            },
+        ];
+        for (i, case) in cases.iter().enumerate() {
+            let mut bed = Bed::new(&format!("watch-left-{i}"));
+            bed.mkdir("m");
+            bed.start(&["m", "m/root"]);
+            // On disk when it is reported.
+            bed.file("m/there.wav");
+            for &(kind, rel) in case.events {
+                bed.event(kind, rel);
+            }
+            (case.after)(&bed);
+            let expected = bed.left(case.paths, case.left);
+            assert_eq!(bed.hand_over(), [expected], "{}", case.name);
+        }
+    }
+
+    #[test]
+    fn a_path_that_came_back_did_not_leave() {
+        let mut bed = Bed::new("watch-back");
+        bed.mkdir("m");
+        bed.start(&["m"]);
+        for kind in [CREATE_FILE, DATA, ATTRIB, TO] {
+            bed.event(REMOVE_FILE, "m/a.wav");
+            bed.file("m/a.wav");
+            bed.event(kind, "m/a.wav");
+            // Gone in a way that was not reported, so it may be only away.
+            fs::remove_file(bed.path("m/a.wav")).unwrap();
+            assert_eq!(bed.hand_over(), [bed.left(&["m/a.wav"], &[])], "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn new_roots_keep_only_what_left_under_them() {
+        let mut bed = Bed::new("watch-left-roots");
+        bed.mkdir("m");
+        bed.mkdir("other");
+        bed.start(&["m", "other"]);
+        bed.event(REMOVE_FILE, "m/a.wav");
+        bed.event(REMOVE_FILE, "other/b.wav");
+        bed.state.set_roots(bed.paths(&["m"]));
+        assert_eq!(bed.hand_over(), [bed.left(&["m/a.wav"], &["m/a.wav"])]);
+    }
+
+    #[test]
+    fn a_drive_that_goes_was_not_seen_leaving() {
+        // The mount point, whether it stays as a bare folder, and what is handed over.
+        let cases: [(bool, &[&str]); 2] = [(true, &["m/disk"]), (false, &[])];
+        for (bare, paths) in cases {
+            for deleted in [false, true] {
+                let what = format!("bare {bare}, a file deleted before {deleted}");
+                let mut bed = Bed::new(&format!("watch-left-drive-{bare}-{deleted}"));
+                bed.mkdir("m/disk/album");
+                bed.mounted(&[(2, "m/disk")]);
+                bed.start(&["m"]);
+                if deleted {
+                    bed.event(REMOVE_FILE, "m/disk/album/a.wav");
+                }
+                fs::remove_dir_all(bed.path("m/disk")).unwrap();
+                bed.mounted(&[]);
+                if bare {
+                    bed.mkdir("m/disk");
+                } else {
+                    // By its parent and by itself.
+                    bed.event(REMOVE_DIR, "m/disk");
+                    bed.event(REMOVE_DIR, "m/disk");
+                }
+                let expected: Vec<WatchEvent> =
+                    paths.iter().map(|path| bed.left(&[path], &[])).collect();
+                assert_eq!(bed.hand_over(), expected, "{what}");
+            }
+        }
+
+        // Away since before the start, so its mount is not known; then its folder is removed.
+        let mut bed = Bed::new("watch-left-drive-unknown");
+        bed.mkdir("m/disk");
+        bed.start(&["m"]);
+        fs::remove_dir(bed.path("m/disk")).unwrap();
+        bed.event(REMOVE_DIR, "m/disk");
+        bed.event(REMOVE_DIR, "m/disk");
+        assert_eq!(bed.hand_over(), [bed.left(&["m/disk"], &[])]);
     }
 
     #[test]
@@ -1407,7 +1676,7 @@ mod tests {
         bed.file("m/media/disk/a.wav");
         bed.mounted(&[(2, "m/media/disk")]);
         bed.state.tick(Instant::now());
-        let disk = WatchEvent::Changed(bed.paths(&["m/media/disk"]));
+        let disk = WatchEvent::Changed(bed.paths(&["m/media/disk"]).into());
         assert_eq!(bed.hand_over(), std::slice::from_ref(&disk));
         assert!(bed.armed().contains(&bed.path("m/media/disk")));
 
@@ -1446,7 +1715,7 @@ mod tests {
         bed.state.tick(Instant::now());
         assert_eq!(
             bed.hand_over(),
-            [WatchEvent::Changed(bed.paths(&["link/usb"]))]
+            [WatchEvent::Changed(bed.paths(&["link/usb"]).into())]
         );
     }
 
@@ -1468,7 +1737,7 @@ mod tests {
         bed.event(REMOVE_DIR, "m/usb/plain");
         assert_eq!(
             bed.hand_over(),
-            [WatchEvent::Changed(bed.paths(&["m/usb/plain"]))]
+            [WatchEvent::Changed(bed.paths(&["m/usb/plain"]).into())]
         );
 
         // Mounted again: what is deleted on it is handed over.
@@ -1478,7 +1747,7 @@ mod tests {
         bed.event(REMOVE_DIR, "m/usb/one/album");
         assert_eq!(
             bed.hand_over(),
-            [WatchEvent::Changed(bed.paths(&["m/usb/one/album"]))]
+            [WatchEvent::Changed(bed.paths(&["m/usb/one/album"]).into())]
         );
     }
 
@@ -1495,7 +1764,7 @@ mod tests {
         table.extend_from_slice(b" rw - vfat src rw\n");
         *bed.table.borrow_mut() = Some(table);
         bed.state.tick(Instant::now());
-        assert_eq!(bed.hand_over(), [WatchEvent::Changed(vec![disk])]);
+        assert_eq!(bed.hand_over(), [WatchEvent::Changed(vec![disk].into())]);
     }
 
     #[test]
@@ -1506,7 +1775,7 @@ mod tests {
         bed.start(&["link"]);
         bed.mounted(&[(2, "my disk")]);
         bed.state.tick(Instant::now());
-        let root = WatchEvent::Changed(bed.paths(&["link"]));
+        let root = WatchEvent::Changed(bed.paths(&["link"]).into());
         assert_eq!(bed.hand_over(), [root]);
         assert_eq!(bed.log()[0], (false, bed.path("link")));
 
@@ -1548,8 +1817,8 @@ mod tests {
         let mut missing: Vec<&Path> = expected.to_vec();
         while !missing.is_empty() {
             match watcher.events.recv_deadline(deadline) {
-                Ok(WatchEvent::Changed(paths)) => {
-                    missing.retain(|e| !paths.iter().any(|p| e.starts_with(p)));
+                Ok(WatchEvent::Changed(changes)) => {
+                    missing.retain(|e| !changes.paths.iter().any(|p| e.starts_with(p)));
                 }
                 other => panic!("waiting for {missing:?}: {other:?}"),
             }
@@ -1620,6 +1889,35 @@ mod tests {
             watcher.events.recv_timeout(Duration::from_millis(500)),
             Err(crossbeam_channel::RecvTimeoutError::Timeout)
         );
+    }
+
+    /// What the kernel reports of a deleted file, a removed folder and a folder moved out, each
+    /// watched itself.
+    #[test]
+    fn real_files_are_seen_leaving() {
+        let dir = test_dir("watch-real-left");
+        let m = dir.join("m");
+        for folder in ["bare", "full", "moved"] {
+            fs::create_dir_all(m.join(folder)).unwrap();
+        }
+        write_wav(&m.join("a.wav"), 10);
+        write_wav(&m.join("full/b.wav"), 10);
+        let watcher = start_fast(vec![m.clone()]);
+        ready(&watcher);
+        let next = || match watcher.events.recv_timeout(LIMIT) {
+            Ok(WatchEvent::Changed(changes)) => (changes.paths, changes.left),
+            other => panic!("{other:?}"),
+        };
+
+        fs::remove_file(m.join("a.wav")).unwrap();
+        assert_eq!(next(), (vec![m.join("a.wav")], vec![m.join("a.wav")]));
+        // As the folder of a drive that is away.
+        fs::remove_dir(m.join("bare")).unwrap();
+        assert_eq!(next(), (vec![m.join("bare")], vec![]));
+        fs::remove_dir_all(m.join("full")).unwrap();
+        assert_eq!(next(), (vec![m.join("full")], vec![m.join("full/b.wav")]));
+        fs::rename(m.join("moved"), dir.join("moved")).unwrap();
+        assert_eq!(next(), (vec![m.join("moved")], vec![m.join("moved")]));
     }
 
     #[test]

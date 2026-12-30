@@ -556,7 +556,9 @@ impl App {
         for event in events {
             match event {
                 WatchEvent::Ready => {}
-                WatchEvent::Changed(paths) => self.request_scan(ScanRequest::Paths(paths), true),
+                WatchEvent::Changed(changes) => {
+                    self.request_scan(ScanRequest::Paths(changes), true);
+                }
                 WatchEvent::Overflow => self.request_scan(ScanRequest::Full { force: false }, true),
                 WatchEvent::Limited(limit) => self.tell_watch_limit(limit),
             }
@@ -2142,7 +2144,7 @@ mod tests {
         assert_eq!(rescan_after(None, false, &a, &b), None);
 
         let paths = Some(ScanAsk {
-            request: ScanRequest::Paths(vec![PathBuf::from("/a/x.mp3")]),
+            request: ScanRequest::Paths(vec![PathBuf::from("/a/x.mp3")].into()),
             quiet: true,
         });
         assert_eq!(rescan_after(paths.clone(), true, &a, &b), full(false));
@@ -2357,7 +2359,7 @@ mod tests {
         std::fs::create_dir(&root).unwrap();
         let (mut app, _ports) = app_with_roots(vec![root.clone()]);
         app.db_path = dir.join("library.db");
-        app.request_scan(ScanRequest::Paths(vec![root.join("a.wav")]), true);
+        app.request_scan(ScanRequest::Paths(vec![root.join("a.wav")].into()), true);
         assert!(app.scan.is_some() && app.scan_progress.is_none());
         app.rescan();
         assert_eq!(queued_notices(&app), 1);
@@ -2384,7 +2386,7 @@ mod tests {
         crate::library::scanner::tests::write_wav(&file, 800);
         let (mut app, _ports) = app_with_roots(vec![root]);
         app.db_path = dir.join("library.db");
-        app.request_scan(ScanRequest::Paths(vec![file.clone()]), true);
+        app.request_scan(ScanRequest::Paths(vec![file.clone()].into()), true);
         pump(&mut app, |a| a.scan.is_none());
         let found: Vec<&Path> = app.library.iter().map(|t| t.path.as_path()).collect();
         assert_eq!(found, [file.as_path()]);
@@ -2479,7 +2481,7 @@ mod tests {
 
     fn quiet_paths(paths: &[PathBuf]) -> Option<ScanAsk> {
         Some(ScanAsk {
-            request: ScanRequest::Paths(paths.to_vec()),
+            request: ScanRequest::Paths(paths.to_vec().into()),
             quiet: true,
         })
     }
@@ -2631,7 +2633,7 @@ mod tests {
         let file = root.join("a.wav");
         events.send(WatchEvent::Ready).unwrap();
         events
-            .send(WatchEvent::Changed(vec![file.clone()]))
+            .send(WatchEvent::Changed(vec![file.clone()].into()))
             .unwrap();
         app.handle_library_watch(now);
         assert_eq!((app.scans_started, app.scan_quiet), (1, true));
@@ -2653,7 +2655,7 @@ mod tests {
         let file = root.join("a.wav");
         crate::library::scanner::tests::write_wav(&file, 800);
         events
-            .send(WatchEvent::Changed(vec![file.clone()]))
+            .send(WatchEvent::Changed(vec![file.clone()].into()))
             .unwrap();
         app.handle_library_watch(Instant::now());
         assert_eq!((app.scans_started, app.scan_quiet), (1, true));
@@ -2663,7 +2665,7 @@ mod tests {
 
         for (event, asked) in [
             (
-                WatchEvent::Changed(vec![file.clone()]),
+                WatchEvent::Changed(vec![file.clone()].into()),
                 quiet_paths(&[file]),
             ),
             (WatchEvent::Overflow, quiet_full()),
@@ -2909,11 +2911,10 @@ mod tests {
         });
 
         let before = app.scans_started;
-        let rows = in_library(&app);
         for name in ["d.wav", "e.wav"] {
             rename(root.join("made").join(name), staged.join(name)).unwrap();
         }
-        follow(&mut app, "folder emptied", before, 1, &rows);
+        follow(&mut app, "folder emptied", before, 1, &on_disk(&roots));
 
         case!("emptied folder filled again with other files", {
             move_in("f.wav", &root.join("made/f.wav"));
@@ -2950,6 +2951,77 @@ mod tests {
         case!("new file after the switch", {
             move_in("on.wav", &root.join("base/on.wav"));
         });
+    }
+
+    /// Real events: what leaves a folder that stays behind without audio leaves the library, and
+    /// no full scan is needed for it.
+    #[test]
+    fn tracks_leave_a_folder_that_stays_behind() {
+        use std::fs::{create_dir_all, read_dir, remove_dir_all, remove_file, rename, write};
+
+        let dir = test_dir("folder-stays-behind");
+        let (root, trash) = (dir.join("music"), dir.join("trash"));
+        for folder in ["one", "two", "single", "parent/album/disc", "nest/album"] {
+            create_dir_all(root.join(folder)).unwrap();
+        }
+        create_dir_all(&trash).unwrap();
+        for name in [
+            "one/a.wav",
+            "one/b.wav",
+            "two/c.wav",
+            "single/d.wav",
+            "parent/album/e.wav",
+            "parent/album/disc/f.wav",
+            "nest/album/g.wav",
+            "nest/album/h.wav",
+        ] {
+            crate::library::scanner::tests::write_wav(&root.join(name), 800);
+        }
+        write(root.join("one/cover.jpg"), "x").unwrap();
+
+        let (mut app, _ports) = app_with_roots(vec![root.clone()]);
+        app.db_path = dir.join("library.db");
+        let watcher = library_watch::start_fast(vec![root.clone()]);
+        let ready = watcher.events.recv_timeout(Duration::from_secs(10));
+        assert_eq!(ready, Ok(WatchEvent::Ready));
+        app.library_watch = Some(watcher);
+        app.watch_roots = app.cfg.library_roots.clone();
+        let roots = [root.clone()];
+        app.rescan();
+        follow(&mut app, "start", 0, 1, &on_disk(&roots));
+        assert_eq!((app.library.len(), app.full_scans), (8, 1));
+
+        macro_rules! case {
+            ($what:literal, $left:literal, $change:block) => {{
+                let before = app.scans_started;
+                $change
+                follow(&mut app, $what, before, 1, &on_disk(&roots));
+                assert_eq!((app.library.len(), app.full_scans), ($left, 1), $what);
+            }};
+        }
+
+        case!("album moved into another", 8, {
+            for name in ["a.wav", "b.wav"] {
+                rename(root.join("one").join(name), root.join("two").join(name)).unwrap();
+            }
+        });
+        assert_eq!(read_dir(root.join("one")).unwrap().count(), 1);
+        case!("last file of a folder deleted", 7, {
+            remove_file(root.join("single/d.wav")).unwrap();
+        });
+        case!("folder moved out of its parent", 5, {
+            rename(root.join("parent/album"), trash.join("album")).unwrap();
+        });
+        case!("folder deleted with its files", 3, {
+            remove_dir_all(root.join("nest/album")).unwrap();
+        });
+        // Not even one track is left to show that the music folder is there.
+        case!("the last album moved to the trash", 0, {
+            for name in ["a.wav", "b.wav", "c.wav"] {
+                rename(root.join("two").join(name), trash.join(name)).unwrap();
+            }
+        });
+        assert!(app.ui.toasts.is_empty(), "nothing is told of it");
     }
 
     #[test]

@@ -360,8 +360,8 @@ at the next start, also with the switch off. Limits:
 - On a network folder, files added by another computer are not reported: use Rescan.
 - A file that arrives while the folders are still being set up for watching (a very large
   library, right after a start) can wait for the next full scan.
-- When the last file of a folder is deleted, its track stays until new music comes into that
-  folder itself or until a full scan (a start or Rescan).
+- When the player could not see the files go (it was closed, or very many files changed at once),
+  a music folder left without any audio file keeps its tracks: its drive may only be away.
 - A full scan drops the tracks of a drive that is mounted *inside* a listed folder and is away at
   that moment, also when the player starts that scan itself. List such a drive as a folder of its
   own to keep its tracks.
