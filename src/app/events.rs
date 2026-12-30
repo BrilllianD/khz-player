@@ -1960,6 +1960,7 @@ mod routing_tests {
 mod tests {
     use super::*;
     use crate::config::test_dir;
+    use std::collections::BTreeSet;
     use std::os::unix::ffi::OsStrExt;
 
     #[test]
@@ -2714,6 +2715,176 @@ mod tests {
         }
         assert_eq!((app.scans_started, app.scan_quiet), (1, true));
         assert!(app.wait_for_scan());
+    }
+
+    /// The audio files under `roots`, as they are on disk now.
+    fn on_disk(roots: &[PathBuf]) -> BTreeSet<PathBuf> {
+        roots
+            .iter()
+            .flat_map(walkdir::WalkDir::new)
+            .map(|entry| entry.unwrap().into_path())
+            .filter(|path| path.is_file() && crate::library::tags::is_audio(path))
+            .collect()
+    }
+
+    fn in_library(app: &App) -> BTreeSet<PathBuf> {
+        app.library.iter().map(|t| t.path.clone()).collect()
+    }
+
+    /// Feeds the watcher's and the scan's events to the app until `scans` more scans ran and the
+    /// library holds `expected`.
+    #[track_caller]
+    fn follow(
+        app: &mut App,
+        what: &str,
+        before: usize,
+        scans: usize,
+        expected: &BTreeSet<PathBuf>,
+    ) {
+        let start = Instant::now();
+        loop {
+            app.handle_scan_events();
+            app.handle_library_watch(Instant::now());
+            let idle = app.scan.is_none() && app.scan_queued.is_none();
+            if idle && app.scans_started >= before + scans && in_library(app) == *expected {
+                break;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(10),
+                "{what}: {} scans, not in the library: {:?}, not expected: {:?}",
+                app.scans_started - before,
+                expected.difference(&in_library(app)).collect::<Vec<_>>(),
+                in_library(app).difference(expected).collect::<Vec<_>>(),
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(app.scans_started - before, scans, "{what}: scans");
+    }
+
+    /// Real events on a real tree. What is new is made in a sibling folder and moved in, so
+    /// that it arrives whole.
+    #[test]
+    fn the_library_follows_a_busy_folder() {
+        use lofty::prelude::{Accessor, TagExt};
+        use std::fs::{create_dir, create_dir_all, rename};
+
+        let dir = test_dir("busy-folder");
+        let (root, staged) = (dir.join("music"), dir.join("staged"));
+        let added = dir.join("added");
+        create_dir_all(root.join("base")).unwrap();
+        create_dir(&staged).unwrap();
+        create_dir(&added).unwrap();
+        let wav = |path: &Path| crate::library::scanner::tests::write_wav(path, 800);
+        let move_in = |name: &str, to: &Path| {
+            wav(&staged.join(name));
+            rename(staged.join(name), to).unwrap();
+        };
+        wav(&root.join("base/a.wav"));
+        wav(&root.join("base/b.wav"));
+        wav(&added.join("c.wav"));
+
+        let (mut app, _ports) = app_with_roots(vec![root.clone()]);
+        app.db_path = dir.join("library.db");
+        let watcher = library_watch::start_fast(vec![root.clone()]);
+        // Changes made before the folders are watched would not be reported.
+        let ready = watcher.events.recv_timeout(Duration::from_secs(10));
+        assert_eq!(ready, Ok(WatchEvent::Ready));
+        app.library_watch = Some(watcher);
+        app.watch_roots = app.cfg.library_roots.clone();
+        let mut roots = vec![root.clone()];
+        app.rescan();
+        follow(&mut app, "start", 0, 1, &on_disk(&roots));
+
+        // One change on disk, one scan, and then the library is the disk.
+        macro_rules! case {
+            ($what:literal, $change:block) => {{
+                let before = app.scans_started;
+                $change
+                follow(&mut app, $what, before, 1, &on_disk(&roots));
+            }};
+        }
+
+        case!("one new file", {
+            move_in("new.wav", &root.join("base/new.wav"));
+        });
+
+        let before = app.scans_started;
+        let tagged = root.join("base/a.wav");
+        let mut tag = lofty::tag::Tag::new(lofty::tag::TagType::Id3v2);
+        tag.set_title("Retitled".into());
+        tag.save_to_path(&tagged, lofty::config::WriteOptions::default())
+            .unwrap();
+        follow(&mut app, "changed tags", before, 1, &on_disk(&roots));
+        let title = app.library.iter().find(|t| t.path == tagged);
+        assert_eq!(title.and_then(|t| t.title.as_deref()), Some("Retitled"));
+
+        case!("removed beside others", {
+            rename(root.join("base/b.wav"), staged.join("b.wav")).unwrap();
+        });
+        case!("renamed", {
+            rename(root.join("base/new.wav"), root.join("base/renamed.wav")).unwrap();
+        });
+        case!("folder with subfolders moved in", {
+            create_dir_all(staged.join("album/disc 1")).unwrap();
+            create_dir(staged.join("album/disc 2")).unwrap();
+            wav(&staged.join("album/intro.wav"));
+            wav(&staged.join("album/disc 1/one.wav"));
+            wav(&staged.join("album/disc 2/two.wav"));
+            rename(staged.join("album"), root.join("album")).unwrap();
+        });
+        case!("folder created and filled", {
+            wav(&staged.join("d.wav"));
+            wav(&staged.join("e.wav"));
+            create_dir(root.join("made")).unwrap();
+            rename(staged.join("d.wav"), root.join("made/d.wav")).unwrap();
+            rename(staged.join("e.wav"), root.join("made/e.wav")).unwrap();
+        });
+        case!("folder renamed", {
+            rename(root.join("album"), root.join("album 2")).unwrap();
+        });
+
+        let before = app.scans_started;
+        let rows = in_library(&app);
+        for name in ["d.wav", "e.wav"] {
+            rename(root.join("made").join(name), staged.join(name)).unwrap();
+        }
+        follow(&mut app, "folder emptied", before, 1, &rows);
+
+        case!("emptied folder filled again with other files", {
+            move_in("f.wav", &root.join("made/f.wav"));
+            move_in("g.wav", &root.join("made/g.wav"));
+        });
+
+        // "Add folder" in Settings: its one scan, none from the watcher.
+        let before = app.scans_started;
+        pick(&mut app, vec![added.clone()]);
+        roots.push(added);
+        follow(
+            &mut app,
+            "folder added in Settings",
+            before,
+            1,
+            &on_disk(&roots),
+        );
+
+        let before = app.scans_started;
+        let rows = in_library(&app);
+        app.set_watch_library(false);
+        move_in("off.wav", &root.join("base/off.wav"));
+        let off = Instant::now();
+        while off.elapsed() < Duration::from_millis(500) {
+            app.handle_scan_events();
+            app.handle_library_watch(Instant::now());
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!((app.scans_started, in_library(&app)), (before, rows));
+
+        // On again: the scan at `Ready` finds it, and the new watcher reports the next one.
+        app.set_watch_library(true);
+        follow(&mut app, "switch on again", before, 1, &on_disk(&roots));
+        case!("new file after the switch", {
+            move_in("on.wav", &root.join("base/on.wav"));
+        });
     }
 
     #[test]
