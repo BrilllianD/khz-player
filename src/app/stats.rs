@@ -1068,3 +1068,620 @@ mod app_tests {
         }
     }
 }
+
+/// Only listening counts: skips, loops and pauses, as the app sees them from both players.
+#[cfg(test)]
+mod key_check {
+    use super::*;
+    use crate::app::TestPorts;
+    use crate::audio::{Command, Event, LoadToken, TrackInfo};
+    use crate::config::{self, Config};
+    use crate::library::Track;
+    use crate::library::scanner::tests::write_wav;
+    use crate::playlist::{Playlist, Repeat};
+    use crate::shortcuts::Action;
+    use crate::video::{MpvCall, VideoEvent};
+    use std::sync::atomic::Ordering;
+
+    const BOTH: [bool; 2] = [false, true];
+    const FRAME: Duration = Duration::from_secs(1);
+
+    fn secs(secs: u64) -> Duration {
+        Duration::from_secs(secs)
+    }
+
+    fn ms(ms: u64) -> Duration {
+        Duration::from_millis(ms)
+    }
+
+    /// An app over a list of files, and the player it drives.
+    struct Driver {
+        app: App,
+        ports: TestPorts,
+        video: bool,
+        /// Seeks are made in the mpv window, so the app sends no command.
+        window: bool,
+        /// The length the player reports for every file.
+        length: Option<Duration>,
+        /// Where the player is.
+        pos: Duration,
+        speed: f32,
+        /// The token of the newest load or resume.
+        token: LoadToken,
+        /// The token of the successor announced last.
+        next: LoadToken,
+    }
+
+    impl Driver {
+        fn new(video: bool, rows: usize, length: Option<Duration>) -> Self {
+            let ext = if video { "mkv" } else { "mp3" };
+            let paths = (0..rows).map(|i| PathBuf::from(format!("/m/{i}.{ext}")));
+            let conn = db::open_memory().unwrap();
+            Self::over(video, paths.collect(), length, conn)
+        }
+
+        fn over(
+            video: bool,
+            paths: Vec<PathBuf>,
+            length: Option<Duration>,
+            conn: rusqlite::Connection,
+        ) -> Self {
+            let mut cfg = Config {
+                library_roots: Vec::new(),
+                ..Config::default()
+            };
+            cfg.video.enabled = video;
+            let (mut app, ports) = App::for_test(cfg, Some(conn));
+            for path in &paths {
+                app.video_probe.insert(path.clone(), video);
+            }
+            let mut list = Playlist::new("A");
+            list.add(paths.into_iter().map(Track::from_path));
+            app.playlists = vec![list];
+            app.active = 0;
+            app.playing_list = 0;
+            Self {
+                app,
+                ports,
+                video,
+                window: false,
+                length,
+                pos: Duration::ZERO,
+                speed: 1.0,
+                token: 0,
+                next: 0,
+            }
+        }
+
+        fn path(&self, row: usize) -> PathBuf {
+            self.app.playlists[0].tracks[row].path.clone()
+        }
+
+        fn current(&self) -> PathBuf {
+            self.app.playlists[0].current_track().unwrap().path.clone()
+        }
+
+        fn info(&self, path: PathBuf) -> TrackInfo {
+            TrackInfo {
+                path,
+                sample_rate: 48_000,
+                channels: 2,
+                duration: self.length,
+                kbps: None,
+                codec: String::new(),
+            }
+        }
+
+        /// Reads the tokens of what the app has sent to the engine.
+        fn read_commands(&mut self) -> Vec<Command> {
+            let commands: Vec<Command> = self.ports.commands.try_iter().collect();
+            for command in &commands {
+                match command {
+                    Command::Load { token, .. } | Command::Resume { token, .. } => {
+                        self.token = *token;
+                    }
+                    Command::PrefetchNext(Some((_, _, token))) => self.next = *token,
+                    _ => {}
+                }
+            }
+            commands
+        }
+
+        fn engine(&mut self, events: impl IntoIterator<Item = Event>) {
+            let (tx, rx) = crossbeam_channel::unbounded();
+            self.app.audio.events = rx;
+            for ev in events {
+                tx.send(ev).unwrap();
+            }
+            self.app.handle_audio_events();
+            self.read_commands();
+        }
+
+        fn mpv(&mut self, events: impl IntoIterator<Item = VideoEvent>) {
+            self.app.apply_video_events(events.into_iter().collect());
+        }
+
+        /// Puts the player at `pos` without a frame.
+        fn set_pos(&mut self, pos: Duration) {
+            self.pos = pos;
+            if self.app.backend == Backend::Video {
+                self.ports.video.set_position(pos);
+            } else {
+                let shared = &self.ports.shared;
+                let rate = f64::from(shared.out_rate.load(Ordering::Relaxed));
+                let frames = pos.as_secs_f64() * rate / f64::from(shared.speed.load());
+                shared.consumed.store(frames as u64, Ordering::Release);
+            }
+        }
+
+        fn wait(&mut self, time: Duration) {
+            self.app.listening.skew += time;
+        }
+
+        fn frame(&mut self) {
+            self.app.tick_play();
+        }
+
+        /// Plays for `time`, with a frame every `frame`.
+        fn play_for(&mut self, time: Duration, frame: Duration) {
+            let mut left = time;
+            while !left.is_zero() {
+                let step = frame.min(left);
+                left -= step;
+                self.wait(step);
+                self.set_pos(self.pos + step.mul_f64(f64::from(self.speed)));
+                self.frame();
+            }
+        }
+
+        /// Plays on to `to` seconds at speed 1.
+        fn play_to(&mut self, to: u64) {
+            self.play_for(secs(to).saturating_sub(self.pos), FRAME);
+        }
+
+        /// The player answers the newest load or resume: a start at `at`.
+        fn started_at(&mut self, at: Duration) {
+            self.read_commands();
+            let path = self.current();
+            if self.app.backend == Backend::Video {
+                self.set_pos(at);
+                let mut events = vec![VideoEvent::Started(path)];
+                events.extend(self.length.map(VideoEvent::Duration));
+                if !at.is_zero() {
+                    events.push(VideoEvent::Seeked(at));
+                }
+                self.mpv(events);
+            } else {
+                let token = self.token;
+                let info = self.info(path);
+                self.set_pos(at);
+                let mut events = vec![Event::Loaded { info, token }];
+                if !at.is_zero() {
+                    events.push(Event::Seeked { pos: at, token });
+                }
+                events.push(Event::StateChanged(PlayerState::Playing));
+                self.engine(events);
+            }
+        }
+
+        fn started(&mut self) {
+            self.started_at(Duration::ZERO);
+        }
+
+        fn pick(&mut self, row: usize) {
+            self.app.play_index(0, row);
+            self.started();
+        }
+
+        fn pause(&mut self) {
+            if self.video {
+                self.mpv([VideoEvent::Paused(true)]);
+            } else {
+                self.engine([Event::StateChanged(PlayerState::Paused)]);
+            }
+        }
+
+        fn unpause(&mut self) {
+            if self.video {
+                self.mpv([VideoEvent::Paused(false)]);
+            } else {
+                self.engine([Event::StateChanged(PlayerState::Playing)]);
+            }
+        }
+
+        fn set_speed(&mut self, speed: f32) {
+            self.app.speed_action(Action::SetSpeed(speed));
+            if !self.video {
+                // As the engine publishes it.
+                self.ports.shared.speed.store(speed);
+                self.set_pos(self.pos);
+            }
+            self.speed = speed;
+        }
+
+        /// A seek to `to`: `command`, unless it is made in the mpv window, then a frame that
+        /// still sees the old position, one that sees the new one, and `Seeked`.
+        fn seek(&mut self, to: Duration, command: impl FnOnce(&mut App)) {
+            if !self.window {
+                command(&mut self.app);
+            }
+            self.frame();
+            self.set_pos(to);
+            self.frame();
+            if self.video {
+                self.mpv([VideoEvent::Seeked(to)]);
+            } else {
+                let token = self.token;
+                self.engine([Event::Seeked { pos: to, token }]);
+            }
+            self.frame();
+        }
+
+        fn seek_to(&mut self, to: u64) {
+            self.seek(secs(to), |app| app.t_seek(secs(to)));
+        }
+
+        fn seek_forward(&mut self, by: Duration) {
+            let to = self.pos + by;
+            self.seek(to, |app| app.t_seek_rel(by.as_millis() as i64));
+        }
+
+        /// The track runs to its natural end.
+        fn end(&mut self) {
+            let length = self.length.expect("a length");
+            self.wait(length.saturating_sub(self.pos));
+            self.set_pos(length);
+            if self.video {
+                let path = self.current();
+                self.mpv([VideoEvent::Ended { path, error: None }]);
+            } else {
+                let token = self.token;
+                self.engine([
+                    Event::StateChanged(PlayerState::Stopped),
+                    Event::TrackEnded { token },
+                ]);
+            }
+        }
+
+        /// The engine goes on to the announced successor by itself, 2 s after the last frame.
+        fn advance(&mut self) {
+            self.wait(secs(2));
+            // The clock is the successor's before the event is read.
+            self.set_pos(Duration::ZERO);
+            let info = self.info(self.current());
+            let token = self.next;
+            self.engine([Event::Advanced { info, token }]);
+        }
+
+        /// `plays` of `path` in memory and in the database, and no change of the statistics
+        /// but by a play.
+        #[track_caller]
+        fn expect(&self, path: &Path, plays: u32, what: &str) {
+            let memory = self.app.play_stats.get(path).map_or(0, |s| s.plays);
+            assert_eq!(memory, plays, "{what}: plays in memory");
+            let stored = db::load_play_stats(self.app.db.as_ref().unwrap()).unwrap();
+            assert_eq!(stored, self.app.play_stats, "{what}: database");
+            let all: u64 = stored.values().map(|s| u64::from(s.plays)).sum();
+            assert_eq!(self.app.play_stats_gen, all, "{what}: generation");
+        }
+    }
+
+    type Run = fn(&mut Driver);
+
+    /// Rows about one session: name, whether it seeks, length, plays, what happens.
+    const ONE_SESSION: &[(&str, bool, Option<u64>, u32, Run)] = &[
+        ("0 to 99 s", false, Some(200), 0, |d| d.play_to(99)),
+        ("0 to 101 s", false, Some(200), 1, |d| d.play_to(101)),
+        ("600 s track, 239 s", false, Some(600), 0, |d| {
+            d.play_to(239)
+        }),
+        ("600 s track, 241 s", false, Some(600), 1, |d| {
+            d.play_to(241)
+        }),
+        ("no length, 239 s", false, None, 0, |d| d.play_to(239)),
+        ("no length, 241 s", false, None, 1, |d| d.play_to(241)),
+        ("seek to 195 s, natural end", true, Some(200), 0, |d| {
+            d.play_to(10);
+            d.seek_to(195);
+            d.play_to(199);
+            d.end();
+        }),
+        ("20 pauses, 60 s heard", false, Some(200), 0, |d| {
+            pauses(d);
+        }),
+        ("20 pauses, then to 101 s", false, Some(200), 1, |d| {
+            pauses(d);
+            d.play_to(101);
+        }),
+        ("the first 30 s ten times", true, Some(200), 0, |d| {
+            for _ in 0..10 {
+                d.play_to(30);
+                d.seek_to(0);
+            }
+        }),
+        ("200 relative seeks", true, Some(200), 0, |d| {
+            for _ in 0..200 {
+                d.play_for(ms(20), ms(20));
+                d.seek_forward(ms(900));
+            }
+            assert!(d.pos > secs(180), "the seeks moved to {:?}", d.pos);
+        }),
+        ("speed 0.5, 150 s of time", false, Some(200), 0, |d| {
+            d.set_speed(0.5);
+            d.play_for(secs(150), FRAME);
+        }),
+        ("speed 2.0, 51 s of time", false, Some(200), 1, |d| {
+            d.set_speed(2.0);
+            d.play_for(secs(51), FRAME);
+        }),
+        ("speed changed, under half", false, Some(200), 0, |d| {
+            speed_changes(d);
+        }),
+        ("speed changed, past half", false, Some(200), 1, |d| {
+            speed_changes(d);
+            d.play_for(secs(4), FRAME);
+        }),
+        ("frames 5 s apart", false, Some(200), 1, |d| {
+            d.play_for(secs(105), secs(5));
+        }),
+        ("sleep timer at 90 s", false, Some(200), 0, sleep_at_90),
+    ];
+
+    /// 60 s heard in 20 parts, each followed by a pause of a minute.
+    fn pauses(d: &mut Driver) {
+        for _ in 0..20 {
+            d.play_for(secs(3), FRAME);
+            d.pause();
+            d.wait(secs(60));
+            d.frame();
+            d.unpause();
+        }
+        assert_eq!(d.pos, secs(60));
+    }
+
+    /// 40 s at 1.0, on to 98 s at 2.0, then 0.5: the position is 99 s.
+    fn speed_changes(d: &mut Driver) {
+        d.play_to(40);
+        d.set_speed(2.0);
+        d.play_for(secs(29), FRAME);
+        d.set_speed(0.5);
+        d.play_for(secs(2), FRAME);
+        assert_eq!(d.pos, secs(99));
+    }
+
+    fn sleep_at_90(d: &mut Driver) {
+        d.play_to(80);
+        d.app.toggle_sleep();
+        let due = Instant::now() + secs(u64::from(d.app.cfg.sleep_minutes) * 60 + 1);
+        d.app.handle_sleep(due);
+        d.play_to(90);
+        d.read_commands();
+        d.ports.video.take_calls();
+        d.app.handle_sleep(due + secs(10));
+        if d.video {
+            assert!(d.ports.video.take_calls().contains(&MpvCall::Pause));
+        } else {
+            let sent = d.read_commands();
+            assert!(sent.iter().any(|c| matches!(c, Command::Pause)), "{sent:?}");
+        }
+        d.pause();
+        for _ in 0..600 {
+            d.wait(FRAME);
+            d.frame();
+        }
+    }
+
+    #[test]
+    fn one_session_counts_only_what_was_heard() {
+        // Every wrong row is named, not only the first.
+        let mut wrong = Vec::new();
+        for &(name, seeks, length, plays, run) in ONE_SESSION {
+            for video in BOTH {
+                for window in BOTH {
+                    if window && !(video && seeks) {
+                        continue;
+                    }
+                    let mut d = Driver::new(video, 1, length.map(secs));
+                    d.window = window;
+                    d.pick(0);
+                    run(&mut d);
+                    let what = format!("{name} (video {video}, window {window})");
+                    let got = d.app.play_stats.get(&d.path(0)).map_or(0, |s| s.plays);
+                    if got == plays {
+                        d.expect(&d.path(0), plays, &what);
+                    } else {
+                        wrong.push(format!("{what}: {got} plays, not {plays}"));
+                    }
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    #[test]
+    fn five_rounds_of_repeat_one_are_one_play() {
+        for (video, gapless) in [(false, false), (false, true), (true, false)] {
+            let mut d = Driver::new(video, 1, Some(secs(200)));
+            d.app.cfg.repeat = Repeat::One;
+            d.app.cfg.gapless = gapless;
+            d.pick(0);
+            for _ in 0..5 {
+                d.play_to(198);
+                if gapless {
+                    d.advance();
+                } else {
+                    d.end();
+                    d.started();
+                }
+            }
+            let what = format!("repeat one (video {video}, gapless {gapless})");
+            d.expect(&d.path(0), 1, &what);
+        }
+    }
+
+    #[test]
+    fn each_pick_of_a_row_counts_by_itself() {
+        for video in BOTH {
+            for (to, plays) in [(101, 2), (60, 0)] {
+                let mut d = Driver::new(video, 1, Some(secs(200)));
+                for _ in 0..2 {
+                    d.pick(0);
+                    d.play_to(to);
+                }
+                let what = format!("picked twice, to {to} s (video {video})");
+                d.expect(&d.path(0), plays, &what);
+            }
+        }
+    }
+
+    #[test]
+    fn listening_does_not_add_up_over_a_stop_or_another_track() {
+        for video in BOTH {
+            let mut d = Driver::new(video, 1, Some(secs(200)));
+            d.pick(0);
+            d.play_to(60);
+            d.app.t_stop();
+            if !video {
+                // The stopped engine's clock is at 0 when it says so.
+                d.set_pos(Duration::ZERO);
+                d.engine([Event::StateChanged(PlayerState::Stopped)]);
+            }
+            d.frame();
+            d.app.play();
+            d.started();
+            d.play_to(60);
+            d.expect(&d.path(0), 0, &format!("stop and play (video {video})"));
+
+            let mut d = Driver::new(video, 2, Some(secs(200)));
+            for (row, to) in [(0, 60), (1, 10), (0, 60)] {
+                d.pick(row);
+                d.play_to(to);
+            }
+            d.expect(&d.path(0), 0, &format!("a, b, a (video {video}): a"));
+            d.expect(&d.path(1), 0, &format!("a, b, a (video {video}): b"));
+        }
+    }
+
+    #[test]
+    fn a_track_restored_paused_has_nothing_heard() {
+        for video in BOTH {
+            let mut d = Driver::new(video, 1, Some(secs(200)));
+            d.app.playlists[0].set_current(0);
+            let gain = d.app.playlists[0].tracks[0].replay_gain;
+            d.app.t_resume(d.path(0), secs(150), gain);
+            d.read_commands();
+            if video {
+                d.set_pos(secs(150));
+                let started = VideoEvent::Started(d.path(0));
+                d.mpv([
+                    started,
+                    VideoEvent::Duration(secs(200)),
+                    VideoEvent::Seeked(secs(150)),
+                ]);
+            } else {
+                let token = d.token;
+                let info = d.info(d.path(0));
+                d.set_pos(secs(150));
+                d.engine([
+                    Event::Loaded { info, token },
+                    Event::Seeked {
+                        pos: secs(150),
+                        token,
+                    },
+                    Event::StateChanged(PlayerState::Paused),
+                ]);
+            }
+            assert_eq!(d.app.state, PlayerState::Paused, "video {video}");
+            d.frame();
+            d.wait(secs(300));
+            d.frame();
+            d.app.t_play();
+            d.unpause();
+            d.play_to(199);
+            d.end();
+            d.expect(&d.path(0), 0, &format!("restored (video {video})"));
+        }
+    }
+
+    #[test]
+    fn a_parked_pick_counts_the_track_that_still_sounds() {
+        for video in BOTH {
+            let mut d = Driver::new(video, 2, Some(secs(200)));
+            d.app.cfg.video.enabled = true;
+            d.pick(0);
+            d.play_to(95);
+            let unknown = d.path(1);
+            d.app.video_probe.remove(&unknown);
+            d.app.play_index(0, 1);
+            assert!(d.app.pick_parked(), "video {video}");
+            d.play_to(101);
+            d.expect(&d.path(0), 1, &format!("parked pick (video {video})"));
+            d.expect(&unknown, 0, &format!("parked pick (video {video})"));
+        }
+    }
+
+    #[test]
+    fn video_off_and_on_is_still_one_play() {
+        let mut d = Driver::new(true, 1, Some(secs(200)));
+        d.pick(0);
+        d.play_to(60);
+        for on in [false, true] {
+            d.app.set_video_enabled(on);
+            d.video = on;
+            d.started_at(secs(60));
+            d.frame();
+        }
+        assert_eq!(d.app.backend, Backend::Video);
+        d.play_to(101);
+        d.expect(&d.path(0), 1, "video off and on, to 101 s");
+        d.play_to(200);
+        d.expect(&d.path(0), 1, "video off and on, to 200 s");
+    }
+
+    /// Runs the scan the app has started to its end.
+    fn finish_scan(app: &mut App) {
+        let start = Instant::now();
+        while app.scan.is_some() {
+            assert!(start.elapsed() < Duration::from_secs(10), "the scan hangs");
+            app.handle_scan_events();
+            std::thread::sleep(ms(1));
+        }
+    }
+
+    #[test]
+    fn a_scan_keeps_the_play_of_a_removed_file() {
+        let dir = config::test_dir("stats-scan");
+        let root = dir.join("music");
+        std::fs::create_dir(&root).unwrap();
+        let (gone, stays) = (root.join("gone.wav"), root.join("stays.wav"));
+        // With another file left, the scan drops the row of the removed one.
+        write_wav(&gone, 8000);
+        write_wav(&stays, 8000);
+        let db_path = dir.join("library.db");
+        let conn = db::open(&db_path).unwrap();
+        let mut d = Driver::over(false, vec![gone.clone()], Some(secs(200)), conn);
+        d.app.cfg.library_roots = vec![root];
+        d.app.db_path = db_path.clone();
+        d.app.rescan();
+        finish_scan(&mut d.app);
+        assert_eq!(d.app.library.len(), 2);
+
+        d.pick(0);
+        d.play_to(101);
+        d.expect(&gone, 1, "before the scan");
+
+        std::fs::remove_file(&gone).unwrap();
+        d.app.rescan();
+        finish_scan(&mut d.app);
+        let left: Vec<&Path> = d.app.library.iter().map(|t| t.path.as_path()).collect();
+        assert_eq!(left, [stays.as_path()]);
+        d.expect(&gone, 1, "after the scan");
+
+        let cfg = Config {
+            library_roots: Vec::new(),
+            ..Config::default()
+        };
+        let (next_start, _ports) = App::for_test(cfg, Some(db::open(&db_path).unwrap()));
+        assert_eq!(next_start.play_stats[&gone].plays, 1);
+    }
+}
