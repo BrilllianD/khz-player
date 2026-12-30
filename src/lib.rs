@@ -38,3 +38,4 @@ pub mod library_panel {
     pub use crate::ui::key_menu::KeyMenu;
     pub use crate::ui::library_panel::{Cache, Spec, refresh, tree};
 }
+pub use audio::loop_spike;

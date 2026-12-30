@@ -1,4 +1,5 @@
 mod chain;
+pub mod loop_spike;
 pub mod decoder;
 pub mod dsp;
 pub mod engine;
