@@ -273,7 +273,9 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                 .monospace()
                 .color(theme.text_bright),
         );
-        if let Some(v) = view_combo(ui, app.cfg.library_view) {
+        // The view box gets what Rescan leaves.
+        let room = ui.available_width() - rescan_width(ui) - ui.spacing().item_spacing.x;
+        if let Some(v) = view_combo(ui, app.cfg.library_view, room) {
             new_view = Some(v);
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -545,21 +547,38 @@ fn hint(ui: &mut Ui, which: Hint, theme: &Theme) -> Option<HintAct> {
     pressed
 }
 
-/// View picker; returns the view when another one was clicked.
-fn view_combo(ui: &mut Ui, current: LibraryView) -> Option<LibraryView> {
+/// View picker, at most `room` points wide: a longer label is cut with an ellipsis. Returns the
+/// view when another one was clicked.
+fn view_combo(ui: &mut Ui, current: LibraryView, room: f32) -> Option<LibraryView> {
     let mut picked = None;
-    egui::ComboBox::from_id_salt("library-view")
-        .selected_text(current.label())
-        .show_ui(ui, |ui| {
-            for view in LibraryView::ALL {
-                if widgets::steady_selectable(ui, view == current, view.label()).clicked()
-                    && view != current
-                {
-                    picked = Some(view);
+    ui.scope(|ui| {
+        ui.set_max_width(room);
+        egui::ComboBox::from_id_salt("library-view")
+            .selected_text(current.label())
+            .width(ui.spacing().combo_width.min(room))
+            .truncate()
+            .show_ui(ui, |ui| {
+                for view in LibraryView::ALL {
+                    if widgets::steady_selectable(ui, view == current, view.label()).clicked()
+                        && view != current
+                    {
+                        picked = Some(view);
+                    }
                 }
-            }
-        });
+            });
+    });
     picked
+}
+
+/// The width the header's Rescan button takes.
+fn rescan_width(ui: &Ui) -> f32 {
+    let text = egui::WidgetText::from("Rescan").into_galley(
+        ui,
+        Some(egui::TextWrapMode::Extend),
+        f32::INFINITY,
+        egui::TextStyle::Button,
+    );
+    text.size().x + 2.0 * ui.spacing().button_padding.x
 }
 
 /// Same column flips the direction; another column starts ascending.
@@ -2920,6 +2939,186 @@ mod tests {
         }
     }
 
+    /// What one frame of the header painted.
+    struct Header {
+        heading: Rect,
+        /// The frame of the view box, its text and its arrow.
+        combo: Rect,
+        text: Rect,
+        elided: bool,
+        arrow: Rect,
+        rescan: Rect,
+    }
+
+    fn header(shapes: &[egui::epaint::ClippedShape], label: &str) -> Header {
+        let text = |want: &str| {
+            let found = shapes.iter().find_map(|c| match &c.shape {
+                egui::Shape::Text(t) if t.galley.text() == want => {
+                    Some((t.visual_bounding_rect(), t.galley.elided))
+                }
+                _ => None,
+            });
+            found.unwrap_or_else(|| panic!("no text {want}"))
+        };
+        // The frame of the button that holds `inner`.
+        let frame = |inner: Rect| {
+            let found = shapes.iter().filter_map(|c| match &c.shape {
+                egui::Shape::Rect(r) if r.rect.contains(inner.center()) => Some(r.rect),
+                _ => None,
+            });
+            found
+                .min_by(|a, b| a.area().total_cmp(&b.area()))
+                .expect("a button frame")
+        };
+        let (heading, _) = text("LIBRARY");
+        let (label, elided) = text(label);
+        let combo = frame(label);
+        let arrow = shapes.iter().find_map(|c| match &c.shape {
+            egui::Shape::Path(p) if p.points.len() == 3 => Some(c.shape.visual_bounding_rect()),
+            _ => None,
+        });
+        Header {
+            heading,
+            combo,
+            text: label,
+            elided,
+            arrow: arrow.expect("the arrow of the box"),
+            rescan: frame(text("Rescan").0),
+        }
+    }
+
+    /// One frame of the panel `width` points wide, in its own frame.
+    fn panel_frame(
+        ctx: &egui::Context,
+        width: f32,
+        app: &mut App,
+        events: Vec<egui::Event>,
+    ) -> Vec<egui::epaint::ClippedShape> {
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(width, 400.0))),
+            events,
+            ..Default::default()
+        };
+        let out = ctx.run_ui(input, |ui| {
+            egui::CentralPanel::default()
+                .frame(crate::ui::library_frame(app))
+                .show(ui, |ui| show(app, ui));
+        });
+        let shapes = out.shapes.clone();
+        out.drop_without_applying_deltas();
+        shapes
+    }
+
+    fn header_app(view: LibraryView, scanning: bool, text: f32) -> (App, egui::Context) {
+        let cfg = Config {
+            library_view: view,
+            library_roots: vec!["/nonexistent/khz-music".into()],
+            ..Config::default()
+        };
+        let (mut app, _ports) = App::for_test(cfg, None);
+        app.scan_progress = scanning.then_some((1, 2));
+        let ctx = egui::Context::default();
+        app.theme.apply(&ctx);
+        ctx.all_styles_mut(|s| s.text_styles.values_mut().for_each(|f| f.size *= text));
+        (app, ctx)
+    }
+
+    #[test]
+    fn the_header_fits_the_narrowest_panel_in_every_view() {
+        let width = crate::ui::LIBRARY_MIN_W;
+        for view in LibraryView::ALL {
+            for scanning in [false, true] {
+                for text in [0.75, 1.0, 1.2, 1.4] {
+                    let what = format!("{view:?}, scanning {scanning}, text {text}");
+                    let (mut app, ctx) = header_app(view, scanning, text);
+                    let mut shapes = Vec::new();
+                    for _ in 0..3 {
+                        shapes = panel_frame(&ctx, width, &mut app, Vec::new());
+                    }
+                    let h = header(&shapes, view.label());
+                    let panel = Rect::from_min_size(egui::Pos2::ZERO, vec2(width, 400.0));
+                    for (name, r) in [
+                        ("heading", h.heading),
+                        ("box", h.combo),
+                        ("button", h.rescan),
+                    ] {
+                        assert!(panel.contains_rect(r), "{what}: {name} {r:?}");
+                    }
+                    assert!(
+                        h.heading.right() <= h.combo.left(),
+                        "{what}: heading {:?}, box {:?}",
+                        h.heading,
+                        h.combo
+                    );
+                    assert!(
+                        h.combo.right() <= h.rescan.left(),
+                        "{what}: box {:?}, button {:?}",
+                        h.combo,
+                        h.rescan
+                    );
+                    assert!(
+                        h.combo.contains_rect(h.arrow),
+                        "{what}: arrow {:?}",
+                        h.arrow
+                    );
+                    assert!(
+                        h.text.right() <= h.arrow.left(),
+                        "{what}: text {:?}, arrow {:?}",
+                        h.text,
+                        h.arrow
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_view_box_cuts_its_label_only_when_it_must() {
+        for view in LibraryView::ALL {
+            for scanning in [false, true] {
+                let (mut app, ctx) = header_app(view, scanning, 1.0);
+                let mut shapes = Vec::new();
+                for _ in 0..3 {
+                    shapes = panel_frame(&ctx, 600.0, &mut app, Vec::new());
+                }
+                let h = header(&shapes, view.label());
+                assert!(!h.elided, "{view:?}, scanning {scanning}");
+            }
+        }
+        // In the narrowest panel the longest label is cut, and the open menu has it in full.
+        let (mut app, ctx) = header_app(LibraryView::GenreArtistAlbum, false, 1.0);
+        let width = crate::ui::LIBRARY_MIN_W;
+        let mut shapes = Vec::new();
+        for _ in 0..3 {
+            shapes = panel_frame(&ctx, width, &mut app, Vec::new());
+        }
+        let h = header(&shapes, LibraryView::GenreArtistAlbum.label());
+        assert!(h.elided);
+        let at = h.combo.center();
+        for pressed in [true, false] {
+            let events = vec![
+                egui::Event::PointerMoved(at),
+                egui::Event::PointerButton {
+                    pos: at,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ];
+            panel_frame(&ctx, width, &mut app, events);
+        }
+        for _ in 0..3 {
+            shapes = panel_frame(&ctx, width, &mut app, Vec::new());
+        }
+        for view in LibraryView::ALL {
+            let in_full = shapes.iter().any(|c| match &c.shape {
+                egui::Shape::Text(t) => t.galley.text() == view.label() && !t.galley.elided,
+                _ => false,
+            });
+            assert!(in_full, "{view:?} in the menu");
+        }
+    }
+
     /// One play of each of `tracks`.
     fn played(tracks: &[Track]) -> HashMap<PathBuf, PlayStat> {
         let stat = PlayStat {
@@ -2981,7 +3180,12 @@ mod tests {
             };
             assert!(rebuilt(&mut c, 1, 0), "{view:?}: first build");
             assert!(!rebuilt(&mut c, 1, 0), "{view:?}: same key");
-            assert_eq!(rebuilt(&mut c, 1, 1), view.uses_plays(), "{view:?}: a play");
+            // Named here, not asked of `uses_plays`, which is what decides the rebuild.
+            let of_plays = matches!(
+                view,
+                LibraryView::RecentlyPlayed | LibraryView::MostPlayed | LibraryView::NeverPlayed
+            );
+            assert_eq!(rebuilt(&mut c, 1, 1), of_plays, "{view:?}: a play");
             assert!(rebuilt(&mut c, 2, 1), "{view:?}: new library");
         }
     }
@@ -3042,6 +3246,23 @@ mod tests {
         let mut rig = TreeRig::new(LibraryView::TrackList, lib.clone());
         refresh(&mut rig.cache, &lib, 1, "", &recent(&plays, 0));
         rig.settle();
+        // At the top a play leaves the list there: the newest row appears by itself.
+        assert_eq!(rig.cache.view.expect("drawn").0, 0.0);
+        let stat = PlayStat {
+            plays: 2,
+            last_played: 500,
+        };
+        plays.insert(lib[1].path.clone(), stat);
+        refresh(&mut rig.cache, &lib, 1, "", &recent(&plays, 1));
+        rig.settle();
+        assert_eq!(rig.cache.view.expect("drawn").0, 0.0);
+        let first = rig
+            .texts()
+            .into_iter()
+            .filter(|(text, ..)| text.contains("song"))
+            .min_by(|a, b| a.2.top().total_cmp(&b.2.top()))
+            .expect("rows");
+        assert!(first.0.contains("song001end"), "{first:?}");
         let wheel = |rig: &mut TreeRig| {
             rig.frame(vec![egui::Event::PointerMoved(pos2(100.0, 100.0))]);
             rig.frame(vec![egui::Event::MouseWheel {
@@ -3071,7 +3292,7 @@ mod tests {
             last_played: 1000,
         };
         plays.insert(lib[0].path.clone(), stat);
-        refresh(&mut rig.cache, &lib, 1, "", &recent(&plays, 1));
+        refresh(&mut rig.cache, &lib, 1, "", &recent(&plays, 2));
         assert_eq!(rig.cache.shown()[0], 0, "rebuilt");
         rig.settle();
         assert_eq!(rig.cache.view.expect("drawn").0, offset);
@@ -3397,6 +3618,53 @@ mod key_check {
     }
 
     #[test]
+    fn add_all_shown_adds_the_matches_in_shown_order() {
+        for (view, mut lib, plays, want) in ranked_views() {
+            // `twin` at places spread over the view, and one beyond its last.
+            let places = [1, 2, 77, 149, 180, 204];
+            for t in &mut lib {
+                if places.iter().any(|&p| t.path == want[p]) {
+                    t.genre = Some("twin".into());
+                }
+            }
+            let shown: Vec<PathBuf> = places[..5].iter().map(|&p| want[p].clone()).collect();
+            let cfg = Config {
+                library_view: view,
+                library_roots: vec!["/nonexistent/khz-music".into()],
+                ..Config::default()
+            };
+            let (mut app, _ports) = App::for_test(cfg, None);
+            app.library = lib;
+            app.library_gen += 1;
+            app.play_stats = plays;
+            app.ui.library_search = "twin".into();
+            let ctx = egui::Context::default();
+            app.theme.apply(&ctx);
+            let frame = |app: &mut App, events| {
+                hint_frame(&ctx, vec2(400.0, 600.0), events, |ui| show(app, ui))
+            };
+            let found = frame(&mut app, Vec::new());
+            let button = found.iter().find(|f| f.0 == "Add all shown");
+            let at = button.expect("the button").1.center();
+            for pressed in [true, false] {
+                let click = egui::Event::PointerButton {
+                    pos: at,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                };
+                frame(&mut app, vec![egui::Event::PointerMoved(at), click]);
+            }
+            let added: Vec<PathBuf> = app.playlists[app.active]
+                .tracks
+                .iter()
+                .map(|t| t.path.clone())
+                .collect();
+            assert_eq!(added, shown, "{view:?}");
+        }
+    }
+
+    #[test]
     fn a_track_that_left_the_library_leaves_every_view() {
         let never = library(PLAYS);
         let few = few_plays(&never);
@@ -3431,7 +3699,6 @@ mod key_check {
             })
             .into();
         app.library_gen += 1;
-        app.theme.apply(&egui::Context::default());
         app
     }
 
