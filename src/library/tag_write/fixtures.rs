@@ -101,6 +101,14 @@ pub fn sound(test: &str, ext: &str) -> Option<Vec<u8>> {
             "-frag_duration",
             "100000",
         ],
+        "dbm.mp4" => &[
+            "-c:a",
+            "aac",
+            "-movflags",
+            "+frag_keyframe+empty_moov+default_base_moof",
+            "-frag_duration",
+            "100000",
+        ],
         _ => &[],
     };
     let mut args = vec![
@@ -162,6 +170,36 @@ pub fn with_chunk(file: &[u8], id: &[u8; 4], data: &[u8]) -> Vec<u8> {
     let size = number(out.len() - 8);
     out[4..8].copy_from_slice(&size);
     out
+}
+
+/// Writes the checksum of the Ogg page of `length` bytes at `at` anew.
+pub fn ogg_checksum(file: &mut [u8], at: usize, length: usize) {
+    let page = &mut file[at..at + length];
+    page[22..26].fill(0);
+    let mut crc = 0_u32;
+    for &b in page.iter() {
+        crc ^= u32::from(b) << 24;
+        for _ in 0..8 {
+            crc = (crc << 1) ^ if crc >> 31 == 1 { 0x04c1_1db7 } else { 0 };
+        }
+    }
+    page[22..26].copy_from_slice(&crc.to_le_bytes());
+}
+
+/// Where the pages of an Ogg file start and how long they are.
+pub fn ogg_pages(bytes: &[u8]) -> Vec<(usize, usize)> {
+    let mut pages = Vec::new();
+    let mut p = 0;
+    while p < bytes.len() {
+        let segments = usize::from(bytes[p + 26]);
+        let body: usize = bytes[p + 27..p + 27 + segments]
+            .iter()
+            .map(|&s| usize::from(s))
+            .sum();
+        pages.push((p, 27 + segments + body));
+        p += 27 + segments + body;
+    }
+    pages
 }
 
 /// A FLAC picture block.

@@ -15,10 +15,11 @@ use lofty::file::FileType;
 /// One frame, comment or atom.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(in crate::library) struct Item {
-    /// A frame id, an upper case comment key or an atom name. A frame with status flags has them
-    /// after a `!`.
+    /// A frame id, an upper case comment key or an atom name.
     pub key: String,
     pub value: Vec<u8>,
+    /// The status flags of an ID3v2 frame.
+    pub status: u64,
 }
 
 #[derive(Debug, Default)]
@@ -96,6 +97,7 @@ fn item(key: impl Into<String>, value: impl Into<Vec<u8>>) -> Item {
     Item {
         key: key.into(),
         value: value.into(),
+        status: 0,
     }
 }
 
@@ -304,7 +306,7 @@ fn id3(tag: &[u8], out: &mut Listing) -> Result<()> {
             _ => id,
         };
         out.v24_only |= version < 4 && V24.contains(&id.as_str());
-        let (mut key, value) = frame(&id, version, &content)?;
+        let (key, value) = frame(&id, version, &content)?;
         if status == 0
             && let Some(part) = ["TYER", "TDAT", "TIME", "TDRC"]
                 .into_iter()
@@ -313,10 +315,7 @@ fn id3(tag: &[u8], out: &mut Listing) -> Result<()> {
             dates.push((part, latin1(&value)));
             continue;
         }
-        if status != 0 {
-            key = format!("{key}!{status}");
-        }
-        out.items.push(Item { key, value });
+        out.items.push(Item { key, value, status });
     }
     if body[p..].iter().any(|&b| b != 0) {
         return Err("an ID3v2 tag has bytes that are no frame".into());
@@ -511,6 +510,16 @@ fn chunks(src: &mut Source, out: &mut Listing, magic: &[u8], forms: &[&[u8]]) ->
         if h[..4].eq_ignore_ascii_case(b"ID3 ") {
             let tag = src.read(p + 8, n)?;
             id3(&tag, out)?;
+            // The whole chunk is replaced, and only the tag at its start is listed.
+            let footer = if tag[3] == 4 && tag[5] & 0x10 != 0 {
+                10
+            } else {
+                0
+            };
+            let used = 10 + syncsafe(&tag[6..10])? + footer;
+            if tag.iter().skip(used as usize).any(|&b| b != 0) {
+                return Err("an ID3v2 chunk has bytes behind its tag".into());
+            }
             out.tagged = true;
         } else {
             out.rest.push(p..end);
@@ -587,7 +596,11 @@ fn flac(src: &mut Source, out: &mut Listing) -> Result<()> {
         let (kind, n) = (h[0] & 0x7f, be(&h[1..]));
         match kind {
             4 => {
-                comments(&src.read(p + 4, n)?, out)?;
+                let block = src.read(p + 4, n)?;
+                let used = comments(&block, out)?;
+                if block[used..].iter().any(|&b| b != 0) {
+                    return Err("a FLAC comment block has bytes behind its comments".into());
+                }
                 out.tagged = true;
             }
             6 => {
@@ -620,6 +633,7 @@ fn flac(src: &mut Source, out: &mut Listing) -> Result<()> {
 fn ogg(src: &mut Source, out: &mut Listing) -> Result<()> {
     let mut p = 0;
     let mut serial = None;
+    let mut number: Option<u32> = None;
     let mut packets: Vec<Vec<u8>> = Vec::new();
     let mut packet = Vec::new();
     // Known once the first packet is complete.
@@ -638,6 +652,12 @@ fn ogg(src: &mut Source, out: &mut Listing) -> Result<()> {
         if *serial.get_or_insert_with(|| h[14..18].to_vec()) != h[14..18] {
             return Err("the file has more than one Ogg stream".into());
         }
+        // lofty numbers the pages anew, which would hide that one was lost.
+        let this = le32(&h[18..22]) as u32;
+        if number.is_some_and(|n| n.wrapping_add(1) != this) {
+            return Err("an Ogg page number is missing or repeated".into());
+        }
+        number = Some(this);
         if packets.len() < headers {
             let data = src.read(body, size)?;
             let mut q = 0;
@@ -677,7 +697,12 @@ fn ogg(src: &mut Source, out: &mut Listing) -> Result<()> {
         let body = comment
             .strip_prefix(b"\x03vorbis")
             .ok_or("there are no Vorbis comments")?;
-        comments(body, out)?;
+        let used = comments(body, out)?;
+        // The framing bit, then nothing but zeros.
+        let mut tail = body[used..].iter();
+        if tail.next().is_some_and(|&b| b & !1 != 0) || tail.any(|&b| b != 0) {
+            return Err("the Vorbis comment packet has bytes behind its comments".into());
+        }
         out.items.push(item("ogg:setup", packets[2].as_slice()));
     } else {
         let body = comment
@@ -722,6 +747,8 @@ fn mp4(src: &mut Source, out: &mut Listing) -> Result<()> {
                 boxes(src, body, end, b"moov", 0, out)?;
             }
             b"free" | b"skip" => {}
+            // Its offsets, and those of the index behind it, are not all moved by the write.
+            b"moof" | b"mfra" => return Err("the file is fragmented".into()),
             _ => {
                 if &name == b"mdat" {
                     mdat.get_or_insert(p);
@@ -776,6 +803,8 @@ fn boxes(
                 ilst(&src.read(body, next - body)?, out)?;
             }
             b"free" | b"skip" => {}
+            // They hold places in the file, which the write does not move.
+            b"saio" | b"iloc" => return Err("a box holds file offsets that are not moved".into()),
             b"stco" | b"co64" => {
                 let table = src.read(body, next - body)?;
                 let width = if &name == b"stco" { 4 } else { 8 };
@@ -920,11 +949,13 @@ mod tests {
                 ("TXXX:KEY", b"Key\0v"),
                 ("COMM", b"eng\0hi"),
                 ("APIC", b"image/jpeg\0\x03d\0data"),
-                ("PRIV!32", b"o\0x"),
+                ("PRIV", b"o\0x"),
                 ("date", b"2003-05-06T12:30"),
             ]
         );
         assert_eq!(listing.id3_version, Some(3));
+        let flags: Vec<u64> = listing.items.iter().map(|i| i.status).collect();
+        assert_eq!(flags, [0, 0, 0, 0, 0, 32, 0]);
         assert!(listing.tagged && !listing.v24_only);
         assert_eq!(listing.rest.len(), 1);
         assert_eq!(listing.rest[0].end - listing.rest[0].start, 5);
@@ -1107,6 +1138,36 @@ mod tests {
                     let _ = listed(&dir, "a.mp3", &id3_flagged(v, 0x40, &tag[10..n]));
                 }
             }
+        }
+    }
+
+    #[test]
+    fn boxes_with_offsets_that_are_not_moved_are_refused() {
+        let dir = crate::config::test_dir("tag-raw-offsets");
+        let mdat = atom(b"mdat", b"sound");
+        let plain = [atom(b"moov", b""), mdat.clone()].concat();
+        listed(&dir, "plain.m4a", &plain).unwrap();
+        let stbl = |inner: Vec<u8>| {
+            let trak = atom(b"mdia", &atom(b"minf", &atom(b"stbl", &inner)));
+            atom(b"moov", &atom(b"trak", &trak))
+        };
+        let hdlr = atom(b"hdlr", &[0; 25]);
+        let meta = [&[0; 4][..], &hdlr, &atom(b"iloc", &[0; 8])].concat();
+        for (name, more) in [
+            ("moof", atom(b"moof", b"")),
+            ("mfra", atom(b"mfra", b"")),
+            ("saio", stbl(atom(b"saio", &[0; 12]))),
+            ("iloc", atom(b"moov", &atom(b"meta", &meta))),
+        ] {
+            let bytes = match name {
+                "moof" | "mfra" => [plain.clone(), more].concat(),
+                _ => [more, mdat.clone()].concat(),
+            };
+            let error = listed(&dir, &format!("{name}.m4a"), &bytes).expect_err(name);
+            assert!(
+                error.contains("fragmented") || error.contains("offsets"),
+                "{name}: {error}"
+            );
         }
     }
 }

@@ -363,10 +363,11 @@ fn on_a_full_disk(mount: &Path) {
             println!("full disk {ext} {folder}: {error}");
             match (&error, growth) {
                 (TagWriteError::Io { step, .. }, false) => assert_eq!(*step, Step::Copy),
-                (TagWriteError::Io { .. } | TagWriteError::Format(_), true) => {}
+                (TagWriteError::Io { error: cause, .. }, true) => {
+                    assert_eq!(cause.kind(), io::ErrorKind::StorageFull, "{ext}: {error}");
+                }
                 _ => panic!("{ext} {folder}: {error:?}"),
             }
-            // lofty does not always pass the cause on; that it is the lack of room is shown below.
             assert!(fs::read(&path).unwrap() == before, "{ext} {folder}");
             assert_eq!(names(dir), [format!("a.{ext}"), "filler".into()]);
             // With room, the same write succeeds.
@@ -529,6 +530,66 @@ fn a_damaged_file_is_refused() {
         assert_eq!(names(path.parent().unwrap()), [format!("a.{ext}")]);
     }
     assert!(failures.is_empty(), "{failures:#?}");
+}
+
+/// lofty drops no page and gives each a checksum of what it holds, so a damaged page must not
+/// come out of a write looking sound.
+#[test]
+fn a_page_with_a_wrong_checksum_does_not_become_sound() {
+    let dir = test_dir("tag-lose-checksum");
+    for ext in ["ogg", "opus"] {
+        let more: &[&str] = match ext {
+            "opus" => &["-c:a", "libopus"],
+            _ => &[],
+        };
+        let Some(whole) = long_sound("lose-checksum", ext, more) else {
+            return;
+        };
+        let all = ogg_pages(&whole);
+        assert!(all.len() > 4, "{ext}: {} pages", all.len());
+        for (name, (at, length)) in [("middle", all[all.len() / 2]), ("last", all[all.len() - 1])] {
+            let mut damaged = whole.clone();
+            damaged[at + length - 1] ^= 0x01;
+            let path = alone(&dir, &format!("{ext}-{name}"), ext, &damaged);
+            let result = write(&path, &title(&"x".repeat(4096)));
+            let now = fs::read(&path).unwrap();
+            match result {
+                Ok(_) => {
+                    let page = &damaged[at + 26..at + length];
+                    let kept = now.windows(page.len()).position(|w| w == page);
+                    let start = kept.expect("the page is gone") - 26;
+                    assert_eq!(now[start + 22..start + 26], damaged[at + 22..at + 26]);
+                }
+                Err(e) => {
+                    println!("{ext} {name}: {e}");
+                    assert!(now == damaged, "{ext} {name}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_copy_that_was_swapped_does_not_take_the_place_of_the_file() {
+    let dir = test_dir("tag-lose-swap");
+    let Some(before) = rich("lose-swap", "mp3") else {
+        return;
+    };
+    let path = alone(&dir, "swap", "mp3", &before);
+    let folder = path.parent().unwrap().to_path_buf();
+    let foreign = folder.join("foreign");
+    fs::write(&foreign, b"not the copy").unwrap();
+    let copy = folder.join(format!(".khz-tag-{}-0.tmp", std::process::id()));
+    let (from, to) = (foreign, copy.clone());
+    pause_at(Step::Rename, move || fs::rename(from, to).unwrap());
+    let result = write(&path, &title("New"));
+    assert!(
+        matches!(result, Err(TagWriteError::ChangedMeanwhile)),
+        "{:?}",
+        result.map(|w| w.track.title)
+    );
+    assert!(fs::read(&path).unwrap() == before);
+    assert_eq!(fs::read(&copy).unwrap(), b"not the copy");
 }
 
 /// The output of a tool, or `None` when it is not installed.

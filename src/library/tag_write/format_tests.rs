@@ -60,7 +60,7 @@ fn kept(path: &Path, edit: &TagEdit) -> (Listing, Listing, Written) {
         let mut items: Vec<Item> = l
             .items
             .iter()
-            .filter(|i| !named(&i.key, &edited) && i.key != "meta:hdlr")
+            .filter(|i| !edited.contains(&i.key.as_str()) && i.key != "meta:hdlr")
             .cloned()
             .collect();
         items.sort();
@@ -254,7 +254,7 @@ fn every_format_sets_changes_and_clears_every_field() {
                     let found: Vec<&Item> = after
                         .items
                         .iter()
-                        .filter(|i| named(&i.key, names))
+                        .filter(|i| names.contains(&i.key.as_str()))
                         .collect();
                     match &value {
                         Some(value) => {
@@ -262,6 +262,7 @@ fn every_format_sets_changes_and_clears_every_field() {
                             let want = Item {
                                 key: names[0].into(),
                                 value: raw_value(kind, field, value, total),
+                                status: 0,
                             };
                             assert_eq!(found, [&want], "{what}");
                         }
@@ -864,6 +865,14 @@ fn mp4_atoms_are_kept_or_refused() {
     }
     let path = put(&dir, "frag.mp4", &fragmented);
     refused(&path, &title("New"));
+    // Offsets inside the fragments are counted from each `moof`, those of the index from the
+    // start of the file.
+    let Some(based) = sound("atoms", "dbm.mp4") else {
+        return;
+    };
+    let path = put(&dir, "dbm.mp4", &based);
+    let error = refused(&path, &title(&"long ".repeat(400)));
+    assert!(error.to_string().contains("fragmented"), "{error}");
 }
 
 /// Tags and atoms that players and old programs write: a title is written and everything else
@@ -949,7 +958,8 @@ fn unusual_tags_and_atoms_are_kept() {
     let item = |name: &[u8], kind, value: &[u8]| ilst_item(name, &[(kind, 0, value)]);
     let atoms_kept = [
         ("gnre", item(b"gnre", 0, b"\0\x12")),
-        ("covr0", item(b"cvr2", 0, PNG)),
+        // A `covr` of type 0, which names no image format, is kept.
+        ("covr0", item(b"covr", 0, PNG)),
         ("oddtype", item(b"odd1", 99, b"zz")),
         (
             "bigint",
@@ -1040,4 +1050,167 @@ fn the_check_refuses_a_changed_byte_item_or_picture() {
         &id3(3, &frames),
     );
     assert!(why(&once).contains("PRIV"), "{}", why(&once));
+}
+
+#[test]
+fn an_id3_chunk_with_bytes_behind_its_tag_is_refused() {
+    let dir = crate::config::test_dir("tag-write-behind");
+    let tag = id3(3, &old_frames(3));
+    for (ext, chunk) in [("wav", b"id3 "), ("aiff", b"ID3 ")] {
+        let Some(bare) = sound("behind", ext) else {
+            return;
+        };
+        let zeros = with_chunk(&bare, chunk, &[&tag[..], &[0; 7]].concat());
+        kept(&put(&dir, &format!("zeros.{ext}"), &zeros), &title("New"));
+        for (name, tail) in [("second", &tag[..]), ("data", b"\0\0\0x")] {
+            let bytes = with_chunk(&bare, chunk, &[&tag[..], tail].concat());
+            let path = put(&dir, &format!("{name}.{ext}"), &bytes);
+            let error = refused(&path, &title("New"));
+            assert!(
+                error.to_string().contains("behind"),
+                "{ext} {name}: {error}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_smaller_tag_is_written_before_other_chunks_of_a_wav() {
+    let dir = crate::config::test_dir("tag-write-shrink");
+    let Some(bare) = sound("shrink", "wav") else {
+        return;
+    };
+    let long = "a long title ".repeat(200);
+    let long = long.trim();
+    let behind = |frames: &[Vec<u8>]| {
+        let tagged = with_chunk(&bare, b"id3 ", &id3(3, frames));
+        with_chunk(&tagged, b"LAST", b"keep me!")
+    };
+    let mut frames = old_frames(3);
+    frames[0] = frame(3, "TIT2", &latin(long));
+    let path = put(&dir, "smaller.wav", &behind(&frames));
+    let (_, _, written) = kept(&path, &title("N"));
+    assert_eq!(written.track.title.as_deref(), Some("N"));
+    let only = behind(&[frame(3, "TIT2", &latin(long))]);
+    let path = put(&dir, "cleared.wav", &only);
+    let (_, after, written) = kept(&path, &cleared(Field::Title));
+    assert_eq!(written.track.title, None);
+    assert!(after.items.is_empty(), "{:?}", after.items);
+}
+
+#[test]
+fn bytes_behind_the_comments_are_refused() {
+    let dir = crate::config::test_dir("tag-write-remainder");
+    let (Some(bare), Some(vorbis)) = (
+        sound("remainder", "flac"),
+        sound_tagged("remainder", "ogg", &[("title", "Old"), ("MY KEY", "x")]),
+    ) else {
+        return;
+    };
+    let block = [
+        &1_u32.to_le_bytes()[..],
+        b"v",
+        &1_u32.to_le_bytes(),
+        &9_u32.to_le_bytes(),
+        b"TITLE=Old",
+    ]
+    .concat();
+    for (name, tail) in [("zeros", &[0; 8][..]), ("data", b"\0\0hidden")] {
+        let bytes = flac(&bare, b"v", None, &[(4, [&block[..], tail].concat())]);
+        let path = put(&dir, &format!("{name}.flac"), &bytes);
+        if name == "zeros" {
+            kept(&path, &title("New"));
+        } else {
+            let error = refused(&path, &title("New"));
+            assert!(error.to_string().contains("behind"), "{error}");
+        }
+    }
+
+    // One comment less in the count: the last comment is left behind the others.
+    let mut fewer = vorbis.clone();
+    let start = fewer.windows(7).position(|w| w == b"\x03vorbis").unwrap() + 7;
+    let vendor = u32::from_le_bytes(fewer[start..start + 4].try_into().unwrap()) as usize;
+    let count = start + 4 + vendor;
+    assert!(fewer[count] > 1);
+    fewer[count] -= 1;
+    let (at, length) = *ogg_pages(&fewer)
+        .iter()
+        .find(|(at, length)| (*at..at + length).contains(&count))
+        .unwrap();
+    ogg_checksum(&mut fewer, at, length);
+    let path = put(&dir, "fewer.ogg", &fewer);
+    let error = refused(&path, &title("New"));
+    assert!(error.to_string().contains("behind"), "{error}");
+}
+
+#[test]
+fn a_gap_in_the_page_numbers_is_refused() {
+    let dir = crate::config::test_dir("tag-write-gap");
+    for ext in ["ogg", "opus"] {
+        let Some(whole) = sound_tagged("gap", ext, &[("title", "Old")]) else {
+            return;
+        };
+        let mut gap = whole.clone();
+        let (at, length) = *ogg_pages(&gap).last().unwrap();
+        gap[at + 18] += 1;
+        ogg_checksum(&mut gap, at, length);
+        kept(&put(&dir, &format!("whole.{ext}"), &whole), &title("New"));
+        let path = put(&dir, &format!("gap.{ext}"), &gap);
+        let error = refused(&path, &title("New"));
+        assert!(error.to_string().contains("page number"), "{ext}: {error}");
+    }
+}
+
+#[test]
+fn the_only_comment_of_a_flac_is_cleared() {
+    let dir = crate::config::test_dir("tag-write-only");
+    let Some(bare) = sound("only", "flac") else {
+        return;
+    };
+    let picture = [(6, flac_picture(3, "image/png", "front", 1, PNG))];
+    for (name, more) in [("alone", &[][..]), ("picture", &picture[..])] {
+        let bytes = flac(&bare, b"a vendor", Some(&[b"TITLE=Old"]), more);
+        let path = put(&dir, &format!("{name}.flac"), &bytes);
+        let before = list(&path);
+        let written =
+            write(&path, &cleared(Field::Title)).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!(written.track.title, None, "{name}");
+        let after = list(&path);
+        assert_eq!(outside(&path, &after).len(), outside(&path, &before).len());
+        assert!(
+            after.items.iter().all(|i| i.key == "PICTURE"),
+            "{:?}",
+            after.items
+        );
+        assert_eq!(after.items.len(), more.len(), "{name}");
+    }
+    // With another comment the block stays, and its vendor with it.
+    let bytes = flac(&bare, b"a vendor", Some(&[b"TITLE=Old", b"MY KEY=x"]), &[]);
+    kept(&put(&dir, "other.flac", &bytes), &cleared(Field::Title));
+}
+
+#[test]
+fn a_name_that_only_starts_like_a_field_is_another_item() {
+    let dir = crate::config::test_dir("tag-write-names");
+    let (Some(flac_bare), Some(mp3)) = (sound("names", "flac"), sound("names", "mp3")) else {
+        return;
+    };
+    let bytes = flac(
+        &flac_bare,
+        b"v",
+        Some(&[b"TITLE=Old", b"TITLE!SORT=old, the"]),
+        &[],
+    );
+    let (_, after, _) = kept(&put(&dir, "a.flac", &bytes), &title("New"));
+    assert!(after.items.iter().any(|i| i.key == "TITLE!SORT"));
+
+    let mut frames = old_frames(3);
+    frames.push(frame(3, "TXXX", b"\0ALBUMARTIST!X\0mine"));
+    let bytes = [id3(3, &frames), mp3].concat();
+    let edit = TagEdit {
+        album_artist: Change::Set("New".into()),
+        ..Default::default()
+    };
+    let (_, after, _) = kept(&put(&dir, "a.mp3", &bytes), &edit);
+    assert!(after.items.iter().any(|i| i.key == "TXXX:ALBUMARTIST!X"));
 }

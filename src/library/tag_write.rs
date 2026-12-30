@@ -171,12 +171,21 @@ fn failed(step: Step) -> impl FnOnce(io::Error) -> TagWriteError {
 /// The copy of a file, removed when dropped unless it has taken the file's place.
 struct TempCopy {
     path: PathBuf,
+    /// Device and inode of the file that was created under `path`.
+    id: (u64, u64),
     renamed: bool,
+}
+
+impl TempCopy {
+    /// Whether `path` still names the file that was created, not one put there since.
+    fn is_in_place(&self) -> bool {
+        std::fs::symlink_metadata(&self.path).is_ok_and(|m| (m.dev(), m.ino()) == self.id)
+    }
 }
 
 impl Drop for TempCopy {
     fn drop(&mut self) {
-        if self.renamed {
+        if self.renamed || !self.is_in_place() {
             return;
         }
         if let Err(e) = std::fs::remove_file(&self.path) {
@@ -198,8 +207,10 @@ fn create_copy(dir: &Path) -> io::Result<(TempCopy, File)> {
             .open(&path);
         match opened {
             Ok(file) => {
+                let made = file.metadata()?;
                 let copy = TempCopy {
                     path,
+                    id: (made.dev(), made.ino()),
                     renamed: false,
                 };
                 return Ok((copy, file));
@@ -271,6 +282,10 @@ fn replace<T>(
     }
 
     at(Step::Rename).map_err(failed(Step::Rename))?;
+    // The folder may be shared: what was checked and synced is the file, not its name.
+    if !copy.is_in_place() {
+        return Err(TagWriteError::ChangedMeanwhile);
+    }
     std::fs::rename(&copy.path, &real).map_err(failed(Step::Rename))?;
     copy.renamed = true;
 
@@ -648,6 +663,31 @@ fn format_error(e: impl fmt::Display) -> TagWriteError {
     TagWriteError::Format(e.to_string())
 }
 
+/// An error of lofty, which names only the format in its own text: an I/O error among its causes
+/// is reported as one, and of any other the innermost cause is in the text.
+fn lofty_error(e: impl std::error::Error + 'static) -> TagWriteError {
+    let mut cause: &(dyn std::error::Error + 'static) = &e;
+    loop {
+        if let Some(io) = cause.downcast_ref::<io::Error>() {
+            let error = io.raw_os_error().map_or_else(
+                || io::Error::new(io.kind(), io.to_string()),
+                io::Error::from_raw_os_error,
+            );
+            return failed(Step::Edit)(error);
+        }
+        let Some(next) = cause.source() else {
+            break;
+        };
+        cause = next;
+    }
+    let (outer, inner) = (e.to_string(), cause.to_string());
+    TagWriteError::Format(if outer == inner {
+        outer
+    } else {
+        format!("{outer}: {inner}")
+    })
+}
+
 /// What lofty reads with while it edits; the same is given to it for the write.
 fn edit_options(implicit_conversions: bool) -> ParseOptions {
     ParseOptions::new()
@@ -663,7 +703,7 @@ fn shown_tag(file: &mut File, kind: FileType) -> Result<Option<Tag>, TagWriteErr
         .options(edit_options(true))
         .set_file_type(kind)
         .read()
-        .map_err(format_error)?;
+        .map_err(lofty_error)?;
     Ok(tagged.primary_tag().or_else(|| tagged.first_tag()).cloned())
 }
 
@@ -681,6 +721,11 @@ fn edit_tags(file: &mut File, kind: FileType, edit: &TagEdit) -> Result<(), TagW
     let mut write = WriteOptions::new();
     write.parse_options(options);
     write.lossy_text_encoding(false);
+    // With padding lofty leaves a `JUNK` chunk where a WAV tag shrinks before other chunks, a
+    // part outside the tag that the original does not have.
+    if kind == FileType::Wav {
+        write = write.preferred_padding(0);
+    }
     let write = write.use_id3v23(v23);
     // Without the tag that is edited, the one shown now becomes it.
     let shown = if listing.tagged {
@@ -692,7 +737,7 @@ fn edit_tags(file: &mut File, kind: FileType, edit: &TagEdit) -> Result<(), TagW
     let f = file;
     macro_rules! id3 {
         ($type:ty) => {{
-            let parsed = <$type>::read_from(f, options).map_err(format_error)?;
+            let parsed = <$type>::read_from(f, options).map_err(lofty_error)?;
             let mut tag = match (parsed.id3v2(), shown) {
                 (Some(tag), _) => tag.clone(),
                 (None, Some(shown)) => converted_id3(shown, edit),
@@ -700,15 +745,15 @@ fn edit_tags(file: &mut File, kind: FileType, edit: &TagEdit) -> Result<(), TagW
             };
             edit_id3(&mut tag, edit)?;
             f.rewind().map_err(failed(Step::Edit))?;
-            tag.save_to(f, write).map_err(format_error)?;
+            tag.save_to(f, write).map_err(lofty_error)?;
         }};
     }
     macro_rules! ogg {
         ($type:ty) => {{
-            let mut parsed = <$type>::read_from(f, options).map_err(format_error)?;
+            let mut parsed = <$type>::read_from(f, options).map_err(lofty_error)?;
             edit_vorbis(parsed.vorbis_comments_mut(), edit);
             f.rewind().map_err(failed(Step::Edit))?;
-            parsed.save_to(f, write).map_err(format_error)?;
+            parsed.save_to(f, write).map_err(lofty_error)?;
         }};
     }
     match kind {
@@ -717,7 +762,7 @@ fn edit_tags(file: &mut File, kind: FileType, edit: &TagEdit) -> Result<(), TagW
         FileType::Wav => id3!(lofty::iff::wav::WavFile),
         FileType::Aiff => id3!(lofty::iff::aiff::AiffFile),
         FileType::Flac => {
-            let mut parsed = lofty::flac::FlacFile::read_from(f, options).map_err(format_error)?;
+            let mut parsed = lofty::flac::FlacFile::read_from(f, options).map_err(lofty_error)?;
             // lofty would write an ID3v2 tag in front anew; left out, it stays as it is.
             parsed.remove_id3v2();
             if let Some(shown) = shown {
@@ -737,12 +782,12 @@ fn edit_tags(file: &mut File, kind: FileType, edit: &TagEdit) -> Result<(), TagW
                 edit_vorbis(comments, edit);
             }
             f.rewind().map_err(failed(Step::Edit))?;
-            parsed.save_to(f, write).map_err(format_error)?;
+            parsed.save_to(f, write).map_err(lofty_error)?;
         }
         FileType::Vorbis => ogg!(lofty::ogg::VorbisFile),
         FileType::Opus => ogg!(lofty::ogg::OpusFile),
         FileType::Mp4 => {
-            let parsed = Mp4File::read_from(f, options).map_err(format_error)?;
+            let parsed = Mp4File::read_from(f, options).map_err(lofty_error)?;
             let mut list = match (parsed.ilst(), shown) {
                 (Some(list), _) => list.clone(),
                 (None, Some(shown)) => Ilst::from(shown),
@@ -750,7 +795,7 @@ fn edit_tags(file: &mut File, kind: FileType, edit: &TagEdit) -> Result<(), TagW
             };
             edit_ilst(&mut list, edit)?;
             f.rewind().map_err(failed(Step::Edit))?;
-            list.save_to(f, write).map_err(format_error)?;
+            list.save_to(f, write).map_err(lofty_error)?;
         }
         _ => return Err(TagWriteError::Unsupported),
     }
@@ -1047,7 +1092,7 @@ fn expected_value(
     let old_item = |names: &[&str]| {
         names
             .iter()
-            .find_map(|n| old.iter().find(|i| i.key == *n))
+            .find_map(|n| old.iter().find(|i| i.key == *n && i.status == 0))
             .map(|i| i.value.as_slice())
     };
     let text = match field {
@@ -1090,14 +1135,6 @@ fn expected_value(
     })
 }
 
-/// Whether `key` is one of `names`, with or without status flags.
-fn named(key: &str, names: &[&str]) -> bool {
-    names.iter().any(|n| {
-        key.strip_prefix(n)
-            .is_some_and(|rest| rest.is_empty() || rest.starts_with('!'))
-    })
-}
-
 /// The items of the tag: the unedited ones as they were, the edited ones once, as asked.
 fn same_items(
     old: &raw::Listing,
@@ -1114,13 +1151,22 @@ fn same_items(
         let mut items: Vec<raw::Item> = listing
             .items
             .iter()
-            .filter(|i| !edited.iter().any(|f| named(&i.key, f.names(kind))))
+            .filter(|i| {
+                !edited
+                    .iter()
+                    .any(|f| f.names(kind).contains(&i.key.as_str()))
+            })
             .cloned()
             .collect();
         items.sort();
         items
     };
-    let was = others(old);
+    let mut was = others(old);
+    // lofty writes no comment block without comments, and the vendor goes with the block. Every
+    // comment that was not cleared must still be found below.
+    if kind == FileType::Flac && !new.tagged {
+        was.retain(|i| i.key != "vendor");
+    }
     let mut is = others(new);
     // The first item of an MP4 list brings the handler of its box.
     if !was.iter().any(|i| i.key == "meta:hdlr") {
@@ -1142,9 +1188,15 @@ fn same_items(
     }
     for &field in &edited {
         let names = field.names(kind);
-        let found: Vec<&raw::Item> = new.items.iter().filter(|i| named(&i.key, names)).collect();
+        let found: Vec<&raw::Item> = new
+            .items
+            .iter()
+            .filter(|i| names.contains(&i.key.as_str()))
+            .collect();
         let right = match expected_value(field, kind, edit, &old.items, shown) {
-            Some(value) => matches!(found[..], [i] if i.key == names[0] && i.value == value),
+            Some(value) => {
+                matches!(found[..], [i] if i.key == names[0] && i.status == 0 && i.value == value)
+            }
             None => found.is_empty(),
         };
         if !right {
@@ -1252,6 +1304,39 @@ mod replace_tests {
             .collect();
         names.sort();
         names
+    }
+
+    #[test]
+    fn a_lofty_error_keeps_its_cause() {
+        #[derive(Debug)]
+        struct Outer(Box<dyn std::error::Error + 'static>);
+        impl fmt::Display for Outer {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("failed to write file")
+            }
+        }
+        impl std::error::Error for Outer {
+            fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+                Some(self.0.as_ref())
+            }
+        }
+        let full = io::Error::from_raw_os_error(libc::ENOSPC);
+        let error = lofty_error(Outer(Box::new(Outer(Box::new(full)))));
+        assert!(
+            matches!(&error, TagWriteError::Io { step: Step::Edit, error }
+                if error.kind() == io::ErrorKind::StorageFull),
+            "{error:?}"
+        );
+        assert!(
+            error.to_string().contains("No space left on device"),
+            "{error}"
+        );
+        let error = lofty_error(Outer(Box::new(Outer("a bad frame".into()))));
+        assert!(
+            matches!(&error, TagWriteError::Format(why)
+                if why == "failed to write file: a bad frame"),
+            "{error:?}"
+        );
     }
 
     fn append(file: &mut File) -> Result<(), TagWriteError> {
