@@ -6,7 +6,7 @@ Plan approved by the user 2026-12-29, run without the user: /home/bronnikov/.cla
 
 
 ## Next steps
-1. Release 0.8.0: the manual test found M1 (moved tracks listed twice), fixed as slice-6.md in ea6aed7 (gated, pushed, reviewed); fix wave running: slice-6-fix-brief.md, report slice-6-fix-report.md, base ea6aed7, then re-review and codex run 2; build and CI commands again, then CI commands, release commit, tag, GitHub release, package (schema release: migrate a copy of the real library.db, compare counts, back up the original to ~/khz-backup-<date>/).
+1. Release 0.8.0: the manual test found M1 (moved tracks listed twice), fixed as slice-6.md in ea6aed7 (gated, pushed, reviewed); fix wave 668b2ad (gated, pushed); re-review slice-6-rereview.md and slice-6-second-review-2.md running, range ea6aed7..668b2ad; build and CI commands again, then CI commands, release commit, tag, GitHub release, package (schema release: migrate a copy of the real library.db, compare counts, back up the original to ~/khz-backup-<date>/).
    The `manual-tester` role takes only web stacks; for the player give the brief to a general-purpose agent (sonnet), as for 0.7.3.
 2. 0.9.0 (248), loop spike for 218, then stop and report.
 
