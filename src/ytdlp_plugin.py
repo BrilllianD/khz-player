@@ -8,13 +8,14 @@ import json
 import re
 import urllib.parse
 
+from yt_dlp.extractor.common import InfoExtractor
 from yt_dlp.extractor.generic import GenericIE
 from yt_dlp.extractor.mailru import MailRuMusicIE as _SongIE
 from yt_dlp.extractor.mailru import MailRuMusicSearchIE as _SearchIE
 from yt_dlp.utils import ExtractorError, int_or_none, unescapeHTML
 
 # Else yt-dlp would take the imported classes for extractors of this plugin.
-__all__ = ['MailRuMusicIE', 'MailRuMusicListIE', 'MailRuMusicSearchIE']
+__all__ = ['BiliBiliLanguageIE', 'MailRuMusicIE', 'MailRuMusicListIE', 'MailRuMusicSearchIE']
 
 
 def _https(url):
@@ -89,6 +90,16 @@ class MailRuMusicListIE(_SongIE):
             raise ExtractorError('No songs found on this Mail.ru page', expected=True)
         return self.playlist_result(
             tracks.values(), list_id, self._og_search_title(webpage, default=None))
+
+
+class BiliBiliLanguageIE(InfoExtractor):
+    """`bilibili.com/en/video/...`: yt-dlp knows the address only without the language."""
+
+    IE_NAME = 'bilibili:language'
+    _VALID_URL = r'https?://(?:www\.)?bilibili\.com/[a-z]{2}(?:-[a-zA-Z]+)?/(?P<id>video/.+)'
+
+    def _real_extract(self, url):
+        return self.url_result(f'https://www.bilibili.com/{self._match_id(url)}')
 
 
 class _AudioLinksIE(GenericIE, plugin_name='khz'):

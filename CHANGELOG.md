@@ -4,6 +4,7 @@
 
 - Downloads from Mail.ru Music work: songs, search, playlists, albums and artists of
   `my.mail.ru/music`.
+- Bilibili addresses with a language, such as `bilibili.com/en/video/...`, are downloaded.
 - A page that yt-dlp does not support is searched for links to audio files, and all of them are
   downloaded.
 - A download of a WAV or AIFF file is saved as FLAC with the cover and the tags; it ended with an

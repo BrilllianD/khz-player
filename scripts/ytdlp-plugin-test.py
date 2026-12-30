@@ -74,6 +74,13 @@ class PluginTest(unittest.TestCase):
         track = ie._extract_track({'URL': '//moosic.my.mail.ru/file/a.mp3', 'File': 'a', 'Name': 'N'})
         self.assertEqual(track['url'], 'https://moosic.my.mail.ru/file/a.mp3')
 
+    def test_bilibili_with_a_language(self):
+        ie, r = self.extract('https://www.bilibili.com/en/video/BV1xT4y1H75s/?p=2', '')
+        self.assertEqual(ie.ie_key(), 'BiliBiliLanguage')
+        self.assertEqual(r['url'], 'https://www.bilibili.com/video/BV1xT4y1H75s/?p=2')
+        ie = next(ie for ie in ie._downloader._ies.values() if ie.suitable(r['url']))
+        self.assertEqual(ie.ie_key(), 'BiliBili')
+
     def generic(self, page):
         ydl = yt_dlp.YoutubeDL({'quiet': True, 'no_warnings': True})
         self.addCleanup(ydl.close)
