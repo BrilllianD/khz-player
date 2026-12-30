@@ -603,7 +603,6 @@ pub struct Loudness {
 
 /// Replaces the rows of these files whole, all or none.
 /// Must not be called while the caller holds a transaction on `conn`.
-#[cfg_attr(not(test), expect(dead_code, reason = "used from Slice 2"))]
 pub fn store_loudness(conn: &Connection, rows: &[Loudness]) -> rusqlite::Result<()> {
     let tx = conn.unchecked_transaction()?;
     {
@@ -628,7 +627,6 @@ pub fn store_loudness(conn: &Connection, rows: &[Loudness]) -> rusqlite::Result<
 }
 
 /// Every stored row, stale ones included.
-#[cfg_attr(not(test), expect(dead_code, reason = "used from Slice 2"))]
 pub fn load_loudness(conn: &Connection) -> rusqlite::Result<HashMap<PathBuf, Loudness>> {
     let mut stmt = conn.prepare(
         "SELECT path, mtime, size, track_gain_db, track_peak, album_gain_db, album_peak \

@@ -10,6 +10,7 @@ mod fonts;
 mod job;
 mod library;
 mod library_watch;
+mod loudness;
 mod m3u;
 mod mpris;
 mod playlist;

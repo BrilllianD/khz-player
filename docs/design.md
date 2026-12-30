@@ -71,6 +71,7 @@ src/
   library/views.rs   pure view models of the library panel: which tracks a view holds and how it groups them
   ui/cover.rs        image decode (jpeg/png, <=256 px) off the UI thread, CoverTexture
   playlist.rs        in-memory Playlist (Vec<Track>, cursor, shuffle order, repeat, play queue (session only)), next/prev
+  loudness.rs        on `job::Job`: decodes whole library files and stores what it measures, one file at a time
   m3u.rs             parse/write M3U/M3U8 (#EXTM3U/#EXTINF, relative paths)
   mpris.rs           thread: mpris-server Player, zbus::block_on, `MprisAction` sender + async_channel updates, desktop notification on track change (org.freedesktop.Notifications)
   shortcuts.rs       key map -> Action
@@ -95,7 +96,7 @@ src/
 
 | Thread | Role | Communication |
 |---|---|---|
-| UI (eframe) | drains engine `Event`, `VideoEvent`, job `Poll`s (`ScanEvent`, `AddEvent`, `DownloadEvent`, `Upserted`, `Probed`, `DeadPaths`), `MprisAction`, the theme-watch signal, dialog `Picked`, cover results, the default sink name; sends `Command`, `MprisUpdate` | crossbeam-channel, `async_channel` for mpris |
+| UI (eframe) | drains engine `Event`, `VideoEvent`, job `Poll`s (`ScanEvent`, `AddEvent`, `DownloadEvent`, `LoudnessEvent`, `Upserted`, `Probed`, `DeadPaths`), `MprisAction`, the theme-watch signal, dialog `Picked`, cover results, the default sink name; sends `Command`, `MprisUpdate` | crossbeam-channel, `async_channel` for mpris |
 | `audio-engine` | `recv_timeout(2-5ms)` loop, has the file's thread decode, resample, push to `rtrb::Producer<f32>` | sends `Event` + `ctx.request_repaint()` |
 | `track-open` | one per picked file (`Load`, `Resume`, Play after Stop): opens the decoder, then stays with its file: it decodes, seeks and closes it. A pick with no answer after 10 s is reported; with 8 opens waiting, a folder that has one of them gets no other | returns it with the id of the pick |
 | `prefetch` | one per `PrefetchNext`: opens the decoder, under the same limit of 8, then stays with its file like `track-open` | returns it with its generation |
@@ -106,6 +107,7 @@ src/
 | `sink-watch-deadline` | watchdog per connect handshake, those of `sink-watch` and `sink-pin`: shuts the socket down when it overruns | expiry flag returned through `join` |
 | `sink-pin` | one per named PulseAudio output: subscribes to server and sink-input events and moves our stream back to its sink until it stays; leaves a mixer move alone; ends on any pulse error or when the output is dropped, and closes its connections then | two server connections of its own, one for events and one for requests (`MoveSinkInput`) |
 | `library-scan` | job for a `ScanRequest::{Full, Paths}`; own rusqlite Connection, WAL, 200-row transactions | `ScanEvent::{Progress, Done(Vec<Track>, walk errors), Error}` |
+| `loudness` | job; decodes library files one at a time at nice 19 and stores what it measures; own rusqlite Connection; cancel acts between two packets | `LoudnessEvent::{Progress, Done}` |
 | `playlist-add` | job; expands files, folders and M3U lists | `AddEvent` |
 | `remove-dead` | job; checks which files of a list are gone | `DeadPaths` |
 | `download` | job; yt-dlp child in its own process group, two pipe reader threads | `DownloadEvent` via `job::Sink` |
