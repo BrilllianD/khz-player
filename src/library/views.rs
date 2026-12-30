@@ -1,12 +1,15 @@
-//! Pure view models for the library panel: the five ways to group the
-//! search-filtered library. No egui and no caching; the panel wires these in
-//! from Slice 16 on.
+//! Pure view models for the library panel: which tracks a view holds and how it
+//! shows the ones the search kept. No egui and no caching.
 
-use std::collections::BTreeMap;
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
 use crate::config::{LibraryView, TrackSort};
-use crate::library::{Track, group_key};
+use crate::library::{PlayStat, Track, group_key};
+
+/// The most tracks that Recently added, Recently played and Most played hold.
+pub const RANKED_MAX: usize = 200;
 
 /// One group in a view tree.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -24,8 +27,42 @@ pub struct ViewTree {
     pub loose: Vec<usize>,
 }
 
+/// The tracks `view` holds before a search, each once, in the order `build` takes them.
+pub fn members(
+    view: LibraryView,
+    lib: &[Track],
+    plays: Option<&HashMap<PathBuf, PlayStat>>,
+) -> Vec<usize> {
+    let played = |t: &Track| plays?.get(&t.path).filter(|s| s.plays > 0);
+    let mut found = match view {
+        LibraryView::ArtistAlbum
+        | LibraryView::AlbumList
+        | LibraryView::FolderTree
+        | LibraryView::TrackList
+        | LibraryView::GenreArtistAlbum => return (0..lib.len()).collect(),
+        LibraryView::RecentlyAdded => ranked(lib, |t| t.added_at),
+        LibraryView::RecentlyPlayed => ranked(lib, |t| played(t).map(|s| s.last_played)),
+        LibraryView::MostPlayed => ranked(lib, |t| played(t).map(|s| (s.plays, s.last_played))),
+        LibraryView::NeverPlayed => return ranked(lib, |t| played(t).is_none().then_some(())),
+    };
+    found.truncate(RANKED_MAX);
+    found
+}
+
+/// The tracks that have a `key`, the greatest first, equal ones in path order.
+fn ranked<K: Ord>(lib: &[Track], key: impl Fn(&Track) -> Option<K>) -> Vec<usize> {
+    let mut found: Vec<(Reverse<K>, &Path, usize)> = lib
+        .iter()
+        .enumerate()
+        .filter_map(|(i, t)| Some((Reverse(key(t)?), t.path.as_path(), i)))
+        .collect();
+    found.sort_unstable();
+    found.into_iter().map(|(_, _, i)| i).collect()
+}
+
 /// Builds `view` from the search-filtered indices `keep`; every index in
-/// `keep` appears exactly once in the result.
+/// `keep` appears exactly once in the result. The views of new and played
+/// tracks show `keep` in the given order.
 pub fn build(view: LibraryView, lib: &[Track], keep: &[usize], roots: &[PathBuf]) -> ViewTree {
     match view {
         LibraryView::ArtistAlbum => ViewTree {
@@ -39,6 +76,13 @@ pub fn build(view: LibraryView, lib: &[Track], keep: &[usize], roots: &[PathBuf]
             loose: sort_tracks(lib, keep, TrackSort::Artist, false),
         },
         LibraryView::GenreArtistAlbum => genre_artist_album(lib, keep),
+        LibraryView::RecentlyAdded
+        | LibraryView::RecentlyPlayed
+        | LibraryView::MostPlayed
+        | LibraryView::NeverPlayed => ViewTree {
+            nodes: Vec::new(),
+            loose: keep.to_vec(),
+        },
     }
 }
 
@@ -950,6 +994,100 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    /// A track at `path`, added at `added_at`.
+    fn added(path: &str, added_at: Option<i64>) -> Track {
+        Track {
+            added_at,
+            ..Track::from_path(path.into())
+        }
+    }
+
+    fn stats(of: &[(&str, u32, i64)]) -> HashMap<PathBuf, PlayStat> {
+        of.iter()
+            .map(|&(path, plays, last_played)| {
+                (PathBuf::from(path), PlayStat { plays, last_played })
+            })
+            .collect()
+    }
+
+    #[test]
+    fn members_of_each_view_are_ranked_with_ties_in_path_order() {
+        // Library order, path order and each rank order differ.
+        let lib = vec![
+            added("/m/e.mp3", Some(10)),
+            added("/m/c.mp3", Some(30)),
+            added("/m/f.mp3", None),
+            added("/m/a.mp3", Some(10)),
+            added("/m/d.mp3", Some(20)),
+            added("/m/b.mp3", Some(30)),
+            added("/m/g.mp3", None),
+        ];
+        let plays = stats(&[
+            ("/m/e.mp3", 2, 500),
+            ("/m/c.mp3", 5, 100),
+            ("/m/f.mp3", 2, 900),
+            ("/m/a.mp3", 2, 500),
+            ("/m/d.mp3", 0, 999),
+            ("/elsewhere/x.mp3", 9, 999),
+        ]);
+        let of = |view| members(view, &lib, Some(&plays));
+        assert_eq!(of(LibraryView::RecentlyAdded), [5, 1, 4, 3, 0]);
+        assert_eq!(of(LibraryView::RecentlyPlayed), [2, 3, 0, 1]);
+        assert_eq!(of(LibraryView::MostPlayed), [1, 2, 3, 0]);
+        // An entry with no play counts as never played.
+        assert_eq!(of(LibraryView::NeverPlayed), [5, 4, 6]);
+        for view in &LibraryView::ALL[..5] {
+            assert_eq!(of(*view), all(&lib), "{view:?}");
+        }
+    }
+
+    #[test]
+    fn members_without_statistics_or_library() {
+        let lib = vec![added("/m/b.mp3", None), added("/m/a.mp3", None)];
+        let outside = stats(&[("/elsewhere/x.mp3", 3, 100)]);
+        for plays in [None, Some(&outside)] {
+            for view in [LibraryView::RecentlyPlayed, LibraryView::MostPlayed] {
+                assert!(members(view, &lib, plays).is_empty(), "{view:?}");
+            }
+            assert_eq!(members(LibraryView::NeverPlayed, &lib, plays), [1, 0]);
+        }
+        assert!(members(LibraryView::RecentlyAdded, &lib, None).is_empty());
+        for view in LibraryView::ALL {
+            assert!(members(view, &[], Some(&outside)).is_empty(), "{view:?}");
+        }
+    }
+
+    #[test]
+    fn members_are_limited_except_never_played() {
+        for n in [199, 200, 201] {
+            let lib: Vec<Track> = (0..n)
+                .map(|i| added(&format!("/m/{i:03}.mp3"), Some(i)))
+                .collect();
+            let plays: HashMap<PathBuf, PlayStat> = lib
+                .iter()
+                .zip(1..)
+                .map(|(t, k)| {
+                    let stat = PlayStat {
+                        plays: k,
+                        last_played: i64::from(k),
+                    };
+                    (t.path.clone(), stat)
+                })
+                .collect();
+            let newest_first: Vec<usize> = (0..lib.len()).rev().take(RANKED_MAX).collect();
+            for view in [
+                LibraryView::RecentlyAdded,
+                LibraryView::RecentlyPlayed,
+                LibraryView::MostPlayed,
+            ] {
+                let got = members(view, &lib, Some(&plays));
+                assert_eq!(got, newest_first, "{view:?} of {n}");
+            }
+            let never = members(LibraryView::NeverPlayed, &lib, None);
+            assert_eq!(never, all(&lib), "{n}");
         }
     }
 }

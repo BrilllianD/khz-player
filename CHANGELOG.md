@@ -2,8 +2,9 @@
 
 ## Unreleased
 
-- Plays are now counted, and the time of the last one is kept: a track counts once half of it,
-  at most 4 minutes, was heard. Nothing shows the numbers yet.
+- The library has four new views: Recently added, Recently played, Most played (200 tracks each
+  at most) and Never played. A track counts as played once half of it, at most 4 minutes, was
+  heard; counting starts with this version.
 - New, changed, renamed and removed files in the music folders reach the library by themselves,
   without a rescan, and a start looks once for changes made while the player was closed. On by
   default; switch it off in Settings, Library, "Watch folders" (`watch_library`).

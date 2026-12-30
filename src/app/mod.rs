@@ -1101,7 +1101,11 @@ impl App {
                     &self.library,
                     self.library_gen,
                     &self.ui.library_search,
-                    &self.cfg,
+                    &ui::library_panel::Spec::from_cfg(
+                        &self.cfg,
+                        &self.play_stats,
+                        self.play_stats_gen,
+                    ),
                     k,
                 ) {
                     self.apply_library_act(act);
@@ -1768,7 +1772,8 @@ mod tests {
             library_roots: Vec::new(),
             ..Config::default()
         };
-        let spec = Spec::from_cfg(&cfg);
+        let plays = HashMap::new();
+        let spec = Spec::from_cfg(&cfg, &plays, 0);
         // Before the rescan the user selects C, library index 2.
         let before = vec![lib_track("A"), lib_track("B"), lib_track("C")];
         // The rescan drops B and adds D: C moves to index 1, and old index 2 is now D.
@@ -1782,7 +1787,7 @@ mod tests {
         assert_eq!(cache.sel.tracks(&cache), [2], "the user selected C");
 
         // Enter runs after the rescan replaced the library and bumped the generation.
-        match cache.key_fresh(&after, 2, "", &cfg, TreeKey::Add) {
+        match cache.key_fresh(&after, 2, "", &spec, TreeKey::Add) {
             None => {}
             Some(Act::Add(v)) => assert_eq!(
                 v.iter().map(|&i| after[i].path.clone()).collect::<Vec<_>>(),

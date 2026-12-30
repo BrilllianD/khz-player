@@ -67,15 +67,23 @@ pub enum LibraryView {
     FolderTree,
     TrackList,
     GenreArtistAlbum,
+    RecentlyAdded,
+    RecentlyPlayed,
+    MostPlayed,
+    NeverPlayed,
 }
 
 impl LibraryView {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 9] = [
         Self::ArtistAlbum,
         Self::AlbumList,
         Self::FolderTree,
         Self::TrackList,
         Self::GenreArtistAlbum,
+        Self::RecentlyAdded,
+        Self::RecentlyPlayed,
+        Self::MostPlayed,
+        Self::NeverPlayed,
     ];
 
     pub fn label(self) -> &'static str {
@@ -85,6 +93,37 @@ impl LibraryView {
             Self::FolderTree => "Folders",
             Self::TrackList => "Tracks",
             Self::GenreArtistAlbum => "Genre / Artist / Album",
+            Self::RecentlyAdded => "Recently added",
+            Self::RecentlyPlayed => "Recently played",
+            Self::MostPlayed => "Most played",
+            Self::NeverPlayed => "Never played",
+        }
+    }
+
+    /// What the view holds depends on what was played.
+    pub fn uses_plays(self) -> bool {
+        match self {
+            Self::RecentlyPlayed | Self::MostPlayed | Self::NeverPlayed => true,
+            Self::ArtistAlbum
+            | Self::AlbumList
+            | Self::FolderTree
+            | Self::TrackList
+            | Self::GenreArtistAlbum
+            | Self::RecentlyAdded => false,
+        }
+    }
+
+    /// A flat list in an order of its own, of the tracks that belong to it.
+    pub fn is_ranked(self) -> bool {
+        match self {
+            Self::RecentlyAdded | Self::RecentlyPlayed | Self::MostPlayed | Self::NeverPlayed => {
+                true
+            }
+            Self::ArtistAlbum
+            | Self::AlbumList
+            | Self::FolderTree
+            | Self::TrackList
+            | Self::GenreArtistAlbum => false,
         }
     }
 }
@@ -1533,7 +1572,29 @@ mod tests {
         assert!(c.shuffle);
         assert!(msg.is_some_and(|m| m.contains("library_view")));
 
-        assert_eq!(LibraryView::ALL.len(), 5);
+        assert_eq!(LibraryView::ALL.len(), 9);
+        assert_eq!(
+            LibraryView::ALL[5..],
+            [
+                LibraryView::RecentlyAdded,
+                LibraryView::RecentlyPlayed,
+                LibraryView::MostPlayed,
+                LibraryView::NeverPlayed,
+            ]
+        );
+        for (value, view) in [
+            ("recently-added", LibraryView::RecentlyAdded),
+            ("recently-played", LibraryView::RecentlyPlayed),
+            ("most-played", LibraryView::MostPlayed),
+            ("never-played", LibraryView::NeverPlayed),
+        ] {
+            let line = format!("library_view = \"{value}\"");
+            std::fs::write(&path, &line).unwrap();
+            let (c, msg) = Config::load_from(&path);
+            assert_eq!((c.library_view, msg), (view, None), "{value}");
+            let saved = toml::to_string(&c).unwrap();
+            assert!(saved.lines().any(|l| l == line), "{value}: {saved}");
+        }
         let labels: Vec<&str> = LibraryView::ALL.iter().map(|v| v.label()).collect();
         assert!(labels.iter().all(|l| !l.is_empty()));
         let mut sorted = labels.clone();

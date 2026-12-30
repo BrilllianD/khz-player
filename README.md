@@ -9,7 +9,8 @@ A Winamp-classic style music player for Linux, written in Rust.
   remembers the preset chosen for each track.
 - Several playlists, stored in SQLite; M3U import and export; a play queue (Q).
 - Media library scanned from your music folders, with a search box; new files appear in it by
-  themselves; an empty library says what to do.
+  themselves; an empty library says what to do. Among its views are Recently added, Recently
+  played, Most played and Never played.
 - Gapless playback (can be turned off); MP3 (and MP1/MP2), FLAC, Ogg Vorbis, Opus (`.opus`, and
   Opus in `.webm`), AAC and ALAC in M4A/MP4, WAV and AIFF. WavPack, APE and Musepack are not supported.
 - Download from YouTube and other sites with yt-dlp (Ctrl+L): audio keeps its original codec
@@ -282,8 +283,9 @@ unchecked, only the audio is downloaded, in the site's own codec (no transcode).
 
 A play is counted once half of the track, at most 4 minutes, was heard. Skipped parts, a
 passage heard again and time spent paused do not count, and a track on repeat counts once.
-The counts and the time of the last play are kept, and nothing shows them yet. They follow the
-file's path: a moved or renamed file starts at zero.
+The counts and the time of the last play are kept, and the library views Recently played, Most
+played and Never played are made from them; they list only tracks of the library. The counts
+follow the file's path: a moved or renamed file starts at zero.
 
 A newer version may upgrade `library.db` at its first start, after which older versions refuse
 it (0.8 upgrades the file of 0.7). To be able to go back, copy `library.db`, and

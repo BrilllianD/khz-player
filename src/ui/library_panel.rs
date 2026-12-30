@@ -1,6 +1,6 @@
-//! Library browser: search, rescan, and the five view trees.
+//! Library browser: search, rescan, and the view trees.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 use egui::{Align2, FontId, RichText, Sense, Ui, pos2, vec2};
@@ -10,7 +10,7 @@ use super::widgets;
 use crate::app::{Act, App, TreeKey};
 use crate::config::{Config, LibraryView, TrackSort};
 use crate::library::views::{self, Node};
-use crate::library::{Track, format_duration};
+use crate::library::{PlayStat, Track, format_duration};
 use crate::playlist::ClickMods;
 use crate::shortcuts::Action;
 use crate::theme::{RowState, Theme};
@@ -37,6 +37,8 @@ struct Built {
     sort: TrackSort,
     desc: bool,
     roots: Vec<PathBuf>,
+    /// The statistics generation, only for a view that depends on plays.
+    plays_gen: Option<u64>,
 }
 
 impl Built {
@@ -48,6 +50,7 @@ impl Built {
             && self.sort == spec.sort
             && self.desc == spec.desc
             && self.roots == spec.roots
+            && self.plays_gen == spec.used_plays_gen()
     }
 }
 
@@ -60,12 +63,14 @@ pub struct Cache {
     /// Key of the tree currently in `groups`/`top`/`loose`.
     built: Option<Built>,
     pub matches: usize,
+    /// Tracks the view holds before the search.
+    total: usize,
     groups: Vec<Group>,
     /// Top-level groups, as indices into `groups`.
     top: Vec<usize>,
     /// Tracks listed outside every group (Track list), library indices.
     loose: Vec<usize>,
-    /// Search-surviving library indices of the current build, ascending.
+    /// Library indices the current build shows, ascending.
     keep: Vec<usize>,
     /// Expanded group headers, by node id.
     open: HashSet<String>,
@@ -83,7 +88,8 @@ pub struct Cache {
     view: Option<(f32, f32)>,
 }
 
-/// What the view is built from besides library and query; read from config every frame.
+/// What the view is built from besides library and query: the view settings of the config
+/// and the play statistics.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Spec<'a> {
     pub view: LibraryView,
@@ -91,16 +97,31 @@ pub struct Spec<'a> {
     pub desc: bool,
     /// Raw `cfg.library_roots`, not expanded.
     pub roots: &'a [PathBuf],
+    /// `None`: nothing was played.
+    pub plays: Option<&'a HashMap<PathBuf, PlayStat>>,
+    /// Grows with each change of `plays`.
+    pub plays_gen: u64,
 }
 
 impl<'a> Spec<'a> {
-    pub fn from_cfg(cfg: &'a Config) -> Self {
+    pub fn from_cfg(
+        cfg: &'a Config,
+        plays: &'a HashMap<PathBuf, PlayStat>,
+        plays_gen: u64,
+    ) -> Self {
         Self {
             view: cfg.library_view,
             sort: cfg.library_sort,
             desc: cfg.library_sort_desc,
             roots: &cfg.library_roots,
+            plays: Some(plays),
+            plays_gen,
         }
+    }
+
+    /// The statistics generation the tree depends on.
+    fn used_plays_gen(&self) -> Option<u64> {
+        self.view.uses_plays().then_some(self.plays_gen)
     }
 }
 
@@ -116,7 +137,8 @@ fn haystack(t: &Track) -> String {
     .to_lowercase()
 }
 
-/// Rebuilds the view when the library, the query or any `Spec` field changes.
+/// Rebuilds the view when the library, the query or a setting of `Spec` changes, and, in a
+/// view that depends on plays, the statistics generation.
 pub fn refresh(cache: &mut Cache, library: &[Track], generation: u64, query: &str, spec: &Spec) {
     if cache
         .built
@@ -130,14 +152,22 @@ pub fn refresh(cache: &mut Cache, library: &[Track], generation: u64, query: &st
         cache.hay.clear();
         cache.sel.clear();
     }
+    // A new view opens at its top, not on a new play. For an old view this drops the request
+    // of an empty new one, which was never drawn.
+    if cache.built.as_ref().is_some_and(|b| b.view != spec.view) {
+        cache.scroll_to = spec.view.is_ranked().then_some(0);
+    }
     let terms = search::terms(query);
     if !terms.is_empty() && cache.hay.is_empty() {
         cache.hay = library.iter().map(haystack).collect();
     }
-    let keep: Vec<usize> = if terms.is_empty() {
-        (0..library.len()).collect()
+    // The view's limit comes first: the search looks inside the view.
+    let all = views::members(spec.view, library, spec.plays);
+    cache.total = all.len();
+    let mut keep: Vec<usize> = if terms.is_empty() {
+        all
     } else {
-        (0..library.len())
+        all.into_iter()
             .filter(|&i| search::matches(&terms, &cache.hay[i]))
             .collect()
     };
@@ -153,6 +183,8 @@ pub fn refresh(cache: &mut Cache, library: &[Track], generation: u64, query: &st
     cache.groups = groups;
     cache.top = top;
     cache.loose = tree.loose;
+    // The tree has the view's order; `resolves` searches `keep` by halves.
+    keep.sort_unstable();
     cache.keep = keep;
     cache.built = Some(Built {
         generation,
@@ -161,6 +193,7 @@ pub fn refresh(cache: &mut Cache, library: &[Track], generation: u64, query: &st
         sort: spec.sort,
         desc: spec.desc,
         roots: spec.roots.to_vec(),
+        plays_gen: spec.used_plays_gen(),
     });
     cache.lines_for = None;
 }
@@ -175,11 +208,10 @@ impl Cache {
         library: &[Track],
         generation: u64,
         query: &str,
-        cfg: &Config,
+        spec: &Spec,
         k: TreeKey,
     ) -> Option<Act> {
-        let spec = Spec::from_cfg(cfg);
-        refresh(self, library, generation, query, &spec);
+        refresh(self, library, generation, query, spec);
         key(self, !query.trim().is_empty(), k)
     }
 }
@@ -284,7 +316,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
         &app.library,
         app.library_gen,
         &app.ui.library_search,
-        &Spec::from_cfg(&app.cfg),
+        &Spec::from_cfg(&app.cfg, &app.play_stats, app.play_stats_gen),
     );
     let searching = !app.ui.library_search.trim().is_empty();
     // The focus first: this panel is drawn before the playlist and must not take its request.
@@ -297,7 +329,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
         vec2(ui.available_width(), STATUS_H),
         egui::Layout::left_to_right(egui::Align::Center),
         |ui| {
-            let total = app.library.len();
+            let total = app.ui.library_cache.total;
             let n = app.ui.library_cache.matches;
             let text = if searching {
                 format!("{n} of {total} shown")
@@ -354,6 +386,8 @@ pub fn show(app: &mut App, ui: &mut Ui) {
         app.scan_progress.is_some(),
         searching,
         app.ui.library_cache.matches,
+        app.cfg.library_view,
+        app.ui.library_cache.total,
     );
     let mut hint_act: Option<HintAct> = None;
     let h = ui.available_height();
@@ -407,6 +441,9 @@ enum Hint {
     NoFolders,
     NoTracks,
     NoMatch,
+    NothingPlayed,
+    AllPlayed,
+    NoDates,
 }
 
 /// The button pressed under a hint.
@@ -417,17 +454,22 @@ enum HintAct {
     ClearSearch,
 }
 
-/// The hint for a library of `tracks` tracks; `None` while the tree, or the first scan, has
-/// something to show.
+/// The hint for `view`, which holds `total` of a library of `tracks` tracks; `None` while the
+/// tree, or the first scan, has something to show.
 fn hint_for(
     tracks: usize,
     folders: bool,
     scanning: bool,
     searching: bool,
     matches: usize,
+    view: LibraryView,
+    total: usize,
 ) -> Option<Hint> {
     if tracks > 0 {
-        return (searching && matches == 0).then_some(Hint::NoMatch);
+        if searching && matches == 0 {
+            return Some(Hint::NoMatch);
+        }
+        return if total == 0 { empty_hint(view) } else { None };
     }
     if scanning {
         None
@@ -435,6 +477,20 @@ fn hint_for(
         Some(Hint::NoTracks)
     } else {
         Some(Hint::NoFolders)
+    }
+}
+
+/// Why `view` holds no track of a library that has some; an old view holds them all.
+fn empty_hint(view: LibraryView) -> Option<Hint> {
+    match view {
+        LibraryView::ArtistAlbum
+        | LibraryView::AlbumList
+        | LibraryView::FolderTree
+        | LibraryView::TrackList
+        | LibraryView::GenreArtistAlbum => None,
+        LibraryView::RecentlyAdded => Some(Hint::NoDates),
+        LibraryView::RecentlyPlayed | LibraryView::MostPlayed => Some(Hint::NothingPlayed),
+        LibraryView::NeverPlayed => Some(Hint::AllPlayed),
     }
 }
 
@@ -456,6 +512,16 @@ fn hint(ui: &mut Ui, which: Hint, theme: &Theme) -> Option<HintAct> {
         Hint::NoMatch => (
             "Nothing matches.",
             &[("Clear search", HintAct::ClearSearch)],
+        ),
+        Hint::NothingPlayed => (
+            "Nothing played yet. A track shows here once half of it, at most 4 minutes, was \
+             heard.",
+            &[],
+        ),
+        Hint::AllPlayed => ("Every track in the library was played.", &[]),
+        Hint::NoDates => (
+            "No track has a known date yet. A rescan adds them.",
+            &[("Rescan", HintAct::Rescan)],
         ),
     };
     let color = Theme::readable(theme.text_dim, theme.bg, Theme::TEXT_CONTRAST);
@@ -1472,7 +1538,7 @@ mod tests {
         ];
         for (query, keep, folder_order) in cases {
             let mut first_labels: Option<Vec<String>> = None;
-            for view in LibraryView::ALL {
+            for &view in &LibraryView::ALL[..5] {
                 refresh(&mut c, &lib, 1, query, &spec(view, &roots));
                 assert_eq!(
                     c.matches,
@@ -1611,7 +1677,8 @@ mod tests {
         assert_eq!(cfg.library_view, LibraryView::FolderTree);
         cfg.library_roots = roots.clone();
         let mut c = Cache::default();
-        refresh(&mut c, &lib, 1, "", &Spec::from_cfg(&cfg));
+        let plays = HashMap::new();
+        refresh(&mut c, &lib, 1, "", &Spec::from_cfg(&cfg, &plays, 0));
         assert_eq!(labels(&mut c, false), ["/m", "/n", "Other"]);
 
         std::fs::write(
@@ -1626,7 +1693,8 @@ mod tests {
         assert!(cfg.library_sort_desc);
         cfg.library_roots = roots;
         let mut c = Cache::default();
-        refresh(&mut c, &lib, 1, "", &Spec::from_cfg(&cfg));
+        let plays = HashMap::new();
+        refresh(&mut c, &lib, 1, "", &Spec::from_cfg(&cfg, &plays, 0));
         assert_eq!(c.shown(), [2, 4, 7, 0, 3, 1, 5, 6]);
     }
 
@@ -2648,11 +2716,30 @@ mod tests {
 
     #[test]
     fn every_empty_tree_has_its_hint() {
-        for bits in 0..32u32 {
+        let views = [
+            (LibraryView::ArtistAlbum, None),
+            (LibraryView::AlbumList, None),
+            (LibraryView::FolderTree, None),
+            (LibraryView::TrackList, None),
+            (LibraryView::GenreArtistAlbum, None),
+            (LibraryView::RecentlyAdded, Some(Hint::NoDates)),
+            (LibraryView::RecentlyPlayed, Some(Hint::NothingPlayed)),
+            (LibraryView::MostPlayed, Some(Hint::NothingPlayed)),
+            (LibraryView::NeverPlayed, Some(Hint::AllPlayed)),
+        ];
+        assert_eq!(views.map(|(view, _)| view), LibraryView::ALL);
+        for (bits, (view, empty)) in (0..64u32).flat_map(|bits| views.map(|v| (bits, v))) {
             let on = |b: u32| bits & (1 << b) != 0;
+            // An old view holds the whole library.
+            let total = match (on(0), empty, on(5)) {
+                (false, ..) | (true, Some(_), false) => 0,
+                _ => 3,
+            };
             let (tracks, matches) = (if on(0) { 3 } else { 0 }, if on(1) { 2 } else { 0 });
             let (searching, scanning, folders) = (on(2), on(3), on(4));
             let want = match (on(0), searching, on(1), scanning, folders) {
+                (true, false, _, _, _) if total == 0 => empty,
+                (true, true, true, _, _) if total == 0 => empty,
                 (true, false, _, _, _) => None,
                 (true, true, true, _, _) => None,
                 (true, true, false, _, _) => Some(Hint::NoMatch),
@@ -2661,10 +2748,10 @@ mod tests {
                 (false, _, _, false, true) => Some(Hint::NoTracks),
             };
             assert_eq!(
-                hint_for(tracks, folders, scanning, searching, matches),
+                hint_for(tracks, folders, scanning, searching, matches, view, total),
                 want,
                 "tracks {tracks} folders {folders} scanning {scanning} searching {searching} \
-                 matches {matches}"
+                 matches {matches} {view:?} total {total}"
             );
         }
     }
@@ -2702,10 +2789,13 @@ mod tests {
         found
     }
 
-    const HINTS: [(Hint, &[&str]); 3] = [
+    const HINTS: [(Hint, &[&str]); 6] = [
         (Hint::NoFolders, &["Add music folder…"]),
         (Hint::NoTracks, &["Rescan", "Music folders…"]),
         (Hint::NoMatch, &["Clear search"]),
+        (Hint::NothingPlayed, &[]),
+        (Hint::AllPlayed, &[]),
+        (Hint::NoDates, &["Rescan"]),
     ];
 
     #[test]
@@ -2767,12 +2857,26 @@ mod tests {
                         // Never scanned: nothing presses Rescan.
                         _ => vec!["/nonexistent/khz-music".into()],
                     },
+                    library_view: match which {
+                        Hint::NothingPlayed => LibraryView::MostPlayed,
+                        Hint::AllPlayed => LibraryView::NeverPlayed,
+                        Hint::NoDates => LibraryView::RecentlyAdded,
+                        _ => LibraryView::default(),
+                    },
                     ..Config::default()
                 };
                 let (mut app, _ports) = App::for_test(cfg, None);
-                if which == Hint::NoMatch {
-                    app.library = long_lib();
-                    app.ui.library_search = "nothing like it".into();
+                match which {
+                    Hint::NoFolders | Hint::NoTracks => {}
+                    Hint::NoMatch => {
+                        app.library = long_lib();
+                        app.ui.library_search = "nothing like it".into();
+                    }
+                    Hint::NothingPlayed | Hint::NoDates => app.library = long_lib(),
+                    Hint::AllPlayed => {
+                        app.library = long_lib();
+                        app.play_stats = played(&app.library);
+                    }
                 }
                 let ctx = egui::Context::default();
                 app.theme.apply(&ctx);
@@ -2782,8 +2886,26 @@ mod tests {
                         show(&mut app, ui);
                     });
                 }
+                let words = match which {
+                    Hint::NoFolders => "No music folders yet.",
+                    Hint::NoTracks => "No tracks found",
+                    Hint::NoMatch => "Nothing matches.",
+                    Hint::NothingPlayed => {
+                        "Nothing played yet. A track shows here once half of it, at most \
+                         4 minutes, was heard."
+                    }
+                    Hint::AllPlayed => "Every track in the library was played.",
+                    Hint::NoDates => "No track has a known date yet. A rescan adds them.",
+                };
+                assert!(
+                    found.iter().any(|f| f.0.starts_with(words)),
+                    "{which:?}: {found:?}"
+                );
+                // The header has a Rescan of its own.
                 for button in buttons {
-                    assert!(found.iter().any(|f| f.0 == *button), "{which:?}: {found:?}");
+                    let below = found.iter().filter(|f| f.0 == *button);
+                    let need = if *button == "Rescan" { 2 } else { 1 };
+                    assert_eq!(below.count(), need, "{which:?}: {found:?}");
                 }
                 // The words of the hint and the buttons are below the status row's separator.
                 let status = found.iter().find(|f| f.0 == "Add all shown");
@@ -2795,6 +2917,280 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    /// One play of each of `tracks`.
+    fn played(tracks: &[Track]) -> HashMap<PathBuf, PlayStat> {
+        let stat = PlayStat {
+            plays: 1,
+            last_played: 1,
+        };
+        tracks.iter().map(|t| (t.path.clone(), stat)).collect()
+    }
+
+    /// `n` tracks, each added later than the one before it, so Recently added has them in
+    /// reverse library order.
+    fn dated(n: i64) -> Vec<Track> {
+        (0..n)
+            .map(|i| Track {
+                added_at: Some(i),
+                title: Some(format!("song{i:03}end")),
+                ..Track::from_path(format!("/m/{i:03}.mp3").into())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_search_looks_inside_the_limited_view() {
+        let lib = dated(201);
+        let newest = spec(LibraryView::RecentlyAdded, &[]);
+        let mut c = Cache::default();
+        refresh(&mut c, &lib, 1, "", &newest);
+        assert_eq!((c.total, c.matches), (200, 200));
+        let ranked: Vec<usize> = (1..201).rev().collect();
+        assert_eq!(c.shown(), ranked);
+
+        // Place 201 is outside the view, place 1 is in it.
+        refresh(&mut c, &lib, 1, "song000end", &newest);
+        assert_eq!((c.total, c.matches), (200, 0));
+        assert!(c.shown().is_empty());
+        refresh(&mut c, &lib, 1, "song200end", &newest);
+        assert_eq!((c.matches, c.shown()), (1, vec![200]));
+
+        refresh(&mut c, &lib, 1, "", &newest);
+        key(&mut c, false, TreeKey::SelectAll);
+        assert!(c.sel.multi(&c));
+        assert_eq!(c.sel.tracks(&c), ranked);
+    }
+
+    #[test]
+    fn only_the_views_of_plays_are_rebuilt_on_a_play() {
+        let lib = dated(3);
+        for view in LibraryView::ALL {
+            let at = |plays_gen| Spec {
+                view,
+                plays_gen,
+                ..Spec::default()
+            };
+            let mut c = Cache::default();
+            let rebuilt = |c: &mut Cache, generation, plays_gen| {
+                c.matches = 999;
+                refresh(c, &lib, generation, "", &at(plays_gen));
+                c.matches != 999
+            };
+            assert!(rebuilt(&mut c, 1, 0), "{view:?}: first build");
+            assert!(!rebuilt(&mut c, 1, 0), "{view:?}: same key");
+            assert_eq!(rebuilt(&mut c, 1, 1), view.uses_plays(), "{view:?}: a play");
+            assert!(rebuilt(&mut c, 2, 1), "{view:?}: new library");
+        }
+    }
+
+    #[test]
+    fn a_key_before_the_panel_is_drawn_acts_on_the_view_of_plays() {
+        let cfg = Config {
+            library_view: LibraryView::NeverPlayed,
+            library_roots: Vec::new(),
+            ..Config::default()
+        };
+        let (mut app, _ports) = App::for_test(cfg, None);
+        app.library = dated(3);
+        app.library_gen += 1;
+        app.play_stats = played(&app.library[..1]);
+        app.play_stats_gen += 1;
+        app.ui.library_focus = true;
+        let ctx = egui::Context::default();
+
+        app.route_key(&ctx, Action::Cursor(Move::First, false));
+        app.route_key(&ctx, Action::PlaySelected);
+        let added: Vec<&PathBuf> = app.playlists[app.active]
+            .tracks
+            .iter()
+            .map(|t| &t.path)
+            .collect();
+        assert_eq!(added, [&app.library[1].path]);
+    }
+
+    fn selected_paths(c: &Cache, lib: &[Track]) -> Vec<PathBuf> {
+        let tracks = c.sel.tracks(c);
+        tracks.into_iter().map(|i| lib[i].path.clone()).collect()
+    }
+
+    fn recent(plays: &HashMap<PathBuf, PlayStat>, plays_gen: u64) -> Spec<'_> {
+        Spec {
+            view: LibraryView::RecentlyPlayed,
+            plays: Some(plays),
+            plays_gen,
+            ..Spec::default()
+        }
+    }
+
+    #[test]
+    fn a_counted_play_keeps_scroll_selection_and_cursor() {
+        let lib = dated(100);
+        let mut plays: HashMap<PathBuf, PlayStat> = lib
+            .iter()
+            .zip(0..)
+            .map(|(t, i)| {
+                let stat = PlayStat {
+                    plays: 1,
+                    last_played: i,
+                };
+                (t.path.clone(), stat)
+            })
+            .collect();
+        let mut rig = TreeRig::new(LibraryView::TrackList, lib.clone());
+        refresh(&mut rig.cache, &lib, 1, "", &recent(&plays, 0));
+        rig.settle();
+        let wheel = |rig: &mut TreeRig| {
+            rig.frame(vec![egui::Event::PointerMoved(pos2(100.0, 100.0))]);
+            rig.frame(vec![egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: vec2(0.0, -200.0),
+                modifiers: egui::Modifiers::NONE,
+                phase: egui::TouchPhase::Move,
+            }]);
+            // The wheel scrolls smoothly: wait until it has stopped.
+            for _ in 0..5 {
+                rig.settle();
+            }
+            rig.cache.view.expect("drawn").0
+        };
+        let offset = wheel(&mut rig);
+        assert!(offset > 0.0);
+        let keys = rig.cache.line_keys(false);
+        rig.cache.sel.set_cursor(&keys, 20, false);
+        rig.cache.sel.set_cursor(&keys, 21, true);
+        let selected = selected_paths(&rig.cache, &lib);
+        assert_eq!(selected.len(), 2);
+        let cursor = rig.cache.sel.cursor().cloned();
+
+        // The last track of the list gets a play and moves to its top.
+        let stat = PlayStat {
+            plays: 2,
+            last_played: 1000,
+        };
+        plays.insert(lib[0].path.clone(), stat);
+        refresh(&mut rig.cache, &lib, 1, "", &recent(&plays, 1));
+        assert_eq!(rig.cache.shown()[0], 0, "rebuilt");
+        rig.settle();
+        assert_eq!(rig.cache.view.expect("drawn").0, offset);
+        assert_eq!(selected_paths(&rig.cache, &lib), selected);
+        assert_eq!(rig.cache.sel.cursor().cloned(), cursor);
+
+        // A new view opens at its top.
+        refresh(
+            &mut rig.cache,
+            &lib,
+            1,
+            "",
+            &spec(LibraryView::TrackList, &[]),
+        );
+        rig.settle();
+        assert!(wheel(&mut rig) > 0.0);
+        let most = Spec {
+            view: LibraryView::MostPlayed,
+            ..recent(&plays, 1)
+        };
+        refresh(&mut rig.cache, &lib, 1, "", &most);
+        assert_eq!(rig.cache.shown().len(), 100);
+        rig.settle();
+        assert_eq!(rig.cache.view.expect("drawn").0, 0.0);
+
+        // An empty new view is not drawn; the old view is then where it was.
+        refresh(
+            &mut rig.cache,
+            &lib,
+            1,
+            "",
+            &spec(LibraryView::TrackList, &[]),
+        );
+        rig.settle();
+        let offset = wheel(&mut rig);
+        assert!(offset > 0.0);
+        refresh(
+            &mut rig.cache,
+            &lib,
+            1,
+            "",
+            &spec(LibraryView::RecentlyPlayed, &[]),
+        );
+        assert!(rig.cache.shown().is_empty());
+        refresh(
+            &mut rig.cache,
+            &lib,
+            1,
+            "",
+            &spec(LibraryView::TrackList, &[]),
+        );
+        rig.settle();
+        assert_eq!(rig.cache.view.expect("drawn").0, offset);
+    }
+
+    #[test]
+    fn a_played_track_leaves_the_selection_of_never_played() {
+        let lib = dated(3);
+        let mut plays = HashMap::new();
+        let mut c = Cache::default();
+        let show = |c: &mut Cache, plays: &HashMap<PathBuf, PlayStat>, plays_gen| {
+            let never = Spec {
+                view: LibraryView::NeverPlayed,
+                plays: Some(plays),
+                plays_gen,
+                ..Spec::default()
+            };
+            refresh(c, &lib, 1, "", &never);
+        };
+        show(&mut c, &plays, 0);
+        key(&mut c, false, TreeKey::SelectAll);
+        assert_eq!(c.sel.tracks(&c), [0, 1, 2]);
+
+        plays = played(&lib[1..2]);
+        show(&mut c, &plays, 1);
+        assert_eq!(c.shown(), [0, 2]);
+        assert_eq!(c.sel.tracks(&c), [0, 2]);
+        assert_eq!(key(&mut c, false, TreeKey::Add), Some(Act::Add(vec![0, 2])));
+        assert!(c.sel.multi(&c));
+
+        plays.clear();
+        show(&mut c, &plays, 2);
+        assert_eq!(c.sel.tracks(&c), [0, 1, 2]);
+
+        // A search stays applied over the rebuild of a play.
+        let searched = |c: &mut Cache, plays: &HashMap<PathBuf, PlayStat>, plays_gen| {
+            let never = Spec {
+                view: LibraryView::NeverPlayed,
+                plays: Some(plays),
+                plays_gen,
+                ..Spec::default()
+            };
+            refresh(c, &lib, 1, "song001end", &never);
+            c.shown()
+        };
+        assert_eq!(searched(&mut c, &plays, 2), [1]);
+        plays = played(&lib[1..2]);
+        assert!(searched(&mut c, &plays, 3).is_empty());
+    }
+
+    #[test]
+    fn the_status_row_counts_what_the_view_holds() {
+        let cfg = Config {
+            library_view: LibraryView::RecentlyPlayed,
+            library_roots: vec!["/nonexistent/khz-music".into()],
+            ..Config::default()
+        };
+        let (mut app, _ports) = App::for_test(cfg, None);
+        app.library = dated(5);
+        app.library_gen += 1;
+        app.play_stats = played(&app.library[..3]);
+        let ctx = egui::Context::default();
+        app.theme.apply(&ctx);
+        for (query, want) in [("", "3 tracks"), ("song001end", "1 of 3 shown")] {
+            app.ui.library_search = query.into();
+            let found = hint_frame(&ctx, vec2(260.0, 400.0), Vec::new(), |ui| {
+                show(&mut app, ui);
+            });
+            assert!(found.iter().any(|f| f.0 == want), "{want}: {found:?}");
         }
     }
 }
