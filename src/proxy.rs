@@ -38,7 +38,7 @@ pub fn child_env() -> Vec<(&'static str, String)> {
         env.retain(|(name, _)| *name != "no_proxy");
     }
     if let Some((_, url)) = env.first() {
-        tracing::info!("downloads use the proxy of the desktop settings: {url}");
+        tracing::info!("yt-dlp gets the proxy of the desktop settings: {url}");
     }
     env
 }
@@ -81,7 +81,8 @@ fn parse(out: &str) -> Vec<(&'static str, String)> {
     if env.is_empty() {
         return env;
     }
-    // `['a', 'b']`, or `@as []` when empty.
+    // `['a', 'b']`, or `@as []` when empty. `no_proxy` knows domain suffixes and no `*`; an address
+    // range is passed as it is, and a program that cannot read it uses the proxy there.
     let hosts = value(ROOT, "ignore-hosts")
         .and_then(|v| v.split_once('['))
         .and_then(|(_, v)| v.split_once(']'))
@@ -89,6 +90,11 @@ fn parse(out: &str) -> Vec<(&'static str, String)> {
     let hosts: Vec<&str> = hosts
         .split(',')
         .map(|h| unquoted(h.trim()))
+        .map(|h| {
+            h.strip_prefix('*')
+                .filter(|h| h.starts_with('.'))
+                .unwrap_or(h)
+        })
         .filter(|h| !h.is_empty())
         .collect();
     if !hosts.is_empty() {
@@ -163,6 +169,18 @@ mod tests {
         assert_eq!(parse(&out), pairs(&[("http_proxy", "http://h:8080")]));
         let out = settings("manual", ("h", 70000), ("h", 443), "@as []");
         assert_eq!(parse(&out), pairs(&[("https_proxy", "http://h:443")]));
+    }
+
+    #[test]
+    fn ignored_wildcard_domain_becomes_a_suffix() {
+        let out = settings("manual", ("h", 1), ("", 0), "['*.example.org', '*', 'a.b']");
+        assert_eq!(
+            parse(&out),
+            pairs(&[
+                ("http_proxy", "http://h:1"),
+                ("no_proxy", ".example.org,*,a.b"),
+            ])
+        );
     }
 
     #[test]
