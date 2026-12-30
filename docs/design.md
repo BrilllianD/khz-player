@@ -37,6 +37,7 @@ src/
   app/ui_state.rs    `UiState`, `Modals`: per-frame UI state and modal open flags
   job.rs             shared background job: named thread, event channel, cancel, `Poll::Lost`
   download.rs        yt-dlp argv, `KHZ|` line parser, process-group cancel, per-job temp dir, tool probe
+  proxy.rs           proxy variables for yt-dlp from the GNOME settings, through `gsettings`
   dialog.rs          portal file and folder dialogs on their own thread
   video/mod.rs       VideoPlayer API, VideoEvent
   video/events.rs    pure mpv event mapping, window keys, volume and device mapping

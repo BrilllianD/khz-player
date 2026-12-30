@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Downloads work behind a proxy when the player is started from a launcher: without proxy
+  variables in its environment, it gives yt-dlp the HTTP proxy of the GNOME settings
+  (`org.gnome.system.proxy`, mode "manual"). A proxy in the yt-dlp config still wins.
+
 ## 0.9.0 — 2026-12-30
 
 - "Edit tags…", in the menu of several selected library rows or of a group, changes the artist,

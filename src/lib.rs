@@ -14,6 +14,7 @@ mod loudness;
 mod m3u;
 mod mpris;
 mod playlist;
+mod proxy;
 mod shortcuts;
 mod theme;
 mod theme_watch;

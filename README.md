@@ -294,6 +294,10 @@ unchecked, only the audio is downloaded, in the site's own codec (no transcode).
   passes the options it reads progress from, so a config cannot break it, but options that
   write extra files (`-k`/`--keep-video`, `--write-info-json`, `--write-thumbnail`,
   `--write-subs`) leave those files in the download folder.
+- Proxy: `--proxy` in your yt-dlp config wins, then the variables `http_proxy`, `https_proxy` and
+  `all_proxy` of the player, then the GNOME settings (`org.gnome.system.proxy`, mode "manual", HTTP
+  and HTTPS proxy without a login). They are read again at every download, so Retry is enough after
+  a change. A proxy script (PAC) and a SOCKS-only setting are not used.
 
 ## Files
 

@@ -825,7 +825,12 @@ fn retry_busy<T>(mut make: impl FnMut() -> std::io::Result<T>) -> std::io::Resul
     }
 }
 
-fn spawn_child(tools: &Tools, args: &[OsString]) -> std::io::Result<std::process::Child> {
+/// `env` is added to the inherited environment.
+fn spawn_child(
+    tools: &Tools,
+    args: &[OsString],
+    env: &[(&'static str, String)],
+) -> std::io::Result<std::process::Child> {
     retry_busy(|| {
         Command::new(&tools.ytdlp)
             .args(args)
@@ -833,6 +838,7 @@ fn spawn_child(tools: &Tools, args: &[OsString]) -> std::io::Result<std::process
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .env("PYTHONUNBUFFERED", "1")
+            .envs(env.iter().map(|(k, v)| (k, v)))
             .process_group(0)
             .spawn()
     })
@@ -910,7 +916,9 @@ fn run(
     if let Err(e) = std::fs::create_dir_all(&req.dest) {
         return DownloadEvent::Failed(format!("cannot create {}: {e}", req.dest.display()));
     }
-    let mut child = match spawn_child(tools, &build_args(req, job_dir)) {
+    // Variables and not `--proxy`: a proxy in the user's yt-dlp config wins over them.
+    let env = crate::proxy::child_env();
+    let mut child = match spawn_child(tools, &build_args(req, job_dir), &env) {
         Ok(c) => c,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             return DownloadEvent::Failed(format!("yt-dlp not found: {}", tools.ytdlp.display()));
@@ -2352,6 +2360,19 @@ exit 0"#,
             assert!(has_file(&evs, p), "{p:?} missing from {evs:?}");
         }
         assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn child_gets_the_proxy_variables() {
+        let base = tdir("proxy-env");
+        let script = fake(&base, "yt-dlp", r#"echo "$https_proxy $no_proxy""#);
+        let env = [
+            ("https_proxy", "http://h:1".to_string()),
+            ("no_proxy", "localhost".to_string()),
+        ];
+        let child = spawn_child(&tools(script), &[], &env).unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert_eq!(out.stdout, b"http://h:1 localhost\n");
     }
 
     #[test]

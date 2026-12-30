@@ -37,7 +37,7 @@ const FC_MATCH_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Why `run_with_timeout` did not return stdout.
 #[derive(Debug)]
-enum RunError {
+pub(crate) enum RunError {
     /// The process could not be started, for example a missing binary.
     Spawn(String),
     /// The process ran past the limit and was killed.
@@ -60,7 +60,7 @@ impl std::fmt::Display for RunError {
 ///
 /// A thread drains stdout while the child runs, so output larger than the pipe buffer does not
 /// block the child (sorted `fc-match` output can reach that size).
-fn run_with_timeout(mut cmd: Command, limit: Duration) -> Result<Vec<u8>, RunError> {
+pub(crate) fn run_with_timeout(mut cmd: Command, limit: Duration) -> Result<Vec<u8>, RunError> {
     let mut child = cmd
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
