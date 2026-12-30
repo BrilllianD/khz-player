@@ -6,3 +6,7 @@ Taken into 0.9.0, before 261: the watcher reports every file the tag editor writ
 
 Slice 5 of 0.9.0, task 2 of ~/.claude/plans/khz-0.9.0/slice-5.md
 
+## 2026-12-30T08:40:11Z — Bronnikov Aleksandr
+
+The selection follows the tracks by path over a reload; groups that are gone leave it (a31a359, f8b77d5).
+

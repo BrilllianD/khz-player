@@ -1,11 +1,12 @@
-status: doing
+status: done
 tags:
 - library
 assignee: Bronnikov Aleksandr
 created: 2026-12-30T02:19:38Z
-updated: 2026-12-30T07:47:15Z
+updated: 2026-12-30T08:40:11Z
 attachments: []
 links: []
 related:
 - '248'
 type: bug
+closed: 2026-12-30T08:40:11Z
