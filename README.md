@@ -62,7 +62,7 @@ video files play as audio there and Settings > Playback says video is unavailabl
 source (or use a distribution package) for the video window.
 
 ```sh
-v=0.8.0
+v=0.9.0
 curl -LO https://github.com/BrilllianD/khz-player/releases/download/v$v/khz-player-$v-x86_64-linux.tar.gz
 curl -LO https://github.com/BrilllianD/khz-player/releases/download/v$v/khz-player-$v-x86_64-linux.tar.gz.sha256
 sha256sum -c khz-player-$v-x86_64-linux.tar.gz.sha256

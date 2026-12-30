@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.9.0 — 2026-12-30
+
 - "Edit tags…", in the menu of several selected library rows or of a group, changes the artist,
   album, album artist, year and genre of all those files at once. Only the ticked fields are
   written, after a confirmation; a ticked empty field is removed from the files. The report names
