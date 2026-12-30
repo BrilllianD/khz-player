@@ -18,6 +18,7 @@ use crate::library::adder::{self, AddEvent};
 use crate::library::scanner::{self, ScanEvent, ScanRequest};
 use crate::library::{Meta, PlayStat, Track, db, tags};
 use crate::library_watch::{self, LibraryWatcher, Limit, WatchEvent};
+use crate::loudness::LoudnessEvent;
 use crate::mpris::{self, Caps, Mpris, MprisAction, MprisUpdate};
 use crate::playlist::{Playlist, Removed};
 use crate::shortcuts::{self, Action};
@@ -100,6 +101,32 @@ pub struct JumpState {
 impl JumpState {
     pub fn invalidate(&mut self) {
         self.hits_key = None;
+    }
+}
+
+/// The loudness measurement that runs.
+pub(crate) struct Measuring {
+    job: Job<LoudnessEvent>,
+    /// Files finished, out of those the run measures.
+    pub(crate) progress: (usize, usize),
+    /// Cancel was asked and the job has not ended yet.
+    pub(crate) cancelling: bool,
+}
+
+impl Measuring {
+    fn new(job: Job<LoudnessEvent>) -> Self {
+        Self {
+            job,
+            progress: (0, 0),
+            cancelling: false,
+        }
+    }
+
+    /// One with no thread; the test sends its events.
+    #[cfg(test)]
+    pub(crate) fn fake() -> (crossbeam_channel::Sender<LoudnessEvent>, Self) {
+        let (tx, job) = crate::job::fake();
+        (tx, Self::new(job))
     }
 }
 
@@ -194,6 +221,7 @@ pub struct App {
     pub play_stats_gen: u64,
     listening: stats::Listening,
     scan: Option<Job<ScanEvent>>,
+    pub(crate) loudness: Option<Measuring>,
     /// The library database the jobs open; tests point it at their own file.
     pub(crate) db_path: PathBuf,
     /// The one scan that waits for the running one.
@@ -450,6 +478,7 @@ impl App {
             play_stats_gen: 0,
             listening: Default::default(),
             scan: None,
+            loudness: None,
             db_path: db::default_path(),
             scan_queued: None,
             scan_quiet: false,
@@ -672,6 +701,29 @@ impl App {
         match self.cfg.last_position_ms {
             Some(ms) => self.t_resume(path, Duration::from_millis(ms), gain),
             None => self.t_load(path, false, gain),
+        }
+    }
+
+    /// Whether there is a library to measure and a database to keep the result in.
+    pub(crate) fn can_measure(&self) -> bool {
+        self.db.is_some() && !self.library.is_empty()
+    }
+
+    /// Measures the loudness of the library on a job; no effect while one runs.
+    pub fn start_loudness(&mut self) {
+        if self.loudness.is_some() || !self.can_measure() {
+            return;
+        }
+        let tracks = self.library.clone();
+        let job = crate::loudness::start(tracks, self.db_path.clone(), self.ctx.clone());
+        self.loudness = Some(Measuring::new(job));
+    }
+
+    /// Ends the running measurement; what it has stored stays.
+    pub fn cancel_loudness(&mut self) {
+        if let Some(run) = &mut self.loudness {
+            run.job.cancel();
+            run.cancelling = true;
         }
     }
 
@@ -1303,6 +1355,8 @@ impl eframe::App for App {
         self.follow_default_sink();
         self.handle_sleep(now);
         self.handle_scan_events();
+        // Before the downloads, whose turn starts the reload that a measurement asks for.
+        self.handle_loudness_events();
         self.handle_add_events();
         self.handle_dead_events();
         self.handle_download_events();
@@ -1359,6 +1413,8 @@ impl eframe::App for App {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.cancel_running_download();
+        // Not waited for: each stored row is complete.
+        self.cancel_loudness();
         self.save_now();
         self.kill_running_probes();
         self.wait_running_download(crate::download::QUIT_WAIT);

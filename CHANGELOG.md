@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- "Measure loudness", in the library panel and in Settings, Library, computes ReplayGain for
+  library tracks without ReplayGain tags, track and album. The gain is kept in the library and the
+  files are not changed; tags win. The next run takes what a cancelled one left. The gain for
+  untagged tracks now applies only to tracks with neither tags nor a measured gain.
 - **Breaking:** the library database moves to schema 9 at the first start. 0.8 refuses the
   upgraded database. To be able to go back, copy `library.db`, and `library.db-wal` if there
   is one, before the update, while the player is closed (README, Files).

@@ -2,6 +2,7 @@ use super::playlists::{ScanAsk, keep_length, refresh_entries};
 use super::*;
 use crate::audio::OutputNotice;
 use crate::library::art;
+use crate::loudness::LoudnessReport;
 use crate::playlist::Repeat;
 use transport::Backend;
 
@@ -597,14 +598,70 @@ impl App {
         }
     }
 
-    /// Replaces playlist entries' metadata with fresh library data after a scan.
+    pub(super) fn handle_loudness_events(&mut self) {
+        let Some(run) = &mut self.loudness else {
+            return;
+        };
+        for item in run.job.poll() {
+            match item {
+                Poll::Event(LoudnessEvent::Progress { done, total }) => {
+                    if let Some(run) = &mut self.loudness {
+                        run.progress = (done, total);
+                    }
+                }
+                Poll::Event(LoudnessEvent::Done(report)) => {
+                    self.loudness = None;
+                    self.end_loudness(report);
+                }
+                Poll::Lost => {
+                    self.loudness = None;
+                    self.toast("Measuring loudness stopped unexpectedly");
+                    // Rows may have been stored before.
+                    self.owe_reload();
+                }
+            }
+        }
+    }
+
+    /// Tells what a measurement did, and has the library reloaded when it stored a value.
+    fn end_loudness(&mut self, report: LoudnessReport) {
+        let LoudnessReport {
+            measured,
+            failed,
+            cancelled,
+            error,
+        } = report;
+        if measured > 0 {
+            self.owe_reload();
+        }
+        let s = if measured == 1 { "" } else { "s" };
+        let failures = match failed.len() {
+            0 => String::new(),
+            n => format!(", {n} failed (see the log)"),
+        };
+        if let Some(e) = error {
+            self.toast(format!("Measuring loudness failed: {e}"));
+        } else if cancelled {
+            self.notice(format!(
+                "Measuring cancelled: {measured} track{s} measured{failures}"
+            ));
+        } else if measured == 0 && failed.is_empty() {
+            self.notice("Nothing to measure: every track has a gain or was measured before");
+        } else {
+            self.notice(format!("Loudness measured: {measured} track{s}{failures}"));
+        }
+    }
+
+    /// Replaces playlist entries' metadata with fresh library data after a scan or a reload.
     pub(super) fn refresh_playlist_metadata(&mut self) {
+        // The library has an older row than the entry for a file that is still to be written.
+        let unwritten = self.dl.unwritten();
         let now = self.now.as_ref().map(|n| n.path.clone());
         let mut r = refresh_entries(
             &mut self.playlists,
-            now.as_deref(),
+            now.as_deref().filter(|p| !unwritten.contains(p)),
             &self.library,
-            |old, new| old != new,
+            |old, new| old != new && !unwritten.contains(old.path.as_path()),
         );
         // A playing track that stays as it is must not be published at every scan.
         if let Some(old) = &self.now_track {
@@ -2323,6 +2380,159 @@ mod tests {
             app.handle_scan_events();
             std::thread::sleep(Duration::from_millis(1));
         }
+    }
+
+    #[test]
+    fn the_end_of_a_measurement_is_told_and_stored_values_are_reloaded() {
+        use crate::app::Measuring;
+        use crate::loudness::{LoudnessEvent, LoudnessReport};
+
+        let report = |measured, failed: usize| LoudnessReport {
+            measured,
+            failed: vec![("/m/a".into(), "gone".into()); failed],
+            ..Default::default()
+        };
+        let cancelled = |measured, failed| LoudnessReport {
+            cancelled: true,
+            ..report(measured, failed)
+        };
+        let broken = |measured| LoudnessReport {
+            error: Some("disk full".into()),
+            ..report(measured, 0)
+        };
+        let nothing = "Nothing to measure: every track has a gain or was measured before";
+        // (the report, or none for a lost job; the message; a failure; a reload)
+        let cases = [
+            (
+                Some(report(12, 0)),
+                "Loudness measured: 12 tracks",
+                false,
+                true,
+            ),
+            (
+                Some(report(1, 2)),
+                "Loudness measured: 1 track, 2 failed (see the log)",
+                false,
+                true,
+            ),
+            (
+                Some(report(0, 2)),
+                "Loudness measured: 0 tracks, 2 failed (see the log)",
+                false,
+                false,
+            ),
+            (Some(report(0, 0)), nothing, false, false),
+            (
+                Some(cancelled(12, 0)),
+                "Measuring cancelled: 12 tracks measured",
+                false,
+                true,
+            ),
+            (
+                Some(cancelled(0, 1)),
+                "Measuring cancelled: 0 tracks measured, 1 failed (see the log)",
+                false,
+                false,
+            ),
+            (
+                Some(broken(3)),
+                "Measuring loudness failed: disk full",
+                true,
+                true,
+            ),
+            (
+                Some(broken(0)),
+                "Measuring loudness failed: disk full",
+                true,
+                false,
+            ),
+            (None, "Measuring loudness stopped unexpectedly", true, true),
+        ];
+        for (report, message, failure, reload) in cases {
+            let db = db::open_memory().unwrap();
+            let (mut app, _ports) = App::for_test(Config::default(), Some(db));
+            let (tx, run) = Measuring::fake();
+            app.loudness = Some(run);
+            tx.send(LoudnessEvent::Progress { done: 3, total: 12 })
+                .unwrap();
+            app.handle_loudness_events();
+            assert_eq!(app.loudness.as_ref().unwrap().progress, (3, 12));
+            match report {
+                Some(report) => tx.send(LoudnessEvent::Done(report)).unwrap(),
+                None => drop(tx),
+            }
+            app.handle_loudness_events();
+            assert!(app.loudness.is_none(), "{message}");
+            let toasts: Vec<_> = app
+                .ui
+                .toasts
+                .iter()
+                .map(|t| (t.0.as_str(), t.2 == Severity::Failure))
+                .collect();
+            assert_eq!(toasts, [(message, failure)]);
+            app.handle_download_events();
+            assert_eq!(
+                app.dl.upserts_started.len(),
+                usize::from(reload),
+                "{message}"
+            );
+        }
+    }
+
+    #[test]
+    fn one_measurement_runs_at_a_time() {
+        let dir = test_dir("loudness-one");
+        let track = Track {
+            path: dir.join("gone.wav"),
+            ..Default::default()
+        };
+        let pump = |app: &mut App| {
+            let start = Instant::now();
+            while app.loudness.is_some() {
+                assert!(start.elapsed() < Duration::from_secs(10), "it hangs");
+                app.handle_loudness_events();
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+
+        // Without a database, and with an empty library, there is nothing to start.
+        for (database, tracks) in [(false, vec![track.clone()]), (true, Vec::new())] {
+            let db = database.then(|| db::open_memory().unwrap());
+            let (mut app, _ports) = App::for_test(Config::default(), db);
+            app.db_path = dir.join("library.db");
+            app.library = tracks;
+            assert!(!app.can_measure(), "database {database}");
+            app.start_loudness();
+            assert!(app.loudness.is_none(), "database {database}");
+        }
+
+        let cfg = Config {
+            library_roots: vec![dir.clone()],
+            ..Config::default()
+        };
+        let (mut app, _ports) = App::for_test(cfg, Some(db::open_memory().unwrap()));
+        app.db_path = dir.join("library.db");
+        app.library = vec![track];
+        app.start_loudness();
+        app.cancel_loudness();
+        app.start_loudness();
+        assert!(app.loudness.as_ref().unwrap().cancelling, "a second job");
+        pump(&mut app);
+        app.start_loudness();
+        assert!(!app.loudness.as_ref().unwrap().cancelling);
+        pump(&mut app);
+
+        // A scan and a change of the music folders leave it alone, and it them.
+        let (tx, run) = crate::app::Measuring::fake();
+        app.loudness = Some(run);
+        app.rescan();
+        app.update_cfg(|c| c.library_roots.clear());
+        assert!(app.scan.is_some() && app.loudness.is_some());
+        assert!(app.wait_for_scan());
+
+        eframe::App::on_exit(&mut app, None);
+        assert!(app.loudness.as_ref().unwrap().cancelling);
+        drop(tx);
     }
 
     #[test]

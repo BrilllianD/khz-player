@@ -354,6 +354,20 @@ fn library(app: &mut App, ui: &mut egui::Ui) {
                 reread = true;
             }
         });
+        row(ui, "Loudness", |ui| match &app.loudness {
+            Some(run) => {
+                let (done, total) = run.progress;
+                let cancelling = run.cancelling;
+                ui.label(format!("Measuring {done}/{total}"));
+                if ui
+                    .add_enabled(!cancelling, egui::Button::new("Cancel"))
+                    .clicked()
+                {
+                    app.cancel_loudness();
+                }
+            }
+            None => super::library_panel::measure_button(app, ui),
+        });
         row(ui, "Covers", |ui| {
             if ui.button("Clear cover cache").clicked() {
                 clear_covers = true;
@@ -1094,6 +1108,43 @@ mod tests {
             assert_eq!(app.cfg.watch_library, on);
             assert_eq!(app.watching(), (on, on), "watcher, start scan");
         }
+    }
+
+    #[test]
+    fn the_library_section_starts_and_cancels_a_measurement() {
+        let dir = crate::config::test_dir("settings-measure");
+        let db = crate::library::db::open_memory().unwrap();
+        let (mut app, _ports) = App::for_test(crate::config::Config::default(), Some(db));
+        app.db_path = dir.join("library.db");
+        let ctx = ctx();
+        app.ui.modals.settings_open = true;
+        ctx.data_mut(|d| d.insert_temp(Id::new("settings-section"), Section::Library));
+        for _ in 0..4 {
+            settings_frame(&mut app, &ctx, SCREEN, Vec::new());
+        }
+        let button = |app: &mut App, text: &str| {
+            let found = settings_frame(app, &ctx, SCREEN, Vec::new());
+            on_row(&found, "Loudness", text).center()
+        };
+
+        // Off with an empty library.
+        let at = button(&mut app, "Measure loudness");
+        click(&mut app, &ctx, at);
+        assert!(app.loudness.is_none());
+
+        app.library = vec![crate::library::Track {
+            path: dir.join("gone.wav"),
+            ..Default::default()
+        }];
+        settings_frame(&mut app, &ctx, SCREEN, Vec::new());
+        click(&mut app, &ctx, at);
+        assert!(app.loudness.is_some());
+        settings_frame(&mut app, &ctx, SCREEN, Vec::new());
+        let at = button(&mut app, "Cancel");
+        let found = settings_frame(&mut app, &ctx, SCREEN, Vec::new());
+        on_row(&found, "Loudness", "Measuring 0/0");
+        click(&mut app, &ctx, at);
+        assert!(app.loudness.as_ref().unwrap().cancelling);
     }
 
     #[test]

@@ -17,7 +17,13 @@ A Winamp-classic style music player for Linux, written in Rust.
   (Opus, AAC), or keep the video as `.mp4`; finished files join the library and the playlist.
 - Video files play in a separate mpv window (Alt+V raises it); their sound goes through mpv, so
   EQ, ReplayGain, balance, spectrum and gapless do not apply to them.
-- ReplayGain (track, album or auto) with preamp and a gain for untagged tracks; peaks are never clipped (a track without a peak tag is never boosted above unity).
+- ReplayGain (track, album or auto) with preamp; peaks are never clipped (a track without a
+  peak value is never boosted above unity). "Measure loudness", in the library panel and in
+  Settings > Library, computes the gain of library tracks that have no ReplayGain tags and keeps
+  it in the library; the files are not changed. Tags win over a measured gain, and the gain for
+  untagged tracks is for tracks with neither. The next run takes what a cancelled one left. The
+  playing track keeps its level until it is loaded again. A library panel that is too narrow does
+  not have the button.
 - Output device choice (Settings, Audio): any PulseAudio sink, or the system default.
   A named device keeps the sound when the system default changes. A mixer move can be undone if its target
   becomes the default within half a second before or after the move. In tests on one busy computer
@@ -278,7 +284,7 @@ unchecked, only the audio is downloaded, in the site's own codec (no transcode).
 | --- | --- |
 | `~/.config/khz-player/config.toml` | Settings, window state, last track and position |
 | `~/.config/khz-player/eq_presets.toml` | Your equalizer presets |
-| `~/.local/share/khz-player/library.db` | Library, playlists, per-track AUTO presets, play counts |
+| `~/.local/share/khz-player/library.db` | Library, playlists, per-track AUTO presets, play counts, measured loudness |
 | `~/.cache/khz-player/art` | Embedded cover cache (Settings > Library > Clear cover cache) |
 
 A play is counted once half of the track, at most 4 minutes, was heard. Skipped parts, a
@@ -343,7 +349,7 @@ Useful keys in `config.toml`:
   player's own engine).
 
 `Ctrl+P` (or the gear in the title bar) opens the settings window. It has five
-sections: Library (library folders, watch folders, rescan, re-read all tags, clear cover cache), Playback (speed, speed mode, gapless, sleep timer, "Play video in a separate window", "Notify on track change"), Audio (ReplayGain, output device), Appearance (theme,
+sections: Library (library folders, watch folders, rescan, re-read all tags, measure loudness, clear cover cache), Playback (speed, speed mode, gapless, sleep timer, "Play video in a separate window", "Notify on track change"), Audio (ReplayGain, output device), Appearance (theme,
 animation frame rate, remaining-time display, show cover, visualization, interface scale, double size, font file)
 and Downloads (folder, keep video default, highest resolution, whole playlists, tool versions).
 

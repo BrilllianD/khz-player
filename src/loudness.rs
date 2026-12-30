@@ -1,7 +1,5 @@
 //! Job that decodes whole library files and stores what it measures. It only reads the files.
 
-#![cfg_attr(not(test), expect(dead_code, reason = "used from Task 3"))]
-
 use std::collections::HashMap;
 use std::fs::File;
 use std::os::unix::fs::MetadataExt;

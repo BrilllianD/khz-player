@@ -273,8 +273,15 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                 .monospace()
                 .color(theme.text_bright),
         );
-        // The view box gets what Rescan leaves.
-        let room = ui.available_width() - rescan_width(ui) - ui.spacing().item_spacing.x;
+        // The view box gets what the buttons leave. "Measure loudness" is there only when the
+        // box keeps its width beside both.
+        let gap = ui.spacing().item_spacing.x;
+        let mut room = ui.available_width() - button_width(ui, "Rescan") - gap;
+        let beside = room - button_width(ui, MEASURE) - gap;
+        let measure = beside >= ui.spacing().combo_width;
+        if measure {
+            room = beside;
+        }
         if let Some(v) = view_combo(ui, app.cfg.library_view, room) {
             new_view = Some(v);
         }
@@ -286,6 +293,9 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                 .clicked()
             {
                 app.rescan();
+            }
+            if measure {
+                measure_button(app, ui);
             }
         });
     });
@@ -303,6 +313,26 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                 .text(format!("Scanning {done}/{total}"))
                 .desired_height(14.0),
         );
+    }
+    if let Some(run) = &app.loudness {
+        let (done, total) = run.progress;
+        let cancelling = run.cancelling;
+        let mut cancel = false;
+        ui.horizontal(|ui| {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                cancel = ui
+                    .add_enabled(!cancelling, egui::Button::new("Cancel"))
+                    .clicked();
+                ui.add(
+                    egui::ProgressBar::new(done as f32 / total.max(1) as f32)
+                        .text(format!("Measuring {done}/{total}"))
+                        .desired_height(14.0),
+                );
+            });
+        });
+        if cancel {
+            app.cancel_loudness();
+        }
     }
     let resp = ui.add(
         egui::TextEdit::singleline(&mut app.ui.library_search)
@@ -570,9 +600,26 @@ fn view_combo(ui: &mut Ui, current: LibraryView, room: f32) -> Option<LibraryVie
     picked
 }
 
-/// The width the header's Rescan button takes.
-fn rescan_width(ui: &Ui) -> f32 {
-    let text = egui::WidgetText::from("Rescan").into_galley(
+const MEASURE: &str = "Measure loudness";
+
+/// The button that starts a measurement, here and in Settings.
+pub(super) fn measure_button(app: &mut App, ui: &mut Ui) {
+    let on = app.loudness.is_none() && app.can_measure();
+    if ui
+        .add_enabled(on, egui::Button::new(MEASURE))
+        .on_hover_text(
+            "Measures library tracks without ReplayGain tags and keeps the gain in the library. \
+             The files are not changed.",
+        )
+        .clicked()
+    {
+        app.start_loudness();
+    }
+}
+
+/// The width a header button labelled `label` takes.
+fn button_width(ui: &Ui, label: &str) -> f32 {
+    let text = egui::WidgetText::from(label).into_galley(
         ui,
         Some(egui::TextWrapMode::Extend),
         f32::INFINITY,
@@ -2948,18 +2995,21 @@ mod tests {
         elided: bool,
         arrow: Rect,
         rescan: Rect,
+        measure: Option<Rect>,
+        cancel: Option<Rect>,
+        measuring: Option<Rect>,
     }
 
     fn header(shapes: &[egui::epaint::ClippedShape], label: &str) -> Header {
-        let text = |want: &str| {
-            let found = shapes.iter().find_map(|c| match &c.shape {
+        let find = |want: &str| {
+            shapes.iter().find_map(|c| match &c.shape {
                 egui::Shape::Text(t) if t.galley.text() == want => {
                     Some((t.visual_bounding_rect(), t.galley.elided))
                 }
                 _ => None,
-            });
-            found.unwrap_or_else(|| panic!("no text {want}"))
+            })
         };
+        let text = |want: &str| find(want).unwrap_or_else(|| panic!("no text {want}"));
         // The frame of the button that holds `inner`.
         let frame = |inner: Rect| {
             let found = shapes.iter().filter_map(|c| match &c.shape {
@@ -2984,6 +3034,9 @@ mod tests {
             elided,
             arrow: arrow.expect("the arrow of the box"),
             rescan: frame(text("Rescan").0),
+            measure: find(MEASURE).map(|t| frame(t.0)),
+            cancel: find("Cancel").map(|t| frame(t.0)),
+            measuring: find("Measuring 1/2").map(|t| t.0),
         }
     }
 
@@ -3027,10 +3080,19 @@ mod tests {
     fn the_header_fits_the_narrowest_panel_in_every_view() {
         let width = crate::ui::LIBRARY_MIN_W;
         for view in LibraryView::ALL {
-            for scanning in [false, true] {
+            for (scanning, measuring) in
+                [(false, false), (true, false), (false, true), (true, true)]
+            {
                 for text in [0.75, 1.0, 1.2, 1.4] {
-                    let what = format!("{view:?}, scanning {scanning}, text {text}");
+                    let what = format!(
+                        "{view:?}, scanning {scanning}, measuring {measuring}, text {text}"
+                    );
                     let (mut app, ctx) = header_app(view, scanning, text);
+                    let run = measuring.then(crate::app::Measuring::fake);
+                    app.loudness = run.map(|(_, mut run)| {
+                        run.progress = (1, 2);
+                        run
+                    });
                     let mut shapes = Vec::new();
                     for _ in 0..3 {
                         shapes = panel_frame(&ctx, width, &mut app, Vec::new());
@@ -3067,8 +3129,83 @@ mod tests {
                         h.text,
                         h.arrow
                     );
+                    assert_eq!(h.measure, None, "{what}");
+                    assert_eq!(h.cancel.is_some(), measuring, "{what}");
+                    if let (Some(cancel), Some(label)) = (h.cancel, h.measuring) {
+                        assert!(panel.contains_rect(cancel), "{what}: {cancel:?}");
+                        assert!(panel.contains_rect(label), "{what}: {label:?}");
+                        assert!(
+                            label.right() <= cancel.left(),
+                            "{what}: {label:?} {cancel:?}"
+                        );
+                        assert!(h.combo.bottom() <= cancel.top(), "{what}: {cancel:?}");
+                    }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn the_default_panel_starts_and_cancels_a_measurement() {
+        let width = crate::ui::LIBRARY_W;
+        let dir = crate::config::test_dir("panel-measure");
+        // At the larger size the longest view names are cut to make room for the buttons.
+        for (view, text) in LibraryView::ALL
+            .into_iter()
+            .flat_map(|v| [(v, 1.0), (v, 1.2)])
+        {
+            let what = format!("{view:?}, text {text}");
+            let cfg = Config {
+                library_view: view,
+                library_roots: vec![dir.clone()],
+                ..Config::default()
+            };
+            let db = crate::library::db::open_memory().unwrap();
+            let (mut app, _ports) = App::for_test(cfg, Some(db));
+            app.db_path = dir.join("library.db");
+            app.library = vec![track("Alpha", "A", 1, "one")];
+            let ctx = egui::Context::default();
+            app.theme.apply(&ctx);
+            ctx.all_styles_mut(|s| s.text_styles.values_mut().for_each(|f| f.size *= text));
+            let draw = |app: &mut App, events| panel_frame(&ctx, width, app, events);
+            let click = |app: &mut App, at: egui::Pos2| {
+                for pressed in [true, false] {
+                    let events = vec![
+                        egui::Event::PointerMoved(at),
+                        egui::Event::PointerButton {
+                            pos: at,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ];
+                    draw(app, events);
+                }
+            };
+            let settle = |app: &mut App| {
+                draw(app, Vec::new());
+                draw(app, Vec::new());
+                header(&draw(app, Vec::new()), view.label())
+            };
+            let h = settle(&mut app);
+            let measure = h.measure.expect("the button");
+            let panel = Rect::from_min_size(egui::Pos2::ZERO, vec2(width, 400.0));
+            for (left, right) in [
+                (h.heading, h.combo),
+                (h.combo, measure),
+                (measure, h.rescan),
+            ] {
+                assert!(left.right() <= right.left(), "{what}: {left:?} {right:?}");
+            }
+            assert!(panel.contains_rect(h.rescan), "{what}");
+
+            click(&mut app, measure.center());
+            assert!(app.loudness.is_some(), "{what}");
+            let h = settle(&mut app);
+            let cancel = h.cancel.expect("Cancel");
+            assert!(panel.contains_rect(cancel), "{what}: {cancel:?}");
+            click(&mut app, cancel.center());
+            assert!(app.loudness.as_ref().unwrap().cancelling, "{what}");
         }
     }
 

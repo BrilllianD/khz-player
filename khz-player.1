@@ -220,6 +220,12 @@ once half of the track, at most 4 minutes, was heard.
 The library views use them.
 Skipped passages and pauses do not count, and a track on repeat counts once for the whole run.
 Counts follow the file's path: a moved or renamed file starts at zero.
+.br
+It also keeps what
+.B Measure loudness
+(library panel; Settings, Library) computes for tracks without ReplayGain tags.
+The files are not changed, and tags win over a measured gain.
+The next run takes what a cancelled one left.
 .TP
 .I \%~/.cache/khz\-player/art/
 Cover art cache.

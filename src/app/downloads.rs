@@ -329,6 +329,10 @@ struct Upserting {
     library_gen: u64,
     /// No tracks to write: a lost job of this kind is not retried.
     reload_only: bool,
+    /// The job took over an owed reload, which is owed again if it brings none.
+    pays: bool,
+    /// The files whose rows are not yet written.
+    paths: Vec<PathBuf>,
 }
 
 /// An upsert "started" in a test: the test sends the result on `tx`.
@@ -352,6 +356,15 @@ pub(super) struct FakeStart {
     pub(super) tx: crossbeam_channel::Sender<DownloadEvent>,
 }
 
+impl Downloads {
+    /// Files whose own upsert waits or runs: the database holds an older row for them.
+    pub(super) fn unwritten(&self) -> HashSet<&Path> {
+        let waiting = self.pending.iter().map(|t| t.path.as_path());
+        let running = self.upsert.iter().flat_map(|run| &run.paths);
+        waiting.chain(running.map(PathBuf::as_path)).collect()
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Downloads {
     pub(super) queue: DownloadQueue,
@@ -359,7 +372,8 @@ pub(super) struct Downloads {
     /// Library-root files waiting for the scan to end before they are upserted.
     pending: Vec<Track>,
     upsert: Option<Upserting>,
-    /// A reload was dropped as stale or lost; it runs once no scan and no upsert do.
+    /// The library is older than the database, as after a reload that was dropped or lost;
+    /// one runs once no scan and no upsert do.
     reload_owed: bool,
     #[cfg(test)]
     pub(super) upserts_started: Vec<FakeUpsert>,
@@ -612,7 +626,7 @@ impl App {
         if !self.dl.pending.is_empty() {
             let pending = std::mem::take(&mut self.dl.pending);
             self.start_upsert(pending);
-        } else if std::mem::take(&mut self.dl.reload_owed) {
+        } else if self.dl.reload_owed {
             self.start_upsert(Vec::new());
         }
     }
@@ -620,12 +634,20 @@ impl App {
     /// Upserts `tracks` and reloads the library on a job; no tracks means reload only.
     fn start_upsert(&mut self, tracks: Vec<Track>) {
         let reload_only = tracks.is_empty();
+        let paths = tracks.iter().map(|t| t.path.clone()).collect();
         let job = self.spawn_upsert(tracks);
         self.dl.upsert = Some(Upserting {
             job,
             library_gen: self.library_gen,
             reload_only,
+            pays: std::mem::take(&mut self.dl.reload_owed),
+            paths,
         });
+    }
+
+    /// The database got newer than the library: reload it once no scan and no upsert run.
+    pub(super) fn owe_reload(&mut self) {
+        self.dl.reload_owed = true;
     }
 
     #[cfg(not(test))]
@@ -658,6 +680,11 @@ impl App {
         let finished = run.job.is_finished();
         let spawned_at = run.library_gen;
         let reload_only = run.reload_only;
+        let pays = run.pays;
+        // Its rows are written or given up, so its own result may refresh them.
+        if !polled.is_empty() {
+            run.paths.clear();
+        }
         for item in polled {
             match item {
                 Poll::Event(Upserted { failed, reload }) => {
@@ -670,13 +697,16 @@ impl App {
                                 self.library = tracks;
                                 self.library_gen += 1;
                                 self.refresh_playlist_metadata();
-                                self.dl.reload_owed = false;
                             } else {
                                 self.dl.reload_owed = true;
                             }
                         }
-                        Some(Err(e)) => self.toast(format!("Library update failed: {e}")),
-                        None => {}
+                        Some(Err(e)) => {
+                            self.toast(format!("Library update failed: {e}"));
+                            // A reload only is not retried: a broken database would loop.
+                            self.dl.reload_owed |= pays && !reload_only;
+                        }
+                        None => self.dl.reload_owed |= pays && !reload_only,
                     }
                 }
                 Poll::Lost => {
@@ -1441,6 +1471,269 @@ mod tests {
             f.tx.send(done).unwrap();
         }
         app.handle_download_events();
+    }
+
+    /// The next tracks announced since the last look, as path and gain. A measurement or a
+    /// reload never loads the playing track again.
+    #[track_caller]
+    fn announced(ports: &crate::app::TestPorts) -> Vec<(PathBuf, crate::library::ReplayGain)> {
+        use crate::audio::Command;
+        let mut next = Vec::new();
+        for command in ports.commands.try_iter() {
+            match command {
+                Command::PrefetchNext(Some((path, gain, _))) => next.push((path, gain)),
+                Command::Load { .. } | Command::Resume { .. } => panic!("loaded again"),
+                _ => {}
+            }
+        }
+        next
+    }
+
+    fn now_playing(path: &Path) -> crate::audio::decoder::TrackInfo {
+        crate::audio::decoder::TrackInfo {
+            path: path.to_path_buf(),
+            sample_rate: 48_000,
+            channels: 2,
+            duration: None,
+            kbps: None,
+            codec: String::new(),
+        }
+    }
+
+    #[test]
+    fn a_measurement_reaches_the_library_and_the_playlists() {
+        for during in ["nothing", "scan", "upsert"] {
+            let root = crate::config::test_dir(&format!("dl-measure-end-{during}"));
+            let files = [root.join("a.wav"), root.join("b.wav")];
+            for (file, amplitude) in files.iter().zip([0.5_f32, 0.1]) {
+                let samples: Vec<f32> = (0..44100)
+                    .map(|i| amplitude * (i as f32 * 0.142).sin())
+                    .collect();
+                crate::audio::decoder::fixtures::write_float_wav(file, 44100, &samples);
+            }
+            let mut cfg = Config {
+                library_roots: vec![root.clone()],
+                ..Config::default()
+            };
+            cfg.video.enabled = false;
+            let (mut app, ports) = App::for_test(cfg, None);
+            app.db_path = root.join("library.db");
+            let conn = db::open(&app.db_path).unwrap();
+            for file in &files {
+                db::upsert_one(&conn, &tags::read(file)).unwrap();
+            }
+            app.library = db::load_tracks(&conn).unwrap();
+            app.db = Some(conn);
+            app.playlists[0].add(app.library.clone());
+            app.playlists[0].set_current(0);
+            app.playing_list = 0;
+            app.now = Some(now_playing(&files[0]));
+            app.now_track = Some(app.library[0].clone());
+            app.refresh_prefetch();
+            assert_eq!(
+                announced(&ports).pop(),
+                Some((files[1].clone(), Default::default())),
+                "{during}"
+            );
+
+            // An upsert that reads the database before anything is measured.
+            let early = (during == "upsert").then(|| {
+                let next = track(root.join("c.opus").to_str().unwrap(), "c");
+                app.dl.pending.push(next);
+                app.handle_download_events();
+                let started = app.dl.upserts_started.remove(0);
+                let done = upsert_and_reload(app.db.as_ref().unwrap(), &started.tracks);
+                (started.tx, done)
+            });
+            let scan = (during == "scan").then(|| {
+                let (tx, job) = job::fake::<ScanEvent>();
+                app.scan = Some(job);
+                tx
+            });
+
+            app.start_loudness();
+            let start = Instant::now();
+            while app.loudness.is_some() {
+                assert!(start.elapsed() < Duration::from_secs(20), "{during}: hangs");
+                app.handle_loudness_events();
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            app.handle_download_events();
+            if let Some(tx) = scan {
+                assert!(app.dl.upserts_started.is_empty(), "a reload during a scan");
+                tx.send(ScanEvent::Error("boom".into())).unwrap();
+                app.handle_scan_events();
+                app.handle_download_events();
+            }
+            if let Some((tx, done)) = early {
+                tx.send(done).unwrap();
+                app.handle_download_events();
+            }
+            finish_upserts(&mut app);
+
+            for (i, file) in files.iter().enumerate() {
+                let in_library = app.library.iter().find(|t| &t.path == file).unwrap();
+                let gain = in_library.measured;
+                assert!(gain.track_gain_db.is_some(), "{during}: {file:?}");
+                assert_eq!(app.playlists[0].tracks[i].measured, gain, "{during}");
+            }
+            let next = app.playlists[0].tracks[1].measured;
+            assert_eq!(
+                announced(&ports).pop(),
+                Some((files[1].clone(), next)),
+                "{during}"
+            );
+        }
+    }
+
+    /// The old row of a file downloaded again must not replace its new entry before its own
+    /// upsert has ended.
+    #[test]
+    fn a_reload_leaves_a_file_that_is_still_to_be_written() {
+        use crate::library::ReplayGain;
+
+        for during in ["waits", "runs", "measured"] {
+            for playing in [true, false] {
+                let what = format!("{during}, playing {playing}");
+                let root = crate::config::test_dir(&format!("dl-unwritten-{during}-{playing}"));
+                let file = root.join("b.opus");
+                let other = root.join("other.opus");
+                let version = |title: &str, mtime, size| {
+                    let mut t = track(file.to_str().unwrap(), title);
+                    t.meta = Meta::Read { mtime };
+                    t.size = size;
+                    t
+                };
+                let mut cfg = Config {
+                    library_roots: vec![root.clone()],
+                    ..Config::default()
+                };
+                cfg.download.folder = Some(root.clone());
+                cfg.video.enabled = false;
+                let (mut app, ports) = App::for_test(cfg, Some(db::open_memory().unwrap()));
+                let conn = app.db.as_ref().unwrap();
+                db::upsert_one(conn, &version("old", 1, 10)).unwrap();
+                let loudness = db::Loudness {
+                    path: file.clone(),
+                    stamp: (1, 10),
+                    gain: ReplayGain {
+                        track_gain_db: Some(-4.0),
+                        ..Default::default()
+                    },
+                };
+                db::store_loudness(conn, &[loudness]).unwrap();
+                app.start_download("https://e/x", false);
+                let download = |app: &mut App, t: Track| {
+                    let path = t.path.clone();
+                    send(
+                        app,
+                        0,
+                        DownloadEvent::File {
+                            path,
+                            track: Some(t),
+                        },
+                    );
+                };
+                match during {
+                    "waits" => {
+                        let a = track(root.join("a.opus").to_str().unwrap(), "a");
+                        download(&mut app, a);
+                    }
+                    "measured" => {
+                        app.owe_reload();
+                        app.handle_download_events();
+                    }
+                    _ => {}
+                }
+                download(&mut app, version("new", 2, 20));
+
+                let list = app.active;
+                app.playlists[list].tracks.retain(|t| t.path == file);
+                let at = usize::from(!playing);
+                if !playing {
+                    app.playlists[list]
+                        .tracks
+                        .insert(0, Track::from_path(other.clone()));
+                }
+                app.playlists[list].set_current(0);
+                app.playing_list = list;
+                app.now = Some(now_playing(if playing { &file } else { &other }));
+                app.now_track = Some(app.playlists[list].tracks[0].clone());
+                announced(&ports);
+                app.refresh_prefetch();
+
+                if during == "runs" {
+                    let (tx, scan) = job::fake::<ScanEvent>();
+                    app.scan = Some(scan);
+                    // As a real start would, so that its end asks for no further scan.
+                    app.scan_roots = app.library_roots();
+                    let tracks = db::load_tracks(app.db.as_ref().unwrap()).unwrap();
+                    tx.send(ScanEvent::Done {
+                        tracks,
+                        updated: 0,
+                        removed: 0,
+                        errors: Vec::new(),
+                    })
+                    .unwrap();
+                    app.handle_scan_events();
+                } else {
+                    finish_upserts(&mut app);
+                }
+                let row = app.library.iter().find(|t| t.path == file).unwrap();
+                assert_eq!(row.title.as_deref(), Some("old"), "{what}: no old row");
+                let entry = &app.playlists[list].tracks[at];
+                assert_eq!(entry.title.as_deref(), Some("new"), "{what}");
+                assert_eq!(entry.measured, ReplayGain::default(), "{what}");
+                if playing {
+                    let now = app.now_track.as_ref().unwrap();
+                    assert_eq!(now.title.as_deref(), Some("new"), "{what}");
+                } else {
+                    for (path, gain) in announced(&ports) {
+                        assert_eq!((path, gain), (file.clone(), Default::default()), "{what}");
+                    }
+                }
+
+                // Its own upsert ends, and with it the reload that has its new row.
+                for _ in 0..3 {
+                    finish_upserts(&mut app);
+                }
+                assert!(app.dl.upserts_started.is_empty(), "{what}");
+                // `added_at` comes only from the database, which keeps the first one.
+                let row = app.library.iter().find(|t| t.path == file).unwrap();
+                assert!(row.added_at.is_some(), "{what}");
+                let entry = &app.playlists[list].tracks[at];
+                assert_eq!(
+                    (entry.title.as_deref(), entry.added_at),
+                    (Some("new"), row.added_at),
+                    "{what}"
+                );
+                if playing {
+                    let now = app.now_track.as_ref().unwrap();
+                    assert_eq!(now.added_at, row.added_at, "{what}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_failed_reload_of_its_own_is_not_retried() {
+        let root = crate::config::test_dir("dl-failed-reload");
+        let mut app = app_with_root(&root, &root);
+        app.owe_reload();
+        app.handle_download_events();
+        let started = app.dl.upserts_started.remove(0);
+        assert!(started.tracks.is_empty());
+        let done = Upserted {
+            failed: Vec::new(),
+            reload: Some(Err("broken".into())),
+        };
+        started.tx.send(done).unwrap();
+        app.handle_download_events();
+        assert!(
+            app.dl.upserts_started.is_empty(),
+            "a broken database looped"
+        );
+        assert_eq!(app.ui.toasts.len(), 1);
     }
 
     #[test]
