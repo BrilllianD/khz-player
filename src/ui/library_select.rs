@@ -9,7 +9,8 @@ use crate::playlist::ClickMods;
 use super::library_panel::Cache;
 
 /// A selectable library row. Group ids are stable across rebuilds of one
-/// library generation; track indices are stable for the whole generation.
+/// library generation; track indices are stable for the whole generation, and
+/// [`Selection::remap`] moves them to the next one.
 /// Group ids are unique within one tree, not across views, so the view that
 /// built the id is part of the key.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -28,11 +29,25 @@ pub struct Selection {
 }
 
 impl Selection {
-    pub fn clear(&mut self) {
-        self.set.clear();
-        self.anchor = None;
-        self.cursor = None;
-        self.before = None;
+    /// Moves every track key to the index `to` gives for it in a new library;
+    /// a track with none is gone. Group keys stay.
+    pub fn remap(&mut self, to: impl Fn(usize) -> Option<usize>) {
+        let key = |k: Key| match k {
+            Key::Track(i) => to(i).map(Key::Track),
+            group => Some(group),
+        };
+        self.set = std::mem::take(&mut self.set)
+            .into_iter()
+            .filter_map(key)
+            .collect();
+        self.anchor = self.anchor.take().and_then(key);
+        self.cursor = self.cursor.take().and_then(key);
+        // A double click restores only a multi-key set.
+        self.before = self
+            .before
+            .take()
+            .map(|set| set.into_iter().filter_map(key).collect::<HashSet<_>>())
+            .filter(|set| set.len() > 1);
     }
 
     pub fn is_empty(&self) -> bool {
@@ -328,6 +343,42 @@ mod tests {
         assert_eq!(sel.anchor, Some(k[0].clone()));
         assert_eq!(sel.cursor(), Some(&k[5]));
         assert_eq!(sel.cursor_pos(&k), Some(5));
+    }
+
+    #[test]
+    fn remap_moves_every_key() {
+        let group = Key::Group(LibraryView::ArtistAlbum, "g".into());
+        let tracks = |ids: &[usize]| ids.iter().map(|&i| Key::Track(i)).collect::<HashSet<_>>();
+        let with_group = |ids: &[usize]| {
+            let mut set = tracks(ids);
+            set.insert(group.clone());
+            set
+        };
+        let mut sel = Selection {
+            set: with_group(&[1, 2, 3]),
+            anchor: Some(Key::Track(2)),
+            cursor: Some(Key::Track(1)),
+            before: Some(tracks(&[1, 2, 3])),
+        };
+        // Track 3 is gone, the others moved.
+        let to = |i| match i {
+            1 => Some(5),
+            2 => Some(1),
+            5 => Some(0),
+            _ => None,
+        };
+        sel.remap(to);
+        assert_eq!(sel.set, with_group(&[5, 1]));
+        assert_eq!(sel.anchor, Some(Key::Track(1)));
+        assert_eq!(sel.cursor, Some(Key::Track(5)));
+        assert_eq!(sel.before, Some(tracks(&[5, 1])));
+
+        // One key left of `before` is nothing to restore.
+        sel.remap(|i| (i == 5).then_some(5));
+        assert_eq!(sel.set, with_group(&[5]));
+        assert_eq!(sel.anchor, None);
+        assert_eq!(sel.cursor, Some(Key::Track(5)));
+        assert_eq!(sel.before, None);
     }
 
     fn aa() -> Spec<'static> {

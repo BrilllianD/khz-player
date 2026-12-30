@@ -474,7 +474,7 @@ impl App {
                             self.toast(msg);
                         }
                     }
-                    // A new generation clears the selection, so only a change makes one.
+                    // A new generation rebuilds the library views, so only a change makes one.
                     if tracks != self.library {
                         self.library = tracks;
                         self.library_gen += 1;
@@ -2796,7 +2796,8 @@ mod tests {
                 assert_eq!(app.library_gen, generation + u64::from(changed), "{what}");
                 // The entry was older than the library: every scan brings it up to date.
                 assert_eq!(title, Some(if changed { "new" } else { "B" }), "{what}");
-                assert_eq!(pl.len(), if changed { 1 } else { 2 }, "{what}");
+                // The selected track is added, after a change too: the selection stays.
+                assert_eq!(pl.len(), 2, "{what}");
             }
         }
     }

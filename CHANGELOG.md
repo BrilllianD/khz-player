@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- The selection in the library survives a reload of the library, for example after a scan found
+  changes: the selected tracks that are still there stay selected.
 - "Edit" in File info changes the title, artist, album, album artist, track, year and genre of
   a file and writes them into it.
 - "Measure loudness", in the library panel and in Settings, Library, computes ReplayGain for

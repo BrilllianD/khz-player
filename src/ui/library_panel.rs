@@ -1,7 +1,7 @@
 //! Library browser: search, rescan, and the view trees.
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use egui::{Align2, FontId, RichText, Sense, Ui, pos2, vec2};
 
@@ -58,6 +58,8 @@ impl Built {
 pub struct Cache {
     /// Library generation `hay` was built for.
     generation: Option<u64>,
+    /// Paths of that library, in its order: what the track keys of `sel` index.
+    paths: Vec<PathBuf>,
     /// Lowercased search text per track index; built on the first search.
     hay: Vec<String>,
     /// Key of the tree currently in `groups`/`top`/`loose`.
@@ -78,7 +80,7 @@ pub struct Cache {
     lines: Vec<Line>,
     /// `searching` flag `lines` was built for; `None` = stale.
     lines_for: Option<bool>,
-    /// Selected rows; cleared when the library generation changes.
+    /// Selected rows; a new library generation keeps those of the tracks still there.
     pub sel: Selection,
     /// Rows that fit in the tree view; written by `tree` each frame.
     pub page_rows: usize,
@@ -150,7 +152,15 @@ pub fn refresh(cache: &mut Cache, library: &[Track], generation: u64, query: &st
     if cache.generation != Some(generation) {
         cache.generation = Some(generation);
         cache.hay.clear();
-        cache.sel.clear();
+        let new: HashMap<&Path, usize> = library
+            .iter()
+            .enumerate()
+            .map(|(i, t)| (t.path.as_path(), i))
+            .collect();
+        cache
+            .sel
+            .remap(|i| new.get(cache.paths.get(i)?.as_path()).copied());
+        cache.paths = library.iter().map(|t| t.path.clone()).collect();
     }
     // A new view opens at its top, not on a new play. For an old view this drops the request
     // of an empty new one, which was never drawn.
@@ -1799,7 +1809,7 @@ mod tests {
     }
 
     #[test]
-    fn selection_survives_query_but_not_generation() {
+    fn selection_survives_query_and_generation() {
         let lib = vec![
             track("Alpha", "A1", 1, "one"),
             track("Mid", "M1", 1, "two"),
@@ -1826,8 +1836,141 @@ mod tests {
         let zeta = top_row(&c, "Zeta  (1)");
         assert_eq!(c.sel.tracks(&c), c.row_tracks(Row::Group(zeta)));
 
-        // A rescan changes the generation and clears the selection.
+        // A rescan changes the generation; the group stays selected by its id.
         refresh(&mut c, &lib, 2, "", &aa());
+        let zeta = top_row(&c, "Zeta  (1)");
+        assert_eq!(c.sel.tracks(&c), c.row_tracks(Row::Group(zeta)));
+        assert_eq!(c.sel.tracks(&c), [2]);
+    }
+
+    /// Clicks the track list line of `track`.
+    fn click_track(c: &mut Cache, lib: &[Track], track: &Track, mods: ClickMods) {
+        let i = lib
+            .iter()
+            .position(|t| t.path == track.path)
+            .expect("track");
+        let keys = c.line_keys(false);
+        let key = c.key(Row::Track(i));
+        let pos = keys.iter().position(|k| k == &key).expect("track line");
+        c.sel.click(&keys, pos, mods);
+    }
+
+    const CTRL: ClickMods = ClickMods {
+        ctrl: true,
+        shift: false,
+    };
+    const SHIFT: ClickMods = ClickMods {
+        ctrl: false,
+        shift: true,
+    };
+
+    #[test]
+    fn selection_follows_the_paths() {
+        let list = spec(LibraryView::TrackList, &[]);
+        let lib = vec![
+            track("Alpha", "A1", 1, "one"),
+            track("Alpha", "A1", 2, "two"),
+            track("Alpha", "A1", 3, "three"),
+            track("Beta", "B1", 1, "other"),
+        ];
+        let mut c = Cache::default();
+        refresh(&mut c, &lib, 1, "", &list);
+        assert!(c.sel.is_empty(), "the first load selects nothing");
+        click_track(&mut c, &lib, &lib[0], ClickMods::default());
+        click_track(&mut c, &lib, &lib[2], CTRL);
+        let selected = [lib[0].path.clone(), lib[2].path.clone()];
+        assert_eq!(selected_paths(&c, &lib), selected);
+
+        // A track of the other album changes and a new one comes in front of all.
+        let mut new = lib.clone();
+        new[3].title = Some("changed".into());
+        new.insert(0, track("Aaa", "A0", 1, "new"));
+        refresh(&mut c, &new, 2, "", &list);
+        assert_eq!(selected_paths(&c, &new), selected);
+        assert_eq!(c.sel.len(), 2);
+
+        // The one in front goes again.
+        new.remove(0);
+        refresh(&mut c, &new, 3, "", &list);
+        assert_eq!(selected_paths(&c, &new), selected);
+        assert_eq!(c.sel.len(), 2);
+    }
+
+    #[test]
+    fn gone_tracks_leave_the_selection() {
+        let list = spec(LibraryView::TrackList, &[]);
+        let lib: Vec<Track> = (1..=5)
+            .map(|no| track("Alpha", "A1", no, &format!("song {no}")))
+            .collect();
+        let paths = |ids: &[usize]| ids.iter().map(|&i| lib[i].path.clone()).collect::<Vec<_>>();
+        let without = |ids: &[usize]| {
+            (0..lib.len())
+                .filter(|i| !ids.contains(i))
+                .map(|i| lib[i].clone())
+                .collect::<Vec<_>>()
+        };
+        // Tracks 1 to 3 selected, the anchor on 1 and the cursor on 3.
+        let selected = || {
+            let mut c = Cache::default();
+            refresh(&mut c, &lib, 1, "", &list);
+            click_track(&mut c, &lib, &lib[1], ClickMods::default());
+            click_track(&mut c, &lib, &lib[3], SHIFT);
+            c
+        };
+        let cursor_path = |c: &Cache, lib: &[Track]| match c.sel.cursor() {
+            Some(&Key::Track(i)) => Some(lib[i].path.clone()),
+            _ => None,
+        };
+
+        // The cursor's track is gone; the anchor still starts a range.
+        let mut c = selected();
+        let new = without(&[3]);
+        refresh(&mut c, &new, 2, "", &list);
+        assert_eq!(c.sel.cursor(), None);
+        assert_eq!(selected_paths(&c, &new), paths(&[1, 2]));
+        click_track(&mut c, &new, &lib[4], SHIFT);
+        assert_eq!(selected_paths(&c, &new), paths(&[1, 2, 4]));
+
+        // The anchor's track is gone: Shift+click is a plain click.
+        let mut c = selected();
+        let new = without(&[1]);
+        refresh(&mut c, &new, 2, "", &list);
+        assert_eq!(cursor_path(&c, &new), Some(lib[3].path.clone()));
+        assert_eq!(selected_paths(&c, &new), paths(&[2, 3]));
+        click_track(&mut c, &new, &lib[4], SHIFT);
+        assert_eq!(selected_paths(&c, &new), paths(&[4]));
+
+        // Every selected track is gone.
+        let mut c = selected();
+        let new = without(&[1, 2, 3]);
+        refresh(&mut c, &new, 2, "", &list);
+        assert!(c.sel.is_empty());
+        assert_eq!(c.sel.cursor(), None);
+        click_track(&mut c, &new, &lib[4], SHIFT);
+        assert_eq!(selected_paths(&c, &new), paths(&[4]));
+
+        // The first click of a double click was before the reload.
+        let mut c = selected();
+        click_track(&mut c, &lib, &lib[2], ClickMods::default());
+        let new = without(&[0]);
+        refresh(&mut c, &new, 2, "", &list);
+        assert!(c.sel.double_click(&Key::Track(1)));
+        assert_eq!(selected_paths(&c, &new), paths(&[1, 2, 3]));
+
+        // A reload under a search.
+        let mut c = selected();
+        refresh(&mut c, &lib, 1, "song", &list);
+        let new = without(&[0]);
+        refresh(&mut c, &new, 2, "song", &list);
+        assert_eq!(selected_paths(&c, &new), paths(&[1, 2, 3]));
+        refresh(&mut c, &new, 2, "", &list);
+        assert_eq!(selected_paths(&c, &new), paths(&[1, 2, 3]));
+
+        // An empty library.
+        refresh(&mut c, &[], 3, "", &list);
+        assert!(c.sel.is_empty());
+        assert_eq!(c.sel.cursor(), None);
+        refresh(&mut c, &lib, 4, "", &list);
         assert!(c.sel.is_empty());
     }
 
@@ -2249,7 +2392,7 @@ mod tests {
                             "{}, {kind}, line {pos}, hovered {hovered}, {marked:?}",
                             theme.name
                         );
-                        c.sel.clear();
+                        c.sel = Selection::default();
                         match marked {
                             Mark::None => {}
                             // Two Ctrl+clicks leave the cursor and no selection.
