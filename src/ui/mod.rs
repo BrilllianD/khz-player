@@ -2382,7 +2382,7 @@ mod tests {
     const JUMP_HINT: &str =
         "Enter play · Ctrl+Enter enqueue · Esc close · ↑↓ PgUp PgDn Ctrl+Home/End select";
 
-    const INFO_BUTTONS: [&str; 3] = ["Copy path", "Open folder", "Close"];
+    const INFO_BUTTONS: [&str; 4] = ["Edit", "Copy path", "Open folder", "Close"];
 
     fn dialog_cases() -> [DialogCase; 7] {
         use crate::app::PromptKind;

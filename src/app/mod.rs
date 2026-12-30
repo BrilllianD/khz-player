@@ -46,7 +46,6 @@ pub use downloads::{DownloadRow, DownloadState};
 pub(crate) use persist::TOO_SMALL;
 use persist::should_save;
 use playlists::{AddJob, AddRequest, AddTarget, DeadCheck, Removal};
-#[expect(unused_imports, reason = "named by File info")]
 pub use tag_edit::TagReport;
 // Nothing names `Modals` through `app` yet; yman 208 puts it next to `UiState` for the UI.
 #[expect(unused_imports)]
@@ -1078,12 +1077,14 @@ impl App {
         self.ui.info_art = None;
         let p = t.path.clone();
         self.ui.modals.info = Some(t);
+        self.ui.modals.info_edit = None;
         self.request_cover(events::CoverSlot::Info, p);
     }
 
     /// Closes the info dialog; a pending cover answer for it is dropped.
     pub fn close_info(&mut self) {
         self.ui.modals.info = None;
+        self.ui.modals.info_edit = None;
         self.ui.info_art = None;
         self.cover_gens.bump(events::CoverSlot::Info);
     }

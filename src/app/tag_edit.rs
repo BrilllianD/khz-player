@@ -201,7 +201,7 @@ impl App {
     }
 
     /// Takes what the active run did, ends it when its job has, and starts the next one.
-    pub(super) fn handle_tag_events(&mut self) {
+    pub(crate) fn handle_tag_events(&mut self) {
         if let Some(run) = &mut self.tags.active {
             // `Some(None)`: the job is lost.
             let mut end = None;

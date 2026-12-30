@@ -18,6 +18,7 @@ use super::*;
 use crate::audio::decoder::Decoder;
 use crate::audio::decoder::fixtures::ffmpeg_fixture;
 use crate::config::test_dir;
+use crate::library::scanner::tests::write_wav;
 
 const STEPS: [Step; 9] = [
     Step::Open,
@@ -711,4 +712,24 @@ fn a_file_that_is_being_played_plays_on() {
             want.len()
         );
     }
+}
+
+#[test]
+fn support_goes_by_extension_and_content() {
+    let dir = test_dir("tag-write-supported");
+    let good = dir.join("a.wav");
+    write_wav(&good, 4410);
+    supported(&good).unwrap();
+    let webm = dir.join("a.webm");
+    std::fs::copy(&good, &webm).unwrap();
+    let text = dir.join("a.mp3");
+    std::fs::write(&text, "not audio, only words\n").unwrap();
+    for path in [&webm, &text] {
+        let got = supported(path);
+        assert!(
+            matches!(got, Err(TagWriteError::Unsupported)),
+            "{path:?}: {got:?}"
+        );
+    }
+    assert!(supported(&dir.join("gone.wav")).is_err());
 }

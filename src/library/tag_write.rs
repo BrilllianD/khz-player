@@ -636,8 +636,23 @@ const WRITTEN: &[&str] = &[
     "mp3", "mp2", "mp1", "aac", "wav", "aif", "aiff", "aifc", "flac", "ogg", "opus", "m4a", "mp4",
 ];
 
+/// Whether the tags of the file at `path` can be written, as far as its start tells. A chained
+/// Ogg file passes: finding one reads the whole file, which `write` does.
+pub fn supported(path: &Path) -> Result<(), TagWriteError> {
+    let real = std::fs::canonicalize(path).map_err(failed(Step::Open))?;
+    file_type(&real)?;
+    // `file_type` takes the extension's word for content that has no known start.
+    let start = File::open(&real).map_err(failed(Step::Open))?;
+    let named = Probe::new(io::BufReader::new(start))
+        .options(tags::parse_opts())
+        .guess_file_type()
+        .map_err(failed(Step::Open))?
+        .file_type();
+    named.map(drop).ok_or(TagWriteError::Unsupported)
+}
+
 /// The type of a file that may be written: what its extension says, if its content agrees.
-fn admit(real: &Path) -> Result<FileType, TagWriteError> {
+fn file_type(real: &Path) -> Result<FileType, TagWriteError> {
     let written = real
         .extension()
         .and_then(|e| e.to_str())
@@ -651,6 +666,12 @@ fn admit(real: &Path) -> Result<FileType, TagWriteError> {
     if content != Some(kind) || tags::has_video(real) {
         return Err(TagWriteError::Unsupported);
     }
+    Ok(kind)
+}
+
+/// `file_type` of a file that is no chained Ogg.
+fn admit(real: &Path) -> Result<FileType, TagWriteError> {
+    let kind = file_type(real)?;
     if matches!(kind, FileType::Vorbis | FileType::Opus)
         && crate::audio::decoder::scan_chain_path(real).is_some_and(|links| links.len() > 1)
     {

@@ -84,7 +84,7 @@ src/
   ui/eq_panel.rs     ON/AUTO, preamp + 10 vertical sliders, presets ComboBox, save/delete preset
   ui/playlist_panel.rs tabs, list, ADD/REM/SEL/MISC/LIST menus, drag-drop, dbl-click
   ui/confirm_dialog.rs confirm modal for deleting a playlist and clearing a non-empty one
-  ui/info_dialog.rs  File info modal (Alt+3, row menus, Source row, Copy path and Open folder) over a cloned Track; second CoverTexture
+  ui/info_dialog.rs  File info modal (Alt+3, row menus, Source row, Edit with Save through `write_tags`, Copy path and Open folder) over a cloned Track; second CoverTexture
   ui/library_panel.rs search, rescan + progress, Artist > Album > Track tree, add to playlist
   ui/library_select.rs library row selection: stable keys, anchor, cursor, double-click snapshot
   ui/jobs_dialog.rs  Downloads modal: rows, Cancel, tool versions

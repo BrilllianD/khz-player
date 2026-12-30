@@ -1,29 +1,175 @@
-//! "File info" (Alt+3): read-only modal with the tags, format, ReplayGain and cover of one track.
+//! "File info" (Alt+3): modal with the tags, format, ReplayGain and cover of one track; "Edit"
+//! turns seven of the tags into fields.
 
 use std::path::PathBuf;
 
-use egui::{Button, Id, Modal, RichText, TextStyle, TextWrapMode, WidgetText, vec2};
+use egui::{Button, Id, Key, Modal, RichText, TextEdit, TextStyle, TextWrapMode, WidgetText, vec2};
 
-use crate::app::{App, PATH_NOT_TEXT, path_text};
-use crate::library::{Track, format_duration};
+use crate::app::{App, PATH_NOT_TEXT, TagReport, path_text};
+use crate::library::tag_write::{self, Change, TagEdit};
+use crate::library::{Meta, Track, format_duration, tags};
 use crate::ui::{settings, widgets};
 
+/// The labels of the rows that "Edit" turns into fields, in the order of `InfoEdit`.
+const FIELDS: [&str; 7] = [
+    "Title",
+    "Artist",
+    "Album",
+    "Album artist",
+    "Track",
+    "Year",
+    "Genre",
+];
+
+const CANNOT_FIND: &str = "The file cannot be found";
+
+/// The fields of the dialog, while they are open.
+#[derive(Debug, Default)]
+pub struct InfoEdit {
+    /// What the file held when the fields were opened.
+    start: [String; 7],
+    text: [String; 7],
+    /// Why the last save did not write.
+    error: Option<String>,
+    /// A save waits or runs.
+    saving: bool,
+    /// The title field still has to take the focus.
+    focus: bool,
+}
+
+impl InfoEdit {
+    fn new(t: &Track) -> Self {
+        let text = |s: &Option<String>| s.clone().unwrap_or_default();
+        let num = |n: Option<u32>| n.map(|n| n.to_string()).unwrap_or_default();
+        let start = [
+            text(&t.title),
+            text(&t.artist),
+            text(&t.album),
+            text(&t.album_artist),
+            num(t.track_no),
+            num(t.year),
+            text(&t.genre),
+        ];
+        Self {
+            text: start.clone(),
+            start,
+            focus: true,
+            ..Default::default()
+        }
+    }
+
+    /// The line above the buttons, and whether it is a failure.
+    fn message(&self) -> Option<(String, bool)> {
+        if self.saving {
+            return Some(("Saving…".to_string(), false));
+        }
+        let invalid = edit_of(&self.start, &self.text).err().map(String::from);
+        invalid.or_else(|| self.error.clone()).map(|m| (m, true))
+    }
+}
+
+/// What the typed texts ask for: only a field whose text differs from the one at the start is
+/// changed, spaces around it aside; an emptied one is cleared.
+fn edit_of(start: &[String; 7], text: &[String; 7]) -> Result<TagEdit, &'static str> {
+    let changed = |i: usize| {
+        let new = text[i].trim();
+        (new != start[i].trim()).then_some(new)
+    };
+    let string = |i| match changed(i) {
+        None => Change::Keep,
+        Some("") => Change::Clear,
+        Some(new) => Change::Set(new.to_string()),
+    };
+    let number = |i, max, why| match changed(i) {
+        None => Ok(Change::Keep),
+        Some("") => Ok(Change::Clear),
+        Some(new) => new
+            .parse()
+            .ok()
+            .filter(|n| (1..=max).contains(n))
+            .map(Change::Set)
+            .ok_or(why),
+    };
+    Ok(TagEdit {
+        title: string(0),
+        artist: string(1),
+        album: string(2),
+        album_artist: string(3),
+        track_no: number(4, 65535, "Track must be a number from 1 to 65535")?,
+        year: number(5, 9999, "Year must be a number from 1 to 9999")?,
+        genre: string(6),
+    })
+}
+
+/// Why a run of one file did not write it; `None` if it did.
+fn not_saved(report: TagReport) -> Option<String> {
+    let failed = report.failed.into_iter().next().map(|(_, why)| why);
+    failed.or_else(|| (report.not_tried > 0).then(|| "Not saved".to_string()))
+}
+
+/// Ends a save that has its report: closes the fields, or gives them back with the reason.
+fn finish_save(app: &mut App) {
+    if !app.ui.modals.info_edit.as_ref().is_some_and(|e| e.saving) {
+        return;
+    }
+    let Some(report) = app.take_tag_report() else {
+        return;
+    };
+    match (not_saved(report), &mut app.ui.modals.info_edit) {
+        (Some(why), Some(edit)) => {
+            edit.saving = false;
+            edit.error = Some(why);
+        }
+        _ => app.ui.modals.info_edit = None,
+    }
+}
+
+/// A row for each field, also for an empty one, at its place among the other rows.
+fn add_fields(rows: &mut Vec<(&'static str, String)>) {
+    const ORDER: [&str; 10] = [
+        "Path",
+        "Source",
+        "Title",
+        "Artist",
+        "Album",
+        "Album artist",
+        "Track",
+        "Disc",
+        "Year",
+        "Genre",
+    ];
+    for field in FIELDS {
+        if !rows.iter().any(|(k, _)| *k == field) {
+            rows.push((field, String::new()));
+        }
+    }
+    rows.sort_by_key(|(k, _)| ORDER.iter().position(|o| o == k).unwrap_or(ORDER.len()));
+}
+
 pub fn show(app: &mut App, ctx: &egui::Context) {
+    if app.ui.modals.info.is_none() {
+        return;
+    }
+    finish_save(app);
     let Some(t) = &app.ui.modals.info else {
         return;
     };
     let path = t.path.clone();
     let src_id = Id::new("info-source");
-    let cached = ctx.data(|d| d.get_temp::<(PathBuf, Option<String>)>(src_id));
-    let source = match cached {
-        Some((p, s)) if p == path => s,
+    // What the file tells: the source, and why its tags cannot be written.
+    type FromFile = (PathBuf, Option<String>, Option<String>);
+    let cached = ctx.data(|d| d.get_temp::<FromFile>(src_id));
+    let (source, refusal) = match cached {
+        Some((p, source, refusal)) if p == path => (source, refusal),
         _ => {
-            let s = crate::library::tags::source_url(&path);
-            ctx.data_mut(|d| d.insert_temp(src_id, (path.clone(), s.clone())));
-            s
+            let source = tags::source_url(&path);
+            let refusal = tag_write::supported(&path).err().map(|e| e.to_string());
+            let found: FromFile = (path.clone(), source.clone(), refusal.clone());
+            ctx.data_mut(|d| d.insert_temp(src_id, found));
+            (source, refusal)
         }
     };
-    let rows = rows(t, source.as_deref());
+    let mut rows = rows(t, source.as_deref());
     app.ui.info_cover.sync(ctx, app.ui.info_art.as_deref());
     let theme = app.theme.clone();
     let tex = app.ui.info_cover.texture().map(|h| (h.id(), h.size_vec2()));
@@ -32,18 +178,44 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     let copied_id = Id::new("info-copied");
     let copied = ctx.data(|d| d.get_temp::<PathBuf>(copied_id)).as_ref() == Some(&path);
 
+    // The path whose file was gone at "Edit".
+    let missing_id = Id::new("info-missing");
+    let missing = ctx.data(|d| d.get_temp::<PathBuf>(missing_id)).as_ref() == Some(&path);
+    let mut edit = app.ui.modals.info_edit.take();
+    if edit.is_some() {
+        add_fields(&mut rows);
+    }
+
     let mut close = false;
     let mut copy = false;
     let mut open_folder = false;
+    let mut start_edit = false;
+    let mut save = false;
+    let mut cancel = false;
     let resp = Modal::new(Id::new("info")).show(ctx, |ui| {
         let room = settings::room(ui.ctx());
         ui.set_width(460f32.min(room.x));
         widgets::title(ui, "File info");
+        let message = |edit: &Option<InfoEdit>| match edit {
+            Some(edit) => edit.message(),
+            None => missing.then(|| (CANNOT_FIND.to_string(), true)),
+        };
+        // The message takes its lines from the body, so that the buttons stay in the window.
+        let taken = message(&edit).map_or(0.0, |(text, _)| {
+            let galley = WidgetText::from(text).into_galley(
+                ui,
+                Some(TextWrapMode::Wrap),
+                ui.available_width(),
+                TextStyle::Body,
+            );
+            galley.size().y + ui.spacing().item_spacing.y
+        });
+        let height = room.y - taken;
         let area = egui::ScrollArea::vertical()
             .auto_shrink([false, true])
-            .max_height(room.y)
+            .max_height(height)
             // Without it the body gets the height of the last frame and grows line by line.
-            .min_scrolled_height(room.y);
+            .min_scrolled_height(height);
         widgets::scroll_body(ui, &theme, area, |ui| {
             if let Some((id, s)) = tex {
                 let k = (160.0 / s.x).min(160.0 / s.y);
@@ -55,12 +227,43 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
             grid.show(ui, |ui| {
                 for (k, v) in &rows {
                     ui.label(RichText::new(*k).color(theme.text_dim));
-                    ui.add(egui::Label::new(v.as_str()).wrap());
+                    let field = FIELDS.iter().position(|f| f == k);
+                    match (&mut edit, field) {
+                        (Some(e), Some(i)) => {
+                            let input = TextEdit::singleline(&mut e.text[i])
+                                .desired_width(f32::INFINITY)
+                                .id(Id::new(("info-edit", i)));
+                            let resp = ui.add_enabled(!e.saving, input);
+                            if i == 0 && e.focus {
+                                resp.request_focus();
+                                e.focus = false;
+                            }
+                            save |= resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                        }
+                        _ => {
+                            ui.add(egui::Label::new(v.as_str()).wrap());
+                        }
+                    }
                     ui.end_row();
                 }
             });
         });
+        if let Some((text, failure)) = message(&edit) {
+            let color = if failure { theme.warn } else { theme.text_dim };
+            ui.add(egui::Label::new(RichText::new(text).color(color)).wrap());
+        }
         ui.horizontal(|ui| {
+            if let Some(e) = &edit {
+                let can = !e.saving && edit_of(&e.start, &e.text).is_ok();
+                save |= ui.add_enabled(can, Button::new("Save")).clicked();
+                cancel |= ui.button("Cancel").clicked();
+                return;
+            }
+            let button = ui.add_enabled(refusal.is_none(), Button::new("Edit"));
+            start_edit = match &refusal {
+                Some(why) => button.on_disabled_hover_text(why).clicked(),
+                None => button.clicked(),
+            };
             // "Copied" is shorter; its button keeps the width, so the others do not move.
             let name = WidgetText::from("Copy path").into_galley(
                 ui,
@@ -84,6 +287,48 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
             }
         });
     });
+    // Escape, or a click beside the window. Fields are left by Escape only, and a click beside
+    // them does nothing.
+    let dismissed = resp.should_close();
+    if edit.is_none() {
+        close |= dismissed;
+    } else {
+        cancel |= dismissed && !resp.backdrop_response.clicked();
+    }
+    if let Some(e) = &mut edit {
+        if cancel {
+            if e.saving {
+                app.cancel_tag_run();
+                ctx.request_repaint();
+            } else {
+                edit = None;
+            }
+        } else if save && !e.saving {
+            match edit_of(&e.start, &e.text) {
+                Ok(changes) if changes.is_empty() => edit = None,
+                Ok(changes) => {
+                    // A report that nobody took is not the one of this save.
+                    app.take_tag_report();
+                    app.write_tags(vec![path.clone()], changes);
+                    e.saving = true;
+                    e.error = None;
+                    ctx.request_repaint();
+                }
+                Err(_) => {}
+            }
+        }
+    }
+    if start_edit {
+        let file = tags::read(&path);
+        if file.meta == Meta::Missing {
+            ctx.data_mut(|d| d.insert_temp(missing_id, path.clone()));
+        } else {
+            edit = Some(InfoEdit::new(&file));
+            ctx.data_mut(|d| d.remove::<PathBuf>(missing_id));
+        }
+        ctx.request_repaint();
+    }
+    app.ui.modals.info_edit = edit;
     if copy && app.copy_path(ctx, &path) {
         ctx.data_mut(|d| d.insert_temp(copied_id, path.clone()));
         ctx.request_repaint();
@@ -91,11 +336,12 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     if open_folder {
         app.open_folder(&path);
     }
-    if close || resp.should_close() {
+    if close {
         app.close_info();
         ctx.data_mut(|d| {
-            d.remove::<(PathBuf, Option<String>)>(src_id);
+            d.remove::<FromFile>(src_id);
             d.remove::<PathBuf>(copied_id);
+            d.remove::<PathBuf>(missing_id);
         });
         app.ui.info_cover.sync(ctx, None);
     }
@@ -169,8 +415,17 @@ pub(crate) fn rows(t: &Track, source: Option<&str>) -> Vec<(&'static str, String
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use std::path::Path;
+    use std::time::{Duration, Instant};
+
+    use egui::{Event, Modifiers, PointerButton, Pos2, Rect, pos2};
+
     use super::*;
+    use crate::config::{Config, test_dir};
     use crate::library::ReplayGain;
+    use crate::library::scanner::{ScanRequest, tests::write_wav};
+    use crate::shortcuts::Action;
 
     fn get<'a>(r: &'a [(&'static str, String)], k: &str) -> Option<&'a str> {
         r.iter().find(|(n, _)| *n == k).map(|(_, v)| v.as_str())
@@ -289,5 +544,571 @@ mod tests {
             gain_rows(none, rg(None, Some(0.5))),
             [row("ReplayGain", "none")]
         );
+    }
+
+    fn texts_of(values: [&str; 7]) -> [String; 7] {
+        values.map(String::from)
+    }
+
+    #[test]
+    fn only_changed_fields_are_sent() {
+        let start = texts_of(["Песня", "A", "B", "C", "3", "2001", ""]);
+        let with = |i: usize, value: &str| {
+            let mut text = start.clone();
+            text[i] = value.to_string();
+            edit_of(&start, &text)
+        };
+        let keep = TagEdit::default;
+        let set = |v: &str| Change::Set(v.to_string());
+
+        assert_eq!(edit_of(&start, &start), Ok(keep()));
+        // Spaces around are no change, and an empty field left empty is not sent.
+        for (i, value) in [(0, "  Песня "), (4, " 3 "), (6, ""), (6, "   ")] {
+            assert_eq!(with(i, value), Ok(keep()), "{i} {value:?}");
+        }
+        let one = [
+            (
+                0,
+                " Новая ",
+                TagEdit {
+                    title: set("Новая"),
+                    ..keep()
+                },
+            ),
+            (
+                1,
+                "X",
+                TagEdit {
+                    artist: set("X"),
+                    ..keep()
+                },
+            ),
+            (
+                2,
+                "X",
+                TagEdit {
+                    album: set("X"),
+                    ..keep()
+                },
+            ),
+            (
+                3,
+                "X",
+                TagEdit {
+                    album_artist: set("X"),
+                    ..keep()
+                },
+            ),
+            (
+                4,
+                "65535",
+                TagEdit {
+                    track_no: Change::Set(65535),
+                    ..keep()
+                },
+            ),
+            (
+                4,
+                "1",
+                TagEdit {
+                    track_no: Change::Set(1),
+                    ..keep()
+                },
+            ),
+            (
+                5,
+                "9999",
+                TagEdit {
+                    year: Change::Set(9999),
+                    ..keep()
+                },
+            ),
+            (
+                5,
+                "1",
+                TagEdit {
+                    year: Change::Set(1),
+                    ..keep()
+                },
+            ),
+            (
+                6,
+                "Jazz",
+                TagEdit {
+                    genre: set("Jazz"),
+                    ..keep()
+                },
+            ),
+            (
+                0,
+                "",
+                TagEdit {
+                    title: Change::Clear,
+                    ..keep()
+                },
+            ),
+            (
+                2,
+                "  ",
+                TagEdit {
+                    album: Change::Clear,
+                    ..keep()
+                },
+            ),
+            (
+                4,
+                "",
+                TagEdit {
+                    track_no: Change::Clear,
+                    ..keep()
+                },
+            ),
+            (
+                5,
+                " ",
+                TagEdit {
+                    year: Change::Clear,
+                    ..keep()
+                },
+            ),
+        ];
+        for (i, value, want) in one {
+            assert_eq!(with(i, value), Ok(want), "{i} {value:?}");
+        }
+        for value in ["0", "10000", "20x3", "-1"] {
+            let why = Err("Year must be a number from 1 to 9999");
+            assert_eq!(with(5, value), why, "{value}");
+        }
+        for value in ["0", "65536"] {
+            let why = Err("Track must be a number from 1 to 65535");
+            assert_eq!(with(4, value), why, "{value}");
+        }
+        // An odd value that was there and is left alone does not stop the others.
+        let odd = texts_of(["T", "", "", "", "0", "0", ""]);
+        let mut text = odd.clone();
+        text[0] = "U".to_string();
+        let want = TagEdit {
+            title: set("U"),
+            ..keep()
+        };
+        assert_eq!(edit_of(&odd, &text), Ok(want));
+    }
+
+    const SIZE: egui::Vec2 = vec2(900.0, 800.0);
+
+    /// The dialog over one WAV of its own, driven as `App` drives it: the job, the keys, the UI.
+    struct Rig {
+        app: App,
+        ctx: egui::Context,
+        root: PathBuf,
+        file: PathBuf,
+        /// What the player's keys did.
+        actions: Vec<Action>,
+    }
+
+    impl Rig {
+        fn new(test: &str) -> Self {
+            let root = test_dir(&format!("info-edit-{test}"));
+            let folder = root.join("music");
+            std::fs::create_dir(&folder).unwrap();
+            let file = folder.join("a.wav");
+            write_wav(&file, 4410);
+            let written = tag_write::write(
+                &file,
+                &TagEdit {
+                    title: Change::Set("Title one".into()),
+                    artist: Change::Set("Artist one".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let cfg = Config {
+                library_roots: vec![folder],
+                ..Config::default()
+            };
+            let (mut app, _ports) = App::for_test(cfg, None);
+            app.db_path = root.join("library.db");
+            let ctx = egui::Context::default();
+            app.theme.apply(&ctx);
+            app.open_info(written.track);
+            let mut rig = Self {
+                app,
+                ctx,
+                root,
+                file,
+                actions: Vec::new(),
+            };
+            rig.settle();
+            rig
+        }
+
+        /// One frame; the texts it painted.
+        fn frame(&mut self, events: Vec<Event>) -> Vec<(String, Rect)> {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, SIZE)),
+                events,
+                ..Default::default()
+            };
+            let (app, actions) = (&mut self.app, &mut self.actions);
+            let out = self.ctx.run_ui(input, |ui| {
+                app.handle_tag_events();
+                actions.extend(app.frame_keys(ui.ctx()));
+                show(app, ui.ctx());
+            });
+            let texts = out
+                .shapes
+                .iter()
+                .filter_map(|c| match &c.shape {
+                    egui::Shape::Text(t) => Some((
+                        t.galley.text().to_owned(),
+                        t.galley.rect.translate(t.pos.to_vec2()),
+                    )),
+                    _ => None,
+                })
+                .collect();
+            out.drop_without_applying_deltas();
+            texts
+        }
+
+        fn settle(&mut self) -> Vec<(String, Rect)> {
+            for _ in 0..3 {
+                self.frame(Vec::new());
+            }
+            self.frame(Vec::new())
+        }
+
+        fn shows(&mut self, text: &str) -> bool {
+            self.settle().iter().any(|(t, _)| t == text)
+        }
+
+        fn click_at(&mut self, pos: Pos2) {
+            let button = |pressed| Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            };
+            self.frame(vec![Event::PointerMoved(pos)]);
+            self.frame(vec![button(true)]);
+            self.frame(vec![button(false)]);
+            self.settle();
+        }
+
+        #[track_caller]
+        fn click(&mut self, name: &str) {
+            let found = self.settle();
+            let rect = found.iter().find(|(t, _)| t == name);
+            let pos = rect.unwrap_or_else(|| panic!("no {name:?}: {found:?}")).1;
+            self.click_at(pos.center());
+        }
+
+        fn key(&mut self, key: Key, modifiers: Modifiers) {
+            let event = |pressed| Event::Key {
+                key,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers,
+            };
+            self.frame(vec![event(true)]);
+            self.frame(vec![event(false)]);
+        }
+
+        #[track_caller]
+        fn field(&self, i: usize) -> egui::Response {
+            let id = Id::new(("info-edit", i));
+            self.ctx.read_response(id).expect("the field")
+        }
+
+        /// Replaces the text of field `i` by typing.
+        #[track_caller]
+        fn type_into(&mut self, i: usize, text: &str) {
+            let at = self.field(i).rect.center();
+            self.click_at(at);
+            self.key(Key::A, Modifiers::COMMAND);
+            if text.is_empty() {
+                self.key(Key::Delete, Modifiers::NONE);
+            } else {
+                self.frame(vec![Event::Text(text.into())]);
+            }
+            self.settle();
+        }
+
+        #[track_caller]
+        fn edit(&self) -> &InfoEdit {
+            let edit = self.app.ui.modals.info_edit.as_ref();
+            edit.expect("the fields are open")
+        }
+
+        /// Frames until no save is pending.
+        #[track_caller]
+        fn wait(&mut self) {
+            let start = Instant::now();
+            while self
+                .app
+                .ui
+                .modals
+                .info_edit
+                .as_ref()
+                .is_some_and(|e| e.saving)
+            {
+                assert!(start.elapsed() < Duration::from_secs(10), "the save hangs");
+                self.frame(Vec::new());
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            self.settle();
+        }
+
+        /// The bytes, the time of the last change and the inode.
+        fn state(&self) -> (Vec<u8>, i64, i64, u64) {
+            state(&self.file)
+        }
+
+        fn open(&self) -> bool {
+            self.app.ui.modals.info.is_some()
+        }
+    }
+
+    fn state(path: &Path) -> (Vec<u8>, i64, i64, u64) {
+        let m = std::fs::metadata(path).unwrap();
+        let bytes = std::fs::read(path).unwrap();
+        (bytes, m.mtime(), m.mtime_nsec(), m.ino())
+    }
+
+    #[test]
+    fn a_saved_field_is_written_and_the_next_edit_starts_from_it() {
+        let mut rig = Rig::new("save");
+        rig.click("Edit");
+        assert_eq!(rig.edit().text[0], "Title one");
+        assert!(rig.field(0).has_focus(), "the title has the focus");
+        for button in ["Edit", "Copy path", "Open folder", "Close"] {
+            assert!(!rig.shows(button), "{button}");
+        }
+        for i in 0..7 {
+            let rect = rig.field(i).rect;
+            assert!(
+                rect.width() > 100.0 && rect.width() < 460.0,
+                "{i}: {rect:?}"
+            );
+        }
+
+        rig.type_into(1, "Исполнитель");
+        rig.click("Save");
+        rig.wait();
+        assert!(rig.app.ui.modals.info_edit.is_none() && rig.open());
+        let file = tags::read(&rig.file);
+        assert_eq!(file.artist.as_deref(), Some("Исполнитель"));
+        assert_eq!(file.title.as_deref(), Some("Title one"));
+        assert!(rig.shows("Исполнитель"));
+
+        // Enter in a field saves too.
+        rig.click("Edit");
+        assert_eq!(rig.edit().text[1], "Исполнитель");
+        rig.type_into(5, "1999");
+        rig.key(Key::Enter, Modifiers::NONE);
+        rig.wait();
+        assert!(rig.app.ui.modals.info_edit.is_none());
+        let file = tags::read(&rig.file);
+        assert_eq!(file.year, Some(1999));
+        assert_eq!(file.artist.as_deref(), Some("Исполнитель"));
+    }
+
+    #[test]
+    fn a_save_without_a_change_writes_nothing() {
+        let mut rig = Rig::new("unchanged");
+        let before = rig.state();
+        rig.click("Edit");
+        rig.click("Save");
+        assert!(rig.app.ui.modals.info_edit.is_none() && rig.open());
+        assert_eq!(rig.app.tag_run(), None);
+        assert!(rig.state() == before);
+    }
+
+    #[test]
+    fn the_fields_show_the_file_and_not_the_row() {
+        let mut rig = Rig::new("stale");
+        let row = Track {
+            title: Some("An old title".into()),
+            ..Track::from_path(rig.file.clone())
+        };
+        rig.app.open_info(row);
+        let before = rig.state();
+        rig.click("Edit");
+        assert_eq!(rig.edit().text[0], "Title one");
+        assert_eq!(rig.edit().text[1], "Artist one");
+        rig.click("Save");
+        rig.wait();
+        assert!(rig.state() == before, "an unchanged field was written");
+    }
+
+    #[test]
+    fn escape_and_cancel_leave_the_fields_without_writing() {
+        let mut rig = Rig::new("escape");
+        let before = rig.state();
+        rig.click("Edit");
+        rig.type_into(0, "Typed");
+        // A click beside the window does nothing.
+        rig.click_at(pos2(5.0, 5.0));
+        assert!(rig.open());
+        assert_eq!(rig.edit().text[0], "Typed");
+
+        let at = rig.field(0).rect.center();
+        rig.click_at(at);
+        rig.key(Key::Escape, Modifiers::NONE);
+        rig.settle();
+        assert!(rig.open(), "one Esc closed the dialog");
+        assert!(rig.app.ui.modals.info_edit.is_none());
+        assert_eq!(rig.actions, []);
+        assert!(rig.shows("Title one") && !rig.shows("Typed"));
+
+        rig.click("Edit");
+        assert_eq!(rig.edit().text[0], "Title one");
+        rig.type_into(0, "Typed again");
+        rig.click("Cancel");
+        assert!(rig.open() && rig.app.ui.modals.info_edit.is_none());
+        assert!(rig.state() == before);
+
+        rig.key(Key::Escape, Modifiers::NONE);
+        assert!(!rig.open(), "Esc closes the read-only view");
+    }
+
+    #[test]
+    fn a_failed_save_shows_why_and_keeps_the_text() {
+        let mut rig = Rig::new("read-only");
+        let before = rig.state();
+        let folder = rig.file.parent().unwrap().to_path_buf();
+        rig.click("Edit");
+        rig.type_into(0, "Typed");
+        let mode = |m| std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(m));
+        mode(0o555).unwrap();
+        rig.click("Save");
+        rig.wait();
+        mode(0o755).unwrap();
+        assert!(rig.shows("the folder of the file is not writable"));
+        assert_eq!(rig.edit().text[0], "Typed");
+        assert!(rig.field(0).enabled());
+        assert!(rig.state() == before);
+
+        rig.click("Save");
+        rig.wait();
+        assert_eq!(tags::read(&rig.file).title.as_deref(), Some("Typed"));
+    }
+
+    #[test]
+    fn a_save_that_waits_can_be_cancelled() {
+        for by_key in [true, false] {
+            let mut rig = Rig::new(&format!("waits-{by_key}"));
+            let before = rig.state();
+            rig.click("Edit");
+            rig.type_into(0, "Typed");
+            // Its events are never taken, so the write waits for it.
+            rig.app
+                .request_scan(ScanRequest::Full { force: false }, true);
+            rig.click("Save");
+            assert_eq!(rig.app.tag_run(), Some((0, 1)));
+            assert!(rig.shows("Saving…"));
+            assert!(!rig.field(0).enabled());
+            rig.click("Save");
+            assert_eq!(rig.app.tag_run(), Some((0, 1)));
+
+            if by_key {
+                rig.key(Key::Escape, Modifiers::NONE);
+            } else {
+                rig.click("Cancel");
+            }
+            rig.wait();
+            assert_eq!(rig.app.tag_run(), None);
+            assert!(rig.shows("Not saved") && rig.open());
+            assert_eq!(rig.edit().text[0], "Typed");
+            assert!(rig.field(0).enabled());
+            assert!(rig.state() == before);
+        }
+    }
+
+    #[test]
+    fn a_number_out_of_range_cannot_be_saved() {
+        let mut rig = Rig::new("number");
+        let before = rig.state();
+        rig.click("Edit");
+        rig.type_into(5, "20x3");
+        assert!(rig.shows("Year must be a number from 1 to 9999"));
+        rig.click("Save");
+        rig.key(Key::Enter, Modifiers::NONE);
+        let at = rig.field(5).rect.center();
+        rig.click_at(at);
+        rig.key(Key::Enter, Modifiers::NONE);
+        assert_eq!(rig.app.tag_run(), None);
+        assert_eq!(rig.edit().text[5], "20x3");
+        rig.type_into(5, "");
+        rig.type_into(4, "65536");
+        assert!(rig.shows("Track must be a number from 1 to 65535"));
+        assert!(rig.state() == before);
+    }
+
+    #[test]
+    fn a_file_that_is_gone_at_edit_opens_no_fields() {
+        let mut rig = Rig::new("gone");
+        std::fs::remove_file(&rig.file).unwrap();
+        rig.click("Edit");
+        assert!(rig.app.ui.modals.info_edit.is_none() && rig.open());
+        assert!(rig.shows(CANNOT_FIND));
+    }
+
+    #[test]
+    fn edit_is_off_for_a_format_that_cannot_be_written() {
+        let mut rig = Rig::new("unsupported");
+        let webm = rig.root.join("a.webm");
+        std::fs::write(&webm, b"not audio").unwrap();
+        rig.app.open_info(Track::from_path(webm));
+        rig.click("Edit");
+        assert!(rig.app.ui.modals.info_edit.is_none() && rig.open());
+        let found = rig.settle();
+        let at = found.iter().find(|(t, _)| t == "Edit").unwrap().1.center();
+        // A click hides tooltips until the pointer moves.
+        rig.frame(vec![Event::PointerMoved(at + vec2(1.0, 0.0))]);
+        let why = "tags of this format cannot be changed";
+        let start = Instant::now();
+        while !rig.shows(why) {
+            assert!(start.elapsed() < Duration::from_secs(5), "no hover text");
+        }
+    }
+
+    #[test]
+    fn opening_the_dialog_again_drops_the_fields() {
+        let mut rig = Rig::new("reopen");
+        rig.click("Edit");
+        rig.type_into(0, "Typed");
+        let track = rig.app.ui.modals.info.clone().unwrap();
+        rig.app.open_info(track.clone());
+        assert!(rig.app.ui.modals.info_edit.is_none());
+        assert!(rig.shows("Edit"));
+        rig.click("Edit");
+        assert_eq!(rig.edit().text[0], "Title one");
+        rig.app.close_info();
+        assert!(rig.app.ui.modals.info_edit.is_none());
+    }
+
+    #[test]
+    fn no_player_key_acts_while_the_fields_are_open() {
+        let mut rig = Rig::new("keys");
+        rig.click("Edit");
+        let none = Modifiers::NONE;
+        for (key, text) in [
+            (Key::Space, " "),
+            (Key::V, "v"),
+            (Key::B, "b"),
+            (Key::L, "l"),
+        ] {
+            rig.key(key, none);
+            rig.frame(vec![Event::Text(text.into())]);
+        }
+        rig.key(Key::Delete, none);
+        rig.key(Key::ArrowLeft, none);
+        rig.key(Key::Num3, Modifiers::ALT);
+        rig.key(Key::P, Modifiers::COMMAND);
+        rig.settle();
+        assert_eq!(rig.actions, []);
+        assert_eq!(rig.edit().text[0], "Title one vbl");
+        assert!(rig.field(0).has_focus() && rig.open());
     }
 }

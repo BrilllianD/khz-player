@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- "Edit" in File info changes the title, artist, album, album artist, track, year and genre of
+  a file and writes them into it.
 - "Measure loudness", in the library panel and in Settings, Library, computes ReplayGain for
   library tracks without ReplayGain tags, track and album. The gain is kept in the library and the
   files are not changed; tags win. The next run takes what a cancelled one left. The gain for

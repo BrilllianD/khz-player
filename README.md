@@ -33,7 +33,7 @@ A Winamp-classic style music player for Linux, written in Rust.
   that for all programs.
 - MPRIS, so media keys and desktop widgets can control it, with cover art.
 - File info dialog (Alt+3 or right-click): tags, format, ReplayGain and cover, with buttons to
-  copy the path and to open the folder.
+  edit the tags, copy the path and open the folder.
 - Optional cover of the current track in the main window (off by default).
 - Uses the current Omarchy theme colors and follows theme switches;
   falls back to the classic Winamp palette elsewhere.
@@ -191,7 +191,7 @@ only the Arch package, with no Docker, from a dirty or untagged tree.
 | `Ctrl+0` | Interface scale back to 1, double size off |
 | `Alt+G` / `Alt+E` / `Alt+L` | Show or hide equalizer / playlist / library (while the library stands in the playlist's place, `Alt+E` closes it to show the playlist) |
 | `Alt+V` | Raise the video window |
-| `Alt+3` | File info of the cursor track (or the playing one) |
+| `Alt+3` | File info of the cursor track (or the playing one), where "Edit" changes its tags |
 | `F1` | About window: version, licence, tool versions and the main keys |
 
 The Menu key does not work by itself: the UI toolkit does not report it. To use it, bind it to
@@ -234,6 +234,12 @@ keys to the player.
   playlist the title, in the library the title above what the tooltip shows anyway.
 - "Copy path" and "Open folder" in a playlist row's menu, and in File info, act on that track: the
   first puts its full path on the clipboard, the second opens its folder in the file manager.
+- "Edit" in File info (`Alt+3` or right-click) turns title, artist, album, album artist, track,
+  year and genre into fields; "Save", or `Enter` in a field, writes the changed ones into the
+  file, and an emptied field is removed from it. `Esc` or "Cancel" drops the typed text without a
+  question. Tags can be written to MP3, MP2, MP1, AAC, WAV, AIFF, FLAC, Ogg Vorbis (`.ogg`),
+  Opus and M4A/MP4 with sound only; not to video, WebM, `.oga` or chained Ogg files. A save waits
+  for a running library scan.
 - Double-click a library track (or right-click > Play now) to replace the active playlist with it and play it; right-click > Add to playlist appends it instead.
 - Drag tracks to reorder them; a selection moves as one block.
 - Shift-click and Ctrl-click select ranges and single tracks.
@@ -286,6 +292,10 @@ unchecked, only the audio is downloaded, in the site's own codec (no transcode).
 | `~/.config/khz-player/eq_presets.toml` | Your equalizer presets |
 | `~/.local/share/khz-player/library.db` | Library, playlists, per-track AUTO presets, play counts, measured loudness |
 | `~/.cache/khz-player/art` | Embedded cover cache (Settings > Library > Clear cover cache) |
+
+Changing tags writes a copy beside the music file and puts it in the file's place. If the player
+is killed during a write, a hidden copy `.khz-tag-*.tmp` can be left beside the file; delete it
+while the player is not running.
 
 A play is counted once half of the track, at most 4 minutes, was heard. Skipped parts, a
 passage heard again and time spent paused do not count, and a track on repeat counts once.
