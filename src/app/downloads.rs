@@ -669,6 +669,7 @@ impl App {
                             if self.scan.is_none() && self.library_gen == spawned_at {
                                 self.library = tracks;
                                 self.library_gen += 1;
+                                self.refresh_playlist_metadata();
                                 self.dl.reload_owed = false;
                             } else {
                                 self.dl.reload_owed = true;
@@ -1525,6 +1526,91 @@ mod tests {
         finish_upserts(&mut app);
         assert!(app.library.iter().any(|t| t.path == file));
         assert!(app.dl.upserts_started.is_empty());
+    }
+
+    #[test]
+    fn a_file_downloaded_again_gets_its_measured_gain() {
+        use crate::audio::Command;
+        use crate::library::ReplayGain;
+
+        let measured = ReplayGain {
+            track_gain_db: Some(-4.0),
+            ..Default::default()
+        };
+        for owed in [false, true] {
+            let row = if owed { "owed reload" } else { "reload" };
+            let root = crate::config::test_dir(&format!("dl-measured-gain-{owed}"));
+            let file = root.join("in.opus");
+            let mut cfg = Config {
+                library_roots: vec![root.clone()],
+                ..Config::default()
+            };
+            cfg.download.folder = Some(root.clone());
+            cfg.video.enabled = false;
+            let (mut app, ports) = App::for_test(cfg, Some(db::open_memory().unwrap()));
+            let DownloadEvent::File { track, .. } = read_event(&file) else {
+                unreachable!()
+            };
+            let conn = app.db.as_ref().unwrap();
+            db::upsert_one(conn, &track.unwrap()).unwrap();
+            let loudness = db::Loudness {
+                path: file.clone(),
+                stamp: tags::file_stamp(&file).unwrap(),
+                gain: measured,
+            };
+            db::store_loudness(conn, &[loudness]).unwrap();
+
+            app.start_download("https://e/x", false);
+            send(&mut app, 0, read_event(&file));
+            let (list, at) = app
+                .playlists
+                .iter()
+                .enumerate()
+                .find_map(|(i, p)| Some((i, p.tracks.iter().position(|t| t.path == file)?)))
+                .unwrap();
+            assert_eq!(
+                app.playlists[list].tracks[at].measured,
+                ReplayGain::default()
+            );
+            // Another row is current, so that the entry is the next track.
+            let other = root.join("other.opus");
+            app.playlists[list]
+                .tracks
+                .insert(at, Track::from_path(other.clone()));
+            app.playlists[list].set_current(at);
+            app.playing_list = list;
+            app.now = Some(crate::audio::decoder::TrackInfo {
+                path: other,
+                sample_rate: 48_000,
+                channels: 2,
+                duration: None,
+                kbps: None,
+                codec: String::new(),
+            });
+            while ports.commands.try_recv().is_ok() {}
+
+            if owed {
+                let (scan_tx, scan) = job::fake::<ScanEvent>();
+                app.scan = Some(scan);
+                finish_upserts(&mut app);
+                scan_tx.send(ScanEvent::Error("boom".into())).unwrap();
+                app.handle_scan_events();
+                app.handle_download_events();
+            }
+            finish_upserts(&mut app);
+
+            let entry = &app.playlists[list].tracks[at + 1];
+            assert_eq!(entry.measured, measured, "{row}");
+            let announced = ports
+                .commands
+                .try_iter()
+                .filter_map(|c| match c {
+                    Command::PrefetchNext(next) => Some(next.map(|(p, g, _)| (p, g))),
+                    _ => None,
+                })
+                .last();
+            assert_eq!(announced, Some(Some((file.clone(), measured))), "{row}");
+        }
     }
 
     /// An App that owes a reload and has `next` pending: a scan dropped the first

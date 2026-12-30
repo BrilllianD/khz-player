@@ -167,7 +167,7 @@ impl App {
         }
         pl.set_current(index);
         let path = pl.tracks[index].path.clone();
-        let gain = pl.tracks[index].replay_gain;
+        let gain = pl.tracks[index].gain();
         self.playing_list = list;
         self.t_load(path, true, gain);
     }
@@ -256,7 +256,7 @@ impl App {
         let next = pl
             .peek_next(repeat, shuffle, true)
             .and_then(|i| pl.tracks.get(i))
-            .map(|t| (t.path.clone(), t.replay_gain));
+            .map(|t| (t.path.clone(), t.gain()));
         self.prefetch_wait = None;
         let Some((path, gain)) = next else {
             self.t_prefetch(None);
@@ -1089,5 +1089,81 @@ mod tests {
         app.play();
         let got = sent(&ports);
         assert!(got.is_empty(), "{got:?}");
+    }
+
+    #[test]
+    fn starts_and_successors_take_the_gain_that_counts() {
+        use crate::library::{Meta, ReplayGain, Track, db};
+
+        let rg = |v: f32| ReplayGain {
+            track_gain_db: Some(v),
+            ..Default::default()
+        };
+        let none = ReplayGain::default();
+        // (name, gain in the file, stamp of the measurement, gain that counts)
+        let rows = [
+            ("measured", none, Some((1, 2)), rg(-1.0)),
+            ("tagged", rg(-5.0), Some((1, 2)), rg(-5.0)),
+            ("stale", none, Some((0, 2)), none),
+            ("neither", none, None, none),
+        ];
+        let path = |name: &str| PathBuf::from(format!("/nonexistent/khz-gain/{name}.flac"));
+        let mut conn = db::open_memory().unwrap();
+        let mut list = Playlist::new("t");
+        for (name, file, stamp, _) in rows {
+            let t = Track {
+                meta: Meta::Read { mtime: 1 },
+                size: 2,
+                replay_gain: file,
+                ..Track::from_path(path(name))
+            };
+            db::upsert_one(&conn, &t).unwrap();
+            if let Some(stamp) = stamp {
+                let row = db::Loudness {
+                    path: t.path.clone(),
+                    stamp,
+                    gain: rg(-1.0),
+                };
+                db::store_loudness(&conn, &[row]).unwrap();
+            }
+            list.tracks.push(Track::from_path(t.path));
+        }
+        db::save_playlist(&mut conn, &mut list, 0).unwrap();
+        let mut cfg = crate::config::Config::default();
+        cfg.video.enabled = false;
+        cfg.repeat = crate::playlist::Repeat::All;
+        let (mut app, ports) = App::for_test(cfg, Some(conn));
+
+        for (i, (name, _, _, want)) in rows.into_iter().enumerate() {
+            app.play_index(0, i);
+            let got = sent(&ports);
+            let loaded: Vec<ReplayGain> = got
+                .iter()
+                .filter_map(|c| match c {
+                    Command::Load { gain, .. } => Some(*gain),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(loaded, [want], "{name}: load, {got:?}");
+
+            let before = (i + rows.len() - 1) % rows.len();
+            app.playlists[0].set_current(before);
+            app.opening = None;
+            app.now = Some(crate::audio::decoder::TrackInfo {
+                path: path(rows[before].0),
+                sample_rate: 48_000,
+                channels: 2,
+                duration: None,
+                kbps: None,
+                codec: String::new(),
+            });
+            app.refresh_prefetch();
+            let got = sent(&ports);
+            let [Command::PrefetchNext(Some((next, gain, _)))] = &got[..] else {
+                panic!("{name}: {got:?}");
+            };
+            assert_eq!((next, *gain), (&path(name), want), "{name}: prefetch");
+            app.now = None;
+        }
     }
 }

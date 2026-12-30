@@ -145,7 +145,13 @@ pub(crate) fn rows(t: &Track, source: Option<&str>) -> Vec<(&'static str, String
         "Size",
         (t.size > 0).then(|| format!("{:.1} MiB", t.size as f64 / 1_048_576.0)),
     );
-    let g = &t.replay_gain;
+    let measured = !t.replay_gain.has_gain() && t.measured.has_gain();
+    let g = if measured {
+        &t.measured
+    } else {
+        &t.replay_gain
+    };
+    let mark = |v: Option<String>| v.map(|v| if measured { v + " (measured)" } else { v });
     if g.track_gain_db.is_none()
         && g.track_peak.is_none()
         && g.album_gain_db.is_none()
@@ -153,10 +159,10 @@ pub(crate) fn rows(t: &Track, source: Option<&str>) -> Vec<(&'static str, String
     {
         push("ReplayGain", Some("none".to_string()));
     } else {
-        push("Track gain", db(g.track_gain_db));
-        push("Track peak", g.track_peak.map(|v| format!("{v:.6}")));
-        push("Album gain", db(g.album_gain_db));
-        push("Album peak", g.album_peak.map(|v| format!("{v:.6}")));
+        push("Track gain", mark(db(g.track_gain_db)));
+        push("Track peak", mark(g.track_peak.map(|v| format!("{v:.6}"))));
+        push("Album gain", mark(db(g.album_gain_db)));
+        push("Album peak", mark(g.album_peak.map(|v| format!("{v:.6}"))));
     }
     out
 }
@@ -231,5 +237,57 @@ mod tests {
     fn blank_source_omitted() {
         let r = rows(&Track::from_path("/m/a.mp3".into()), Some("  "));
         assert_eq!(get(&r, "Source"), None);
+    }
+
+    #[test]
+    fn measured_gain_is_marked() {
+        let rg = |track: Option<f32>, peak: Option<f32>| ReplayGain {
+            track_gain_db: track,
+            track_peak: peak,
+            ..Default::default()
+        };
+        let gain_rows = |file: ReplayGain, measured: ReplayGain| -> Vec<(&'static str, String)> {
+            let t = Track {
+                replay_gain: file,
+                measured,
+                ..Track::from_path("/m/a.flac".into())
+            };
+            rows(&t, None).split_off(2)
+        };
+        let measured = ReplayGain {
+            track_gain_db: Some(-6.54),
+            track_peak: Some(0.988),
+            album_gain_db: Some(-7.0),
+            album_peak: Some(0.999),
+        };
+        let none = ReplayGain::default();
+        let row = |k: &'static str, v: &str| (k, v.to_string());
+
+        assert_eq!(
+            gain_rows(none, measured),
+            [
+                row("Track gain", "-6.54 dB (measured)"),
+                row("Track peak", "0.988000 (measured)"),
+                row("Album gain", "-7.00 dB (measured)"),
+                row("Album peak", "0.999000 (measured)"),
+            ]
+        );
+        assert_eq!(
+            gain_rows(rg(Some(-1.0), None), measured),
+            [row("Track gain", "-1.00 dB")]
+        );
+        assert_eq!(
+            gain_rows(rg(None, Some(0.5)), none),
+            [row("Track peak", "0.500000")]
+        );
+        assert_eq!(gain_rows(rg(None, Some(0.5)), measured).len(), 4);
+        assert_eq!(
+            gain_rows(rg(None, Some(0.5)), measured)[1],
+            row("Track peak", "0.988000 (measured)")
+        );
+        assert_eq!(
+            gain_rows(none, rg(None, Some(0.5))),
+            [row("ReplayGain", "none")]
+        );
     }
 }

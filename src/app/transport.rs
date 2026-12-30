@@ -269,11 +269,7 @@ impl App {
         if self.opening.is_some() && !self.pick_parked() {
             return;
         }
-        let Some((path, gain)) = self
-            .now_track
-            .as_ref()
-            .map(|t| (t.path.clone(), t.replay_gain))
-        else {
+        let Some((path, gain)) = self.now_track.as_ref().map(|t| (t.path.clone(), t.gain())) else {
             return;
         };
         let Some(as_video) = self.plays_as_video(&path) else {
@@ -946,6 +942,25 @@ mod tests {
                 assert!(got.is_empty(), "{row}: {got:?}");
             }
         }
+    }
+
+    #[test]
+    fn video_switched_on_keeps_the_gain_that_counts() {
+        let (mut app, _ports) = video_app();
+        app.cfg.video.enabled = false;
+        let path = probe_path("v.mkv");
+        app.video_probe.insert(path.clone(), true);
+        let measured = ReplayGain {
+            track_gain_db: Some(-4.0),
+            ..Default::default()
+        };
+        app.now_track = Some(crate::library::Track {
+            measured,
+            ..crate::library::Track::from_path(path)
+        });
+        app.state = PlayerState::Playing;
+        app.set_video_enabled(true);
+        assert_eq!(app.video_cur.as_ref().map(|c| c.gain), Some(measured));
     }
 
     #[test]

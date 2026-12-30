@@ -637,15 +637,8 @@ impl App {
         }
         if !args.is_empty() {
             app.add_paths(args, true);
-        } else if let Some(t) = app.playlists[app.active].current_track() {
-            // Restore the last track without starting playback; paused at the
-            // old position if khz-player quit mid-track.
-            let path = t.path.clone();
-            let gain = t.replay_gain;
-            match app.cfg.last_position_ms {
-                Some(ms) => app.t_resume(path, Duration::from_millis(ms), gain),
-                None => app.t_load(path, false, gain),
-            }
+        } else {
+            app.restore_last_track();
         }
         // Entries outside the library have no cached tags; read them off the UI thread,
         // after the command-line request so its first file plays first.
@@ -666,6 +659,20 @@ impl App {
         }
         app.start_library();
         app
+    }
+
+    /// Restores the last track without starting playback; paused at the old position if
+    /// khz-player quit mid-track.
+    fn restore_last_track(&mut self) {
+        let Some(t) = self.playlists[self.active].current_track() else {
+            return;
+        };
+        let path = t.path.clone();
+        let gain = t.gain();
+        match self.cfg.last_position_ms {
+            Some(ms) => self.t_resume(path, Duration::from_millis(ms), gain),
+            None => self.t_load(path, false, gain),
+        }
     }
 
     /// A failure: shown and logged at warn.
@@ -1493,6 +1500,51 @@ mod tests {
         assert_eq!(app.repaint_delay(false), Some(Duration::from_millis(250)));
         app.zoom_settle = None;
         assert_eq!(app.repaint_delay(false), None);
+    }
+
+    #[test]
+    fn the_last_track_is_restored_with_its_gain() {
+        use crate::audio::Command;
+        use crate::library::ReplayGain;
+
+        let rg = |v: f32| ReplayGain {
+            track_gain_db: Some(v),
+            ..Default::default()
+        };
+        let track = |name: &str, file: ReplayGain| Track {
+            replay_gain: file,
+            measured: rg(-1.0),
+            ..Track::from_path(PathBuf::from(format!("/nonexistent/khz-gain/{name}.flac")))
+        };
+        let rows = [
+            (track("measured", ReplayGain::default()), rg(-1.0)),
+            (track("tagged", rg(-5.0)), rg(-5.0)),
+        ];
+        for (t, want) in rows {
+            for position in [Some(3_000), None] {
+                let row = format!("{}, {position:?}", t.path.display());
+                let mut cfg = Config::default();
+                cfg.video.enabled = false;
+                cfg.last_position_ms = position;
+                let (mut app, ports) = App::for_test(cfg, None);
+                app.playlists[0].tracks.push(t.clone());
+                app.playlists[0].set_current(0);
+                app.restore_last_track();
+                let got: Vec<Command> = ports.commands.try_iter().collect();
+                match (position, &got[..]) {
+                    (Some(_), [Command::Resume { gain, .. }]) => assert_eq!(*gain, want, "{row}"),
+                    (
+                        None,
+                        [
+                            Command::Load {
+                                gain, play: false, ..
+                            },
+                        ],
+                    ) => assert_eq!(*gain, want, "{row}"),
+                    _ => panic!("{row}: {got:?}"),
+                }
+            }
+        }
     }
 
     #[test]

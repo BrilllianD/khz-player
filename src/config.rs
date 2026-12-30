@@ -165,7 +165,7 @@ pub struct ReplayGainConfig {
     pub mode: ReplayGainMode,
     /// Added to the chosen gain.
     pub preamp_db: f32,
-    /// Gain for tracks without a usable ReplayGain tag.
+    /// Gain for tracks with neither a usable ReplayGain tag nor a measured gain.
     pub untagged_db: f32,
 }
 
