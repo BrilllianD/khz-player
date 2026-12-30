@@ -377,6 +377,14 @@ fn subtree_range(root: &Path) -> (Vec<u8>, Vec<u8>) {
     (lo, hi)
 }
 
+/// The stored paths under `dir`.
+pub fn paths_under(conn: &Connection, dir: &Path) -> rusqlite::Result<Vec<PathBuf>> {
+    let (lo, hi) = subtree_range(dir);
+    conn.prepare_cached("SELECT path FROM tracks WHERE path >= ?1 AND path < ?2")?
+        .query_map(params![lo, hi], |r| get_path(r, 0))?
+        .collect()
+}
+
 /// Deletes tracks that lie under none of `roots`. With no roots nothing is deleted.
 pub fn delete_outside_roots(conn: &Connection, roots: &[PathBuf]) -> rusqlite::Result<usize> {
     if roots.is_empty() {

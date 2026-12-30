@@ -1,6 +1,6 @@
 //! Background library scan: walk roots, read changed files, prune missing ones.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
 
@@ -173,6 +173,8 @@ struct Found {
     prune: Vec<PathBuf>,
     /// Rows at and under these stay.
     keep: Vec<PathBuf>,
+    /// Folders of the listed audio files that are on disk.
+    beside: BTreeSet<PathBuf>,
     errors: Vec<String>,
 }
 
@@ -285,6 +287,9 @@ fn scan_paths(
     let started = std::time::Instant::now();
     let mut conn = db::open(db_path)?;
     let mut found = find_paths(roots, list);
+    for folder in &found.beside {
+        found.prune.extend(missing_in(&conn, roots, folder)?);
+    }
     let (updated, removed) = store(&mut conn, &mut found, false, send)?;
     let tracks = db::load_tracks(&conn)?;
     tracing::info!(
@@ -300,6 +305,31 @@ fn scan_paths(
         removed,
         errors: found.errors,
     })
+}
+
+/// The rows of files directly in `folder` that are gone from disk. A folder that cannot be read,
+/// or lies below one, gives none, as a full scan keeps its rows.
+fn missing_in(
+    conn: &rusqlite::Connection,
+    roots: &[PathBuf],
+    folder: &Path,
+) -> rusqlite::Result<Vec<PathBuf>> {
+    let Some((_, root)) = under_root(roots, folder) else {
+        return Ok(Vec::new());
+    };
+    let unreadable = folder
+        .ancestors()
+        .take_while(|dir| dir.starts_with(root))
+        .any(|dir| std::fs::read_dir(dir).is_err());
+    if unreadable {
+        return Ok(Vec::new());
+    }
+    let mut rows = db::paths_under(conn, folder)?;
+    rows.retain(|row| {
+        row.parent() == Some(folder)
+            && std::fs::symlink_metadata(row).is_err_and(|e| e.kind() == ErrorKind::NotFound)
+    });
+    Ok(rows)
 }
 
 /// `path` spelled as a full scan of its deepest root spells it, with that root; `None` outside
@@ -364,7 +394,13 @@ fn find_paths(roots: &[PathBuf], list: &[PathBuf]) -> Found {
                 found.errors.extend(walk.errors);
                 found.files.extend(walk.files);
             }
-            Ok(m) if m.is_file() && tags::is_audio(path) => found.files.push(path.clone()),
+            Ok(m) if m.is_file() && tags::is_audio(path) => {
+                found.files.push(path.clone());
+                // A root that is itself a file has its folder outside the root.
+                if let Some(folder) = path.parent().filter(|folder| folder.starts_with(root)) {
+                    found.beside.insert(folder.to_path_buf());
+                }
+            }
             Ok(_) => {}
         }
     }
@@ -1117,6 +1153,100 @@ pub(crate) mod tests {
         }
     }
 
+    #[test]
+    fn a_refilled_folder_drops_its_old_tracks() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = crate::config::test_dir("scan-paths-refill");
+        let music = dir.join("music");
+        // A folder and a file whose names are not UTF-8.
+        let album = music.join(std::ffi::OsStr::from_bytes(b"album\xff"));
+        std::fs::create_dir_all(&album).unwrap();
+        let old = [
+            album.join("old.wav"),
+            album.join(std::ffi::OsStr::from_bytes(b"old\xfe.wav")),
+        ];
+        for file in old.iter().chain([&music.join("a.wav")]) {
+            write_wav(file, 800);
+        }
+        let db = dir.join("lib.db");
+        let roots = [music.clone()];
+        run_roots(&roots, &db);
+        for file in &old {
+            std::fs::remove_file(file).unwrap();
+        }
+        let (rows, _, removed) = run_paths(&dir, &roots, &db, &old);
+        assert_eq!((rows.len(), removed), (3, 0), "emptied: {rows:?}");
+
+        let new = album.join("new.wav");
+        write_wav(&new, 800);
+        walks();
+        let (mut rows, updated, removed) = run_paths(&dir, &roots, &db, std::slice::from_ref(&new));
+        rows.sort();
+        let mut expected = [&music.join("a.wav"), &new]
+            .map(|p| p.strip_prefix(&dir).unwrap().display().to_string());
+        expected.sort();
+        assert_eq!((rows, updated, removed), (expected.to_vec(), 1, 2));
+        assert_eq!(walks(), Vec::<PathBuf>::new());
+    }
+
+    #[test]
+    fn a_new_file_takes_no_rows_of_other_folders() {
+        // Modes do not bind for root.
+        let as_root = unsafe { libc::geteuid() } == 0;
+        let dir = crate::config::test_dir("scan-paths-refill-keeps");
+        let music = dir.join("music");
+        for folder in ["emptied/new", "other", "drive", "linked", "shut/inner"] {
+            std::fs::create_dir_all(music.join(folder)).unwrap();
+        }
+        let file = |name: &str| music.join(name);
+        let gone = [
+            "emptied/gone.wav",
+            "other/gone.wav",
+            "drive/gone.wav",
+            "shut/gone.wav",
+            "shut/inner/gone.wav",
+        ];
+        for name in gone
+            .iter()
+            .chain(&["a.wav", "other/b.wav", "linked/away.wav"])
+        {
+            write_wav(&file(name), 800);
+        }
+        let db = dir.join("lib.db");
+        // A folder of its own inside a listed one, as a drive is.
+        let roots = [music.clone(), file("drive")];
+        run_roots(&roots, &db);
+        for name in gone {
+            std::fs::remove_file(file(name)).unwrap();
+        }
+        std::fs::remove_file(file("linked/away.wav")).unwrap();
+        std::os::unix::fs::symlink("nowhere", file("linked/away.wav")).unwrap();
+        for name in ["emptied/new/n.wav", "x.wav", "linked/n.wav", "shut/new.wav"] {
+            write_wav(&file(name), 800);
+        }
+        write_wav(&file("shut/inner/new.wav"), 800);
+        let check = |list: &[&str]| {
+            let list: Vec<PathBuf> = list.iter().map(|name| file(name)).collect();
+            let (_, _, removed) = run_paths(&dir, &roots, &db, &list);
+            assert_eq!(removed, 0, "{list:?}");
+        };
+        check(&["emptied/new/n.wav"]);
+        check(&["x.wav"]);
+        check(&["linked/n.wav"]);
+        if as_root {
+            return;
+        }
+        // Without the right to read, a full scan keeps everything below; so does this one,
+        // also when the unreadable folder is above that of the new file.
+        let _restore = Mode755(file("shut"));
+        set_mode(&file("shut"), 0o111);
+        check(&["shut/new.wav"]);
+        check(&["shut/inner/new.wav"]);
+        set_mode(&file("shut"), 0o666);
+        let (_, _, removed) = run_paths(&dir, &roots, &db, &[file("shut/new.wav")]);
+        assert_eq!(removed, 0, "no search right");
+    }
+
     /// One line of `a_scan_of_paths_keeps_what_is_only_away`; all names are below its test directory.
     struct Away {
         name: &'static str,
@@ -1319,6 +1449,18 @@ pub(crate) mod tests {
                 after_paths: &[A, B, C, G, E],
                 after_full: &[A, B, C, G, E],
                 walked: &["music"],
+            },
+            Away {
+                name: "mount folder gone, new file beside it",
+                roots: ROOTS,
+                change: |dir| {
+                    std::fs::remove_dir_all(dir.join("music/drive")).unwrap();
+                    write_wav(&dir.join("music/x.wav"), 800);
+                },
+                list: &["music/x.wav"],
+                after_paths: &[A, B, C, D, E, "music/x.wav"],
+                after_full: &[A, B, C, E, "music/x.wav"],
+                walked: &[],
             },
             Away {
                 name: "row outside the roots",
