@@ -1,5 +1,6 @@
 //! What is written into each format, what is kept and what is refused.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use super::fixtures::*;
@@ -479,6 +480,82 @@ fn repeated_entries_of_every_format_are_written() {
         let path = put(&dir, &format!("a.{ext}"), &bytes);
         for new in ["First", "Second"] {
             write(&path, &title(new)).unwrap_or_else(|e| panic!("{ext} {new}: {e}"));
+        }
+    }
+}
+
+/// The values of the tag by key, without the keys in `but`.
+fn by_key(path: &Path, but: &[&str]) -> BTreeMap<String, Vec<Vec<u8>>> {
+    let mut map: BTreeMap<String, Vec<Vec<u8>>> = BTreeMap::new();
+    for item in list(path).items {
+        if !but.contains(&item.key.as_str()) {
+            map.entry(item.key).or_default().push(item.value);
+        }
+    }
+    map
+}
+
+/// A 2.3 tag with a frame of 2.4 becomes a 2.4 tag, and the entries that repeat stay in order.
+#[test]
+fn a_newer_frame_in_an_older_tag_keeps_the_order() {
+    let dir = crate::config::test_dir("tag-write-newer");
+    let Some(bare) = sound("newer", "mp3") else {
+        return;
+    };
+    let comment = |v: &[u8]| frame(3, "COMM", v);
+    let picture = |kind, description| {
+        let content = apic(kind, description, "image/png", PNG);
+        frame(3, "APIC", &content)
+    };
+    let title_frame = frame(3, "TIT2", &latin("Old"));
+    let year = frame(3, "TYER", &latin("2003"));
+    let day = frame(3, "TDAT", &latin("0201"));
+    let sort = frame(3, "TSOP", &latin("Sort"));
+    let dated = |one: Vec<u8>, two: Vec<u8>| {
+        let (title, year, day, sort) = (&title_frame, &year, &day, &sort);
+        [title, &one, &two, year, day, sort]
+            .map(Vec::clone)
+            .to_vec()
+    };
+    let inputs = [
+        (
+            "front",
+            vec![
+                comment(b"\0eng\0one"),
+                comment(b"\0rus\0two"),
+                title_frame.clone(),
+                year.clone(),
+                sort.clone(),
+            ],
+        ),
+        (
+            "comments",
+            dated(comment(b"\0eng\0one"), comment(b"\0rus\0two")),
+        ),
+        ("pictures", dated(picture(4, "back"), picture(3, "front"))),
+    ];
+    for (name, frames) in inputs {
+        let bytes = [id3(3, &frames), bare.clone()].concat();
+        let path = put(&dir, &format!("{name}.mp3"), &bytes);
+        let before = by_key(&path, &["TIT2"]);
+        let year = tags::read(&path).year;
+        assert_eq!(year, Some(2003), "{name}");
+        for new in ["First", "Second"] {
+            write(&path, &title(new)).unwrap_or_else(|e| panic!("{name} {new}: {e}"));
+            assert_eq!(by_key(&path, &["TIT2"]), before, "{name} {new}");
+            assert_eq!(values_of(&path, "TIT2"), [new], "{name}");
+            assert_eq!(tags::read(&path).year, year, "{name} {new}");
+        }
+        for (change, expected) in [(Change::Set(1999), Some(1999)), (Change::Clear, None)] {
+            put(&dir, &format!("{name}.mp3"), &bytes);
+            let before = by_key(&path, &["date"]);
+            let edit = TagEdit {
+                year: change,
+                ..Default::default()
+            };
+            write(&path, &edit).unwrap_or_else(|e| panic!("{name} {expected:?}: {e}"));
+            assert_eq!(by_key(&path, &["date"]), before, "{name} {expected:?}");
+            assert_eq!(tags::read(&path).year, expected, "{name}");
         }
     }
 }

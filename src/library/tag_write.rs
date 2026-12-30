@@ -761,7 +761,20 @@ fn edit_tags(file: &mut File, kind: FileType, edit: &TagEdit) -> Result<(), TagW
         ($type:ty) => {{
             let parsed = <$type>::read_from(f, options).map_err(lofty_error)?;
             let mut tag = match (parsed.id3v2(), shown) {
-                (Some(tag), _) => tag.clone(),
+                (Some(tag), _) => {
+                    let mut tag = tag.clone();
+                    // lofty moves frames when it makes the date of a 2.3 tag, so the order
+                    // is taken from a second read that leaves the date alone.
+                    if older && listing.v24_only {
+                        f.rewind().map_err(failed(Step::Edit))?;
+                        let plain =
+                            <$type>::read_from(f, edit_options(false)).map_err(lofty_error)?;
+                        if let Some(plain) = plain.id3v2() {
+                            in_order_of(&mut tag, plain);
+                        }
+                    }
+                    tag
+                }
                 (None, Some(shown)) => converted_id3(shown, edit),
                 (None, None) => Id3v2Tag::default(),
             };
@@ -822,6 +835,21 @@ fn edit_tags(file: &mut File, kind: FileType, edit: &TagEdit) -> Result<(), TagW
         _ => return Err(TagWriteError::Unsupported),
     }
     Ok(())
+}
+
+/// Puts the frames of `tag` in the order they have in `plain`; those that `plain` lacks go last.
+fn in_order_of(tag: &mut Id3v2Tag, plain: &Id3v2Tag) {
+    let mut frames: Vec<Frame<'static>> = (&*tag).into_iter().cloned().collect();
+    frames.sort_by_key(|frame| {
+        plain
+            .into_iter()
+            .position(|p| p == frame)
+            .unwrap_or(usize::MAX)
+    });
+    tag.retain(|_| false);
+    for frame in frames {
+        tag.insert(frame);
+    }
 }
 
 fn converted_id3(shown: Tag, edit: &TagEdit) -> Id3v2Tag {
