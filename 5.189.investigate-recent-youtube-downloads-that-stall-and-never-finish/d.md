@@ -14,3 +14,7 @@ Player side done and reviewed: d70dea9, 0992666, ffe7c76. A download without rea
 
 Hand checks of 2026-12-27 on main 5f77b23, yt-dlp 2026.12.12: with the network off for a minute the row shows `retrying: ...` and the download finishes; with two jobs the first fails after 3 min 45 s with a reason and the second finishes (local HTTP server). YouTube: audio of `jNQXAC9IVRw` in under 10 s, an hour-long 1080p video joined to the end (with the format sort of 243 corrected by a wrapper). The link that used to stall is not known (user, 2026-12-27), so this stays open and does not hold 0.6.2.
 
+## 2026-12-30T19:54:22Z — Bronnikov Aleksandr
+
+Probable cause, found 2026-12-30: a player started from the launcher has no proxy variables, and YouTube does not answer here without the proxy (measured: read timeouts without it, 4 s with it, yt-dlp 2026.12.12). The fix is in 310. The text of the user's failed attempt was not logged, so this rests on a reproduction. Left open until the user confirms.
+
