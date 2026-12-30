@@ -157,6 +157,8 @@ fn armed_label(stop_after: bool, sleep: Sleep, now: Instant) -> Option<String> {
 
 impl App {
     pub fn play_index(&mut self, list: usize, index: usize) {
+        // A pick begins a new session, unless the caller says otherwise afterwards.
+        self.listening.continues = false;
         let Some(pl) = self.playlists.get_mut(list) else {
             return;
         };
@@ -379,6 +381,8 @@ impl App {
         if v == self.cfg.speed {
             return;
         }
+        // The time up to now ran at the old speed.
+        self.tick_play();
         self.update_cfg(|c| c.speed = v);
         let m = self.cfg.speed_mode;
         self.for_each_player(|p| p.set_speed(v, m));

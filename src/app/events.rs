@@ -36,7 +36,10 @@ impl App {
                     }
                 }
                 Event::TrackEnded { .. } => self.on_track_end(),
-                Event::Seeked { pos, .. } => self.mpris_seeked(pos),
+                Event::Seeked { pos, .. } => {
+                    self.play_jumped(pos);
+                    self.mpris_seeked(pos);
+                }
                 Event::LoadFailed {
                     path, msg, play, ..
                 } => self.on_load_failed(&path, msg, play),
@@ -73,6 +76,8 @@ impl App {
 
     /// Applies a player state: marquee restart, MPRIS status and position.
     pub(super) fn set_state(&mut self, s: PlayerState) {
+        // Under the old state: the time up to now was spent in it.
+        self.tick_play();
         if s == PlayerState::Playing && self.state != s {
             // The marquee holds still when not playing; restart its scroll.
             self.ui.marquee_start = Instant::now();
@@ -89,6 +94,7 @@ impl App {
 
     /// The current track ended: stop as asked, or play the next one.
     pub(super) fn on_track_end(&mut self) {
+        self.finish_play();
         let (repeat, shuffle) = self.play_order();
         self.playing();
         let next = playback::advance_after_end(
@@ -101,6 +107,8 @@ impl App {
         if let Some(i) = next {
             self.play_index(self.playing_list, i);
         }
+        // A start the player makes itself: the same file goes on with its session.
+        self.listening.continues = next.is_some();
     }
 
     /// A file of either backend failed to load: report it, stop showing it and, when the
@@ -169,7 +177,10 @@ impl App {
                         length_changed = true;
                     }
                 }
-                VideoEvent::Seeked(pos) => self.mpris_seeked(pos),
+                VideoEvent::Seeked(pos) => {
+                    self.play_jumped(pos);
+                    self.mpris_seeked(pos);
+                }
                 VideoEvent::Ended { path, error: None } => {
                     // Stopped or given up: an end still queued moves nothing on.
                     if !self.video_cur.as_mut().is_some_and(|c| {
@@ -291,7 +302,10 @@ impl App {
         let current = pl.current_track().map(|t| t.path.clone());
         let len = pl.len();
         if skip_after_failure(current.as_deref(), path, len, &mut self.load_failures) {
+            // The player skips by itself: what `next` says of a pick does not hold.
+            let continues = self.listening.continues;
             self.next();
+            self.listening.continues = continues;
         }
     }
 
@@ -398,6 +412,11 @@ impl App {
             .filter(|t| t.path == info.path)
             .cloned()
             .unwrap_or_else(|| self.track_for(&info.path));
+        // Before `now` is replaced: the finished track's length is in it.
+        if gapless {
+            self.finish_play();
+        }
+        self.start_play(&info.path, gapless);
         self.track_counter += 1;
         // An older video may start while a newer pick is shown: MPRIS keeps naming the pick.
         if self.opening_track().is_none() {

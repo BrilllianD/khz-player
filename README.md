@@ -277,8 +277,13 @@ unchecked, only the audio is downloaded, in the site's own codec (no transcode).
 | --- | --- |
 | `~/.config/khz-player/config.toml` | Settings, window state, last track and position |
 | `~/.config/khz-player/eq_presets.toml` | Your equalizer presets |
-| `~/.local/share/khz-player/library.db` | Library, playlists, per-track AUTO presets |
+| `~/.local/share/khz-player/library.db` | Library, playlists, per-track AUTO presets, play counts |
 | `~/.cache/khz-player/art` | Embedded cover cache (Settings > Library > Clear cover cache) |
+
+A play is counted once half of the track, at most 4 minutes, was heard. Skipped parts, a
+passage heard again and time spent paused do not count, and a track on repeat counts once.
+The counts and the time of the last play are kept, and nothing shows them yet. They follow the
+file's path: a moved or renamed file starts at zero.
 
 A newer version may upgrade `library.db` at its first start, after which older versions refuse
 it (0.8 upgrades the file of 0.7). To be able to go back, copy `library.db`, and

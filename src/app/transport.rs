@@ -253,6 +253,7 @@ impl App {
                 if play {
                     self.t_play();
                 }
+                self.listening.continues = true;
             }
             Handover::Load => self.t_load(path, false, gain),
         }
@@ -298,6 +299,7 @@ impl App {
                 }
                 let token = self.tokens.begin();
                 self.resume_on(Backend::Video, path, at, gain, play, token);
+                self.listening.continues = true;
             }
             Reopen::Load => {
                 if !self.ensure_video() {
@@ -562,6 +564,7 @@ impl App {
         gain: ReplayGain,
         token: LoadToken,
     ) {
+        self.play_left();
         self.switch_to(b);
         self.player(b).load(path, play, gain, token);
     }
@@ -620,6 +623,7 @@ impl App {
         let done = self.player(backend).play(state);
         // Only from `Stopped`, so never over a pick that waits for its probe.
         if let Play::Reload { path, gain } = done {
+            self.listening.continues = false;
             self.t_load(path, true, gain);
         }
     }
@@ -637,6 +641,9 @@ impl App {
 
     /// Stop playback and unload the track.
     pub fn t_stop(&mut self) {
+        // Before the clock goes back to 0.
+        self.tick_play();
+        self.listening.continues = false;
         self.deferred = None;
         self.stop_opening();
         let backend = self.backend;
@@ -648,12 +655,22 @@ impl App {
 
     /// Seek to an absolute position.
     pub fn t_seek(&mut self, to: Duration) {
+        self.tick_play();
+        self.play_jumped(to);
         let backend = self.backend;
         self.player(backend).seek(to);
     }
 
     /// Seek relative to the current position, in milliseconds.
     pub fn t_seek_rel(&mut self, ms: i64) {
+        self.tick_play();
+        let by = Duration::from_millis(ms.unsigned_abs());
+        let pos = self.position();
+        self.play_jumped(if ms < 0 {
+            pos.saturating_sub(by)
+        } else {
+            pos + by
+        });
         let backend = self.backend;
         self.player(backend).seek_rel(ms);
     }
@@ -709,6 +726,7 @@ impl App {
         play: bool,
         token: LoadToken,
     ) {
+        self.play_left();
         self.switch_to(b);
         self.player(b).resume(path, at, gain, play, token);
     }

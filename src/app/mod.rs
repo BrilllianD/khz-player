@@ -16,7 +16,7 @@ use crate::eq_presets::{self, Preset};
 use crate::job::{Job, Poll};
 use crate::library::adder::{self, AddEvent};
 use crate::library::scanner::{self, ScanEvent, ScanRequest};
-use crate::library::{Meta, Track, db, tags};
+use crate::library::{Meta, PlayStat, Track, db, tags};
 use crate::library_watch::{self, LibraryWatcher, Limit, WatchEvent};
 use crate::mpris::{self, Caps, Mpris, MprisAction, MprisUpdate};
 use crate::playlist::{Playlist, Removed};
@@ -36,7 +36,6 @@ mod persist;
 mod playback;
 mod player;
 mod playlists;
-#[cfg_attr(not(test), expect(dead_code, reason = "used from the next task"))]
 mod stats;
 mod transport;
 mod ui_state;
@@ -189,6 +188,11 @@ pub struct App {
 
     pub library: Vec<Track>,
     pub library_gen: u64,
+    /// Plays by path, as the database holds them; kept for the run without one.
+    pub play_stats: HashMap<PathBuf, PlayStat>,
+    /// Grows with each counted play.
+    pub play_stats_gen: u64,
+    listening: stats::Listening,
     scan: Option<Job<ScanEvent>>,
     /// The library database the jobs open; tests point it at their own file.
     pub(crate) db_path: PathBuf,
@@ -378,6 +382,14 @@ impl App {
         );
         playlists[active].current = current;
         let spectrum = Spectrum::new(audio.out_rate());
+        let play_stats = match db.as_ref().map(db::load_play_stats) {
+            Some(Ok(stats)) => stats,
+            Some(Err(e)) => {
+                tracing::warn!("play statistics: {e}");
+                HashMap::new()
+            }
+            None => HashMap::new(),
+        };
         let (opener_tx, opener_rx) = crossbeam_channel::unbounded();
         Self {
             ctx,
@@ -431,6 +443,9 @@ impl App {
             load_failures: 0,
             library,
             library_gen: 0,
+            play_stats,
+            play_stats_gen: 0,
+            listening: Default::default(),
             scan: None,
             db_path: db::default_path(),
             scan_queued: None,
@@ -1261,6 +1276,7 @@ impl eframe::App for App {
         self.handle_video_events();
         self.handle_probe_events();
         self.tick_video_open(now);
+        self.tick_play();
         self.tick_opening(now);
         self.handle_cover_events();
         // The old cover does not go with the name of the opening file.

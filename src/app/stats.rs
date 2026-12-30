@@ -1,7 +1,12 @@
 //! What was heard of the track that plays, and when that makes it a play.
 
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use super::App;
+use super::transport::Backend;
+use crate::audio::PlayerState;
+use crate::library::{PlayStat, db};
 
 /// How far the position may run ahead of the time played, summed over a session.
 const SLACK_MAX: Duration = Duration::from_secs(1);
@@ -128,6 +133,111 @@ impl PlayMeter {
     pub(super) fn jump(&mut self, to: Duration) {
         if let Some(s) = &mut self.session {
             s.last = to;
+        }
+    }
+}
+
+/// What `App` keeps to count plays.
+#[derive(Default)]
+pub(super) struct Listening {
+    meter: PlayMeter,
+    /// The next start of the same file goes on with the session.
+    pub(super) continues: bool,
+    /// Added to the time of each step.
+    #[cfg(test)]
+    pub(super) skew: Duration,
+}
+
+impl Listening {
+    fn now(&self) -> Instant {
+        let now = Instant::now();
+        #[cfg(test)]
+        let now = now + self.skew;
+        now
+    }
+}
+
+impl App {
+    /// Shows the meter the player as it is now.
+    pub(super) fn tick_play(&mut self) {
+        self.step_play(false);
+    }
+
+    /// The position was moved to `to`: what lies between was not heard.
+    pub(super) fn play_jumped(&mut self, to: Duration) {
+        self.listening.meter.jump(to);
+    }
+
+    /// The observed track is about to lose its player: a last step, then no more.
+    pub(super) fn play_left(&mut self) {
+        self.tick_play();
+        self.listening.meter.leave();
+    }
+
+    /// The track ran to its end: the rest of it counts, under the rule of every step.
+    pub(super) fn finish_play(&mut self) {
+        self.step_play(true);
+    }
+
+    /// A track started; `gapless` when the player went on to it by itself.
+    pub(super) fn start_play(&mut self, path: &Path, gapless: bool) {
+        // Taken also for a gapless start, so that it does not wait for a later one.
+        let continues = std::mem::take(&mut self.listening.continues) || gapless;
+        let now = self.listening.now();
+        self.listening.meter.start(path, continues, now);
+    }
+
+    fn step_play(&mut self, at_end: bool) {
+        let Some(path) = self.listening.meter.path() else {
+            return;
+        };
+        let length = self
+            .now
+            .as_ref()
+            .filter(|n| n.path == path)
+            .and_then(|n| n.duration);
+        let (pos, playing) = if at_end {
+            let Some(end) = length else {
+                return;
+            };
+            (end, true)
+        } else {
+            (self.position(), self.state == PlayerState::Playing)
+        };
+        let speed = match self.backend {
+            Backend::Engine => self.audio.speed(),
+            Backend::Video => self.cfg.speed,
+        };
+        let seen = Seen {
+            pos,
+            speed,
+            playing,
+            length,
+        };
+        let now = self.listening.now();
+        if self.listening.meter.step(now, seen)
+            && let Some(path) = self.listening.meter.path().map(Path::to_owned)
+        {
+            self.count(&path);
+        }
+    }
+
+    /// One more play of `path`, in memory and in the database.
+    fn count(&mut self, path: &Path) {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs() as i64);
+        let stat = self.play_stats.entry(path.to_owned()).or_insert(PlayStat {
+            plays: 0,
+            last_played: now,
+        });
+        stat.plays = stat.plays.saturating_add(1);
+        stat.last_played = stat.last_played.max(now);
+        self.play_stats_gen += 1;
+        if let Some(conn) = &self.db
+            && let Err(e) = db::count_play(conn, path, now)
+        {
+            tracing::warn!("play count: {e}");
         }
     }
 }
@@ -415,5 +525,546 @@ mod tests {
         meter.start(Path::new("a"), true, now);
         meter.leave();
         assert!(!meter.step(now + secs(1), seen(secs(1))));
+    }
+}
+
+#[cfg(test)]
+mod app_tests {
+    use super::*;
+    use crate::app::TestPorts;
+    use crate::audio::{Command, Event, TrackInfo};
+    use crate::config::Config;
+    use crate::library::Track;
+    use crate::playlist::{Playlist, Repeat};
+    use crate::video::VideoEvent;
+    use std::sync::atomic::Ordering;
+
+    fn secs(secs: u64) -> Duration {
+        Duration::from_secs(secs)
+    }
+
+    fn info(path: &Path, length: Option<Duration>) -> TrackInfo {
+        TrackInfo {
+            path: path.to_owned(),
+            sample_rate: 48_000,
+            channels: 2,
+            duration: length,
+            kbps: None,
+            codec: String::new(),
+        }
+    }
+
+    /// An app over a list of files that are each 200 s long, played by one of the backends.
+    struct Rig {
+        app: App,
+        ports: TestPorts,
+        /// Where the test has put the player.
+        pos: Duration,
+        token: u64,
+    }
+
+    impl Rig {
+        fn new(video: bool, rows: usize) -> Self {
+            Self::with_db(video, rows, Some(db::open_memory().unwrap()))
+        }
+
+        fn with_db(video: bool, rows: usize, conn: Option<rusqlite::Connection>) -> Self {
+            let mut cfg = Config::default();
+            cfg.video.enabled = video;
+            let (mut app, ports) = App::for_test(cfg, conn);
+            let ext = if video { "mkv" } else { "mp3" };
+            let mut list = Playlist::new("A");
+            list.add((0..rows).map(|i| Track::from_path(format!("/m/{i}.{ext}").into())));
+            app.playlists = vec![list];
+            app.active = 0;
+            app.playing_list = 0;
+            for i in 0..rows {
+                if video {
+                    app.video_probe.insert(format!("/m/{i}.mkv").into(), true);
+                }
+            }
+            Self {
+                app,
+                ports,
+                pos: Duration::ZERO,
+                token: 0,
+            }
+        }
+
+        fn path(&self, row: usize) -> PathBuf {
+            self.app.playlists[0].tracks[row].path.clone()
+        }
+
+        fn current(&self) -> PathBuf {
+            self.app.playlists[0].current_track().unwrap().path.clone()
+        }
+
+        fn engine(&mut self, events: impl IntoIterator<Item = Event>) {
+            let (tx, rx) = crossbeam_channel::unbounded();
+            self.app.audio.events = rx;
+            for ev in events {
+                tx.send(ev).unwrap();
+            }
+            self.app.handle_audio_events();
+        }
+
+        /// Puts the player at `pos` without a frame.
+        fn set_pos(&mut self, pos: Duration) {
+            self.pos = pos;
+            if self.app.backend == Backend::Video {
+                self.ports.video.set_position(pos);
+            } else {
+                let shared = &self.ports.shared;
+                let rate = f64::from(shared.out_rate.load(Ordering::Relaxed));
+                let frames = pos.as_secs_f64() * rate / f64::from(shared.speed.load());
+                shared.consumed.store(frames as u64, Ordering::Release);
+            }
+        }
+
+        fn wait(&mut self, time: Duration) {
+            self.app.listening.skew += time;
+        }
+
+        /// Plays on to `to` with no frame on the way.
+        fn run_to(&mut self, to: u64) {
+            self.wait(secs(to).saturating_sub(self.pos));
+            self.set_pos(secs(to));
+        }
+
+        /// Plays on to `to` and shows a frame there.
+        fn play_to(&mut self, to: u64) {
+            self.run_to(to);
+            self.app.tick_play();
+        }
+
+        /// The player answers the newest load or resume with a start.
+        fn started(&mut self) {
+            let path = self.current();
+            let commands: Vec<Command> = self.ports.commands.try_iter().collect();
+            for c in commands {
+                if let Command::Load { token, .. } | Command::Resume { token, .. } = c {
+                    self.token = token;
+                }
+            }
+            if self.app.backend == Backend::Video {
+                self.ports.video.set_position(Duration::ZERO);
+                self.pos = Duration::ZERO;
+                self.app.apply_video_events(vec![
+                    VideoEvent::Started(path),
+                    VideoEvent::Duration(secs(200)),
+                ]);
+            } else {
+                self.set_pos(Duration::ZERO);
+                let info = info(&path, Some(secs(200)));
+                let token = self.token;
+                self.engine([
+                    Event::Loaded { info, token },
+                    Event::StateChanged(PlayerState::Playing),
+                ]);
+            }
+        }
+
+        fn pick(&mut self, row: usize) {
+            self.app.play_index(0, row);
+            self.started();
+        }
+
+        fn plays(&self, row: usize) -> u32 {
+            let path = self.path(row);
+            let memory = self.app.play_stats.get(&path).map_or(0, |s| s.plays);
+            if let Some(conn) = &self.app.db {
+                let stored = db::load_play_stats(conn).unwrap();
+                assert_eq!(stored.get(&path).map_or(0, |s| s.plays), memory);
+            }
+            memory
+        }
+    }
+
+    const BOTH: [bool; 2] = [false, true];
+
+    #[test]
+    fn statistics_are_loaded_at_the_start_and_added_to() {
+        let conn = db::open_memory().unwrap();
+        let path = Path::new("/m/0.mp3");
+        db::count_play(&conn, path, 50).unwrap();
+        let mut rig = Rig::with_db(false, 1, Some(conn));
+        assert_eq!(rig.plays(0), 1);
+        assert_eq!(rig.app.play_stats_gen, 0);
+        rig.pick(0);
+        rig.play_to(101);
+        assert_eq!(rig.plays(0), 2);
+        assert_eq!(rig.app.play_stats_gen, 1);
+        assert!(rig.app.play_stats[path].last_played > 50);
+    }
+
+    #[test]
+    fn a_play_is_counted_without_a_usable_database() {
+        let no_table = |conn: rusqlite::Connection| {
+            conn.execute_batch("DROP TABLE play_stats").unwrap();
+            conn
+        };
+        // No database at all; a table that cannot be read at the start.
+        for conn in [None, Some(no_table(db::open_memory().unwrap()))] {
+            let mut rig = Rig::with_db(false, 1, conn);
+            assert!(rig.app.play_stats.is_empty());
+            rig.pick(0);
+            rig.play_to(101);
+            assert_eq!(rig.app.play_stats[Path::new("/m/0.mp3")].plays, 1);
+            assert_eq!(rig.app.play_stats_gen, 1);
+        }
+        // A write that fails.
+        let mut rig = Rig::new(false, 1);
+        rig.app
+            .db
+            .as_ref()
+            .unwrap()
+            .execute_batch("DROP TABLE play_stats")
+            .unwrap();
+        rig.pick(0);
+        rig.play_to(101);
+        assert_eq!(rig.app.play_stats[Path::new("/m/0.mp3")].plays, 1);
+        assert_eq!(rig.app.play_stats_gen, 1);
+    }
+
+    #[test]
+    fn a_path_that_is_not_utf8_is_counted() {
+        use std::os::unix::ffi::OsStringExt;
+        let mut rig = Rig::new(false, 1);
+        let bad = PathBuf::from(std::ffi::OsString::from_vec(
+            b"/elsewhere/\xff.wav".to_vec(),
+        ));
+        rig.app.playlists[0].tracks[0].path = bad;
+        rig.pick(0);
+        rig.play_to(101);
+        assert_eq!(rig.plays(0), 1);
+    }
+
+    #[test]
+    fn a_track_counts_after_half_of_it_on_both_backends() {
+        for video in BOTH {
+            let mut rig = Rig::new(video, 1);
+            rig.pick(0);
+            rig.play_to(99);
+            assert_eq!(rig.plays(0), 0, "video {video}");
+            rig.play_to(101);
+            assert_eq!(rig.plays(0), 1, "video {video}");
+        }
+    }
+
+    #[test]
+    fn the_time_before_a_pause_counts() {
+        for video in BOTH {
+            let mut rig = Rig::new(video, 1);
+            rig.pick(0);
+            rig.play_to(96);
+            rig.run_to(101);
+            if video {
+                rig.app.apply_video_events(vec![VideoEvent::Paused(true)]);
+            } else {
+                rig.engine([Event::StateChanged(PlayerState::Paused)]);
+            }
+            assert_eq!(rig.plays(0), 1, "video {video}");
+        }
+    }
+
+    #[test]
+    fn the_length_of_another_file_is_not_used() {
+        let mut rig = Rig::new(false, 1);
+        rig.pick(0);
+        rig.app.now = Some(info(Path::new("/m/other.mp3"), Some(secs(10))));
+        rig.play_to(101);
+        assert_eq!(rig.plays(0), 0);
+    }
+
+    #[test]
+    fn nothing_is_heard_after_the_mpv_window_closed() {
+        let mut rig = Rig::new(true, 1);
+        rig.pick(0);
+        rig.play_to(60);
+        rig.app.apply_video_events(vec![VideoEvent::WindowClosed]);
+        rig.wait(secs(100));
+        rig.ports
+            .shared
+            .consumed
+            .store(160 * 48_000, Ordering::Release);
+        rig.app.tick_play();
+        assert_eq!(rig.plays(0), 0);
+    }
+
+    #[test]
+    fn a_seek_of_the_app_keeps_what_was_heard_before_it() {
+        for video in BOTH {
+            for relative in [false, true] {
+                let mut rig = Rig::new(video, 1);
+                rig.pick(0);
+                rig.play_to(96);
+                rig.run_to(101);
+                if relative {
+                    rig.app.t_seek_rel(80_000);
+                } else {
+                    rig.app.t_seek(secs(181));
+                }
+                assert_eq!(rig.plays(0), 1, "video {video}, relative {relative}");
+            }
+            // The skipped part does not count.
+            let mut rig = Rig::new(video, 1);
+            rig.pick(0);
+            rig.play_to(60);
+            rig.app.t_seek(secs(150));
+            rig.set_pos(secs(150));
+            rig.app.tick_play();
+            rig.play_to(180);
+            assert_eq!(rig.plays(0), 0, "video {video}");
+        }
+    }
+
+    #[test]
+    fn a_stop_and_a_speed_change_keep_what_was_heard() {
+        for video in BOTH {
+            let mut rig = Rig::new(video, 1);
+            rig.pick(0);
+            rig.play_to(96);
+            rig.run_to(101);
+            rig.app.t_stop();
+            assert_eq!(rig.plays(0), 1, "video {video}");
+        }
+        let mut rig = Rig::new(true, 1);
+        rig.pick(0);
+        rig.play_to(96);
+        rig.run_to(101);
+        rig.app
+            .speed_action(crate::shortcuts::Action::SetSpeed(0.5));
+        assert_eq!(rig.plays(0), 1);
+    }
+
+    #[test]
+    fn a_seek_while_paused_adds_nothing() {
+        let mut rig = Rig::new(false, 1);
+        rig.pick(0);
+        rig.play_to(50);
+        rig.engine([Event::StateChanged(PlayerState::Paused)]);
+        rig.wait(secs(200));
+        rig.app.t_seek(secs(150));
+        rig.set_pos(secs(150));
+        rig.app.tick_play();
+        assert_eq!(rig.plays(0), 0);
+    }
+
+    #[test]
+    fn a_parked_pick_leaves_the_old_track_observed() {
+        let mut rig = Rig::new(false, 2);
+        rig.app.cfg.video.enabled = true;
+        rig.app.playlists[0].tracks[1].path = "/m/unprobed.mkv".into();
+        rig.app.video_probe.insert(rig.path(0), false);
+        rig.pick(0);
+        rig.play_to(95);
+        rig.app.play_index(0, 1);
+        assert!(rig.app.pick_parked());
+        rig.play_to(101);
+        assert_eq!(rig.plays(0), 1);
+    }
+
+    #[test]
+    fn a_seek_made_by_the_player_is_not_heard() {
+        // mpv's own keys send only `Seeked`.
+        let mut rig = Rig::new(true, 1);
+        rig.pick(0);
+        rig.play_to(99);
+        rig.app
+            .apply_video_events(vec![VideoEvent::Seeked(Duration::ZERO)]);
+        rig.set_pos(Duration::ZERO);
+        rig.play_to(2);
+        assert_eq!(rig.plays(0), 0, "the first 2 s again");
+        // Forward, to the engine.
+        let mut rig = Rig::new(false, 1);
+        rig.pick(0);
+        rig.play_to(10);
+        let token = rig.token;
+        rig.engine([Event::Seeked {
+            pos: secs(150),
+            token,
+        }]);
+        rig.set_pos(secs(150));
+        rig.app.tick_play();
+        rig.play_to(200);
+        assert_eq!(rig.plays(0), 0);
+    }
+
+    #[test]
+    fn the_rest_up_to_the_end_counts() {
+        for gapless in BOTH {
+            // Frames to 198 s of 200 s, then the end.
+            let mut rig = Rig::new(false, 1);
+            rig.pick(0);
+            rig.app.t_seek(secs(99));
+            rig.set_pos(secs(99));
+            rig.app.tick_play();
+            rig.play_to(198);
+            assert_eq!(rig.plays(0), 0);
+            rig.wait(secs(2));
+            let path = rig.path(0);
+            if gapless {
+                rig.app.on_track_started(info(&path, Some(secs(200))), true);
+            } else {
+                rig.app.on_track_end();
+            }
+            assert_eq!(rig.plays(0), 1, "gapless {gapless}");
+
+            // An end at once after a far seek adds nothing.
+            let mut rig = Rig::new(false, 1);
+            rig.pick(0);
+            rig.play_to(50);
+            rig.app.t_seek(secs(140));
+            rig.set_pos(secs(140));
+            rig.app.tick_play();
+            if gapless {
+                rig.app.on_track_started(info(&path, Some(secs(200))), true);
+            } else {
+                rig.app.on_track_end();
+            }
+            assert_eq!(rig.plays(0), 0, "gapless {gapless}");
+        }
+    }
+
+    #[test]
+    fn repeat_one_and_a_one_row_list_continue_the_session() {
+        for video in BOTH {
+            for repeat in [Repeat::One, Repeat::All] {
+                let mut rig = Rig::new(video, 1);
+                rig.app.cfg.repeat = repeat;
+                rig.pick(0);
+                for _ in 0..3 {
+                    rig.play_to(200);
+                    rig.app.on_track_end();
+                    rig.started();
+                }
+                assert_eq!(rig.plays(0), 1, "video {video}, {repeat:?}");
+            }
+        }
+        // Gapless.
+        let mut rig = Rig::new(false, 1);
+        rig.app.cfg.repeat = Repeat::One;
+        rig.pick(0);
+        let path = rig.path(0);
+        for _ in 0..3 {
+            rig.play_to(200);
+            rig.set_pos(Duration::ZERO);
+            rig.app.on_track_started(info(&path, Some(secs(200))), true);
+        }
+        assert_eq!(rig.plays(0), 1);
+    }
+
+    #[test]
+    fn repeat_one_continues_over_a_probe() {
+        let mut rig = Rig::new(true, 1);
+        rig.app.cfg.repeat = Repeat::One;
+        rig.pick(0);
+        rig.play_to(101);
+        let path = rig.path(0);
+        rig.app.video_probe.clear();
+        rig.app.on_track_end();
+        assert!(rig.app.pick_parked());
+        rig.app.on_probed(path, true);
+        rig.started();
+        rig.play_to(101);
+        assert_eq!(rig.plays(0), 1);
+    }
+
+    #[test]
+    fn a_pick_of_the_same_row_begins_a_new_session() {
+        for video in BOTH {
+            let mut rig = Rig::new(video, 1);
+            rig.pick(0);
+            rig.play_to(101);
+            rig.pick(0);
+            rig.play_to(101);
+            assert_eq!(rig.plays(0), 2, "video {video}");
+        }
+    }
+
+    #[test]
+    fn play_after_a_stop_begins_a_new_session() {
+        for video in BOTH {
+            let mut rig = Rig::new(video, 1);
+            rig.pick(0);
+            rig.play_to(101);
+            // As after an end the player continued from.
+            rig.app.listening.continues = true;
+            rig.app.t_stop();
+            rig.app.set_state(PlayerState::Stopped);
+            rig.app.t_play();
+            rig.started();
+            rig.play_to(101);
+            assert_eq!(rig.plays(0), 2, "video {video}");
+        }
+    }
+
+    #[test]
+    fn play_after_the_end_of_the_list_begins_a_new_session() {
+        for video in BOTH {
+            let mut rig = Rig::new(video, 1);
+            rig.pick(0);
+            rig.play_to(200);
+            if video {
+                let path = rig.path(0);
+                rig.app
+                    .apply_video_events(vec![VideoEvent::Ended { path, error: None }]);
+            } else {
+                rig.engine([Event::StateChanged(PlayerState::Stopped)]);
+                rig.app.on_track_end();
+            }
+            rig.app.t_play();
+            rig.started();
+            rig.play_to(101);
+            assert_eq!(rig.plays(0), 2, "video {video}");
+        }
+    }
+
+    #[test]
+    fn an_automatic_skip_over_a_broken_row_keeps_the_session() {
+        let mut rig = Rig::new(false, 2);
+        rig.app.cfg.repeat = Repeat::All;
+        rig.pick(0);
+        rig.play_to(101);
+        // Row 1 is next and does not load; the list comes back to row 0.
+        rig.app.on_track_end();
+        let broken = rig.path(1);
+        rig.app.on_load_failed(&broken, "broken".into(), true);
+        rig.started();
+        rig.play_to(101);
+        assert_eq!(rig.plays(0), 1);
+    }
+
+    #[test]
+    fn another_track_in_between_begins_a_new_session() {
+        let mut rig = Rig::new(false, 2);
+        rig.pick(0);
+        rig.play_to(101);
+        rig.app.on_track_end();
+        rig.started();
+        rig.play_to(10);
+        rig.app.on_track_end();
+        rig.app.play_index(0, 0);
+        rig.started();
+        rig.play_to(101);
+        assert_eq!(rig.plays(0), 2);
+    }
+
+    #[test]
+    fn turning_video_off_and_on_goes_on_with_the_session() {
+        let mut rig = Rig::new(true, 1);
+        rig.pick(0);
+        rig.play_to(60);
+        for (on, to) in [(false, 101), (true, 200)] {
+            rig.app.set_video_enabled(on);
+            let at = rig.pos;
+            rig.started();
+            // The player goes on at the old position and says so.
+            rig.app.play_jumped(at);
+            rig.set_pos(at);
+            rig.app.tick_play();
+            rig.play_to(to);
+            assert_eq!(rig.plays(0), 1, "video on: {on}");
+        }
     }
 }

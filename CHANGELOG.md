@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Plays are now counted, and the time of the last one is kept: a track counts once half of it,
+  at most 4 minutes, was heard. Nothing shows the numbers yet.
 - New, changed, renamed and removed files in the music folders reach the library by themselves,
   without a rescan, and a start looks once for changes made while the player was closed. On by
   default; switch it off in Settings, Library, "Watch folders" (`watch_library`).

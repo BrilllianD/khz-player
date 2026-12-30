@@ -551,7 +551,6 @@ pub fn eq_auto_set(conn: &Connection, path: &Path, preset: Option<&str>) -> rusq
 // --- play statistics ---
 
 /// Counts one play of `path` at `now` (unix seconds). The later time is kept.
-#[cfg_attr(not(test), expect(dead_code, reason = "used from Slice 4"))]
 pub fn count_play(conn: &Connection, path: &Path, now: i64) -> rusqlite::Result<()> {
     conn.execute(
         "INSERT INTO play_stats (path, plays, last_played) VALUES (?1, 1, ?2) \
@@ -562,7 +561,6 @@ pub fn count_play(conn: &Connection, path: &Path, now: i64) -> rusqlite::Result<
     Ok(())
 }
 
-#[cfg_attr(not(test), expect(dead_code, reason = "used from Slice 4"))]
 pub fn load_play_stats(conn: &Connection) -> rusqlite::Result<HashMap<PathBuf, PlayStat>> {
     let mut stmt = conn.prepare("SELECT path, plays, last_played FROM play_stats")?;
     stmt.query_map([], |r| {
