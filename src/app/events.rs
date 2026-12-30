@@ -2480,6 +2480,140 @@ mod tests {
     }
 
     #[test]
+    fn a_track_is_played_at_the_level_that_ffmpeg_measures() {
+        use crate::audio::decoder::fixtures::ffmpeg_fixture;
+        use crate::audio::{Command, RG_ALBUM, RG_TRACK, replay_gain_factor};
+        use crate::library::ReplayGain;
+        use crate::loudness::{ffmpeg_lufs, ffmpeg_peak};
+
+        const UNTAGGED_DB: f32 = -9.0;
+        let dir = test_dir("rg-through-app");
+        let root = dir.join("music");
+        std::fs::create_dir(&root).unwrap();
+        // A 1 kHz sine of `volume` times an eighth of full scale, put into the library.
+        let put = |name: &str, volume: &str, secs: &str, tags: &[&str]| {
+            let source = format!("sine=frequency=1000:duration={secs},volume={volume}");
+            let mut args = vec!["-f", "lavfi", "-i", &source, "-sample_fmt", "s16"];
+            args.extend(tags.iter().flat_map(|tag| ["-metadata", tag]));
+            let made = ffmpeg_fixture(&args, name)?;
+            let file = root.join(name);
+            std::fs::copy(made, &file).unwrap();
+            Some(file)
+        };
+        let album = "album=One";
+        let tags = [
+            album,
+            "REPLAYGAIN_TRACK_GAIN=-5.00 dB",
+            "REPLAYGAIN_TRACK_PEAK=0.25",
+        ];
+        let (Some(loud), Some(quiet), Some(tagged), Some(alone)) = (
+            put("loud.flac", "4", "10", &[album]),
+            put("quiet.flac", "1.2", "10", &[album]),
+            put("tagged.flac", "2", "10", &tags),
+            put("alone.flac", "3", "10", &[]),
+        ) else {
+            return;
+        };
+
+        // The factor that the measurement of ffmpeg asks for.
+        let gain_of = |lufs: f64| Some((-18.0 - lufs) as f32);
+        let lufs = |file: &Path| ffmpeg_lufs(&["-i".as_ref(), file.as_os_str()], None, "");
+        let inputs: Vec<_> = [&loud, &quiet, &tagged]
+            .iter()
+            .flat_map(|f| ["-i".as_ref(), f.as_os_str()])
+            .collect();
+        let album_gain = gain_of(ffmpeg_lufs(&inputs, Some("concat=n=3:v=0:a=1,"), ""));
+        let album_peak = [&loud, &quiet, &tagged]
+            .map(|f| ffmpeg_peak(f, ""))
+            .into_iter()
+            .fold(0.0, f32::max);
+        let measured = |file: &Path, in_album: bool| ReplayGain {
+            track_gain_db: gain_of(lufs(file)),
+            track_peak: Some(ffmpeg_peak(file, "")),
+            album_gain_db: album_gain.filter(|_| in_album),
+            album_peak: in_album.then_some(album_peak),
+        };
+        let from_tags = ReplayGain {
+            track_gain_db: Some(-5.0),
+            track_peak: Some(0.25),
+            ..Default::default()
+        };
+        let mut expected = vec![
+            (loud.clone(), measured(&loud, true)),
+            (quiet.clone(), measured(&quiet, true)),
+            (tagged.clone(), from_tags),
+            (alone.clone(), measured(&alone, false)),
+        ];
+        let factor = |gain: &ReplayGain, mode| replay_gain_factor(gain, mode, 0.0, UNTAGGED_DB);
+        // The peak cap would hide a wrong loudness, and album mode must have something to change.
+        for (file, gain) in &expected {
+            for mode in [RG_TRACK, RG_ALBUM] {
+                let peak = gain.track_peak.unwrap().max(gain.album_peak.unwrap_or(0.0));
+                assert!(factor(gain, mode) < 0.99 / peak, "{file:?} is capped");
+            }
+        }
+        for (file, gain) in &expected[..2] {
+            let apart = factor(gain, RG_TRACK) / factor(gain, RG_ALBUM);
+            assert!(apart.log10().abs() * 20.0 > 1.0, "{file:?}: {apart}");
+        }
+
+        let mut cfg = Config {
+            library_roots: vec![root.clone()],
+            ..Config::default()
+        };
+        cfg.video.enabled = false;
+        let db_path = dir.join("library.db");
+        let (mut app, ports) = App::for_test(cfg, Some(db::open(&db_path).unwrap()));
+        app.db_path = db_path;
+        app.rescan();
+        pump(&mut app, |a| a.scan.is_none());
+        app.playlists[0].add(app.library.clone());
+        assert_eq!(app.playlists[0].len(), 4);
+
+        app.start_loudness();
+        let start = Instant::now();
+        while app.loudness.is_some() {
+            assert!(start.elapsed() < Duration::from_secs(20), "it hangs");
+            app.handle_loudness_events();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        app.handle_download_events();
+        crate::app::downloads::finish_upserts(&mut app);
+
+        let check = |app: &mut App, expected: &[(PathBuf, ReplayGain)], when: &str| {
+            for (file, want) in expected {
+                let row = app.playlists[0].tracks.iter().position(|t| &t.path == file);
+                app.play_index(0, row.unwrap());
+                let loaded = ports.commands.try_iter().filter_map(|c| match c {
+                    Command::Load { path, gain, .. } => Some((path, gain)),
+                    _ => None,
+                });
+                let (path, gain) = loaded.last().expect("nothing loaded");
+                assert_eq!(&path, file);
+                for mode in [RG_TRACK, RG_ALBUM] {
+                    let (have, want) = (factor(&gain, mode), factor(want, mode));
+                    let off = (have / want).log10().abs() * 20.0;
+                    assert!(
+                        off <= 0.1,
+                        "{when}, {file:?}, mode {mode}: {have}, not {want}"
+                    );
+                }
+            }
+        };
+        check(&mut app, &expected, "measured");
+
+        assert!(put("alone.flac", "2", "3", &[]).is_some());
+        app.rescan();
+        pump(&mut app, |a| a.scan.is_none());
+        expected[3].1 = ReplayGain::default();
+        check(&mut app, &expected, "replaced and scanned");
+
+        app.reread_tags();
+        pump(&mut app, |a| a.scan.is_none());
+        check(&mut app, &expected, "tags re-read");
+    }
+
+    #[test]
     fn one_measurement_runs_at_a_time() {
         let dir = test_dir("loudness-one");
         let track = Track {

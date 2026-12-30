@@ -23,6 +23,8 @@ use serde::{Deserialize, Serialize};
 
 pub use decoder::TrackInfo;
 pub(crate) use shared::Shared;
+#[cfg(test)]
+pub(crate) use shared::replay_gain_factor;
 pub use shared::{RG_ALBUM, RG_OFF, RG_TRACK};
 use sink_watch::{Follow, Gate};
 

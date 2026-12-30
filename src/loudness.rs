@@ -362,6 +362,43 @@ thread_local! {
     static DECODINGS: std::cell::RefCell<Vec<PathBuf>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
+/// What ffmpeg says about a file, to check the job against: its integrated loudness in LUFS.
+/// `args` are the inputs and filters that come before the meter.
+#[cfg(test)]
+pub(crate) fn ffmpeg_lufs(args: &[&std::ffi::OsStr], complex: Option<&str>, filter: &str) -> f64 {
+    const METER: &str = "ebur128=framelog=quiet:metadata=1,ametadata=print:key=lavfi.r128.I:file=-";
+    let mut cmd = std::process::Command::new("ffmpeg");
+    cmd.args(["-nostdin", "-hide_banner", "-loglevel", "error"])
+        .args(args);
+    match complex {
+        Some(graph) => cmd.args(["-filter_complex", &format!("{graph}{filter}{METER}")]),
+        None => cmd.args(["-af", &format!("{filter}{METER}")]),
+    };
+    let out = cmd.args(["-f", "null", "-"]).output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = String::from_utf8(out.stdout).unwrap();
+    let last = text.lines().last().unwrap();
+    last.strip_prefix("lavfi.r128.I=").unwrap().parse().unwrap()
+}
+
+/// The largest absolute sample of `path` as ffmpeg decodes it, behind `filter`.
+#[cfg(test)]
+pub(crate) fn ffmpeg_peak(path: &Path, filter: &str) -> f32 {
+    let out = std::process::Command::new("ffmpeg")
+        .args(["-nostdin", "-hide_banner", "-loglevel", "error", "-i"])
+        .arg(path)
+        .args(["-af", &format!("{filter}anull"), "-f", "f32le", "-"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let samples = out.stdout.as_chunks::<4>().0.iter();
+    samples.fold(0.0, |peak, b| f32::from_le_bytes(*b).abs().max(peak))
+}
+
 #[cfg(test)]
 mod tests {
     use std::cell::{Cell, RefCell};
@@ -1136,5 +1173,142 @@ mod tests {
         let mut stored: Vec<PathBuf> = rows(&conn).into_keys().collect();
         stored.sort();
         assert_eq!(stored, [&*tracks[0].path, &*tracks[1].path]);
+    }
+
+    /// 12 s of pink noise (or `secs`), louder after 5 s, each channel with a level of its own.
+    fn noise(name: &str, channels: usize, rate: u32, secs: u32, level: f64) -> Option<PathBuf> {
+        let sources: Vec<String> = (0..channels)
+            .map(|c| {
+                let amplitude = level / (1.0 + 0.4 * c as f64);
+                format!(
+                    "anoisesrc=color=pink:sample_rate={rate}:duration={secs}:\
+                     amplitude={amplitude}:seed={}",
+                    c + 1
+                )
+            })
+            .collect();
+        let layout = match channels {
+            1 => "mono",
+            2 => "stereo",
+            _ => "5.1",
+        };
+        let inputs: String = (0..channels).map(|c| format!("[{c}]")).collect();
+        let join = match channels {
+            1 => "[0]".to_string(),
+            n => format!("{inputs}join=inputs={n}:channel_layout={layout},"),
+        };
+        let graph = format!("{join}volume='if(gte(t,5),1,0.3)':eval=frame");
+        let mut args = Vec::new();
+        for source in &sources {
+            args.extend(["-f", "lavfi", "-i", source]);
+        }
+        args.extend(["-filter_complex", &graph]);
+        if name.ends_with(".flac") {
+            args.extend(["-sample_fmt", "s16"]);
+        }
+        ffmpeg_fixture(&args, name)
+    }
+
+    /// The player's downmix of 5.1.
+    const DOWNMIX: &str = "aformat=sample_fmts=flt,pan=stereo|\
+        c0=0.7*c0+0.0875*c2+0.0875*c3+0.0875*c4+0.0875*c5|\
+        c1=0.7*c1+0.0875*c2+0.0875*c3+0.0875*c4+0.0875*c5,";
+
+    /// The loudness behind a stored gain.
+    fn lufs_of(gain: Option<f32>) -> f64 {
+        -18.0 - f64::from(gain.expect("no gain"))
+    }
+
+    #[test]
+    fn the_stored_loudness_and_peak_agree_with_ffmpeg() {
+        let mut files = Vec::new();
+        for (channels, rate) in [(1, 44100), (2, 44100), (1, 48000), (2, 48000)] {
+            for ext in ["wav", "flac", "mp3"] {
+                files.push((format!("ff-{channels}-{rate}.{ext}"), channels, rate));
+            }
+        }
+        files.push(("ff-1.opus".into(), 1, 48000));
+        files.push(("ff-2.opus".into(), 2, 48000));
+        files.push(("ff-6.wav".into(), 6, 48000));
+        files.push(("ff-6.flac".into(), 6, 44100));
+        let conn = db::open_memory().unwrap();
+        let mut wrong = Vec::new();
+        for (name, channels, rate) in files {
+            let Some(path) = noise(&name, channels, rate, 12, 0.6) else {
+                return;
+            };
+            let t = tags::read(&path);
+            let report = measure_all(&conn, std::slice::from_ref(&t));
+            assert_eq!(report.measured, 1, "{name}: {report:?}");
+            let gain = rows(&conn)[&t.path].gain;
+
+            let filter = if channels == 6 { DOWNMIX } else { "" };
+            let want = ffmpeg_lufs(&["-i".as_ref(), path.as_os_str()], None, filter);
+            let have = lufs_of(gain.track_gain_db);
+            println!("{name}: {have:.3} LUFS, ffmpeg {want:.3}");
+            if (have - want).abs() > 0.1 {
+                wrong.push(format!("{name}: {have} LUFS, ffmpeg {want}"));
+            }
+            if name.ends_with(".wav") || name.ends_with(".flac") {
+                let (have, want) = (gain.track_peak.unwrap(), ffmpeg_peak(&path, filter));
+                println!("{name}: peak {have:.5}, ffmpeg {want:.5}");
+                if (have - want).abs() > 0.001 {
+                    wrong.push(format!("{name}: peak {have}, ffmpeg {want}"));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+
+        // The player cannot decode 5.1 Opus, so it is not measured either.
+        let Some(opus) = noise("ff-6.opus", 6, 48000, 12, 0.6) else {
+            return;
+        };
+        let report = measure_all(&conn, &[tags::read(&opus)]);
+        assert_eq!(report.measured, 0, "{report:?}");
+        assert_eq!(failed(&report), [opus.as_path()]);
+    }
+
+    #[test]
+    fn the_stored_album_loudness_agrees_with_ffmpeg() {
+        // The loud one first: only one join has blocks that no single meter sees.
+        let (Some(a), Some(b), Some(c)) = (
+            noise("al-a.wav", 2, 44100, 20, 0.6),
+            noise("al-b.flac", 2, 48000, 12, 0.03),
+            noise("al-c.mp3", 1, 44100, 7, 0.05),
+        ) else {
+            return;
+        };
+        let tracks = [&a, &b, &c].map(|p| on_album(tags::read(p), "One"));
+        let conn = db::open_memory().unwrap();
+        let report = measure_all(&conn, &tracks);
+        assert_eq!(report.measured, 3, "{report:?}");
+        let rows = rows(&conn);
+        let gains = tracks.each_ref().map(|t| rows[&t.path].gain);
+
+        // The mono member goes to one side, so that it counts once, as in its own meter.
+        let graph = "[0]aresample=48000[a];[1]aresample=48000[b];\
+                     [2]aresample=48000,pan=stereo|c0=c0[c];[a][b][c]concat=n=3:v=0:a=1,";
+        let inputs = [
+            "-i".as_ref(),
+            a.as_os_str(),
+            "-i".as_ref(),
+            b.as_os_str(),
+            "-i".as_ref(),
+            c.as_os_str(),
+        ];
+        let want = ffmpeg_lufs(&inputs, Some(graph), "");
+        let have = lufs_of(gains[0].album_gain_db);
+        println!("album: {have:.3} LUFS, ffmpeg {want:.3}");
+        assert!((have - want).abs() <= 0.1, "{have} LUFS, ffmpeg {want}");
+
+        // These files tell the album gain apart from the mean of the track gains.
+        let mean: f64 = gains.iter().map(|g| lufs_of(g.track_gain_db)).sum::<f64>() / 3.0;
+        assert!((mean - want).abs() > 1.0, "mean {mean}, ffmpeg {want}");
+        let peak = [&a, &b]
+            .map(|p| ffmpeg_peak(p, ""))
+            .into_iter()
+            .fold(0.0, f32::max);
+        let have = gains[0].album_peak.unwrap();
+        assert!((have - peak).abs() <= 0.001, "peak {have}, ffmpeg {peak}");
     }
 }

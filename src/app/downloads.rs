@@ -750,6 +750,16 @@ fn upsert_and_reload(conn: &Connection, tracks: &[Track]) -> Upserted {
     }
 }
 
+/// Runs the upserts that a test recorded and hands their results to the app.
+#[cfg(test)]
+pub(super) fn finish_upserts(app: &mut App) {
+    for f in std::mem::take(&mut app.dl.upserts_started) {
+        let done = upsert_and_reload(app.db.as_ref().unwrap(), &f.tracks);
+        f.tx.send(done).unwrap();
+    }
+    app.handle_download_events();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1462,15 +1472,6 @@ mod tests {
             path: p.to_path_buf(),
             track: Some(tags::read(p)),
         }
-    }
-
-    /// Runs every started upsert against the App's database and lets the App handle it.
-    fn finish_upserts(app: &mut App) {
-        for f in std::mem::take(&mut app.dl.upserts_started) {
-            let done = upsert_and_reload(app.db.as_ref().unwrap(), &f.tracks);
-            f.tx.send(done).unwrap();
-        }
-        app.handle_download_events();
     }
 
     /// The next tracks announced since the last look, as path and gain. A measurement or a
