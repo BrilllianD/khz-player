@@ -3,7 +3,7 @@ Plan approved by the user 2026-12-29, run without the user: /home/bronnikov/.cla
 - 0.7.2 is released: tag v0.7.2 (5148e0f), GitHub release, Arch package in ~/pkgs.
 - 0.7.3 is released: tag v0.7.3 (d9be3d1), GitHub release, Arch package in ~/pkgs, epic 290 closed. Plans and reports: ~/.claude/plans/khz-0.7.3/ (box tools for a manual test: uibox/ there).
 - 0.8.0 is released: tag v0.8.0 (3d8f1d1), GitHub release, Arch package in ~/pkgs, epic 247 closed. Plans, rulings and reports: ~/.claude/plans/khz-0.8.0/ (slice-1.md to slice-6.md, manual-test-report.md). The audio baseline tests are load-sensitive (299).
-- 0.9.0 (epic 248, tasks 251, 258, 259, 260, 300, 261), folder ~/.claude/plans/khz-0.9.0/: request.md, outline.md (5 slices, accepted, rulings at its end), outline-constraints.md. Slice 1 (stored loudness, schema v9) and the design of slice 3 (safe tag writing) are being mapped by scouts (slice-1-map.md, slice-3-map.md), then a designer each. No code yet.
+- 0.9.0 (epic 248, tasks 251, 258, 259, 260, 300, 261), folder ~/.claude/plans/khz-0.9.0/: request.md, outline.md (5 slices, accepted, rulings at its end), outline-constraints.md. Slice 1 (stored loudness, schema v9): plan slice-1.md accepted, implementer of task 1 at work (base 3d8f1d1, report slice-1-task-1-report.md), then task 2. Slice 3 (safe tag writing): plan slice-3.md accepted, waits for slice 2. Slice 2: not mapped yet.
 
 ## Next steps
 1. 0.9.0: slice by slice per `orchestrate`, then the release steps of the plan.
