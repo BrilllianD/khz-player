@@ -1,4 +1,4 @@
-# Add a DJ-style playback control panel (speed, pitch and more)
+# 0.10.0: DJ-style playback control panel (speed, pitch and more)
 
 Add a separate panel for controlling playback like a DJ console.
 
