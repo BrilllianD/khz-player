@@ -55,7 +55,7 @@ class PluginTest(unittest.TestCase):
         no_file = {**SONG, 'file': 'b', 'url': ''}
         no_album = {**SONG, 'file': 'c', 'albumUrlTextHtml': ''}
         page = '<meta property="og:title" content="My list">' + ''.join(
-            map(script, (SONG, SONG, no_file, no_album))) + '<script class="data-song">{</script>'
+            map(script, (SONG, SONG, no_file, no_album))) + '<script class="data-song">{</script><script class="data-song">null</script>'
         for kind in ('playlists/x-1', 'albums/x-1', 'artists/Some%20Band'):
             _, r = self.extract(f'{SITE}/{kind}', page)
             entries = list(r['entries'])
@@ -91,6 +91,16 @@ class PluginTest(unittest.TestCase):
             [('https://site.example/f/One_Song.mp3', 'One Song', 'mp3'),
              ('https://cdn.example/Two%20B.FLAC?k=1&n=2', 'Two B', 'flac')])
         self.assertEqual({e['thumbnail'] for e in got}, {'https://site.example/c.jpg'})
+
+    def test_audio_link_forms(self):
+        got = self.generic(
+            '<a href="x.mp3" download="label.mp3" title="t/label.mp3">x</a> <i data-file="y.wma"></i>'
+            '<a href="http://[bad/z.mp3">bad</a> <a href="/1/in.mp3#t=30">1</a> <a href="/2/in.mp3">2</a>'
+            '<script>{"name": "label.mp3"}</script>')
+        self.assertEqual(
+            [e['url'].removeprefix('https://site.example') for e in got],
+            ['/a/x.mp3', '/a/y.wma', '/1/in.mp3', '/2/in.mp3'])
+        self.assertEqual(len({e['id'] for e in got}), 4)
 
     def test_audio_links_only_as_a_fallback(self):
         got = self.generic('<audio src="/player.mp3"></audio> <a href="/other.mp3">x</a>')

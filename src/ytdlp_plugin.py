@@ -3,6 +3,7 @@
 The player unpacks this file for every download and puts it on PYTHONPATH (see `download.rs`).
 Checked 2026-12-30 with yt-dlp 2026.12.12. Test: `scripts/ytdlp-plugin-test.py`.
 """
+import hashlib
 import json
 import re
 import urllib.parse
@@ -79,7 +80,7 @@ class MailRuMusicListIE(_SongIE):
         for data in re.findall(r'(?s)<script[^>]+class="data-song"[^>]*>(.+?)</script>', webpage):
             try:
                 track = _mailru_track(json.loads(data))
-            except ValueError:
+            except (ValueError, AttributeError):
                 self.report_warning('Skipping a song with unreadable data')
                 continue
             if track:
@@ -93,7 +94,10 @@ class MailRuMusicListIE(_SongIE):
 class _AudioLinksIE(GenericIE, plugin_name='khz'):
     """The fallback for unknown pages: also takes the audio files that the page links to."""
 
-    _AUDIO_LINK = r'''(?i)["']([^"'<>\s]+\.(mp3|flac|ogg|oga|opus|m4a|wav|aiff?)(?:\?[^"'<>\s]*)?)["']'''
+    # A quoted string, with the name of the HTML attribute or variable that holds it.
+    _AUDIO_LINK = r'''(?ix)
+        (?:([\w-]+)\s*=\s*)?["']
+        ([^"'<>\s]+\.(mp3|flac|ogg|oga|opus|m4a|m4b|aac|wav|aiff?|wma|ape)(?:[?\#][^"'<>\s]*)?)["']'''
 
     def _extract_embeds(self, url, webpage, *, urlh=None, info_dict={}):
         embeds = list(super()._extract_embeds(url, webpage, urlh=urlh, info_dict=info_dict))
@@ -102,19 +106,26 @@ class _AudioLinksIE(GenericIE, plugin_name='khz'):
         base = urlh.url if urlh else url
         cover = info_dict.get('thumbnail')
         files = {}
-        for link, ext in re.findall(self._AUDIO_LINK, webpage):
-            if '\\' in link:  # a JSON string in a script
-                try:
+        for holder, link, ext in re.findall(self._AUDIO_LINK, webpage):
+            holder = holder.lower()
+            # A bare file name is a link only where an address belongs, else it is a label.
+            if holder in ('download', 'title', 'alt') or (
+                    '/' not in link and not re.match(r'(?:href|src|data-)', holder)):
+                continue
+            try:
+                if '\\' in link:  # a JSON string in a script
                     link = json.loads(f'"{link}"')
-                except ValueError:
-                    continue
-            link = urllib.parse.urljoin(base, unescapeHTML(link))
+                link = urllib.parse.urldefrag(urllib.parse.urljoin(base, unescapeHTML(link))).url
+                path = urllib.parse.urlparse(link).path
+            except ValueError:
+                continue
             if not link.startswith(('http://', 'https://')):
                 continue
-            name = urllib.parse.unquote(urllib.parse.urlparse(link).path.rpartition('/')[2])
+            name = urllib.parse.unquote(path.rpartition('/')[2])
             name = name.rpartition('.')[0]
             files.setdefault(link, {
-                'id': name or 'audio',
+                # The file name alone can repeat: /disc1/intro.mp3, /disc2/intro.mp3
+                'id': hashlib.md5(link.encode()).hexdigest()[:10],
                 'title': name.replace('_', ' ').strip() or 'audio',
                 'url': link,
                 'ext': ext.lower(),

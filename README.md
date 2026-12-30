@@ -284,7 +284,9 @@ AIFF become FLAC, which can hold the cover and the tags).
 - Sites: everything that yt-dlp supports, and by a built-in yt-dlp plugin also Mail.ru Music (songs,
   search, playlists, albums and artists of `my.mail.ru/music`, as many songs as the page shows) and
   pages that yt-dlp does not know but that link to audio files. Of such a page every linked file is
-  downloaded, so give the page of the song or album, not the start page of the site.
+  downloaded, so give the page of the song or album, not the start page of the site. The plugin
+  needs yt-dlp from a package manager or pip: the standalone program (`yt-dlp_linux`) does not
+  load it.
 - One download runs at a time, the rest wait. The footer shows `DL 42%` when there is room; click
   it, or use ADD > "Downloads…", which always works, for the list with Cancel and the yt-dlp and
   ffmpeg versions.
