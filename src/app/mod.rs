@@ -36,6 +36,8 @@ mod persist;
 mod playback;
 mod player;
 mod playlists;
+#[cfg_attr(not(test), expect(dead_code, reason = "used from the next task"))]
+mod stats;
 mod transport;
 mod ui_state;
 
