@@ -866,6 +866,116 @@ fn mp4_atoms_are_kept_or_refused() {
     refused(&path, &title("New"));
 }
 
+/// Tags and atoms that players and old programs write: a title is written and everything else
+/// is kept.
+#[test]
+fn unusual_tags_and_atoms_are_kept() {
+    let dir = crate::config::test_dir("tag-write-unusual");
+    let Some(bare) = sound("unusual", "mp3") else {
+        return;
+    };
+    let base = |text: fn(&str) -> Vec<u8>| {
+        [
+            ("TIT2", "Old"),
+            ("TPE1", "One"),
+            ("TALB", "Alb"),
+            ("TRCK", "3/12"),
+            ("TCON", "Rock"),
+            ("TPOS", "1/2"),
+        ]
+        .map(|(id, value)| frame(3, id, &text(value)))
+        .to_vec()
+    };
+    let with = |mut frames: Vec<Vec<u8>>, more: Vec<Vec<u8>>| {
+        frames.extend(more);
+        [id3(3, &frames), bare.clone()].concat()
+    };
+    let picture = |mime, description| frame(3, "APIC", &apic(3, description, mime, PNG));
+    let tags_kept = [
+        (
+            "v23tcmp",
+            with(
+                base(utf16),
+                vec![
+                    frame(3, "TCMP", &latin("1")),
+                    frame(3, "TSO2", &latin("AS")),
+                    frame(3, "TDOR", &latin("1990")),
+                    frame(3, "TDRC", &latin("2003")),
+                ],
+            ),
+        ),
+        (
+            "v23gen",
+            with(
+                base(latin)[..2].to_vec(),
+                vec![
+                    frame(3, "TCON", &latin("(17)Rock")),
+                    frame(3, "TCOP", &latin("2003 me")),
+                ],
+            ),
+        ),
+    ];
+    for (name, bytes) in &tags_kept {
+        let path = put(&dir, &format!("{name}.mp3"), bytes);
+        let was = tags::read(&path);
+        let (_, _, written) = kept(&path, &title("New"));
+        assert_eq!(written.track.title.as_deref(), Some("New"), "{name}");
+        assert_eq!(written.track.genre, was.genre, "{name}");
+        assert_eq!(written.track.year, was.year, "{name}");
+    }
+    // Two pictures of one type and description, which lofty might have merged: both stay.
+    let path = put(
+        &dir,
+        "v23samepic.mp3",
+        &with(
+            base(latin),
+            vec![picture("image/png", ""), picture("image/jpeg", "")],
+        ),
+    );
+    let (_, after, _) = kept(&path, &title("New"));
+    assert_eq!(after.items.iter().filter(|i| i.key == "APIC").count(), 2);
+    // A picture whose description is UTF-16.
+    let content = [&b"\x01image/png\0\x03\xff\xfea\0\0\0"[..], PNG].concat();
+    let path = put(
+        &dir,
+        "v23picutf.mp3",
+        &with(base(latin), vec![frame(3, "APIC", &content)]),
+    );
+    kept(&path, &title("New"));
+
+    let Some(tail) = sound_tagged("unusual", "m4a", &[("title", "Old")]) else {
+        return;
+    };
+    let item = |name: &[u8], kind, value: &[u8]| ilst_item(name, &[(kind, 0, value)]);
+    let atoms_kept = [
+        ("gnre", item(b"gnre", 0, b"\0\x12")),
+        ("covr0", item(b"cvr2", 0, PNG)),
+        ("oddtype", item(b"odd1", 99, b"zz")),
+        (
+            "bigint",
+            [
+                item(b"plID", 21, b"\0\0\0\x01\x02\x03\x04\x05"),
+                item(b"rtng", 21, b"\0\0"),
+            ]
+            .concat(),
+        ),
+        (
+            "dup",
+            [item(b"\xa9cmt", 1, b"a"), item(b"\xa9cmt", 1, b"b")].concat(),
+        ),
+    ];
+    for (name, items) in atoms_kept {
+        let path = put(&dir, &format!("{name}.m4a"), &with_items(&tail, &items));
+        let was = tags::read(&path);
+        if name == "gnre" {
+            assert_eq!(was.genre.as_deref(), Some("Rock"));
+        }
+        let (_, _, written) = kept(&path, &title("New"));
+        assert_eq!(written.track.title.as_deref(), Some("New"), "{name}");
+        assert_eq!(written.track.genre, was.genre, "{name}");
+    }
+}
+
 /// The check of `copy` as the edited copy of `original`.
 fn checked(dir: &Path, name: &str, original: &[u8], copy: &[u8]) -> Result<(), TagWriteError> {
     let real = put(dir, name, original);

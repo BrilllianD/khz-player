@@ -130,13 +130,31 @@ enum AttrFault {
     Unsupported,
 }
 
-/// Called before each step. Tests make it fail, or kill the process there.
+#[cfg(test)]
+type Pause = (Step, Box<dyn FnOnce()>);
+
+#[cfg(test)]
+thread_local! {
+    static PAUSE_AT: std::cell::RefCell<Option<Pause>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Runs `hook` once when a write on this thread reaches `step`, so that a test can look at the
+/// disk in the middle of a write.
+#[cfg(test)]
+pub(crate) fn pause_at(step: Step, hook: impl FnOnce() + 'static) {
+    PAUSE_AT.set(Some((step, Box::new(hook))));
+}
+
+/// Called before each step. Tests make it wait or fail, or kill the process there.
 fn at(step: Step) -> io::Result<()> {
     #[cfg(test)]
     {
         if std::env::var_os("KHZ_TAG_KILL_AT").is_some_and(|v| *v == *format!("{step:?}")) {
             // SAFETY: `raise` has no memory preconditions.
             unsafe { libc::raise(libc::SIGKILL) };
+        }
+        if let Some((_, hook)) = PAUSE_AT.with_borrow_mut(|p| p.take_if(|p| p.0 == step)) {
+            hook();
         }
         if FAIL_AT.get() == Some(step) {
             return Err(io::Error::other("injected"));
@@ -1209,6 +1227,8 @@ fn same_track(real: &Path, copy: &Path, edit: &TagEdit) -> Result<(), TagWriteEr
 mod fixtures;
 #[cfg(test)]
 mod format_tests;
+#[cfg(test)]
+mod tests;
 
 #[cfg(test)]
 mod replace_tests {

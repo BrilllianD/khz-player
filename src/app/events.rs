@@ -3403,6 +3403,114 @@ mod tests {
         assert!(app.ui.toasts.is_empty(), "nothing is told of it");
     }
 
+    /// A tag write in a watched folder changes the row of its file and nothing else, and the
+    /// copy that is edited is never taken for a track.
+    #[test]
+    fn a_tag_write_in_a_watched_folder_keeps_the_row() {
+        use crate::library::tag_write::{self, Change, Step, TagEdit};
+        use lofty::prelude::{Accessor, TagExt};
+
+        let dir = test_dir("watched-tag-write");
+        let root = dir.join("music");
+        std::fs::create_dir_all(&root).unwrap();
+        let (a, b) = (root.join("a.wav"), root.join("b.wav"));
+        for (path, title) in [(&a, "Old a"), (&b, "Old b")] {
+            crate::library::scanner::tests::write_wav(path, 800);
+            let mut tag = lofty::tag::Tag::new(lofty::tag::TagType::Id3v2);
+            tag.set_title(title.into());
+            tag.save_to_path(path, lofty::config::WriteOptions::default())
+                .unwrap();
+            // So that the write gives the file another time.
+            let file = std::fs::File::options().write(true).open(path).unwrap();
+            let past = std::time::SystemTime::now() - Duration::from_secs(3600);
+            file.set_modified(past).unwrap();
+        }
+
+        let (mut app, _ports) = app_with_roots(vec![root.clone()]);
+        app.db_path = dir.join("library.db");
+        app.db = Some(db::open(&app.db_path).unwrap());
+        let watcher = library_watch::start_fast(vec![root.clone()]);
+        let ready = watcher.events.recv_timeout(Duration::from_secs(10));
+        assert_eq!(ready, Ok(WatchEvent::Ready));
+        app.library_watch = Some(watcher);
+        app.watch_roots = app.cfg.library_roots.clone();
+        let roots = [root.clone()];
+        app.rescan();
+        follow(&mut app, "start", 0, 1, &on_disk(&roots));
+
+        let conn = db::open(&app.db_path).unwrap();
+        db::eq_auto_set(&conn, &a, Some("Rock")).unwrap();
+        db::count_play(&conn, &a, 1_000).unwrap();
+        // Records a row for a copy at any time, also one that is gone again.
+        conn.execute_batch(
+            "CREATE TABLE copies_seen (path BLOB);
+             CREATE TRIGGER copy_seen AFTER INSERT ON tracks
+             WHEN instr(CAST(NEW.path AS TEXT), '.khz-tag-') > 0
+             BEGIN INSERT INTO copies_seen VALUES (NEW.path); END;",
+        )
+        .unwrap();
+        let rows = |conn: &rusqlite::Connection| {
+            let mut rows = db::load_tracks(conn).unwrap();
+            rows.sort_by(|x, y| x.path.cmp(&y.path));
+            rows
+        };
+        let before = rows(&conn);
+        assert_eq!(before.len(), 2);
+        assert!(before[0].added_at.is_some());
+        let plays = db::load_play_stats(&conn).unwrap();
+
+        // The write waits with its copy whole on disk while the watcher has its say.
+        let (held_tx, held) = crossbeam_channel::bounded(1);
+        let (go, go_rx) = crossbeam_channel::bounded::<()>(1);
+        let target = a.clone();
+        let writer = std::thread::spawn(move || {
+            tag_write::pause_at(Step::Compare, move || {
+                held_tx.send(()).unwrap();
+                go_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+            });
+            let edit = TagEdit {
+                title: Change::Set("A new title".into()),
+                ..Default::default()
+            };
+            tag_write::write(&target, &edit).map(drop)
+        });
+        held.recv_timeout(Duration::from_secs(10)).unwrap();
+        let pause = Instant::now();
+        while pause.elapsed() < Duration::from_secs(1) || app.scan.is_some() {
+            app.handle_scan_events();
+            app.handle_library_watch(Instant::now());
+            std::thread::sleep(Duration::from_millis(1));
+            assert!(pause.elapsed() < Duration::from_secs(10), "a scan goes on");
+        }
+        go.send(()).unwrap();
+        writer.join().unwrap().unwrap();
+
+        let start = Instant::now();
+        let title = |app: &App| {
+            let track = app.library.iter().find(|t| t.path == a)?;
+            track.title.clone()
+        };
+        while title(&app).as_deref() != Some("A new title") || app.scan.is_some() {
+            app.handle_scan_events();
+            app.handle_library_watch(Instant::now());
+            std::thread::sleep(Duration::from_millis(1));
+            assert!(start.elapsed() < Duration::from_secs(10), "no new title");
+        }
+
+        let copies: i64 = conn
+            .query_row("SELECT count(*) FROM copies_seen", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(copies, 0, "a copy entered the library");
+        let after = rows(&conn);
+        assert_eq!(after.len(), 2);
+        assert_eq!((&after[0].path, &after[1].path), (&a, &b));
+        assert_eq!(after[0].title.as_deref(), Some("A new title"));
+        assert_eq!(after[0].added_at, before[0].added_at);
+        assert_eq!(after[1], before[1]);
+        assert_eq!(db::eq_auto_get(&conn, &a).unwrap().as_deref(), Some("Rock"));
+        assert_eq!(db::load_play_stats(&conn).unwrap(), plays);
+    }
+
     #[test]
     fn mpris_requests_map_to_dispatch_actions() {
         let table: [(MprisAction, Option<Action>); 20] = [
