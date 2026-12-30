@@ -1142,7 +1142,7 @@ mod tests {
     /// Two roots with a nested folder and a root-level file, an untagged
     /// path-only track, one track outside every root, and mixed genre,
     /// duration and added-time data (`None` included).
-    fn mixed() -> (Vec<Track>, Vec<PathBuf>) {
+    pub(super) fn mixed() -> (Vec<Track>, Vec<PathBuf>) {
         let lib = vec![
             mixed_track(
                 "/m/Alpha/A1/1.mp3",
@@ -2758,7 +2758,7 @@ mod tests {
 
     /// One frame of `draw` over a window of `size`: every text with its whole rect, and the
     /// part of it that shows.
-    fn hint_frame(
+    pub(super) fn hint_frame(
         ctx: &egui::Context,
         size: egui::Vec2,
         events: Vec<egui::Event>,
@@ -3193,4 +3193,661 @@ mod tests {
             assert!(found.iter().any(|f| f.0 == want), "{want}: {found:?}");
         }
     }
+}
+
+/// Each view shows what its name says, against answers known from how the library is made.
+#[cfg(test)]
+mod key_check {
+    use super::tests::{hint_frame, mixed};
+    use super::*;
+
+    /// Tracks with a date; their ranks are spread over the library.
+    const N: usize = 260;
+    /// Places of a ranked view.
+    const PLACES: usize = 200;
+    /// Track `i` has place `i * DATES % N` by date and `i * PLAYS % N` by plays.
+    const DATES: usize = 77;
+    const PLAYS: usize = 101;
+    /// Ranks of plays below this were played.
+    const PLAYED: usize = 230;
+    /// Tracks of equal date, and of equal plays and time. The paths follow the rank inside
+    /// such a group and run against it from group to group.
+    const SAME_DATE: usize = 4;
+    const SAME_PLAY: usize = 2;
+    const UNDATED: usize = 20;
+
+    fn path_of(rank: usize, same: usize) -> PathBuf {
+        format!("/m/{:03}-{rank:03}.mp3", 999 - rank / same).into()
+    }
+
+    fn undated(j: usize) -> PathBuf {
+        format!("/m/undated-{j:02}.mp3").into()
+    }
+
+    /// The library with its paths made from the ranks of `by`, `DATES` or `PLAYS`.
+    fn library(by: usize) -> Vec<Track> {
+        let same = if by == DATES { SAME_DATE } else { SAME_PLAY };
+        let dated = (0..N).map(|i| Track {
+            added_at: Some(10_000 - (i * DATES % N / SAME_DATE) as i64),
+            ..Track::from_path(path_of(i * by % N, same))
+        });
+        dated
+            .chain((0..UNDATED).map(|j| Track::from_path(undated(j))))
+            .collect()
+    }
+
+    /// Ten ranks have equal plays, two of them also an equal time. A group of more plays
+    /// was played longer ago, so the latest first is another order than the most first.
+    fn statistics(lib: &[Track]) -> HashMap<PathBuf, PlayStat> {
+        let mut plays = HashMap::new();
+        for (i, t) in lib.iter().take(N).enumerate() {
+            let rank = i * PLAYS % N;
+            let (count, time) = (rank / 10, (rank % 10 / SAME_PLAY) as i64);
+            let stat = if rank < PLAYED {
+                PlayStat {
+                    plays: 40 - count as u32,
+                    last_played: 1000 * count as i64 + 100 - time,
+                }
+            } else if rank.is_multiple_of(2) {
+                PlayStat {
+                    plays: 0,
+                    last_played: 1_000_000,
+                }
+            } else {
+                continue;
+            };
+            plays.insert(t.path.clone(), stat);
+        }
+        // A file outside the library, which would lead every view of plays.
+        plays.insert(
+            "/elsewhere/x.mp3".into(),
+            PlayStat {
+                plays: u32::MAX,
+                last_played: i64::MAX,
+            },
+        );
+        plays
+    }
+
+    fn by_date() -> Vec<PathBuf> {
+        (0..N).map(|rank| path_of(rank, SAME_DATE)).collect()
+    }
+
+    fn most_played() -> Vec<PathBuf> {
+        (0..PLAYED).map(|rank| path_of(rank, SAME_PLAY)).collect()
+    }
+
+    fn latest_played() -> Vec<PathBuf> {
+        (0..PLAYED / 10)
+            .rev()
+            .flat_map(|group| group * 10..group * 10 + 10)
+            .map(|rank| path_of(rank, SAME_PLAY))
+            .collect()
+    }
+
+    /// Every ninth rank played, the next one with an entry of no plays.
+    fn few_plays(lib: &[Track]) -> HashMap<PathBuf, PlayStat> {
+        let mut plays = HashMap::new();
+        for (i, t) in lib.iter().take(N).enumerate() {
+            let count = match i * PLAYS % N % 9 {
+                0 => 1,
+                1 => 0,
+                _ => continue,
+            };
+            let stat = PlayStat {
+                plays: count,
+                last_played: 1,
+            };
+            plays.insert(t.path.clone(), stat);
+        }
+        plays
+    }
+
+    /// The unplayed of `few_plays` in path order: the groups from the last to the first.
+    fn never_played() -> Vec<PathBuf> {
+        (0..N / SAME_PLAY)
+            .rev()
+            .flat_map(|group| group * SAME_PLAY..(group + 1) * SAME_PLAY)
+            .filter(|rank| rank % 9 != 0)
+            .map(|rank| path_of(rank, SAME_PLAY))
+            .chain((0..UNDATED).map(undated))
+            .collect()
+    }
+
+    fn spec<'a>(view: LibraryView, plays: &'a HashMap<PathBuf, PlayStat>) -> Spec<'a> {
+        Spec {
+            view,
+            plays: Some(plays),
+            ..Spec::default()
+        }
+    }
+
+    fn paths(c: &Cache, lib: &[Track]) -> Vec<PathBuf> {
+        c.shown().iter().map(|&i| lib[i].path.clone()).collect()
+    }
+
+    /// A view, its library, its statistics and every candidate in order.
+    type Case = (
+        LibraryView,
+        Vec<Track>,
+        HashMap<PathBuf, PlayStat>,
+        Vec<PathBuf>,
+    );
+
+    /// The three views with a limit.
+    fn ranked_views() -> [Case; 3] {
+        let (dates, plays) = (library(DATES), library(PLAYS));
+        let (of_dates, of_plays) = (statistics(&dates), statistics(&plays));
+        [
+            (LibraryView::RecentlyAdded, dates, of_dates, by_date()),
+            (
+                LibraryView::RecentlyPlayed,
+                plays.clone(),
+                of_plays.clone(),
+                latest_played(),
+            ),
+            (LibraryView::MostPlayed, plays, of_plays, most_played()),
+        ]
+    }
+
+    #[test]
+    fn ranked_views_hold_the_first_200_in_order() {
+        for (view, lib, plays, want) in ranked_views() {
+            assert!(want.len() > PLACES, "{view:?}");
+            let mut c = Cache::default();
+            refresh(&mut c, &lib, 1, "", &spec(view, &plays));
+            assert_eq!(paths(&c, &lib), want[..PLACES], "{view:?}");
+            assert_eq!((c.total, c.matches), (PLACES, PLACES), "{view:?}");
+        }
+    }
+
+    #[test]
+    fn never_played_holds_every_unplayed_track_in_path_order() {
+        let lib = library(PLAYS);
+        let plays = few_plays(&lib);
+        let want = never_played();
+        assert!(want.len() > PLACES);
+        let mut c = Cache::default();
+        refresh(&mut c, &lib, 1, "", &spec(LibraryView::NeverPlayed, &plays));
+        assert_eq!(paths(&c, &lib), want);
+        assert_eq!(c.total, want.len());
+    }
+
+    #[test]
+    fn a_search_stays_inside_the_places_of_a_view() {
+        for (view, mut lib, plays, want) in ranked_views() {
+            // `needle` at places 150 and 205, `twin` at places 2, 150 and 205.
+            for t in &mut lib {
+                if t.path == want[149] || t.path == want[204] {
+                    t.album = Some("needle".into());
+                }
+                if [1, 149, 204].iter().any(|&p| t.path == want[p]) {
+                    t.genre = Some("twin".into());
+                }
+            }
+            let mut c = Cache::default();
+            refresh(&mut c, &lib, 1, "needle", &spec(view, &plays));
+            assert_eq!(paths(&c, &lib), [want[149].clone()], "{view:?}");
+            // What "Add all shown" adds: the view's order, not the library's.
+            refresh(&mut c, &lib, 1, "twin", &spec(view, &plays));
+            let both = [want[1].clone(), want[149].clone()];
+            assert_eq!(paths(&c, &lib), both, "{view:?}");
+            assert_eq!(c.matches, 2, "{view:?}");
+        }
+    }
+
+    #[test]
+    fn a_track_that_left_the_library_leaves_every_view() {
+        let never = library(PLAYS);
+        let few = few_plays(&never);
+        let mut views = Vec::from(ranked_views());
+        views.push((LibraryView::NeverPlayed, never, few, never_played()));
+        for (view, mut lib, plays, mut want) in views {
+            let mut c = Cache::default();
+            refresh(&mut c, &lib, 1, "", &spec(view, &plays));
+            let gone = want.remove(0);
+            lib.retain(|t| t.path != gone);
+            refresh(&mut c, &lib, 2, "", &spec(view, &plays));
+            if view.is_ranked() && view != LibraryView::NeverPlayed {
+                // Place 201 moved up to place 200.
+                want.truncate(PLACES);
+            }
+            assert_eq!(paths(&c, &lib), want, "{view:?}");
+        }
+    }
+
+    /// `view` over four tracks, `song-a` to `song-d`.
+    fn four_songs(view: LibraryView) -> App {
+        let cfg = Config {
+            library_view: view,
+            library_roots: vec!["/nonexistent/khz-music".into()],
+            ..Config::default()
+        };
+        let (mut app, _ports) = App::for_test(cfg, None);
+        app.library = ["a", "b", "c", "d"]
+            .map(|n| Track {
+                title: Some(format!("song-{n}")),
+                ..Track::from_path(format!("/m/{n}.mp3").into())
+            })
+            .into();
+        app.library_gen += 1;
+        app.theme.apply(&egui::Context::default());
+        app
+    }
+
+    /// One frame of the panel: all its texts, and the songs of its lines from the top down.
+    fn painted(ctx: &egui::Context, app: &mut App) -> (Vec<String>, String) {
+        let found = hint_frame(ctx, vec2(400.0, 600.0), Vec::new(), |ui| show(app, ui));
+        let mut songs: Vec<(f32, char)> = found
+            .iter()
+            .filter_map(|(text, whole, _)| {
+                let song = text.split_once("song-")?.1.chars().next()?;
+                Some((whole.top(), song))
+            })
+            .collect();
+        songs.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let songs = songs.into_iter().map(|s| s.1).collect();
+        (found.into_iter().map(|f| f.0).collect(), songs)
+    }
+
+    #[test]
+    fn a_play_shows_at_once_in_the_open_view() {
+        let stat = |plays, last_played| PlayStat { plays, last_played };
+        // The plays before, the one counted while the view is open, the lines before and after.
+        let cases = [
+            (
+                LibraryView::RecentlyPlayed,
+                [('a', 1, 30), ('b', 1, 20), ('c', 1, 10)].as_slice(),
+                ('c', 2, 40),
+                ("abc", "cab"),
+            ),
+            (
+                LibraryView::MostPlayed,
+                &[('a', 3, 30), ('b', 2, 20), ('c', 1, 10)],
+                ('c', 2, 40),
+                ("abc", "acb"),
+            ),
+            (
+                LibraryView::NeverPlayed,
+                &[('a', 1, 30)],
+                ('c', 1, 40),
+                ("bcd", "bd"),
+            ),
+        ];
+        let path = |n: char| PathBuf::from(format!("/m/{n}.mp3"));
+        for (view, before, play, (first, then)) in cases {
+            let mut app = four_songs(view);
+            for &(n, plays, time) in before {
+                app.play_stats.insert(path(n), stat(plays, time));
+            }
+            let ctx = egui::Context::default();
+            app.theme.apply(&ctx);
+            painted(&ctx, &mut app);
+            assert_eq!(painted(&ctx, &mut app).1, first, "{view:?}");
+            app.play_stats.insert(path(play.0), stat(play.1, play.2));
+            app.play_stats_gen += 1;
+            assert_eq!(painted(&ctx, &mut app).1, then, "{view:?}");
+        }
+    }
+
+    #[test]
+    fn a_view_of_nothing_played_says_so() {
+        for view in [LibraryView::RecentlyPlayed, LibraryView::MostPlayed] {
+            let mut app = four_songs(view);
+            let ctx = egui::Context::default();
+            app.theme.apply(&ctx);
+            painted(&ctx, &mut app);
+            let (texts, songs) = painted(&ctx, &mut app);
+            assert_eq!(songs, "", "{view:?}");
+            assert!(
+                texts.iter().any(|t| t.starts_with("Nothing played yet.")),
+                "{view:?}: {texts:?}"
+            );
+        }
+    }
+
+    /// The tree as text: one line per row of `all_rows`, then the counts.
+    fn render(lib: &[Track], query: &str, spec: &Spec) -> String {
+        let mut c = Cache::default();
+        refresh(&mut c, lib, 1, query, spec);
+        let mut out = String::new();
+        for row in c.all_rows() {
+            out += &match row {
+                Row::Group(i) => {
+                    let g = &c.groups[i];
+                    format!("{} {:?} {:?} {}\n", g.depth, g.id, g.label, g.tracks.len())
+                }
+                Row::Track(i) => format!("{}\n", lib[i].path.display()),
+            };
+        }
+        out + &format!("matches {} shown {:?}\n", c.matches, c.shown())
+    }
+
+    /// Every old view of `mixed()`, with and without a search, Track list by each sort.
+    /// `base` gives what a view takes beside its settings.
+    fn old_views(base: Spec) -> String {
+        let (lib, roots) = mixed();
+        let mut out = String::new();
+        for view in &LibraryView::ALL[..5] {
+            let listed = *view == LibraryView::TrackList;
+            let sorts: &[TrackSort] = if listed {
+                &TrackSort::ALL
+            } else {
+                &[TrackSort::Artist]
+            };
+            let orders: &[bool] = if listed { &[false, true] } else { &[false] };
+            for &sort in sorts {
+                for &desc in orders {
+                    for query in ["", "rock"] {
+                        let spec = Spec {
+                            view: *view,
+                            sort,
+                            desc,
+                            roots: &roots,
+                            ..base
+                        };
+                        out += &format!("== {view:?} {sort:?} desc {desc} {query:?}\n");
+                        out += &render(&lib, query, &spec);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn old_views_are_as_before() {
+        assert_eq!(old_views(Spec::default()), OLD_VIEWS);
+    }
+
+    #[test]
+    fn statistics_change_no_old_view() {
+        let (lib, _) = mixed();
+        let stat = PlayStat {
+            plays: 1,
+            last_played: 1,
+        };
+        let plays: HashMap<PathBuf, PlayStat> = lib
+            .iter()
+            .step_by(2)
+            .map(|t| (t.path.clone(), stat))
+            .collect();
+        let played = Spec {
+            plays: Some(&plays),
+            plays_gen: 1,
+            ..Spec::default()
+        };
+        assert_eq!(old_views(played), OLD_VIEWS);
+    }
+
+    /// `old_views` as the code before the statistic views printed it.
+    const OLD_VIEWS: &str = r#"== ArtistAlbum Artist desc false ""
+0 "\u{1f}alpha" "Alpha  (3)" 0
+1 "\u{1f}alpha\u{1f}a1" "A1" 2
+/m/Alpha/A1/1.mp3
+/m/Alpha/A1/2.mp3
+1 "\u{1f}alpha\u{1f}a2" "A2" 1
+/m/Alpha/A2/1.mp3
+0 "\u{1f}beta" "beta  (1)" 0
+1 "\u{1f}beta\u{1f}b1" "B1" 1
+/m/beta/B1/1.mp3
+0 "\u{1f}delta" "Delta  (1)" 0
+1 "\u{1f}delta\u{1f}d1" "D1" 1
+/n/root.mp3
+0 "\u{1f}unknown artist" "Unknown Artist  (2)" 0
+1 "\u{1f}unknown artist\u{1f}unknown album" "Unknown Album" 2
+/m/plain.mp3
+/outside/loose.mp3
+0 "\u{1f}кино" "Кино  (1)" 0
+1 "\u{1f}кино\u{1f}звезда" "Звезда" 1
+/n/nested/deep/x.mp3
+matches 8 shown [0, 1, 2, 3, 7, 5, 6, 4]
+== ArtistAlbum Artist desc false "rock"
+0 "\u{1f}alpha" "Alpha  (2)" 0
+1 "\u{1f}alpha\u{1f}a1" "A1" 2
+/m/Alpha/A1/1.mp3
+/m/Alpha/A1/2.mp3
+0 "\u{1f}delta" "Delta  (1)" 0
+1 "\u{1f}delta\u{1f}d1" "D1" 1
+/n/root.mp3
+matches 3 shown [0, 1, 7]
+== AlbumList Artist desc false ""
+0 "\u{1f}alpha\u{1f}a1" "Alpha - A1" 2
+/m/Alpha/A1/1.mp3
+/m/Alpha/A1/2.mp3
+0 "\u{1f}alpha\u{1f}a2" "Alpha - A2" 1
+/m/Alpha/A2/1.mp3
+0 "\u{1f}beta\u{1f}b1" "beta - B1" 1
+/m/beta/B1/1.mp3
+0 "\u{1f}delta\u{1f}d1" "Delta - D1" 1
+/n/root.mp3
+0 "\u{1f}unknown artist\u{1f}unknown album" "Unknown Artist - Unknown Album" 2
+/m/plain.mp3
+/outside/loose.mp3
+0 "\u{1f}кино\u{1f}звезда" "Кино - Звезда" 1
+/n/nested/deep/x.mp3
+matches 8 shown [0, 1, 2, 3, 7, 5, 6, 4]
+== AlbumList Artist desc false "rock"
+0 "\u{1f}alpha\u{1f}a1" "Alpha - A1" 2
+/m/Alpha/A1/1.mp3
+/m/Alpha/A1/2.mp3
+0 "\u{1f}delta\u{1f}d1" "Delta - D1" 1
+/n/root.mp3
+matches 3 shown [0, 1, 7]
+== FolderTree Artist desc false ""
+0 "\u{1f}/m" "/m" 1
+1 "\u{1f}/m\u{1f}Alpha" "Alpha" 0
+2 "\u{1f}/m\u{1f}Alpha\u{1f}A1" "A1" 2
+/m/Alpha/A1/1.mp3
+/m/Alpha/A1/2.mp3
+2 "\u{1f}/m\u{1f}Alpha\u{1f}A2" "A2" 1
+/m/Alpha/A2/1.mp3
+1 "\u{1f}/m\u{1f}beta" "beta" 0
+2 "\u{1f}/m\u{1f}beta\u{1f}B1" "B1" 1
+/m/beta/B1/1.mp3
+/m/plain.mp3
+0 "\u{1f}/n" "/n" 1
+1 "\u{1f}/n\u{1f}nested" "nested" 0
+2 "\u{1f}/n\u{1f}nested\u{1f}deep" "deep" 1
+/n/nested/deep/x.mp3
+/n/root.mp3
+0 "\u{1f}" "Other" 0
+1 "\u{1f}\u{1f}/outside" "/outside" 1
+/outside/loose.mp3
+matches 8 shown [0, 1, 2, 3, 5, 4, 7, 6]
+== FolderTree Artist desc false "rock"
+0 "\u{1f}/m" "/m" 0
+1 "\u{1f}/m\u{1f}Alpha" "Alpha" 0
+2 "\u{1f}/m\u{1f}Alpha\u{1f}A1" "A1" 2
+/m/Alpha/A1/1.mp3
+/m/Alpha/A1/2.mp3
+0 "\u{1f}/n" "/n" 1
+/n/root.mp3
+matches 3 shown [0, 1, 7]
+== TrackList Artist desc false ""
+/m/Alpha/A1/1.mp3
+/m/Alpha/A1/2.mp3
+/m/Alpha/A2/1.mp3
+/m/beta/B1/1.mp3
+/n/root.mp3
+/m/plain.mp3
+/outside/loose.mp3
+/n/nested/deep/x.mp3
+matches 8 shown [0, 1, 2, 3, 7, 5, 6, 4]
+== TrackList Artist desc false "rock"
+/m/Alpha/A1/1.mp3
+/m/Alpha/A1/2.mp3
+/n/root.mp3
+matches 3 shown [0, 1, 7]
+== TrackList Artist desc true ""
+/n/nested/deep/x.mp3
+/m/plain.mp3
+/outside/loose.mp3
+/n/root.mp3
+/m/beta/B1/1.mp3
+/m/Alpha/A1/1.mp3
+/m/Alpha/A1/2.mp3
+/m/Alpha/A2/1.mp3
+matches 8 shown [4, 5, 6, 7, 3, 0, 1, 2]
+== TrackList Artist desc true "rock"
+/n/root.mp3
+/m/Alpha/A1/1.mp3
+/m/Alpha/A1/2.mp3
+matches 3 shown [7, 0, 1]
+== TrackList Title desc false ""
+/m/Alpha/A1/1.mp3
+/m/Alpha/A2/1.mp3
+/m/beta/B1/1.mp3
+/m/Alpha/A1/2.mp3
+/outside/loose.mp3
+/m/plain.mp3
+/n/root.mp3
+/n/nested/deep/x.mp3
+matches 8 shown [0, 2, 3, 1, 6, 5, 7, 4]
+== TrackList Title desc false "rock"
+/m/Alpha/A1/1.mp3
+/m/Alpha/A1/2.mp3
+/n/root.mp3
+matches 3 shown [0, 1, 7]
+== TrackList Title desc true ""
+/n/nested/deep/x.mp3
+/n/root.mp3
+/m/plain.mp3
+/outside/loose.mp3
+/m/Alpha/A1/2.mp3
+/m/Alpha/A1/1.mp3
+/m/Alpha/A2/1.mp3
+/m/beta/B1/1.mp3
+matches 8 shown [4, 7, 5, 6, 1, 0, 2, 3]
+== TrackList Title desc true "rock"
+/n/root.mp3
+/m/Alpha/A1/2.mp3
+/m/Alpha/A1/1.mp3
+matches 3 shown [7, 1, 0]
+== TrackList Album desc false ""
+/m/Alpha/A1/1.mp3
+/m/Alpha/A1/2.mp3
+/m/Alpha/A2/1.mp3
+/m/beta/B1/1.mp3
+/n/root.mp3
+/m/plain.mp3
+/outside/loose.mp3
+/n/nested/deep/x.mp3
+matches 8 shown [0, 1, 2, 3, 7, 5, 6, 4]
+== TrackList Album desc false "rock"
+/m/Alpha/A1/1.mp3
+/m/Alpha/A1/2.mp3
+/n/root.mp3
+matches 3 shown [0, 1, 7]
+== TrackList Album desc true ""
+/n/nested/deep/x.mp3
+/m/plain.mp3
+/outside/loose.mp3
+/n/root.mp3
+/m/beta/B1/1.mp3
+/m/Alpha/A2/1.mp3
+/m/Alpha/A1/1.mp3
+/m/Alpha/A1/2.mp3
+matches 8 shown [4, 5, 6, 7, 3, 2, 0, 1]
+== TrackList Album desc true "rock"
+/n/root.mp3
+/m/Alpha/A1/1.mp3
+/m/Alpha/A1/2.mp3
+matches 3 shown [7, 0, 1]
+== TrackList Duration desc false ""
+/m/beta/B1/1.mp3
+/m/Alpha/A1/1.mp3
+/n/root.mp3
+/n/nested/deep/x.mp3
+/m/Alpha/A2/1.mp3
+/m/Alpha/A1/2.mp3
+/m/plain.mp3
+/outside/loose.mp3
+matches 8 shown [3, 0, 7, 4, 2, 1, 5, 6]
+== TrackList Duration desc false "rock"
+/m/Alpha/A1/1.mp3
+/n/root.mp3
+/m/Alpha/A1/2.mp3
+matches 3 shown [0, 7, 1]
+== TrackList Duration desc true ""
+/m/Alpha/A2/1.mp3
+/n/nested/deep/x.mp3
+/n/root.mp3
+/m/Alpha/A1/1.mp3
+/m/beta/B1/1.mp3
+/m/Alpha/A1/2.mp3
+/m/plain.mp3
+/outside/loose.mp3
+matches 8 shown [2, 4, 7, 0, 3, 1, 5, 6]
+== TrackList Duration desc true "rock"
+/n/root.mp3
+/m/Alpha/A1/1.mp3
+/m/Alpha/A1/2.mp3
+matches 3 shown [7, 0, 1]
+== TrackList Added desc false ""
+/m/Alpha/A1/1.mp3
+/m/Alpha/A2/1.mp3
+/n/nested/deep/x.mp3
+/m/Alpha/A1/2.mp3
+/m/beta/B1/1.mp3
+/n/root.mp3
+/m/plain.mp3
+/outside/loose.mp3
+matches 8 shown [0, 2, 4, 1, 3, 7, 5, 6]
+== TrackList Added desc false "rock"
+/m/Alpha/A1/1.mp3
+/m/Alpha/A1/2.mp3
+/n/root.mp3
+matches 3 shown [0, 1, 7]
+== TrackList Added desc true ""
+/n/nested/deep/x.mp3
+/m/Alpha/A2/1.mp3
+/m/Alpha/A1/1.mp3
+/m/Alpha/A1/2.mp3
+/m/beta/B1/1.mp3
+/n/root.mp3
+/m/plain.mp3
+/outside/loose.mp3
+matches 8 shown [4, 2, 0, 1, 3, 7, 5, 6]
+== TrackList Added desc true "rock"
+/m/Alpha/A1/1.mp3
+/m/Alpha/A1/2.mp3
+/n/root.mp3
+matches 3 shown [0, 1, 7]
+== GenreArtistAlbum Artist desc false ""
+0 "\u{1f}pop" "Pop  (1)" 0
+1 "\u{1f}pop\u{1f}beta" "beta  (1)" 0
+2 "\u{1f}pop\u{1f}beta\u{1f}b1" "B1" 1
+/m/beta/B1/1.mp3
+0 "\u{1f}rock" "Rock  (3)" 0
+1 "\u{1f}rock\u{1f}alpha" "Alpha  (2)" 0
+2 "\u{1f}rock\u{1f}alpha\u{1f}a1" "A1" 2
+/m/Alpha/A1/1.mp3
+/m/Alpha/A1/2.mp3
+1 "\u{1f}rock\u{1f}delta" "Delta  (1)" 0
+2 "\u{1f}rock\u{1f}delta\u{1f}d1" "D1" 1
+/n/root.mp3
+0 "\u{1f}" "(no genre)  (4)" 0
+1 "\u{1f}\u{1f}alpha" "Alpha  (1)" 0
+2 "\u{1f}\u{1f}alpha\u{1f}a2" "A2" 1
+/m/Alpha/A2/1.mp3
+1 "\u{1f}\u{1f}unknown artist" "Unknown Artist  (2)" 0
+2 "\u{1f}\u{1f}unknown artist\u{1f}unknown album" "Unknown Album" 2
+/m/plain.mp3
+/outside/loose.mp3
+1 "\u{1f}\u{1f}кино" "Кино  (1)" 0
+2 "\u{1f}\u{1f}кино\u{1f}звезда" "Звезда" 1
+/n/nested/deep/x.mp3
+matches 8 shown [3, 0, 1, 7, 2, 5, 6, 4]
+== GenreArtistAlbum Artist desc false "rock"
+0 "\u{1f}rock" "Rock  (3)" 0
+1 "\u{1f}rock\u{1f}alpha" "Alpha  (2)" 0
+2 "\u{1f}rock\u{1f}alpha\u{1f}a1" "A1" 2
+/m/Alpha/A1/1.mp3
+/m/Alpha/A1/2.mp3
+1 "\u{1f}rock\u{1f}delta" "Delta  (1)" 0
+2 "\u{1f}rock\u{1f}delta\u{1f}d1" "D1" 1
+/n/root.mp3
+matches 3 shown [0, 1, 7]
+"#;
 }
