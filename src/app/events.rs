@@ -3406,6 +3406,144 @@ mod tests {
         assert!(app.ui.toasts.is_empty(), "nothing is told of it");
     }
 
+    /// The scan that follows a write in a watched folder reads no file: plays, the EQ choice,
+    /// `added_at` and the measured gain stay, and a changed album drops its album gain only.
+    #[test]
+    fn a_scan_after_a_tag_write_of_the_app_keeps_what_was_measured() {
+        use crate::library::tag_write::{Change, TagEdit};
+        use crate::library::{ReplayGain, tags};
+        use lofty::prelude::{Accessor, TagExt};
+
+        let dir = test_dir("watched-app-tag-write");
+        let root = dir.join("music");
+        std::fs::create_dir_all(&root).unwrap();
+        let (a, b) = (root.join("a.wav"), root.join("b.wav"));
+        let past = std::time::SystemTime::now() - Duration::from_secs(3600);
+        for (path, title) in [(&a, "Old a"), (&b, "Old b")] {
+            crate::library::scanner::tests::write_wav(path, 800);
+            let mut tag = lofty::tag::Tag::new(lofty::tag::TagType::Id3v2);
+            tag.set_title(title.into());
+            tag.set_artist("Artist".into());
+            tag.set_album("Album".into());
+            tag.save_to_path(path, lofty::config::WriteOptions::default())
+                .unwrap();
+            // So that a write gives the file another time.
+            let file = std::fs::File::options().write(true).open(path).unwrap();
+            file.set_modified(past).unwrap();
+        }
+
+        let (mut app, _ports) = app_with_roots(vec![root.clone()]);
+        app.db_path = dir.join("library.db");
+        app.db = Some(db::open(&app.db_path).unwrap());
+        let watcher = library_watch::start_fast(vec![root.clone()]);
+        let ready = watcher.events.recv_timeout(Duration::from_secs(10));
+        assert_eq!(ready, Ok(WatchEvent::Ready));
+        app.library_watch = Some(watcher);
+        app.watch_roots = app.cfg.library_roots.clone();
+        let roots = [root.clone()];
+        app.rescan();
+        follow(&mut app, "start", 0, 1, &on_disk(&roots));
+
+        let conn = db::open(&app.db_path).unwrap();
+        let gain = ReplayGain {
+            track_gain_db: Some(-4.0),
+            track_peak: Some(0.5),
+            album_gain_db: Some(-5.0),
+            album_peak: Some(0.75),
+        };
+        let measured: Vec<db::Loudness> = [&a, &b]
+            .map(|path| db::Loudness {
+                path: path.clone(),
+                stamp: tags::file_stamp(path).unwrap(),
+                gain,
+            })
+            .into();
+        db::store_loudness(&conn, &measured).unwrap();
+        db::eq_auto_set(&conn, &a, Some("Rock")).unwrap();
+        db::count_play(&conn, &a, 1_000).unwrap();
+        // Every read of a file that reaches its row sets the title.
+        conn.execute_batch(
+            "CREATE TABLE reads (path BLOB);
+             CREATE TRIGGER read_stored AFTER UPDATE OF title ON tracks
+             BEGIN INSERT INTO reads VALUES (NEW.path); END;",
+        )
+        .unwrap();
+        let rows = || {
+            let mut rows = db::load_tracks(&conn).unwrap();
+            rows.sort_by(|x, y| x.path.cmp(&y.path));
+            rows
+        };
+        let before = rows();
+        assert_eq!((before[0].measured, before[1].measured), (gain, gain));
+        assert!(before[0].added_at.is_some());
+        let plays = db::load_play_stats(&conn).unwrap();
+        let eq = db::eq_auto_get(&conn, &a).unwrap();
+        assert_eq!(eq.as_deref(), Some("Rock"));
+
+        // Writes, and lets the watcher and its scan have their say.
+        let write = |app: &mut App, path: &Path, edit: TagEdit| {
+            let scans = app.scans_started;
+            app.write_tags(vec![path.to_path_buf()], edit);
+            let start = Instant::now();
+            let mut quiet = Instant::now();
+            while app.tags_busy()
+                || app.scans_started == scans
+                || quiet.elapsed() < Duration::from_secs(1)
+            {
+                app.handle_tag_events();
+                app.handle_scan_events();
+                app.handle_library_watch(Instant::now());
+                if app.tags_busy() || app.scan.is_some() || app.scan_queued.is_some() {
+                    quiet = Instant::now();
+                }
+                std::thread::sleep(Duration::from_millis(1));
+                assert!(
+                    start.elapsed() < Duration::from_secs(10),
+                    "no scan after the write"
+                );
+            }
+            let report = app.take_tag_report().expect("a report");
+            assert_eq!((report.written, report.failed), (1, Vec::new()));
+        };
+        let reads = || -> i64 {
+            conn.query_row("SELECT count(*) FROM reads", [], |r| r.get(0))
+                .unwrap()
+        };
+
+        // A file that arrives just before the write: the watcher is in its quiet time.
+        let c = root.join("c.wav");
+        crate::library::scanner::tests::write_wav(&c, 800);
+        let title = TagEdit {
+            title: Change::Set("A new title".into()),
+            ..Default::default()
+        };
+        write(&mut app, &a, title);
+        assert_eq!(reads(), 1, "one from the write, none from the scan");
+        let after = rows();
+        assert_eq!(after.len(), 3);
+        assert_eq!(after[0].title.as_deref(), Some("A new title"));
+        assert_eq!(after[0].added_at, before[0].added_at);
+        assert_eq!((after[0].measured, after[1].measured), (gain, gain));
+
+        let album = TagEdit {
+            album: Change::Set("Another".into()),
+            ..Default::default()
+        };
+        write(&mut app, &b, album);
+        assert_eq!(reads(), 2, "one from each write");
+        let after = rows();
+        assert_eq!(after[1].album.as_deref(), Some("Another"));
+        assert_eq!(after[1].added_at, before[1].added_at);
+        let track_only = ReplayGain {
+            album_gain_db: None,
+            album_peak: None,
+            ..gain
+        };
+        assert_eq!((after[0].measured, after[1].measured), (gain, track_only));
+        assert_eq!(db::load_play_stats(&conn).unwrap(), plays);
+        assert_eq!(db::eq_auto_get(&conn, &a).unwrap(), eq);
+    }
+
     /// A tag write in a watched folder changes the row of its file and nothing else, and the
     /// copy that is edited is never taken for a track.
     #[test]

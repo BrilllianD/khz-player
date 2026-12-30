@@ -6358,6 +6358,93 @@ mod tests {
         t.finish(true);
     }
 
+    /// The tags of the file that plays, or of the one prefetched, are written: playback goes
+    /// on, and the file opens again by its path.
+    #[test]
+    fn a_tag_write_does_not_stop_the_playing_or_the_next_file() {
+        use crate::library::tag_write::{self, Change, TagEdit};
+
+        let dir = crate::config::test_dir("engine-tag-write");
+        let (first, path, next) = (dir.join("a.wav"), dir.join("b.wav"), dir.join("c.wav"));
+        for file in [&path, &next] {
+            crate::library::scanner::tests::write_wav(file, 8000 * 4);
+        }
+        crate::library::scanner::tests::write_wav(&first, 8000);
+        // No padding holds it, so the whole file is written anew.
+        let long = TagEdit {
+            title: Change::Set("long ".repeat(4000)),
+            ..Default::default()
+        };
+
+        for prefetched in [false, true] {
+            let file = if prefetched { &next } else { &path };
+            let t = spawn_engine();
+            let wait = |pred: &dyn Fn(&Event) -> bool| {
+                wait_for(
+                    &t.events,
+                    |e| {
+                        assert!(
+                            !matches!(e, Event::Error { .. } | Event::LoadFailed { .. }),
+                            "{e:?}"
+                        );
+                        pred(e)
+                    },
+                    10,
+                );
+            };
+            t.tx.send(Command::Load {
+                path: if prefetched {
+                    first.clone()
+                } else {
+                    path.clone()
+                },
+                play: true,
+                gain: ReplayGain::default(),
+                token: 1,
+            })
+            .unwrap();
+            wait(&|e| matches!(e, Event::Loaded { .. }));
+            if prefetched {
+                t.tx.send(Command::PrefetchNext(Some((
+                    next.clone(),
+                    ReplayGain::default(),
+                    2,
+                ))))
+                .unwrap();
+                // The open of the next file has its time before the write.
+                std::thread::sleep(Duration::from_millis(100));
+            } else {
+                wait_until(|| t.pos() > Duration::from_millis(200), 5);
+            }
+            let written = tag_write::write(file, &long).unwrap();
+            assert!(written.track.title.is_some_and(|t| t.len() > 10_000));
+            if prefetched {
+                wait(&|e| matches!(e, Event::Advanced { token: 2, .. }));
+            }
+
+            t.tx.send(Command::Seek(Duration::from_secs(1))).unwrap();
+            wait(&|e| matches!(e, Event::Seeked { .. }));
+            wait_until(|| t.pos() > Duration::from_millis(1500), 5);
+            t.tx.send(Command::Stop).unwrap();
+            wait(&|e| matches!(e, Event::StateChanged(PlayerState::Stopped)));
+            t.tx.send(Command::Play).unwrap();
+            wait(&|e| matches!(e, Event::StateChanged(PlayerState::Playing)));
+            wait_until(|| t.pos() > Duration::from_millis(500), 5);
+            wait(&|e| matches!(e, Event::TrackEnded { .. }));
+            // Opens the written file again, by its path.
+            t.tx.send(Command::Load {
+                path: file.clone(),
+                play: true,
+                gain: ReplayGain::default(),
+                token: 3,
+            })
+            .unwrap();
+            wait(&|e| matches!(e, Event::Loaded { token: 3, .. }));
+            wait_until(|| t.pos() > Duration::from_millis(500), 5);
+            t.finish(true);
+        }
+    }
+
     /// Runs the fill / progress / consume loop until `TrackEnded`; returns all events seen.
     fn run_to_end(
         e: &mut Engine,

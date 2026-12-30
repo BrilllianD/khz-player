@@ -75,7 +75,8 @@ fn lower_priority() {
     }
 }
 
-/// The body of the job. `cancelled` is asked before each file and between two packets.
+/// The body of the job. `cancelled` is asked before each file, between two packets and between
+/// blocks of the raw read.
 fn run(
     conn: &Connection,
     tracks: &[Track],

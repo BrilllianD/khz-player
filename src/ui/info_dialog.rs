@@ -722,15 +722,21 @@ mod tests {
                 },
             )
             .unwrap();
+            Self::over(root, written.track)
+        }
+
+        /// The dialog over `track`, whose folder is in `root` or is `root`.
+        fn over(root: PathBuf, track: Track) -> Self {
+            let file = track.path.clone();
             let cfg = Config {
-                library_roots: vec![folder],
+                library_roots: vec![file.parent().unwrap().to_path_buf()],
                 ..Config::default()
             };
             let (mut app, _ports) = App::for_test(cfg, None);
             app.db_path = root.join("library.db");
             let ctx = egui::Context::default();
             app.theme.apply(&ctx);
-            app.open_info(written.track);
+            app.open_info(track);
             let mut rig = Self {
                 app,
                 ctx,
@@ -1110,5 +1116,100 @@ mod tests {
         assert_eq!(rig.actions, []);
         assert_eq!(rig.edit().text[0], "Title one vbl");
         assert!(rig.field(0).has_focus() && rig.open());
+    }
+
+    /// Each field alone, set or cleared, changes its own item of the raw tag and nothing else;
+    /// saving without a change leaves the file byte for byte.
+    #[test]
+    fn a_saved_field_changes_nothing_else() {
+        use crate::library::tag_write::tests::{Now, alone, assert_whole, raw_items, rich_full};
+
+        let keep = TagEdit::default;
+        let set = |v: &str| Change::Set(v.to_string());
+        // The name of the case, the field typed into with its text, and what is to be written.
+        type Case = (&'static str, Option<(usize, &'static str)>, TagEdit);
+        #[rustfmt::skip]
+        let cases: [Case; 10] = [
+            ("none", None, keep()),
+            ("title", Some((0, "New")), TagEdit { title: set("New"), ..keep() }),
+            ("artist", Some((1, "Solo")), TagEdit { artist: set("Solo"), ..keep() }),
+            ("album", Some((2, "Other")), TagEdit { album: set("Other"), ..keep() }),
+            ("album-artist", Some((3, "Group")), TagEdit { album_artist: set("Group"), ..keep() }),
+            ("track", Some((4, "7")), TagEdit { track_no: Change::Set(7), ..keep() }),
+            ("year", Some((5, "1999")), TagEdit { year: Change::Set(1999), ..keep() }),
+            ("genre", Some((6, "Jazz")), TagEdit { genre: set("Jazz"), ..keep() }),
+            ("no-album", Some((2, "")), TagEdit { album: Change::Clear, ..keep() }),
+            ("no-year", Some((5, "")), TagEdit { year: Change::Clear, ..keep() }),
+        ];
+        let dir = test_dir("info-edit-alone");
+        for ext in ["mp3", "flac", "opus", "m4a"] {
+            // The raw keys of the seven fields, in the order of the fields.
+            let keys = match ext {
+                "mp3" => ["TIT2", "TPE1", "TALB", "TPE2", "TRCK", "date", "TCON"],
+                "m4a" => [
+                    "\u{a9}nam",
+                    "\u{a9}ART",
+                    "\u{a9}alb",
+                    "aART",
+                    "trkn",
+                    "\u{a9}day",
+                    "\u{a9}gen",
+                ],
+                _ => [
+                    "TITLE",
+                    "ARTIST",
+                    "ALBUM",
+                    "ALBUMARTIST",
+                    "TRACKNUMBER",
+                    "DATE",
+                    "GENRE",
+                ],
+            };
+            let Some(before) = rich_full("info-alone", ext) else {
+                return;
+            };
+            for (name, typed, edit) in &cases {
+                let what = format!("{ext} {name}");
+                let path = alone(&dir, &format!("{ext}-{name}"), ext, &before);
+                let was = raw_items(&path);
+                let untouched = state(&path);
+                let root = path.parent().unwrap().to_path_buf();
+                let mut rig = Rig::over(root, tags::read(&path));
+                rig.click("Edit");
+                if let Some((field, text)) = typed {
+                    rig.type_into(*field, text);
+                }
+                rig.click("Save");
+                rig.wait();
+                let error = rig.app.ui.modals.info_edit.as_ref().map(|e| &e.error);
+                assert_eq!(error, None, "{what}");
+                let now = assert_whole(&before, &path, edit);
+                let Some((field, _)) = typed else {
+                    assert!(state(&path) == untouched, "{what}: the file was written");
+                    continue;
+                };
+                assert_eq!(now, Now::Edited, "{what}");
+                let own = format!("{} ", keys[*field]);
+                let is = raw_items(&path);
+                let others = |items: &[String]| {
+                    let mut others: Vec<String> = items.to_vec();
+                    others.retain(|i| !i.starts_with(&own));
+                    others.sort();
+                    others
+                };
+                assert!(was.iter().any(|i| i.starts_with(&own)), "{what}: {was:?}");
+                assert_eq!(others(&is), others(&was), "{what}");
+                // The total of "3/12" stays, in the number's item or in the one of its own.
+                if *name == "track" {
+                    let (key, total) = match ext {
+                        "m4a" => (own.as_str(), "\\x0c"),
+                        "opus" => ("TRACKTOTAL ", "12"),
+                        _ => (own.as_str(), "7/12"),
+                    };
+                    let kept = is.iter().find(|i| i.starts_with(key));
+                    assert!(kept.is_some_and(|t| t.contains(total)), "{what}: {is:?}");
+                }
+            }
+        }
     }
 }

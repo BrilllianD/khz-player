@@ -685,11 +685,16 @@ fn format_error(e: impl fmt::Display) -> TagWriteError {
 }
 
 /// An error of lofty, which names only the format in its own text: an I/O error among its causes
-/// is reported as one, and of any other the innermost cause is in the text.
+/// is reported as one (an early end of the file aside), and of any other the innermost cause is
+/// in the text.
 fn lofty_error(e: impl std::error::Error + 'static) -> TagWriteError {
     let mut cause: &(dyn std::error::Error + 'static) = &e;
     loop {
         if let Some(io) = cause.downcast_ref::<io::Error>() {
+            // The reader ran out of bytes: the file is malformed, the disk is fine.
+            if io.kind() == io::ErrorKind::UnexpectedEof {
+                return format_error(io);
+            }
             let error = io.raw_os_error().map_or_else(
                 || io::Error::new(io.kind(), io.to_string()),
                 io::Error::from_raw_os_error,
@@ -1301,7 +1306,7 @@ mod fixtures;
 #[cfg(test)]
 mod format_tests;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 #[cfg(test)]
 mod replace_tests {
@@ -1325,6 +1330,17 @@ mod replace_tests {
             .collect();
         names.sort();
         names
+    }
+
+    #[test]
+    fn a_file_that_ends_early_is_malformed() {
+        let cause = io::Error::new(io::ErrorKind::UnexpectedEof, "failed to fill whole buffer");
+        let error = lofty_error(cause);
+        assert!(matches!(error, TagWriteError::Format(_)), "{error:?}");
+        assert!(
+            error.to_string().contains("failed to fill whole buffer"),
+            "{error}"
+        );
     }
 
     #[test]

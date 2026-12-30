@@ -3,6 +3,7 @@
 
 use std::fs;
 use std::io::Write as _;
+use std::ops::Range;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -57,15 +58,51 @@ fn base64(data: &[u8]) -> String {
     out
 }
 
+/// A second artist and an item of its own for an Ogg file, which ffmpeg cannot write.
+fn pushed(test: &str, ext: &str, bytes: &[u8]) -> Vec<u8> {
+    use lofty::config::{ParseOptions, WriteOptions};
+    use lofty::file::AudioFile;
+    use lofty::ogg::{OpusFile, VorbisFile};
+
+    let path = test_dir(&format!("tag-rich-{test}-{ext}")).join(format!("a.{ext}"));
+    fs::write(&path, bytes).unwrap();
+    let mut reader = fs::File::open(&path).unwrap();
+    macro_rules! push {
+        ($kind:ty) => {{
+            let mut file = <$kind>::read_from(&mut reader, ParseOptions::default()).unwrap();
+            let comments = file.vorbis_comments_mut();
+            comments.push("ARTIST".to_string(), "Two".to_string());
+            comments.push("MY KEY".to_string(), "x".to_string());
+            file.save_to_path(&path, WriteOptions::default()).unwrap();
+        }};
+    }
+    match ext {
+        "opus" => push!(OpusFile),
+        _ => push!(VorbisFile),
+    }
+    fs::read(path).unwrap()
+}
+
 /// A file of the extension `ext` with all seven fields, a picture and items of its own.
 fn rich(test: &str, ext: &str) -> Option<Vec<u8>> {
+    fixture(test, ext, false)
+}
+
+/// `rich` with values that the fields of the dialog do not show whole: two artists and a full
+/// date.
+pub(crate) fn rich_full(test: &str, ext: &str) -> Option<Vec<u8>> {
+    fixture(test, ext, true)
+}
+
+fn fixture(test: &str, ext: &str, full: bool) -> Option<Vec<u8>> {
+    let date = if full { "2003-05-06" } else { "2003" };
     let named = [
         ("title", "Old"),
         ("artist", "One"),
         ("album", "Alb"),
         ("album_artist", "Band"),
         ("genre", "Rock"),
-        ("date", "2003"),
+        ("date", date),
         ("track", "3/12"),
         ("comment", "hello"),
     ];
@@ -75,37 +112,54 @@ fn rich(test: &str, ext: &str) -> Option<Vec<u8>> {
             let picture = base64(&picture);
             let mut all = named.to_vec();
             all.push(("METADATA_BLOCK_PICTURE", &picture));
-            sound_tagged(test, ext, &all)?
+            let tagged = sound_tagged(test, ext, &all)?;
+            if full {
+                pushed(test, ext, &tagged)
+            } else {
+                tagged
+            }
         }
-        "m4a" | "mp4" => with_items(
-            &sound_tagged(test, ext, &named)?,
-            &ilst_item(b"covr", &[(14, 0, PNG)]),
-        ),
-        "flac" => flac(
-            &sound(test, ext)?,
-            b"v",
-            Some(&[
+        "m4a" | "mp4" => {
+            let mut all = named.to_vec();
+            let mut items = ilst_item(b"covr", &[(14, 0, PNG)]);
+            if full {
+                all.retain(|(key, _)| *key != "artist");
+                let two: [(u32, u32, &[u8]); 2] = [(1, 0, b"One"), (1, 0, b"Two")];
+                items.extend(ilst_item(b"\xa9ART", &two));
+            }
+            with_items(&sound_tagged(test, ext, &all)?, &items)
+        }
+        "flac" => {
+            let date = format!("DATE={date}");
+            let mut comments: Vec<&[u8]> = vec![
                 b"TITLE=Old",
                 b"ARTIST=One",
                 b"ALBUM=Alb",
                 b"ALBUMARTIST=Band",
                 b"GENRE=Rock",
-                b"DATE=2003",
+                date.as_bytes(),
                 b"TRACKNUMBER=3/12",
                 b"MY KEY=x",
-            ]),
-            &[(6, picture)],
-        ),
+            ];
+            if full {
+                comments.insert(2, b"ARTIST=Two");
+            }
+            flac(&sound(test, ext)?, b"v", Some(&comments), &[(6, picture)])
+        }
         _ => {
-            let text = [
+            let artists = if full { "One\0Two" } else { "One" };
+            let mut text = vec![
                 ("TIT2", "Old"),
-                ("TPE1", "One"),
+                ("TPE1", artists),
                 ("TALB", "Alb"),
                 ("TPE2", "Band"),
                 ("TCON", "Rock"),
                 ("TYER", "2003"),
                 ("TRCK", "3/12"),
             ];
+            if full {
+                text.push(("TDAT", "0605"));
+            }
             let mut frames: Vec<Vec<u8>> = text
                 .iter()
                 .map(|(id, value)| frame(3, id, &latin(value)))
@@ -178,8 +232,22 @@ fn pictures_and_fields(path: &Path, edit: &TagEdit) -> (Vec<Vec<u8>>, Vec<String
     (pictures, fields)
 }
 
+/// The items of the tag that is edited, as the raw list shows them: each starts with its key and
+/// a space.
+pub(crate) fn raw_items(path: &Path) -> Vec<String> {
+    let kind = FileType::from_path(path).unwrap();
+    let mut file = fs::File::open(path).unwrap();
+    let listing = raw::list(&mut file, kind).unwrap_or_else(|e| panic!("{path:?}: {e}"));
+    assert!(!listing.items.is_empty(), "{path:?}: no items");
+    listing
+        .items
+        .iter()
+        .map(|i| format!("{} {} {}", i.key, i.status, i.value.escape_ascii()))
+        .collect()
+}
+
 #[derive(Debug, PartialEq, Eq)]
-enum Now {
+pub(crate) enum Now {
     Original,
     Edited,
 }
@@ -187,7 +255,7 @@ enum Now {
 /// The file at `path` is `before` byte for byte, or holds the same sound, pictures and fields
 /// with `edit` applied.
 #[track_caller]
-fn assert_whole(before: &[u8], path: &Path, edit: &TagEdit) -> Now {
+pub(crate) fn assert_whole(before: &[u8], path: &Path, edit: &TagEdit) -> Now {
     let now = fs::read(path).unwrap();
     if now == before {
         return Now::Original;
@@ -229,7 +297,7 @@ fn names(dir: &Path) -> Vec<String> {
 }
 
 /// `bytes` as `a.<ext>`, alone in a new folder `case` of `dir`.
-fn alone(dir: &Path, case: &str, ext: &str, bytes: &[u8]) -> PathBuf {
+pub(crate) fn alone(dir: &Path, case: &str, ext: &str, bytes: &[u8]) -> PathBuf {
     let folder = dir.join(case);
     fs::create_dir_all(&folder).unwrap();
     let path = folder.join(format!("a.{ext}"));
@@ -533,11 +601,26 @@ fn a_damaged_file_is_refused() {
     assert!(failures.is_empty(), "{failures:#?}");
 }
 
+/// The page that was `from_end` pages before the end of `before` is in `after` as it was, its
+/// header included; only the bytes in `but` may differ.
+#[track_caller]
+fn assert_same_page(before: &[u8], after: &[u8], from_end: usize, but: Range<usize>, what: &str) {
+    let page = |file: &[u8]| {
+        let pages = ogg_pages(file);
+        let (at, length) = pages[pages.len() - 1 - from_end];
+        let mut page = file[at..at + length].to_vec();
+        page[but.clone()].fill(0);
+        page
+    };
+    assert!(page(after) == page(before), "{what}: the page changed");
+}
+
 /// lofty drops no page and gives each a checksum of what it holds, so a damaged page must not
 /// come out of a write looking sound.
 #[test]
 fn a_page_with_a_wrong_checksum_does_not_become_sound() {
     let dir = test_dir("tag-lose-checksum");
+    let edit = title(&"x".repeat(4096));
     for ext in ["ogg", "opus"] {
         let more: &[&str] = match ext {
             "opus" => &["-c:a", "libopus"],
@@ -548,22 +631,30 @@ fn a_page_with_a_wrong_checksum_does_not_become_sound() {
         };
         let all = ogg_pages(&whole);
         assert!(all.len() > 4, "{ext}: {} pages", all.len());
-        for (name, (at, length)) in [("middle", all[all.len() / 2]), ("last", all[all.len() - 1])] {
+        for (name, index) in [("middle", all.len() / 2), ("last", all.len() - 1)] {
+            let (what, from_end) = (format!("{ext} {name}"), all.len() - 1 - index);
+            // The sound page comes through a write whole. A new number (bytes 18 to 21)
+            // rightly gives it a new checksum (22 to 25).
+            let path = alone(&dir, &format!("{ext}-{name}-sound"), ext, &whole);
+            write(&path, &edit).unwrap_or_else(|e| panic!("{what}: {e}"));
+            assert_same_page(&whole, &fs::read(&path).unwrap(), from_end, 18..26, &what);
+
+            let (at, length) = all[index];
             let mut damaged = whole.clone();
             damaged[at + length - 1] ^= 0x01;
             let path = alone(&dir, &format!("{ext}-{name}"), ext, &damaged);
-            let result = write(&path, &title(&"x".repeat(4096)));
+            let result = write(&path, &edit);
             let now = fs::read(&path).unwrap();
             match result {
+                // Refused today. A write that is accepted must not have mended the page, so
+                // its wrong checksum is compared too.
                 Ok(_) => {
-                    let page = &damaged[at + 26..at + length];
-                    let kept = now.windows(page.len()).position(|w| w == page);
-                    let start = kept.expect("the page is gone") - 26;
-                    assert_eq!(now[start + 22..start + 26], damaged[at + 22..at + 26]);
+                    assert_same_page(&damaged, &now, from_end, 18..22, &what);
+                    panic!("{what}: written");
                 }
                 Err(e) => {
-                    println!("{ext} {name}: {e}");
-                    assert!(now == damaged, "{ext} {name}");
+                    println!("{what}: {e}");
+                    assert!(now == damaged, "{what}");
                 }
             }
         }
