@@ -2,11 +2,11 @@
 Plan approved by the user 2026-12-29, run without the user: /home/bronnikov/.claude/plans/4d-groovy-hanrahan-of-d8bb929f-9a5c-45b2-bd2e-28bae239c2c9.md (0.7.2, 0.7.3, 0.8.0, 0.9.0, then a loop spike for 218; the agent releases each version itself). Pipeline: `orchestrate` skill, second review by codex on each slice.
 - 0.7.2 is released: tag v0.7.2 (5148e0f), GitHub release, Arch package in ~/pkgs.
 - 0.7.3 is released: tag v0.7.3 (d9be3d1), GitHub release, Arch package in ~/pkgs, epic 290 closed. Plans and reports: ~/.claude/plans/khz-0.7.3/ (box tools for a manual test: uibox/ there).
-- 0.8.0 (epic 247), folder ~/.claude/plans/khz-0.8.0/: request.md, outline.md (5 slices, 14 tasks), outline-constraints.md. Read and accepted, rulings at its end. Slice 1 (291, schema v8) done, HEAD 22926b4 pushed, both reviews ruled on, task closed. Slice 2 (254) done, HEAD 64b13d7 pushed, both reviews ruled on, task closed. Slice 3 (255), claimed: slice-3.md read and accepted, rulings at its end; base 64b13d7, tasks 1 and 2 of 3 done (508df42, d88fbe0, gated, pushed), task 3 was blocked by a real defect (emptied folder filled again keeps old tracks; slice-3-task-3-report-blocked.md); task 4 fixed it (b7f7279, gated, pushed); task 3 done (7af353a, gated, pushed); both reviews in and ruled on; fix wave 49a6c4b gated, pushed; re-review (slice-3-rereview.md) and codex run 2 (slice-3-second-review-2.md) run. Slice 4 (256, counting plays): slice-4.md read and accepted, rulings at its end; starts after slice 3 is closed, 256 not claimed yet. The audio baseline tests are load-sensitive (299, not in 0.8.0).
+- 0.8.0 (epic 247), folder ~/.claude/plans/khz-0.8.0/: request.md, outline.md (5 slices, 14 tasks), outline-constraints.md. Read and accepted, rulings at its end. Slice 1 (291, schema v8) done, HEAD 22926b4 pushed, both reviews ruled on, task closed. Slice 2 (254) done, HEAD 64b13d7 pushed, both reviews ruled on, task closed. Slice 3 (255) done, HEAD 49a6c4b pushed, both reviews ruled on, task closed. Slice 4 (256, counting plays), claimed: slice-4.md read and accepted, rulings at its end; base 49a6c4b; the implementer of task 1 of 3 runs, report slice-4-task-1-report.md. The scout for slice 5 (257) writes slice-5-map.md; its designer starts after slice 4. The audio baseline tests are load-sensitive (299, not in 0.8.0).
 
 
 ## Next steps
-1. Slice 3: rule on the re-review with codex run 2, close 255 (`orchestrate`); then slices 4 and 5, release 0.8.0 (schema release: migrate a copy of the real library.db, compare counts, back up the original to ~/khz-backup-<date>/).
+1. Gate and push slice 4 task 1, then tasks 2 and 3, implementers one at a time (`orchestrate`), reviews, slice 5, release 0.8.0 (schema release: migrate a copy of the real library.db, compare counts, back up the original to ~/khz-backup-<date>/).
    The `manual-tester` role takes only web stacks; for the player give the brief to a general-purpose agent (sonnet), as for 0.7.3.
 2. 0.9.0 (248), loop spike for 218, then stop and report.
 
@@ -22,6 +22,7 @@ Final report to the user names:
 - 0.8.0: a drive mounted inside a listed folder loses its rows at a full scan while it is away, and with watching on each start makes one (way out: list the drive as its own folder);
 - 0.8.0 has no automatic backup before the database upgrade (README says how to copy); codex minors of slice 1 not taken: S1, S2 (run 1), S1 to S3 (run 2);
 - codex findings of 0.8.0 slice 2 not taken: S1 to S5 (run 1), S1 to S4 (run 2; S2: nested folders with an odd spelling in a hand-edited config can list a file twice until the next full scan);
+- 0.8.0 slice 3, not taken or accepted as limits: see the three ruling sections at the end of slice-3.md;
 - codex minors of 0.7.3 not taken: slice 2 S7 (run 1), S8 (run 2); slice 3 S3, S5 (run 1), S4 to S6 (run 2); slice 4 S1 (run 1), S1 to S3 (run 2); slice 5 S2 (run 1); slice 6 S1 to S4, S6 (run 1);
 
 ## Blocked / open questions
