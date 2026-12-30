@@ -2,11 +2,11 @@
 Plan approved by the user 2026-12-29, run without the user: /home/bronnikov/.claude/plans/4d-groovy-hanrahan-of-d8bb929f-9a5c-45b2-bd2e-28bae239c2c9.md (0.7.2, 0.7.3, 0.8.0, 0.9.0, then a loop spike for 218; the agent releases each version itself). Pipeline: `orchestrate` skill, second review by codex on each slice.
 - 0.7.2 is released: tag v0.7.2 (5148e0f), GitHub release, Arch package in ~/pkgs.
 - 0.7.3 is released: tag v0.7.3 (d9be3d1), GitHub release, Arch package in ~/pkgs, epic 290 closed. Plans and reports: ~/.claude/plans/khz-0.7.3/ (box tools for a manual test: uibox/ there).
-- 0.8.0 (epic 247), folder ~/.claude/plans/khz-0.8.0/: request.md, outline.md (5 slices, 14 tasks), outline-constraints.md. Read and accepted, rulings at its end. Slice 1 (291, schema v8) done, HEAD 22926b4 pushed, both reviews ruled on, task closed. Slice 2 (254) done, HEAD 64b13d7 pushed, both reviews ruled on, task closed. Slice 3 (255) done, HEAD 49a6c4b pushed, both reviews ruled on, task closed. Slice 4 (256, counting plays), claimed: slice-4.md read and accepted, rulings at its end; base 49a6c4b; the implementer of task 1 of 3 runs, report slice-4-task-1-report.md. The scout for slice 5 (257) writes slice-5-map.md; its designer starts after slice 4. The audio baseline tests are load-sensitive (299, not in 0.8.0).
+- 0.8.0 (epic 247), folder ~/.claude/plans/khz-0.8.0/: request.md, outline.md (5 slices, 14 tasks), outline-constraints.md. Read and accepted, rulings at its end. Slice 1 (291, schema v8) done, HEAD 22926b4 pushed, both reviews ruled on, task closed. Slice 2 (254) done, HEAD 64b13d7 pushed, both reviews ruled on, task closed. Slice 3 (255) done, HEAD 49a6c4b pushed, both reviews ruled on, task closed. Slice 4 (256, counting plays), claimed: slice-4.md read and accepted, rulings at its end; base 49a6c4b; task 1 of 3 done (c7488ff, gated, pushed), the implementer of task 2 runs, report slice-4-task-2-report.md. slice-5-map.md is written (257); its designer starts after slice 4. The audio baseline tests are load-sensitive (299, not in 0.8.0).
 
 
 ## Next steps
-1. Gate and push slice 4 task 1, then tasks 2 and 3, implementers one at a time (`orchestrate`), reviews, slice 5, release 0.8.0 (schema release: migrate a copy of the real library.db, compare counts, back up the original to ~/khz-backup-<date>/).
+1. Gate and push slice 4 task 2, then task 3, implementers one at a time (`orchestrate`), reviews, slice 5, release 0.8.0 (schema release: migrate a copy of the real library.db, compare counts, back up the original to ~/khz-backup-<date>/).
    The `manual-tester` role takes only web stacks; for the player give the brief to a general-purpose agent (sonnet), as for 0.7.3.
 2. 0.9.0 (248), loop spike for 218, then stop and report.
 
