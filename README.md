@@ -278,8 +278,13 @@ a playlist from the library.
 `Ctrl+L`, or ADD > "Download URL…", opens the URL prompt. Its checkbox "Keep video
 (mp4, up to …p)" keeps the video (the best resolution up to `max_height`, H.264 + AAC preferred
 at that resolution; above 1080, and for very wide videos, YouTube may offer only VP9 or AV1);
-unchecked, only the audio is downloaded, in the site's own codec (no transcode).
+unchecked, only the audio is downloaded, in the site's own codec (no transcode, except that WAV and
+AIFF become FLAC, which can hold the cover and the tags).
 
+- Sites: everything that yt-dlp supports, and by a built-in yt-dlp plugin also Mail.ru Music (songs,
+  search, playlists, albums and artists of `my.mail.ru/music`, as many songs as the page shows) and
+  pages that yt-dlp does not know but that link to audio files. Of such a page every linked file is
+  downloaded, so give the page of the song or album, not the start page of the site.
 - One download runs at a time, the rest wait. The footer shows `DL 42%` when there is room; click
   it, or use ADD > "Downloads…", which always works, for the list with Cancel and the yt-dlp and
   ffmpeg versions.

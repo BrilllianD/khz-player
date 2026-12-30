@@ -1,0 +1,109 @@
+#!/usr/bin/env python3
+"""Offline test of src/ytdlp_plugin.py against the installed yt-dlp.
+
+Run: scripts/ytdlp-plugin-test.py
+"""
+import json
+import pathlib
+import shutil
+import sys
+import tempfile
+import unittest
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+# The yt-dlp program is a zip with the package; a pip install has it on sys.path already.
+sys.path.append(shutil.which('yt-dlp') or sys.exit('yt-dlp not found'))
+_dir = tempfile.TemporaryDirectory()
+_package = pathlib.Path(_dir.name, 'yt_dlp_plugins/extractor')
+_package.mkdir(parents=True)
+shutil.copy(ROOT / 'src/ytdlp_plugin.py', _package / 'khz_player.py')
+sys.path.append(_dir.name)
+
+import yt_dlp  # noqa: E402
+
+SONG = {
+    'file': 'a850', 'url': '//moosic.my.mail.ru/file/a850.mp3?k2=15', 'name': 'Rock &amp; Roll',
+    'author': 'Some Band', 'authorUrlTextHtml': 'Some_Band', 'durationInSeconds': '259',
+    'albumUrlTextHtml': 'Some_Band-First_Album-2021-1245', 'albumCoverURL': 'https://x/c.jpg',
+}
+SITE = 'https://my.mail.ru/music'
+
+
+def script(song):
+    return f'<script class="data-song" type="text/plain">\n{json.dumps(song)}\n</script>'
+
+
+class PluginTest(unittest.TestCase):
+    def extract(self, url, page):
+        """The result of the extractor that yt-dlp picks for `url`, with `page` as its answer."""
+        ydl = yt_dlp.YoutubeDL({'quiet': True, 'no_warnings': True})
+        self.addCleanup(ydl.close)
+        ie = next(ie for ie in ydl._ies.values() if ie.suitable(url))
+        ie = ydl.get_info_extractor(ie.ie_key())
+        ie._download_webpage = lambda *a, **k: page
+        return ie, ie._real_extract(url)
+
+    def test_song(self):
+        page = '<script>{"track": %s, "x": 1}</script>' % json.dumps(SONG)
+        _, r = self.extract(f'{SITE}/songs/some-band-rock-a850cec3011c4477623708ef78dbfcc0', page)
+        self.assertEqual(r['url'], 'https://moosic.my.mail.ru/file/a850.mp3?k2=15')
+        self.assertEqual(
+            (r['title'], r['artist'], r['track'], r['album'], r['release_year'], r['duration']),
+            ('Some Band - Rock & Roll', 'Some Band', 'Rock & Roll', 'First Album', 2021, 259))
+
+    def test_lists(self):
+        no_file = {**SONG, 'file': 'b', 'url': ''}
+        no_album = {**SONG, 'file': 'c', 'albumUrlTextHtml': ''}
+        page = '<meta property="og:title" content="My list">' + ''.join(
+            map(script, (SONG, SONG, no_file, no_album))) + '<script class="data-song">{</script>'
+        for kind in ('playlists/x-1', 'albums/x-1', 'artists/Some%20Band'):
+            _, r = self.extract(f'{SITE}/{kind}', page)
+            entries = list(r['entries'])
+            self.assertEqual([e['id'] for e in entries], ['a850', 'c'], kind)
+            self.assertIsNone(entries[1]['album'])
+            self.assertEqual(r['title'], 'My list')
+
+    def test_list_without_songs(self):
+        with self.assertRaisesRegex(yt_dlp.utils.ExtractorError, 'No songs found'):
+            self.extract(f'{SITE}/playlists/x-1', '<html></html>')
+
+    def test_search_uses_https(self):
+        ydl = yt_dlp.YoutubeDL({'quiet': True})
+        self.addCleanup(ydl.close)
+        ie = ydl.get_info_extractor('MailRuMusicSearch')
+        track = ie._extract_track({'URL': '//moosic.my.mail.ru/file/a.mp3', 'File': 'a', 'Name': 'N'})
+        self.assertEqual(track['url'], 'https://moosic.my.mail.ru/file/a.mp3')
+
+    def generic(self, page):
+        ydl = yt_dlp.YoutubeDL({'quiet': True, 'no_warnings': True})
+        self.addCleanup(ydl.close)
+        ie = ydl.get_info_extractor('Generic')
+        return ie._extract_embeds('https://site.example/a/page', page, info_dict={
+            'id': 'page', 'thumbnail': '/c.jpg'})
+
+    def test_audio_links(self):
+        got = self.generic(
+            '<a href="/f/One_Song.mp3">x</a> <a href="/f/One_Song.mp3">again</a>'
+            r'<script>{"url":"https:\/\/cdn.example\/Two%20B.FLAC?k=1\u0026n=2"}</script>'
+            '<a href="page.html">y</a> <a href="javascript:x.mp3">z</a>')
+        self.assertEqual(
+            [(e['url'], e['title'], e['ext']) for e in got],
+            [('https://site.example/f/One_Song.mp3', 'One Song', 'mp3'),
+             ('https://cdn.example/Two%20B.FLAC?k=1&n=2', 'Two B', 'flac')])
+        self.assertEqual({e['thumbnail'] for e in got}, {'https://site.example/c.jpg'})
+
+    def test_audio_links_only_as_a_fallback(self):
+        got = self.generic('<audio src="/player.mp3"></audio> <a href="/other.mp3">x</a>')
+        self.assertEqual([e['formats'][0]['url'] for e in got], ['https://site.example/player.mp3'])
+        self.assertEqual(self.generic('<p>nothing</p>'), [])
+
+    def test_generic_stays_last(self):
+        ydl = yt_dlp.YoutubeDL({'quiet': True})
+        self.addCleanup(ydl.close)
+        self.assertEqual(list(ydl._ies)[-1], 'Generic')
+        ie = next(ie for ie in ydl._ies.values() if ie.suitable('https://youtu.be/jNQXAC9IVRw'))
+        self.assertEqual(ie.ie_key(), 'Youtube')
+
+
+if __name__ == '__main__':
+    unittest.main()

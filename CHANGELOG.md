@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Downloads from Mail.ru Music work: songs, search, playlists, albums and artists of
+  `my.mail.ru/music`.
+- A page that yt-dlp does not support is searched for links to audio files, and all of them are
+  downloaded.
+- A download of a WAV or AIFF file is saved as FLAC with the cover and the tags; it ended with an
+  error before.
 - Downloads work behind a proxy when the player is started from a launcher: without proxy
   variables in its environment, it gives yt-dlp the HTTP proxy of the GNOME settings
   (`org.gnome.system.proxy`, mode "manual"). A proxy in the yt-dlp config still wins.

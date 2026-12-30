@@ -8,7 +8,9 @@
 //! media download. R2 `NA` is the only token: nothing added. R3 `--embed-thumbnail` works for
 //! Opus with mutagen installed (cover in the `.opus`). R4 a repeated download still prints
 //! `KHZ|F`: no `--force-overwrites`. Audio `.opus`, AAC only `.m4a`, video `.mp4`.
-//! Postprocessors: ExtractAudio, FixupM4a, Merger, Metadata, EmbedThumbnail, MoveFiles.
+//! Postprocessors: ExtractAudio, VideoConvertor (the WAV to FLAC step, reported for every audio
+//! download), FixupM4a, Merger, Metadata, EmbedThumbnail, MoveFiles.
+//! Sites that yt-dlp lacks come from the yt-dlp plugin `ytdlp_plugin.py`, see `unpack_plugin`.
 //!
 //! Event order: stdout and stderr are read by two threads, so order holds only within one
 //! stream; consumers must tolerate any order between the two.
@@ -43,6 +45,9 @@ const TICK: Duration = Duration::from_millis(100);
 pub const PROBE_LIMIT: Duration = Duration::from_secs(5);
 /// Poll interval of a version probe.
 const PROBE_TICK: Duration = Duration::from_millis(20);
+
+/// The yt-dlp plugin with the extractors of khz-player.
+const PLUGIN: &str = include_str!("ytdlp_plugin.py");
 
 static JOB_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -727,7 +732,15 @@ pub fn build_args(req: &Request, job_temp: &Path) -> Vec<OsString> {
             "mp4".into(),
         ]);
     } else {
-        tail.extend(["-f".into(), "bestaudio/best".into(), "-x".into()]);
+        tail.extend([
+            "-f".into(),
+            "bestaudio/best".into(),
+            "-x".into(),
+            // yt-dlp cannot embed a cover into these and would fail; every other codec, and
+            // what an `--audio-format` in the user's config made, stays as it is.
+            "--recode-video".into(),
+            "wav>flac/aiff>flac/aif>flac".into(),
+        ]);
     }
     tail.push("--".into());
     a.extend(tail.into_iter().map(OsString::from));
@@ -829,7 +842,7 @@ fn retry_busy<T>(mut make: impl FnMut() -> std::io::Result<T>) -> std::io::Resul
 fn spawn_child(
     tools: &Tools,
     args: &[OsString],
-    env: &[(&'static str, String)],
+    env: &[(&str, OsString)],
 ) -> std::io::Result<std::process::Child> {
     retry_busy(|| {
         Command::new(&tools.ytdlp)
@@ -901,6 +914,22 @@ fn start_with_timing(
     })
 }
 
+/// Writes the yt-dlp plugin below `job_dir` and returns the `PYTHONPATH` that makes yt-dlp load it.
+/// A variable and not `--plugin-dirs`: a yt-dlp without that option still works, and the plugin
+/// folders of the user stay in use.
+fn unpack_plugin(job_dir: &Path) -> std::io::Result<OsString> {
+    let root = job_dir.join("plugin");
+    let package = root.join("yt_dlp_plugins/extractor");
+    std::fs::create_dir_all(&package)?;
+    std::fs::write(package.join("khz_player.py"), PLUGIN)?;
+    let mut path = std::env::var_os("PYTHONPATH").unwrap_or_default();
+    if !path.is_empty() {
+        path.push(":");
+    }
+    path.push(root);
+    Ok(path)
+}
+
 /// The job body; returns the terminal event. The caller removes `job_dir`.
 fn run(
     req: &Request,
@@ -917,7 +946,14 @@ fn run(
         return DownloadEvent::Failed(format!("cannot create {}: {e}", req.dest.display()));
     }
     // Variables and not `--proxy`: a proxy in the user's yt-dlp config wins over them.
-    let env = crate::proxy::child_env();
+    let mut env: Vec<(&str, OsString)> = crate::proxy::child_env()
+        .into_iter()
+        .map(|(k, v)| (k, v.into()))
+        .collect();
+    match unpack_plugin(job_dir) {
+        Ok(path) => env.push(("PYTHONPATH", path)),
+        Err(e) => tracing::warn!("cannot unpack the yt-dlp plugin: {e}"),
+    }
     let mut child = match spawn_child(tools, &build_args(req, job_dir), &env) {
         Ok(c) => c,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -1435,6 +1471,10 @@ mod tests {
         assert!(a.windows(2).any(|w| w == ["-P", "temp:/t/job-1"]));
         assert!(a.windows(2).any(|w| w == ["-P", "home:/d/out"]));
         assert!(a.windows(3).any(|w| w == ["-f", "bestaudio/best", "-x"]));
+        assert!(
+            a.windows(2)
+                .any(|w| w == ["--recode-video", "wav>flac/aiff>flac/aif>flac"])
+        );
         for f in [
             "--no-playlist",
             "--embed-metadata",
@@ -1474,6 +1514,7 @@ mod tests {
         assert!(a.windows(2).any(|w| w == ["--merge-output-format", "mp4"]));
         assert!(a.iter().any(|x| x == "--yes-playlist"));
         assert!(a.iter().any(|x| x == "--embed-thumbnail"));
+        assert!(!a.iter().any(|x| x == "--recode-video"));
         assert!(
             !a.iter()
                 .any(|x| x == "-x" || x == "--no-playlist" || x == "--ignore-config")
@@ -2367,12 +2408,32 @@ exit 0"#,
         let base = tdir("proxy-env");
         let script = fake(&base, "yt-dlp", r#"echo "$https_proxy $no_proxy""#);
         let env = [
-            ("https_proxy", "http://h:1".to_string()),
-            ("no_proxy", "localhost".to_string()),
+            ("https_proxy", "http://h:1".into()),
+            ("no_proxy", "localhost".into()),
         ];
         let child = spawn_child(&tools(script), &[], &env).unwrap();
         let out = child.wait_with_output().unwrap();
         assert_eq!(out.stdout, b"http://h:1 localhost\n");
+    }
+
+    #[test]
+    fn child_finds_the_plugin_on_the_python_path() {
+        let base = tdir("plugin");
+        let script = fake(
+            &base,
+            "yt-dlp",
+            r#"cat "${PYTHONPATH##*:}/yt_dlp_plugins/extractor/khz_player.py" > "$(dirname "$0")/seen""#,
+        );
+        let root = base.join("root");
+        let mut job = start(
+            req(&base.join("dest")),
+            tools(script),
+            root.clone(),
+            egui::Context::default(),
+        );
+        drain(&mut job);
+        assert_eq!(std::fs::read_to_string(base.join("seen")).unwrap(), PLUGIN);
+        assert_eq!(std::fs::read_dir(root).unwrap().count(), 0);
     }
 
     #[test]
