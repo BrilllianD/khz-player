@@ -2,11 +2,13 @@
 
 #![cfg_attr(not(test), expect(dead_code, reason = "used from Task 3"))]
 
+use std::collections::HashMap;
 use std::fs::File;
 use std::os::unix::fs::MetadataExt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 
+use ebur128::{EbuR128, Mode};
 use rusqlite::Connection;
 
 use crate::audio::decoder::Decoder;
@@ -46,7 +48,11 @@ impl Terminal for LoudnessEvent {
     }
 }
 
-/// Measures, one file at a time, those of `tracks` that have no gain yet.
+/// ReplayGain 2: a gain brings a track or an album to this integrated loudness.
+const REFERENCE_LUFS: f64 = -18.0;
+
+/// Measures, one file at a time, those of `tracks` that have no gain yet, and with such a track
+/// the whole of its album.
 pub fn start(tracks: Vec<Track>, db_path: PathBuf, repaint: egui::Context) -> Job<LoudnessEvent> {
     job::spawn("loudness", repaint, move |sink, cancel| {
         lower_priority();
@@ -86,64 +92,159 @@ fn run(
         }
     };
     let mut todo = Vec::new();
-    for track in tracks {
-        // A row is fresh when it is of the version of the file that the library has read.
-        let fresh = rows.get(&track.path).is_some_and(|row| {
-            track.meta.db_mtime() == Some(row.stamp.0) && track.size == row.stamp.1
-        });
-        if track.replay_gain.has_gain() || fresh {
-            continue;
+    for unit in units(tracks) {
+        let (asking, rest): (Vec<&Track>, Vec<&Track>) =
+            unit.into_iter().partition(|track| wants(track, &rows));
+        let mut files = Vec::new();
+        for members in [asking, rest] {
+            for track in members {
+                if cancelled() {
+                    report.cancelled = true;
+                    return report;
+                }
+                let path = track.path.as_path();
+                if let Err(e) = File::open(path) {
+                    report.fail(path, e.to_string());
+                } else if !catch_unwind(|| tags::has_video(path)).unwrap_or(false) {
+                    files.push(track);
+                }
+            }
+            // No member asks for the unit.
+            if files.is_empty() {
+                break;
+            }
         }
-        if cancelled() {
-            report.cancelled = true;
+        if !files.is_empty() {
+            todo.push(files);
+        }
+    }
+    let total = todo.iter().map(Vec::len).sum();
+    let mut done = 0;
+    send(LoudnessEvent::Progress { done, total });
+    for unit in todo {
+        let album = unit[0].album_key().is_some();
+        let mut decoded = Vec::new();
+        for track in unit {
+            let path = track.path.as_path();
+            match measure(path, cancelled) {
+                Measured::Read(before, sound) => decoded.push((path, before, sound)),
+                Measured::Failed(reason) => report.fail(path, reason),
+                Measured::Cancelled => {
+                    report.cancelled = true;
+                    return report;
+                }
+            }
+            done += 1;
+            send(LoudnessEvent::Progress { done, total });
+        }
+        // Only now, as a file can change while a later member of its album is decoded.
+        decoded.retain(|(path, before, _)| {
+            let same = version(path).as_ref() == Some(before);
+            if !same {
+                report.fail(path, "changed while it was measured".into());
+            }
+            same
+        });
+        if let Err(e) = db::store_loudness(conn, &unit_rows(&decoded, album)) {
+            report.error = Some(e.to_string());
             return report;
         }
-        let path = track.path.as_path();
-        if let Err(e) = File::open(path) {
-            report.fail(path, e.to_string());
-        } else if !catch_unwind(|| tags::has_video(path)).unwrap_or(false) {
-            todo.push(path);
-        }
-    }
-    let total = todo.len();
-    send(LoudnessEvent::Progress { done: 0, total });
-    for (i, path) in todo.into_iter().enumerate() {
-        let (stamp, gain, failure) = match measure(path, cancelled) {
-            Measured::Peak(stamp, peak) => {
-                let gain = ReplayGain {
-                    track_peak: Some(peak),
-                    ..Default::default()
-                };
-                (Some(stamp), gain, None)
-            }
-            // A row without values: the file is not tried again until it changes.
-            Measured::Undecodable(stamp, reason) => {
-                (Some(stamp), ReplayGain::default(), Some(reason))
-            }
-            Measured::Failed(reason) => (None, ReplayGain::default(), Some(reason)),
-            Measured::Cancelled => {
-                report.cancelled = true;
-                return report;
-            }
-        };
-        if let Some(stamp) = stamp {
-            let row = db::Loudness {
-                path: path.to_path_buf(),
-                stamp,
-                gain,
-            };
-            if let Err(e) = db::store_loudness(conn, &[row]) {
-                report.error = Some(e.to_string());
-                return report;
+        for (path, _, sound) in decoded {
+            match sound {
+                Ok(_) => report.measured += 1,
+                Err(reason) => report.fail(path, reason),
             }
         }
-        match failure {
-            Some(reason) => report.fail(path, reason),
-            None => report.measured += 1,
-        }
-        send(LoudnessEvent::Progress { done: i + 1, total });
     }
     report
+}
+
+/// The albums and the tracks without one, in the order of `tracks`.
+fn units(tracks: &[Track]) -> Vec<Vec<&Track>> {
+    let mut units: Vec<Vec<&Track>> = Vec::new();
+    let mut albums = HashMap::new();
+    for track in tracks {
+        match track.album_key() {
+            Some(key) => {
+                let i = *albums.entry(key).or_insert_with(|| {
+                    units.push(Vec::new());
+                    units.len() - 1
+                });
+                units[i].push(track);
+            }
+            None => units.push(vec![track]),
+        }
+    }
+    units
+}
+
+/// Whether `track` asks for its album, or for itself, to be measured.
+fn wants(track: &Track, rows: &HashMap<PathBuf, db::Loudness>) -> bool {
+    if track.replay_gain.has_gain() {
+        return false;
+    }
+    // A row is fresh when it is of the version of the file that the library has read.
+    let fresh = rows
+        .get(&track.path)
+        .filter(|row| track.meta.db_mtime() == Some(row.stamp.0) && track.size == row.stamp.1);
+    let Some(ReplayGain {
+        track_gain_db,
+        track_peak,
+        album_gain_db,
+        ..
+    }) = fresh.map(|row| row.gain)
+    else {
+        return true;
+    };
+    match track_gain_db {
+        // A peak alone is what a run without loudness left behind.
+        None => track_peak.is_some(),
+        // A tag write of the player drops the album values when the album may be another one.
+        Some(_) => album_gain_db.is_none() && track.album_key().is_some(),
+    }
+}
+
+/// A file as it was decoded: its path, its version before that, and what it sounds like or why
+/// it cannot be decoded.
+type Decoded<'a> = (&'a Path, Version, Result<Sound, String>);
+
+/// The rows of one unit; `album` says that its files share an album gain.
+fn unit_rows(decoded: &[Decoded], album: bool) -> Vec<db::Loudness> {
+    let sounds = || {
+        decoded
+            .iter()
+            .filter_map(|(_, _, sound)| sound.as_ref().ok())
+    };
+    let album_gain = if album {
+        let meters = sounds().filter_map(|s| s.meter.as_deref());
+        gain_of(EbuR128::loudness_global_multiple(meters))
+    } else {
+        None
+    };
+    let album_peak = album_gain.map(|_| sounds().fold(0.0f32, |peak, s| peak.max(s.peak)));
+    decoded
+        .iter()
+        .map(|(path, before, sound)| db::Loudness {
+            path: path.to_path_buf(),
+            stamp: before.stamp,
+            // A row without values: the file is not tried again until it changes.
+            gain: match sound {
+                Ok(s) => ReplayGain {
+                    track_gain_db: s.gain,
+                    track_peak: s.gain.map(|_| s.peak),
+                    album_gain_db: album_gain,
+                    album_peak,
+                },
+                Err(_) => ReplayGain::default(),
+            },
+        })
+        .collect()
+}
+
+/// The gain for an integrated loudness; `None` for silence and for less than 400 ms.
+fn gain_of(loudness: Result<f64, ebur128::Error>) -> Option<f32> {
+    let loudness = loudness.ok().filter(|l| l.is_finite())?;
+    Some((REFERENCE_LUFS - loudness) as f32)
 }
 
 /// What tells one version of a file from the next.
@@ -166,10 +267,9 @@ fn version(path: &Path) -> Option<Version> {
 }
 
 enum Measured {
-    /// Stamp of the file and its largest absolute sample.
-    Peak((i64, i64), f32),
-    /// The file was read well, but it cannot be decoded.
-    Undecodable((i64, i64), String),
+    /// The version of the file before it was decoded, and its sound, or why a file that was
+    /// read well cannot be decoded.
+    Read(Version, Result<Sound, String>),
     /// Nothing is known about this version of the file.
     Failed(String),
     Cancelled,
@@ -180,47 +280,77 @@ fn measure(path: &Path, cancelled: &dyn Fn() -> bool) -> Measured {
         return Measured::Failed("the file cannot be found".into());
     };
     // A panic of the decoder is the fault of this file only.
-    let decoded = catch_unwind(AssertUnwindSafe(|| decode_peak(path, cancelled)))
+    let decoded = catch_unwind(AssertUnwindSafe(|| decode(path, cancelled)))
         .unwrap_or_else(|_| Err(anyhow::anyhow!("the decoder panicked")));
-    let decoded = match decoded {
-        Ok(Some(peak)) => Ok(peak),
-        Ok(None) => return Measured::Cancelled,
+    match decoded {
+        Ok(Some(sound)) => Measured::Read(before, Ok(sound)),
+        Ok(None) => Measured::Cancelled,
         Err(e) => {
             // When the whole file cannot be read either, the drive failed and not the decoder.
             let raw = File::open(path)
                 .and_then(|mut file| std::io::copy(&mut file, &mut std::io::sink()));
-            if let Err(e) = raw {
-                return Measured::Failed(e.to_string());
+            match raw {
+                Ok(_) => Measured::Read(before, Err(format!("{e:#}"))),
+                Err(e) => Measured::Failed(e.to_string()),
             }
-            Err(format!("{e:#}"))
         }
-    };
-    if version(path).as_ref() != Some(&before) {
-        return Measured::Failed("changed while it was measured".into());
-    }
-    match decoded {
-        Ok(peak) => Measured::Peak(before.stamp, peak),
-        Err(reason) => Measured::Undecodable(before.stamp, reason),
     }
 }
 
-/// The largest absolute sample of what the player would play; `None` when cancelled.
-fn decode_peak(path: &Path, cancelled: &dyn Fn() -> bool) -> anyhow::Result<Option<f32>> {
+/// What one file sounds like.
+struct Sound {
+    /// The largest absolute sample.
+    peak: f32,
+    /// The gain of the file alone.
+    gain: Option<f32>,
+    /// Keeps the loudness history for the gain of the album; `None` without any packet.
+    meter: Option<Box<EbuR128>>,
+}
+
+/// Measures what the player would play; `None` when cancelled.
+fn decode(path: &Path, cancelled: &dyn Fn() -> bool) -> anyhow::Result<Option<Sound>> {
     #[cfg(test)]
     DECODINGS.with_borrow_mut(|d| d.push(path.to_path_buf()));
     let mut decoder = Decoder::open(path)?;
     let mut frames = Vec::new();
+    let mut one_side = Vec::new();
+    let mut meter: Option<Box<EbuR128>> = None;
     let mut peak = 0.0f32;
     loop {
         if cancelled() {
             return Ok(None);
         }
         if !decoder.next_frames(&mut frames)? {
-            return Ok(Some(peak));
+            break;
         }
         peak = frames.iter().fold(peak, |peak, s| peak.max(s.abs()));
+        // The decoder gives a mono file on both sides; measured is one channel, as in the file.
+        let channels = if decoder.info.channels == 1 { 1 } else { 2 };
+        let rate = decoder.info.sample_rate;
+        let meter = match &mut meter {
+            Some(meter) => {
+                // A chained stream. The history stays; nothing happens when both are equal.
+                meter.change_parameters(channels, rate)?;
+                meter
+            }
+            None => meter.insert(Box::new(EbuR128::new(channels, rate, Mode::I)?)),
+        };
+        if channels == 1 {
+            one_side.clear();
+            one_side.extend(frames.iter().step_by(2));
+            meter.add_frames_f32(&one_side)?;
+        } else {
+            meter.add_frames_f32(&frames)?;
+        }
         frames.clear();
     }
+    let mut gain = None;
+    if let Some(meter) = &mut meter {
+        gain = gain_of(meter.loudness_global());
+        // Frees the filter buffer of some 300 KB, as an album keeps all its meters.
+        meter.change_parameters(1, 16)?;
+    }
+    Ok(Some(Sound { peak, gain, meter }))
 }
 
 /// Files decoded on this thread; the call empties the list.
@@ -245,11 +375,23 @@ mod tests {
     use crate::job::Poll;
     use crate::library::Meta;
 
-    /// One second of a mono WAV at 0.25, with one sample of `-peak`.
-    fn wav(path: &Path, peak: f32) {
-        let mut samples = vec![0.25f32; 44100];
+    /// A 1 kHz sine.
+    fn sine(rate: u32, ms: u32, amplitude: f32) -> Vec<f32> {
+        let step = std::f32::consts::TAU * 1000.0 / rate as f32;
+        (0..rate * ms / 1000)
+            .map(|i| amplitude * (step * i as f32).sin())
+            .collect()
+    }
+
+    /// A mono WAV of a sine at half of `peak`, with one sample of `-peak`.
+    fn spiked(path: &Path, ms: u32, peak: f32) {
+        let mut samples = sine(44100, ms, peak / 2.0);
         samples[100] = -peak;
         write_float_wav(path, 44100, &samples);
+    }
+
+    fn wav(path: &Path, peak: f32) {
+        spiked(path, 1000, peak);
     }
 
     fn track(path: &Path, peak: f32) -> Track {
@@ -300,12 +442,11 @@ mod tests {
             rows(&conn)[&a.path].stamp,
             tags::file_stamp(&a.path).unwrap()
         );
-        assert_eq!(rows(&conn)[&a.path].gain.track_gain_db, None);
         assert_eq!(measure_all(&conn, &tracks), LoudnessReport::default());
         assert_eq!(decodings(), Vec::<PathBuf>::new());
 
         // Another size, as a scan would read it after the file was replaced.
-        write_float_wav(&a.path, 44100, &[0.125; 100]);
+        spiked(&a.path, 500, 0.125);
         let a = tags::read(&a.path);
         let report = measure_all(&conn, &[a.clone(), b]);
         assert_eq!(report.measured, 1);
@@ -393,7 +534,7 @@ mod tests {
     fn a_truncated_file_is_measured_up_to_its_end() {
         let dir = test_dir("loud-truncated");
         let path = dir.join("cut.wav");
-        let mut samples = vec![0.25f32; 44100];
+        let mut samples = sine(44100, 1000, 0.25);
         samples[100] = -0.5;
         samples[40000] = -0.9;
         write_float_wav(&path, 44100, &samples);
@@ -632,5 +773,370 @@ mod tests {
         });
         assert_eq!(lowered.join().unwrap(), 19);
         assert_eq!(nice(), old);
+    }
+
+    /// The integrated loudness of one channel, from a meter of the test.
+    fn lufs(rate: u32, samples: &[f32]) -> f64 {
+        let mut meter = EbuR128::new(1, rate, Mode::I).unwrap();
+        meter.add_frames_f32(samples).unwrap();
+        meter.loudness_global().unwrap()
+    }
+
+    fn close(got: Option<f32>, want: f64) -> bool {
+        got.is_some_and(|g| (f64::from(g) - want).abs() < 0.1)
+    }
+
+    fn file(path: PathBuf, rate: u32, samples: &[f32]) -> Track {
+        write_float_wav(&path, rate, samples);
+        tags::read(&path)
+    }
+
+    fn on_album(mut t: Track, album: &str) -> Track {
+        t.album = Some(album.into());
+        t
+    }
+
+    #[test]
+    fn the_track_gain_brings_a_track_to_the_reference() {
+        let dir = test_dir("loud-gain");
+        let tone = sine(48000, 2000, 0.25);
+        let tracks = [
+            file(dir.join("tone.wav"), 48000, &tone),
+            file(dir.join("silent.wav"), 48000, &[0.0; 48000]),
+            file(dir.join("399.wav"), 48000, &sine(48000, 399, 0.5)),
+            file(dir.join("400.wav"), 48000, &sine(48000, 400, 0.5)),
+        ];
+        let conn = db::open_memory().unwrap();
+
+        let report = measure_all(&conn, &tracks);
+        assert_eq!(report.measured, 4, "{report:?}");
+        let stored = rows(&conn);
+        let gain = |i: usize| stored[&tracks[i].path].gain;
+
+        let want = -18.0 - lufs(48000, &tone);
+        let got = gain(0).track_gain_db.unwrap();
+        assert!((f64::from(got) - want).abs() < 1e-3, "{got} {want}");
+        assert_eq!(gain(0).track_peak, Some(0.25));
+        assert_eq!(gain(0).album_gain_db, None);
+        assert_eq!(gain(0).album_peak, None);
+        assert_eq!(gain(1), ReplayGain::default());
+        assert_eq!(gain(2), ReplayGain::default());
+        assert!(gain(3).track_gain_db.is_some());
+        assert_eq!(gain(3).track_peak, Some(0.5));
+    }
+
+    #[test]
+    fn an_album_has_one_gain_from_all_its_tracks_together() {
+        let dir = test_dir("loud-album");
+        let quiet = sine(44100, 30_000, 0.05);
+        // Long, as one meter also measures the blocks across the join of two sounds.
+        let loud = sine(48000, 10_000, 0.5);
+        let short = sine(44100, 200, 0.9);
+        let garbage = dir.join("garbage.wav");
+        std::fs::write(&garbage, "not audio").unwrap();
+        let tracks = [
+            file(dir.join("quiet.wav"), 44100, &quiet),
+            file(dir.join("loud.wav"), 48000, &loud),
+            file(dir.join("short.wav"), 44100, &short),
+            tags::read(&garbage),
+        ]
+        .map(|t| on_album(t, "One"));
+        let conn = db::open_memory().unwrap();
+
+        let report = measure_all(&conn, &tracks);
+        assert_eq!(report.measured, 3, "{report:?}");
+        assert_eq!(failed(&report), [garbage.as_path()]);
+        let stored = rows(&conn);
+        let gain = |i: usize| stored[&tracks[i].path].gain;
+
+        let mut both = sine(48000, 30_000, 0.05);
+        both.extend_from_slice(&loud);
+        let want = -18.0 - lufs(48000, &both);
+        let peak = short.iter().fold(0.0f32, |p, s| p.max(s.abs()));
+        for i in 0..3 {
+            assert!(close(gain(i).album_gain_db, want), "{:?} {want}", gain(i));
+            assert_eq!(gain(i).album_peak, Some(peak));
+        }
+        assert!(close(gain(0).track_gain_db, -18.0 - lufs(44100, &quiet)));
+        assert!(close(gain(1).track_gain_db, -18.0 - lufs(48000, &loud)));
+        let mean = (gain(0).track_gain_db.unwrap() + gain(1).track_gain_db.unwrap()) / 2.0;
+        assert!((f64::from(mean) - want).abs() > 1.0, "{mean} {want}");
+        assert_eq!(gain(2).track_gain_db, None);
+        assert_eq!(gain(2).track_peak, None);
+        assert_eq!(gain(3), ReplayGain::default());
+    }
+
+    #[test]
+    fn an_album_without_loudness_has_rows_without_values() {
+        let dir = test_dir("loud-album-silent");
+        let tracks = [
+            file(dir.join("silent.wav"), 48000, &[0.0; 48000]),
+            file(dir.join("short.wav"), 48000, &sine(48000, 100, 0.5)),
+        ]
+        .map(|t| on_album(t, "One"));
+        let conn = db::open_memory().unwrap();
+
+        assert_eq!(measure_all(&conn, &tracks).measured, 2);
+        for t in &tracks {
+            assert_eq!(rows(&conn)[&t.path].gain, ReplayGain::default());
+        }
+    }
+
+    #[test]
+    fn a_chained_file_is_measured_across_its_rates_and_channels() {
+        let part = |rate: u32, channels: &str, volume: &str, name: &str| {
+            let src = format!("sine=frequency=1000:sample_rate={rate}:duration=2");
+            let filter = format!("volume={volume}");
+            ffmpeg_fixture(
+                &[
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    &src,
+                    "-af",
+                    &filter,
+                    "-ac",
+                    channels,
+                    "-c:a",
+                    "libvorbis",
+                ],
+                name,
+            )
+        };
+        let (Some(first), Some(second)) = (
+            part(44100, "1", "1", "loud-link-1.ogg"),
+            part(48000, "2", "0.5", "loud-link-2.ogg"),
+        ) else {
+            return;
+        };
+        let dir = test_dir("loud-chained");
+        let chained = dir.join("chained.ogg");
+        let mut bytes = std::fs::read(&first).unwrap();
+        bytes.extend(std::fs::read(&second).unwrap());
+        std::fs::write(&chained, bytes).unwrap();
+        let tracks = [chained, first, second].map(|p| tags::read(&p));
+        let conn = db::open_memory().unwrap();
+
+        let report = measure_all(&conn, &tracks);
+        assert_eq!(report.measured, 3, "{report:?}");
+        let stored = rows(&conn);
+        let [all, first, second] = tracks.map(|t| stored[&t.path].gain.track_gain_db.unwrap());
+        assert!(first < all && all < second, "{first} {all} {second}");
+    }
+
+    /// Runs, lets `between` change the library, and runs again. Names the files each run
+    /// decoded.
+    fn assert_runs(
+        rows: &[db::Loudness],
+        mut tracks: Vec<Track>,
+        first: &[&str],
+        between: impl FnOnce(&mut Vec<Track>),
+        second: &[&str],
+    ) {
+        let conn = db::open_memory().unwrap();
+        db::store_loudness(&conn, rows).unwrap();
+        let run = |tracks: &[Track]| {
+            decodings();
+            let report = measure_all(&conn, tracks);
+            assert_eq!(report.error, None);
+            let mut names: Vec<String> = decodings()
+                .iter()
+                .map(|p| p.file_stem().unwrap().to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            names
+        };
+        assert_eq!(run(&tracks), first, "first run of {tracks:?}");
+        between(&mut tracks);
+        assert_eq!(run(&tracks), second, "second run of {tracks:?}");
+    }
+
+    fn row(t: &Track, gain: ReplayGain) -> db::Loudness {
+        db::Loudness {
+            path: t.path.clone(),
+            stamp: tags::file_stamp(&t.path).unwrap(),
+            gain,
+        }
+    }
+
+    #[test]
+    fn a_unit_is_decoded_when_one_of_its_members_asks() {
+        let dir = test_dir("loud-units");
+        let track = |name: &str| track(&dir.join(format!("{name}.wav")), 0.5);
+        let album = |name: &str| on_album(track(name), "One");
+        let tagged = |name: &str| {
+            let mut t = album(name);
+            t.replay_gain.track_gain_db = Some(-3.0);
+            t
+        };
+        let full = ReplayGain {
+            track_gain_db: Some(-1.0),
+            track_peak: Some(0.5),
+            album_gain_db: Some(-2.0),
+            album_peak: Some(0.5),
+        };
+        let no_album_gain = ReplayGain {
+            album_gain_db: None,
+            album_peak: None,
+            ..full
+        };
+        let peak_only = ReplayGain {
+            track_peak: Some(0.5),
+            ..Default::default()
+        };
+        let same = |_: &mut Vec<Track>| {};
+
+        // Without an album tag two tracks of one artist stay apart.
+        let apart = ["apart-a", "apart-b"].map(|n| {
+            let mut t = track(n);
+            t.artist = Some("Band".into());
+            t
+        });
+        assert_runs(&[], apart.to_vec(), &["apart-a", "apart-b"], same, &[]);
+
+        let part = vec![tagged("part-a"), album("part-b")];
+        assert_runs(&[], part, &["part-a", "part-b"], same, &[]);
+
+        let all = vec![tagged("all-a"), tagged("all-b")];
+        assert_runs(&[], all, &[], same, &[]);
+
+        let done = vec![album("done-a"), album("done-b")];
+        let stored = [row(&done[0], full), row(&done[1], full)];
+        assert_runs(&stored, done, &[], same, &[]);
+
+        let changed = vec![album("changed-a"), album("changed-b")];
+        let both = ["changed-a", "changed-b"];
+        let replace = |tracks: &mut Vec<Track>| {
+            spiked(&tracks[0].path, 500, 0.5);
+            tracks[0] = on_album(tags::read(&tracks[0].path), "One");
+        };
+        assert_runs(&[], changed, &both, replace, &both);
+
+        let grown = vec![album("new-a"), album("new-b")];
+        let add = |tracks: &mut Vec<Track>| tracks.push(album("new-c"));
+        let three = ["new-a", "new-b", "new-c"];
+        assert_runs(&[], grown, &["new-a", "new-b"], add, &three);
+
+        // As a tag write of the player leaves a row whose album changed.
+        let moved = vec![album("moved-a"), album("moved-b")];
+        let stored = [row(&moved[0], no_album_gain), row(&moved[1], full)];
+        assert_runs(&stored, moved, &["moved-a", "moved-b"], same, &[]);
+
+        // A track without an album never has an album gain.
+        let alone = vec![track("alone-a")];
+        let stored = [row(&alone[0], no_album_gain)];
+        assert_runs(&stored, alone, &[], same, &[]);
+
+        // As the run before loudness was measured left its rows.
+        let old = vec![track("old-a")];
+        let stored = [row(&old[0], peak_only)];
+        assert_runs(&stored, old, &["old-a"], same, &[]);
+        let old = vec![album("older-a"), album("older-b")];
+        let stored = [row(&old[0], peak_only), row(&old[1], full)];
+        assert_runs(&stored, old, &["older-a", "older-b"], same, &[]);
+
+        // A finished row without values stays, whatever album its file is moved to.
+        let short = vec![album("short-a"), album("short-b")];
+        let stored = [row(&short[0], ReplayGain::default()), row(&short[1], full)];
+        assert_runs(&stored, short, &[], same, &[]);
+
+        let garbage = dir.join("broken-a.wav");
+        std::fs::write(&garbage, "not audio").unwrap();
+        let broken = vec![on_album(tags::read(&garbage), "One"), album("broken-b")];
+        assert_runs(&[], broken, &["broken-a", "broken-b"], same, &[]);
+
+        let gone = on_album(Track::from_path(dir.join("gone-a.wav")), "One");
+        assert_runs(&[], vec![gone, album("gone-b")], &["gone-b"], same, &[]);
+
+        let locked = album("locked-a");
+        let mode = std::os::unix::fs::PermissionsExt::from_mode(0o0);
+        std::fs::set_permissions(&locked.path, mode).unwrap();
+        // Root opens it all the same.
+        if File::open(&locked.path).is_err() {
+            let tracks = vec![locked, album("locked-b")];
+            assert_runs(&[], tracks, &["locked-b"], same, &[]);
+        }
+
+        if let Some(video) = ffmpeg_fixture(
+            &[
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=size=64x64:rate=10",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine",
+                "-t",
+                "1",
+                "-c:v",
+                "mpeg4",
+                "-c:a",
+                "aac",
+            ],
+            "video-member.mp4",
+        ) {
+            let video = on_album(tags::read(&video), "One");
+            let tracks = vec![video, album("seen-b")];
+            assert_runs(&[], tracks, &["seen-b"], same, &[]);
+        }
+    }
+
+    #[test]
+    fn a_member_changed_while_its_album_is_in_work_is_left_out() {
+        let dir = test_dir("loud-album-changed");
+        let mtime = UNIX_EPOCH + Duration::new(1_700_000_000, 500);
+        let a = dir.join("a.wav");
+        wav(&a, 0.5);
+        set_mtime(&a, mtime);
+        let tracks = [tags::read(&a), track(&dir.join("b.wav"), 0.25)].map(|t| on_album(t, "One"));
+        let conn = db::open_memory().unwrap();
+        // Set while the second file is decoded.
+        let second = Cell::new(false);
+        let cancelled = || {
+            if second.replace(false) {
+                wav(&a, 0.75);
+                set_mtime(&a, mtime + Duration::from_nanos(1));
+            }
+            false
+        };
+
+        let report = run(&conn, &tracks, &cancelled, &|ev| {
+            if ev == (LoudnessEvent::Progress { done: 1, total: 2 }) {
+                second.set(true);
+            }
+        });
+        assert_eq!(failed(&report), [a.as_path()]);
+        assert_eq!(report.failed[0].1, "changed while it was measured");
+        assert_eq!(report.measured, 1);
+        let stored = rows(&conn);
+        assert_eq!(stored.len(), 1);
+        let b = stored[&tracks[1].path].gain;
+        assert_eq!(b.album_gain_db, b.track_gain_db);
+        assert_eq!(b.album_peak, Some(0.25));
+
+        decodings();
+        assert_eq!(measure_all(&conn, &tracks).measured, 2);
+        assert_eq!(decodings().len(), 2);
+    }
+
+    #[test]
+    fn a_cancel_stores_nothing_of_the_album_in_work() {
+        let dir = test_dir("loud-album-cancel");
+        let tracks = [("a", "One"), ("b", "One"), ("c", "Two"), ("d", "Two")]
+            .map(|(n, album)| on_album(track(&dir.join(format!("{n}.wav")), 0.5), album));
+        let conn = db::open_memory().unwrap();
+        let cancel = Cell::new(false);
+
+        let report = run(&conn, &tracks, &|| cancel.get(), &|ev| {
+            if ev == (LoudnessEvent::Progress { done: 3, total: 4 }) {
+                cancel.set(true);
+            }
+        });
+        assert!(report.cancelled);
+        assert_eq!(report.measured, 2);
+        let mut stored: Vec<PathBuf> = rows(&conn).into_keys().collect();
+        stored.sort();
+        assert_eq!(stored, [&*tracks[0].path, &*tracks[1].path]);
     }
 }
