@@ -1,11 +1,12 @@
-status: doing
+status: done
 tags:
 - download
 assignee: Bronnikov Aleksandr
 created: 2026-12-30T19:52:51Z
-updated: 2026-12-30T19:54:19Z
+updated: 2026-12-30T19:59:55Z
 attachments: []
 links: []
 related:
 - '189'
 type: bug
+closed: 2026-12-30T19:59:55Z
