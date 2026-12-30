@@ -2,13 +2,13 @@
 Plan approved by the user 2026-12-29, run without the user: /home/bronnikov/.claude/plans/4d-groovy-hanrahan-of-d8bb929f-9a5c-45b2-bd2e-28bae239c2c9.md (0.7.2, 0.7.3, 0.8.0, 0.9.0, then a loop spike for 218; the agent releases each version itself). Pipeline: `orchestrate` skill, second review by codex on each slice.
 - 0.7.2 is released: tag v0.7.2 (5148e0f), GitHub release, Arch package in ~/pkgs.
 - 0.7.3 is released: tag v0.7.3 (d9be3d1), GitHub release, Arch package in ~/pkgs, epic 290 closed. Plans and reports: ~/.claude/plans/khz-0.7.3/ (box tools for a manual test: uibox/ there).
-- 0.8.0 (epic 247), folder ~/.claude/plans/khz-0.8.0/: request.md, outline.md (5 slices, 14 tasks), outline-constraints.md. Read and accepted, rulings at its end. Slice 1 (291, schema v8) done, HEAD 22926b4 pushed, both reviews ruled on, task closed. Slice 2 (254) done, HEAD 64b13d7 pushed, both reviews ruled on, task closed. Slice 3 (255) done, HEAD 49a6c4b pushed, both reviews ruled on, task closed. Slice 4 (256, counting plays) done, HEAD f095526 pushed, both reviews ruled on (no fix wave, minors in slice-4.md), task closed. Slice 5 (257) done, HEAD fde8804 pushed, both reviews ruled on, task closed. All slices of 0.8.0 are done; the release steps run (manual test: manual-test-brief.md and manual-test-report.md in the same folder; library copy check: migration-check.txt). The audio baseline tests are load-sensitive (299, not in 0.8.0).
-
+- 0.8.0 is released: tag v0.8.0 (3d8f1d1), GitHub release, Arch package in ~/pkgs, epic 247 closed. Plans, rulings and reports: ~/.claude/plans/khz-0.8.0/ (slice-1.md to slice-6.md, manual-test-report.md). The audio baseline tests are load-sensitive (299).
+- 0.9.0 (epic 248, tasks 251, 258, 259, 260, 300, 261), folder ~/.claude/plans/khz-0.9.0/: request.md, outline-map.md; the outliner writes outline.md and outline-constraints.md. No code yet.
 
 ## Next steps
-1. Release 0.8.0: slice 6 closed, M1 rechecked, tagged v0.8.0; open: scripts/package.sh --arch, GitHub release, Arch package to ~/pkgs, hand-check list and its task, close 247, then 0.9.0 (248)
+1. 0.9.0: read and rule on the outline, then slice by slice per `orchestrate`, then the release steps of the plan.
    The `manual-tester` role takes only web stacks; for the player give the brief to a general-purpose agent (sonnet), as for 0.7.3.
-2. 0.9.0 (248), loop spike for 218, then stop and report.
+2. Loop spike for 218, then stop and report.
 
 Final report to the user names:
 - the defaults in the ruling sections of the slice plans and in the open questions of both outlines; 0.7.2 slices 1 to 4 had no second review; 293; the "Not checked" list of ~/.claude/plans/khz-0.7.2/manual-test-report.md; the installed player is khz-player-git 0.5.0, not the ~/pkgs package;
@@ -22,8 +22,10 @@ Final report to the user names:
 - 0.8.0: a drive mounted inside a listed folder loses its rows at a full scan while it is away, and with watching on each start makes one (way out: list the drive as its own folder);
 - 0.8.0 has no automatic backup before the database upgrade (README says how to copy); codex minors of slice 1 not taken: S1, S2 (run 1), S1 to S3 (run 2);
 - codex findings of 0.8.0 slice 2 not taken: S1 to S5 (run 1), S1 to S4 (run 2; S2: nested folders with an odd spelling in a hand-edited config can list a file twice until the next full scan);
+- 0.8.0 slice 6, limits: see the rulings in slice-6.md; a folder moved away or deleted and at once made again empty keeps its tracks until a full scan;
+- 0.8.0: the "Not checked" list of its manual-test-report.md; backup of the user's library and config in ~/khz-backup-2026-12-30;
 - 0.8.0 slice 3, not taken or accepted as limits: see the three ruling sections at the end of slice-3.md;
 - codex minors of 0.7.3 not taken: slice 2 S7 (run 1), S8 (run 2); slice 3 S3, S5 (run 1), S4 to S6 (run 2); slice 4 S1 (run 1), S1 to S3 (run 2); slice 5 S2 (run 1); slice 6 S1 to S4, S6 (run 1);
 
 ## Blocked / open questions
-Waiting for the user, not blocking: hand checks 298 (0.7.3), 292 (0.7.2), 287 (0.7.1), 267 (0.7.0); magnifier 230; video sound 239; 189 needs a stalling link; design session of 218 (0.10.0); deleting the merged local branch `262-lent`; `yman init` for the merge driver path that `yman status` warns about.
+Waiting for the user, not blocking: hand checks of 0.8.0 (301), 298 (0.7.3), 292 (0.7.2), 287 (0.7.1), 267 (0.7.0); magnifier 230; video sound 239; 189 needs a stalling link; design session of 218 (0.10.0); deleting the merged local branch `262-lent`; `yman init` for the merge driver path that `yman status` warns about.
