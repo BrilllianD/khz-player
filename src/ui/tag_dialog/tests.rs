@@ -176,16 +176,22 @@ impl Rig {
     /// A click whose release is at input time `time`.
     #[track_caller]
     fn click_when(&mut self, pos: Pos2, time: f64) {
+        self.press_when(pos, time - 1.0 / 60.0, time);
+    }
+
+    /// A click from input time `press` to `release`.
+    #[track_caller]
+    fn press_when(&mut self, pos: Pos2, press: f64, release: f64) {
         let button = |pressed| Event::PointerButton {
             pos,
             button: PointerButton::Primary,
             pressed,
             modifiers: Modifiers::NONE,
         };
-        let press = time - 1.0 / 60.0;
-        assert!(press >= self.time, "{time} is past");
+        assert!(press >= self.time, "{press} is past");
         self.time = press;
         self.frame(vec![Event::PointerMoved(pos), button(true)]);
+        self.time = release;
         self.frame(vec![button(false)]);
         // The new stage takes its place, as it does before the next click of a user.
         self.frame(Vec::new());
@@ -884,7 +890,18 @@ fn a_double_click_on_continue_writes_nothing() {
     assert_eq!(rig.app.tag_runs_asked(), 0);
     assert!(rig.states() == before);
 
-    rig.click_when(at, first + 1.7);
+    // A second press within the guard time that is let go after it.
+    rig.click("Back");
+    rig.settle();
+    let first = rig.time + 1.0;
+    rig.click_when(at, first);
+    assert!(confirms(&mut rig));
+    rig.press_when(at, first + 0.45, first + 0.75);
+    rig.settle();
+    assert!(confirms(&mut rig));
+    assert_eq!(rig.app.tag_runs_asked(), 0);
+
+    rig.click_when(at, first + 1.75);
     rig.report();
     assert_eq!(rig.app.tag_runs_asked(), 1);
     assert!(rig.states() != before);

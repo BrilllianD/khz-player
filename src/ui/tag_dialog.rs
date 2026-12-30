@@ -493,6 +493,13 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
             None => run = (app.tag_run(id), app.tag_run_waits(id)),
         }
     }
+    // A press that begins within the guard time is ignored whenever it ends.
+    if let Stage::Confirm(_, opened) = &mut dialog.stage {
+        let (held, now) = ctx.input(|i| (i.pointer.primary_down(), i.time));
+        if held && now - *opened < CLICK_GUARD {
+            *opened = now;
+        }
+    }
     let theme = app.theme.clone();
     match dialog.window(ctx, &theme, run) {
         Act::Stay => {}

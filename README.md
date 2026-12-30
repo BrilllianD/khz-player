@@ -241,7 +241,9 @@ keys to the player.
   file, and an emptied field is removed from it. `Esc` or "Cancel" drops the typed text without a
   question. Tags can be written to MP3, MP2, MP1, AAC, WAV, AIFF, FLAC, Ogg Vorbis (`.ogg`),
   Opus and M4A/MP4 with sound only; not to video, WebM, `.oga` or chained Ogg files. A save waits
-  for a running library scan.
+  for a running library scan. Only the main tag of the format is written: an old ID3v1 or APE tag
+  in an MP3, or the INFO list of a WAV, stays as it is, so another program that reads those can
+  still show the old values.
 - "Edit tags…", in the menu of several selected library rows or of a group, opens a window for
   their files. Tick "Change …" at each field to write: the text is set in every file, and a ticked
   empty field is removed from the files; unticked fields stay as they are. "Continue" shows what
