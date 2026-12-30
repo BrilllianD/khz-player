@@ -1132,7 +1132,7 @@ pub(crate) mod tests {
         use std::ffi::OsStr;
         use std::os::unix::ffi::OsStrExt;
 
-        use crate::library::PlayStat;
+        use crate::library::{PlayStat, ReplayGain};
 
         const STORED: [&str; 3] = [
             "SELECT * FROM playlists ORDER BY id",
@@ -1140,7 +1140,7 @@ pub(crate) mod tests {
             "SELECT CAST(path AS BLOB), preset FROM eq_auto ORDER BY 1",
         ];
 
-        for version in [1, 7] {
+        for version in [1, 7, 8] {
             let dir = crate::config::test_dir(&format!("scan-keeps-v{version}"));
             let music = dir.join("music");
             let drive = music.join("drive");
@@ -1148,7 +1148,7 @@ pub(crate) mod tests {
             std::fs::create_dir_all(&drive).unwrap();
             std::fs::create_dir_all(&other).unwrap();
             let a = music.join("a.wav");
-            // v1 stored paths as text, so only v7 can hold a name that is not UTF-8.
+            // v1 stored paths as text, so only v7 and later can hold a name that is not UTF-8.
             let b_name: &[u8] = if version < 5 { b"b.wav" } else { b"b\xff.wav" };
             let b = drive.join(OsStr::from_bytes(b_name));
             let c = drive.join("c.wav");
@@ -1183,6 +1183,32 @@ pub(crate) mod tests {
                 (outside.clone(), stat(1, 400)),
             ]);
 
+            // Fresh rows for a, b and the file outside the roots, a stale one for c.
+            let conn = db::open(&db).unwrap();
+            let loudness: Vec<db::Loudness> = [(&a, 0), (&b, 0), (&outside, 0), (&c, 1)]
+                .into_iter()
+                .zip([1.0, 2.0, 3.0, 4.0])
+                .map(|((path, off), n)| {
+                    let (mtime, size) = tags::file_stamp(path).unwrap();
+                    db::Loudness {
+                        path: path.clone(),
+                        stamp: (mtime + off, size),
+                        gain: ReplayGain {
+                            track_gain_db: Some(-n),
+                            track_peak: Some(n / 16.0),
+                            album_gain_db: Some(-n - 0.5),
+                            album_peak: Some(n / 8.0),
+                        },
+                    }
+                })
+                .collect();
+            db::store_loudness(&conn, &loudness).unwrap();
+            drop(conn);
+            let loudness: HashMap<PathBuf, db::Loudness> = loudness
+                .into_iter()
+                .map(|row| (row.path.clone(), row))
+                .collect();
+
             let check = |stage: &str| {
                 let at = format!("v{version}, {stage}");
                 let conn = db::open(&db).unwrap();
@@ -1190,6 +1216,17 @@ pub(crate) mod tests {
                     assert_eq!(&db::rows(&conn, sql), rows, "{at}: {sql}");
                 }
                 assert_eq!(db::load_play_stats(&conn).unwrap(), played, "{at}");
+                assert_eq!(db::load_loudness(&conn).unwrap(), loudness, "{at}");
+                for t in db::load_tracks(&conn).unwrap() {
+                    let measured = if t.path == a || t.path == b {
+                        loudness[&t.path].gain
+                    } else if t.path == c || t.path == d {
+                        ReplayGain::default()
+                    } else {
+                        continue;
+                    };
+                    assert_eq!(t.measured, measured, "{at}: {}", t.path.display());
+                }
                 for (path, preset) in presets {
                     assert_eq!(
                         db::eq_auto_get(&conn, path).unwrap().as_deref(),
@@ -1200,7 +1237,7 @@ pub(crate) mod tests {
                 }
             };
             check("update");
-            if version == 7 {
+            if version >= 7 {
                 let conn = db::open(&db).unwrap();
                 assert_eq!(db::load_tracks(&conn).unwrap().len(), 3);
             }

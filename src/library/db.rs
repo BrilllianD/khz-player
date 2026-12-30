@@ -6,7 +6,7 @@ use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 
 use rusqlite::types::ValueRef;
-use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
+use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
 
 use super::{Meta, PlayStat, ReplayGain, Track, tags};
 use crate::playlist::Playlist;
@@ -51,6 +51,18 @@ fn track_cols_as(path_expr: &str, alias: &str) -> String {
         out.push_str(&format!(", {alias}.{}", col.trim()));
     }
     out
+}
+
+/// The measured values, read after the track columns.
+const LOUDNESS_COLS: &str = "l.track_gain_db, l.track_peak, l.album_gain_db, l.album_peak";
+
+/// Joins to `tracks t` the measured values of the same version of the file.
+const LOUDNESS_JOIN: &str = "LEFT JOIN track_loudness l \
+     ON l.path = t.path AND l.mtime = t.mtime AND l.size = t.size";
+
+/// The select list that `row_to_track` reads, from `tracks t` and `LOUDNESS_JOIN`.
+fn track_select(path_expr: &str) -> String {
+    format!("{}, {LOUDNESS_COLS}", track_cols_as(path_expr, "t"))
 }
 
 pub fn default_path() -> PathBuf {
@@ -108,18 +120,19 @@ fn enable_wal(conn: &Connection) -> rusqlite::Result<()> {
     result
 }
 
-const SCHEMA_VERSION: i64 = 8;
+const SCHEMA_VERSION: i64 = 9;
 
 type StepBody = fn(&Connection) -> rusqlite::Result<()>;
 
 // Every step runs through `locked_step`.
-const STEPS: [(i64, StepBody); 6] = [
+const STEPS: [(i64, StepBody); 7] = [
     (1, migrate_v1),
     (4, migrate_v4),
     (5, migrate_v5),
     (6, migrate_v6),
     (7, migrate_v7),
     (8, migrate_v8),
+    (9, migrate_v9),
 ];
 
 fn migrate(conn: &Connection) -> rusqlite::Result<()> {
@@ -222,6 +235,16 @@ fn migrate_v8(conn: &Connection) -> rusqlite::Result<()> {
     )
 }
 
+/// Body of the v9 step; runs inside `locked_step`. Adds `track_loudness`, which has no tie to
+/// `tracks`.
+fn migrate_v9(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS track_loudness (\
+         path BLOB PRIMARY KEY, mtime INTEGER NOT NULL, size INTEGER NOT NULL, \
+         track_gain_db REAL, track_peak REAL, album_gain_db REAL, album_peak REAL);",
+    )
+}
+
 fn has_column(conn: &Connection, table: &str, col: &str) -> rusqlite::Result<bool> {
     let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
     let names = stmt.query_map([], |r| r.get::<_, String>(1))?;
@@ -265,28 +288,38 @@ fn row_to_track(r: &Row<'_>) -> rusqlite::Result<Track> {
         bitrate: r.get(12)?,
         sample_rate: r.get(13)?,
         channels: r.get(14)?,
-        replay_gain: ReplayGain {
-            track_gain_db: tags::limit_gain(r.get(15)?),
-            track_peak: r.get(16)?,
-            album_gain_db: tags::limit_gain(r.get(17)?),
-            album_peak: r.get(18)?,
-        },
+        replay_gain: gain_at(r, 15)?,
         added_at: r.get(19)?,
+        measured: gain_at(r, 20)?,
+    })
+}
+
+/// The four ReplayGain columns that start at column `i`.
+fn gain_at(r: &Row<'_>, i: usize) -> rusqlite::Result<ReplayGain> {
+    Ok(ReplayGain {
+        track_gain_db: tags::limit_gain(r.get(i)?),
+        track_peak: r.get(i + 1)?,
+        album_gain_db: tags::limit_gain(r.get(i + 2)?),
+        album_peak: r.get(i + 3)?,
     })
 }
 
 pub fn load_tracks(conn: &Connection) -> rusqlite::Result<Vec<Track>> {
     let mut stmt = conn.prepare(&format!(
-        "SELECT {TRACK_COLS} FROM tracks ORDER BY \
-         COALESCE(album_artist, artist) COLLATE NOCASE, album COLLATE NOCASE, \
-         disc_no, track_no, path"
+        "SELECT {} FROM tracks t {LOUDNESS_JOIN} ORDER BY \
+         COALESCE(t.album_artist, t.artist) COLLATE NOCASE, t.album COLLATE NOCASE, \
+         t.disc_no, t.track_no, t.path",
+        track_select("t.path")
     ))?;
     stmt.query_map([], row_to_track)?.collect()
 }
 
 pub fn get_track(conn: &Connection, path: &Path) -> rusqlite::Result<Option<Track>> {
     conn.query_row(
-        &format!("SELECT {TRACK_COLS} FROM tracks WHERE path = ?1"),
+        &format!(
+            "SELECT {} FROM tracks t {LOUDNESS_JOIN} WHERE t.path = ?1",
+            track_select("t.path")
+        ),
         [path_bytes(path)],
         row_to_track,
     )
@@ -464,9 +497,9 @@ pub fn load_playlists(conn: &Connection) -> rusqlite::Result<Vec<Playlist>> {
         .collect::<rusqlite::Result<_>>()?;
     let mut items = conn.prepare(&format!(
         "SELECT {}, t.path IS NOT NULL AS in_library \
-         FROM playlist_items i LEFT JOIN tracks t ON t.path = i.path \
+         FROM playlist_items i LEFT JOIN tracks t ON t.path = i.path {LOUDNESS_JOIN} \
          WHERE i.playlist_id = ?1 ORDER BY i.position",
-        track_cols_as("i.path", "t")
+        track_select("i.path")
     ))?;
     for (id, name) in heads {
         let tracks = items
@@ -555,6 +588,90 @@ pub fn eq_auto_set(conn: &Connection, path: &Path, preset: Option<&str>) -> rusq
         None => conn.execute("DELETE FROM eq_auto WHERE path = ?1", [path_bytes(path)])?,
     };
     Ok(())
+}
+
+// --- measured loudness ---
+
+/// What the player measured for one version of a file.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Loudness {
+    pub path: PathBuf,
+    /// `tags::file_stamp` of the measured file.
+    pub stamp: (i64, i64),
+    pub gain: ReplayGain,
+}
+
+/// Replaces the rows of these files whole, all or none.
+/// Must not be called while the caller holds a transaction on `conn`.
+#[cfg_attr(not(test), expect(dead_code, reason = "used from Slice 2"))]
+pub fn store_loudness(conn: &Connection, rows: &[Loudness]) -> rusqlite::Result<()> {
+    let tx = conn.unchecked_transaction()?;
+    {
+        let mut ins = tx.prepare_cached(
+            "INSERT OR REPLACE INTO track_loudness \
+             (path, mtime, size, track_gain_db, track_peak, album_gain_db, album_peak) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        )?;
+        for row in rows {
+            ins.execute(params![
+                path_bytes(&row.path),
+                row.stamp.0,
+                row.stamp.1,
+                row.gain.track_gain_db,
+                row.gain.track_peak,
+                row.gain.album_gain_db,
+                row.gain.album_peak,
+            ])?;
+        }
+    }
+    tx.commit()
+}
+
+/// Every stored row, stale ones included.
+#[cfg_attr(not(test), expect(dead_code, reason = "used from Slice 2"))]
+pub fn load_loudness(conn: &Connection) -> rusqlite::Result<HashMap<PathBuf, Loudness>> {
+    let mut stmt = conn.prepare(
+        "SELECT path, mtime, size, track_gain_db, track_peak, album_gain_db, album_peak \
+         FROM track_loudness",
+    )?;
+    stmt.query_map([], |r| {
+        let path = get_path(r, 0)?;
+        let row = Loudness {
+            path: path.clone(),
+            stamp: (r.get(1)?, r.get(2)?),
+            gain: gain_at(r, 3)?,
+        };
+        Ok((path, row))
+    })?
+    .collect()
+}
+
+/// Follows a tag write of the player: `old` is the file's stamp before the write, `t` the track
+/// read after it. Updates the library row, never inserts one. A loudness row of `old` moves to
+/// the new stamp, as the audio is the same, and loses its album values when the album may be
+/// another one. Does nothing when the written file could not be stat'ed.
+/// Must not be called while the caller holds a transaction on `conn`.
+#[cfg_attr(not(test), expect(dead_code, reason = "used from Slice 4"))]
+pub fn tags_written(conn: &Connection, old: (i64, i64), t: &Track) -> rusqlite::Result<()> {
+    let Meta::Read { mtime } = t.meta else {
+        return Ok(());
+    };
+    // Immediate: a transaction that reads first fails at once when another connection commits
+    // before its first write.
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    let before = get_track(&tx, &t.path)?;
+    if before.is_some() {
+        upsert_track(&tx, t)?;
+    }
+    let same_album = before.is_some_and(|b| b.album_key() == t.album_key());
+    tx.execute(
+        "UPDATE track_loudness SET mtime = ?4, size = ?5, \
+         album_gain_db = CASE WHEN ?6 THEN album_gain_db END, \
+         album_peak = CASE WHEN ?6 THEN album_peak END \
+         WHERE path = ?1 AND mtime = ?2 AND size = ?3",
+        params![path_bytes(&t.path), old.0, old.1, mtime, t.size, same_album],
+    )?;
+    tx.commit()
 }
 
 // --- play statistics ---
@@ -811,7 +928,7 @@ mod tests {
              WHERE tbl_name IN ('tracks','playlists','playlist_items','eq_auto') ORDER BY name",
         ];
         let before = queries.map(|q| rows(&conn, q));
-        migrate(&conn).unwrap();
+        migrate_to(&conn, 8);
         for (query, old) in queries.iter().zip(&before) {
             assert_eq!(&rows(&conn, query), old, "{query}");
         }
@@ -834,13 +951,76 @@ mod tests {
         )
         .unwrap();
         let before = rows(&conn, "SELECT * FROM play_stats");
-        migrate(&conn).unwrap();
+        migrate_to(&conn, 8);
         let v: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
         assert_eq!(v, 8);
         assert_eq!(rows(&conn, "SELECT * FROM play_stats"), before);
         assert!(rows(&conn, "SELECT * FROM library_state").is_empty());
+    }
+
+    #[test]
+    fn v8_migrates_to_v9_keeping_every_row() {
+        let conn = Connection::open_in_memory().unwrap();
+        migrate_to(&conn, 8);
+        conn.execute_batch(
+            "INSERT INTO tracks (path, mtime, size, title, rg_track_gain, rg_track_peak, \
+             rg_album_gain, rg_album_peak, added_at) \
+             VALUES (CAST('/m/a.mp3' AS BLOB), 7, 2, 'A', -6.5, 0.5, -5.5, 0.75, 99); \
+             INSERT INTO tracks (path, mtime, size) VALUES (CAST('/m/b.mp3' AS BLOB), -1, 3); \
+             INSERT INTO playlists (id, name, position) VALUES (1, 'P', 0), (2, 'Q', 1); \
+             INSERT INTO playlist_items (playlist_id, position, path) \
+             VALUES (1, 0, CAST('/m/a.mp3' AS BLOB)), (1, 1, CAST('/away/c.mp3' AS BLOB)), \
+             (2, 0, CAST('/m/b.mp3' AS BLOB)); \
+             INSERT INTO eq_auto (path, preset) \
+             VALUES (CAST('/m/a.mp3' AS BLOB), 'Rock'), (CAST('/away/c.mp3' AS BLOB), 'Pop'); \
+             INSERT INTO play_stats (path, plays, last_played) \
+             VALUES (CAST('/m/a.mp3' AS BLOB), 3, 100), (CAST('/away/c.mp3' AS BLOB), 1, 50); \
+             INSERT INTO library_state (key, value) VALUES ('scan_open', 1);",
+        )
+        .unwrap();
+        let queries = [
+            "SELECT * FROM tracks ORDER BY 1, 2",
+            "SELECT * FROM playlists ORDER BY 1, 2",
+            "SELECT * FROM playlist_items ORDER BY 1, 2",
+            "SELECT * FROM eq_auto ORDER BY 1, 2",
+            "SELECT * FROM play_stats ORDER BY 1, 2",
+            "SELECT * FROM library_state ORDER BY 1, 2",
+            "SELECT name, sql FROM sqlite_master WHERE tbl_name IN ('tracks','playlists',\
+             'playlist_items','eq_auto','play_stats','library_state') ORDER BY name",
+        ];
+        let before = queries.map(|q| rows(&conn, q));
+        migrate(&conn).unwrap();
+        for (query, old) in queries.iter().zip(&before) {
+            assert_eq!(&rows(&conn, query), old, "{query}");
+        }
+        let v: i64 = conn
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(v, 9);
+        assert!(rows(&conn, "SELECT * FROM track_loudness").is_empty());
+    }
+
+    #[test]
+    fn v9_step_keeps_a_table_that_exists() {
+        let conn = Connection::open_in_memory().unwrap();
+        migrate_to(&conn, 8);
+        conn.execute_batch(
+            "CREATE TABLE track_loudness (path BLOB PRIMARY KEY, mtime INTEGER NOT NULL, \
+             size INTEGER NOT NULL, track_gain_db REAL, track_peak REAL, album_gain_db REAL, \
+             album_peak REAL); \
+             INSERT INTO track_loudness VALUES \
+             (CAST('/m/a.mp3' AS BLOB), 7, 2, -6.5, 0.5, NULL, NULL);",
+        )
+        .unwrap();
+        let before = rows(&conn, "SELECT * FROM track_loudness");
+        migrate(&conn).unwrap();
+        let v: i64 = conn
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(v, 9);
+        assert_eq!(rows(&conn, "SELECT * FROM track_loudness"), before);
     }
 
     #[test]
@@ -973,7 +1153,7 @@ mod tests {
     #[test]
     fn concurrent_first_open_succeeds() {
         use std::sync::{Arc, Barrier};
-        for case in ["fresh", "v3", "v6", "v7"] {
+        for case in ["fresh", "v3", "v6", "v7", "v8"] {
             for i in 0..10 {
                 let dir = crate::config::test_dir(&format!("db-race-{case}-{i}"));
                 let path = dir.join("library.db");
@@ -1016,6 +1196,16 @@ mod tests {
                     )
                     .unwrap();
                 }
+                if case == "v8" {
+                    let conn = Connection::open(&path).unwrap();
+                    migrate_to(&conn, 8);
+                    conn.execute_batch(
+                        "INSERT INTO playlists (id, name, position) VALUES (1, 'P', 0); \
+                         INSERT INTO playlist_items (playlist_id, position, path) \
+                         VALUES (1, 0, CAST('/m/a.mp3' AS BLOB));",
+                    )
+                    .unwrap();
+                }
                 let barrier = Arc::new(Barrier::new(2));
                 let handles: Vec<_> = (0..2)
                     .map(|_| {
@@ -1043,7 +1233,8 @@ mod tests {
                     load_play_stats(&conn).unwrap().is_empty(),
                     "{case} round {i}"
                 );
-                if case == "v7" {
+                assert!(load_loudness(&conn).unwrap().is_empty(), "{case} round {i}");
+                if case == "v7" || case == "v8" {
                     let items = rows(&conn, "SELECT * FROM playlist_items");
                     assert_eq!(items.len(), 1, "{case} round {i}");
                 }
@@ -1672,6 +1863,332 @@ mod tests {
         assert_eq!(lists[0].name, "Rock");
         let paths: Vec<&Path> = lists[0].tracks.iter().map(|t| t.path.as_path()).collect();
         assert_eq!(paths, [Path::new("/m/a.mp3"), Path::new("/m/b.mp3")]);
+    }
+
+    #[test]
+    fn measured_gain_needs_the_same_stamp() {
+        let mut conn = open_memory().unwrap();
+        let own = |n: f32| ReplayGain {
+            track_gain_db: Some(-n),
+            track_peak: Some(n / 16.0),
+            album_gain_db: Some(-n - 0.5),
+            album_peak: Some(n / 8.0),
+        };
+        let none = ReplayGain::default();
+        let bad = PathBuf::from(OsString::from_vec(b"/m/bad\xff.wav".to_vec()));
+        // (path, has a library row, stamp of the loudness row, its values, what is read)
+        let cases = [
+            (
+                PathBuf::from("/m/fresh.wav"),
+                true,
+                Some((1, 2)),
+                own(1.0),
+                own(1.0),
+            ),
+            (
+                PathBuf::from("/m/mtime.wav"),
+                true,
+                Some((3, 2)),
+                own(2.0),
+                none,
+            ),
+            (
+                PathBuf::from("/m/size.wav"),
+                true,
+                Some((1, 3)),
+                own(3.0),
+                none,
+            ),
+            (
+                PathBuf::from("/m/stale.wav"),
+                true,
+                Some((1, 2)),
+                own(4.0),
+                none,
+            ),
+            (PathBuf::from("/m/unmeasured.wav"), true, None, none, none),
+            (
+                PathBuf::from("/m/silent.wav"),
+                true,
+                Some((1, 2)),
+                none,
+                none,
+            ),
+            (bad, true, Some((1, 2)), own(5.0), own(5.0)),
+            (
+                PathBuf::from("/m/away.wav"),
+                false,
+                Some((1, 2)),
+                own(6.0),
+                none,
+            ),
+        ];
+        let tx = conn.transaction().unwrap();
+        for (path, in_library, ..) in &cases {
+            if *in_library {
+                let t = Track {
+                    path: path.clone(),
+                    ..track("x", "t")
+                };
+                upsert_track(&tx, &t).unwrap();
+            }
+        }
+        mark_seen_stale(&tx, Path::new("/m/stale.wav")).unwrap();
+        tx.commit().unwrap();
+        let measured: Vec<Loudness> = cases
+            .iter()
+            .filter_map(|(path, _, stamp, gain, _)| {
+                stamp.map(|stamp| Loudness {
+                    path: path.clone(),
+                    stamp,
+                    gain: *gain,
+                })
+            })
+            .collect();
+        store_loudness(&conn, &measured).unwrap();
+        let mut playlist = Playlist::new("L");
+        playlist.tracks = cases
+            .iter()
+            .map(|c| Track::from_path(c.0.clone()))
+            .collect();
+        save_playlist(&mut conn, &mut playlist, 0).unwrap();
+
+        let library = load_tracks(&conn).unwrap();
+        let entries = load_playlists(&conn).unwrap().remove(0).tracks;
+        assert_eq!(library.len(), 7);
+        assert_eq!(entries.len(), cases.len());
+        for ((path, in_library, _, _, read), entry) in cases.iter().zip(&entries) {
+            let at = path.display();
+            assert_eq!(entry.measured, *read, "playlist: {at}");
+            let listed = library.iter().find(|t| &t.path == path);
+            let got = get_track(&conn, path).unwrap();
+            assert_eq!(listed.is_some(), *in_library, "{at}");
+            assert_eq!(got.is_some(), *in_library, "{at}");
+            if *in_library {
+                assert_eq!(listed.unwrap().measured, *read, "library: {at}");
+                assert_eq!(got.unwrap().measured, *read, "one track: {at}");
+            }
+        }
+
+        let loudness = "SELECT * FROM track_loudness ORDER BY path";
+        let tags = "SELECT rg_track_gain, rg_track_peak, rg_album_gain, rg_album_peak \
+                    FROM tracks ORDER BY path";
+        let before = (rows(&conn, loudness), rows(&conn, tags));
+        for (path, ..) in cases.iter().filter(|c| c.1) {
+            let t = Track {
+                path: path.clone(),
+                measured: own(9.0),
+                ..track("x", "again")
+            };
+            upsert_one(&conn, &t).unwrap();
+        }
+        assert_eq!((rows(&conn, loudness), rows(&conn, tags)), before);
+    }
+
+    #[test]
+    fn loudness_is_replaced_whole() {
+        let conn = open_memory().unwrap();
+        store_loudness(&conn, &[]).unwrap();
+        assert!(load_loudness(&conn).unwrap().is_empty());
+        let row = |path: &str, stamp, n: f32| Loudness {
+            path: PathBuf::from(path),
+            stamp,
+            gain: ReplayGain {
+                track_gain_db: Some(-n - 0.1),
+                track_peak: Some(n / 7.0),
+                album_gain_db: Some(-n - 0.3),
+                album_peak: Some(n / 3.0),
+            },
+        };
+        let stored = |rows: &[&Loudness]| -> HashMap<PathBuf, Loudness> {
+            rows.iter()
+                .map(|r| (r.path.clone(), (*r).clone()))
+                .collect()
+        };
+        upsert_one(&conn, &track("/m/a.mp3", "A")).unwrap();
+        // The stamp of `/m/a.mp3` in `tracks` is (1, 2), so this row is stale.
+        let a = row("/m/a.mp3", (9, 9), 1.0);
+        let b = row("/m/b.mp3", (1, 2), 2.0);
+        store_loudness(&conn, &[a.clone(), b.clone()]).unwrap();
+        assert_eq!(load_loudness(&conn).unwrap(), stored(&[&a, &b]));
+
+        let mut again = row("/m/a.mp3", (5, 6), 3.0);
+        again.gain.album_gain_db = None;
+        again.gain.album_peak = None;
+        store_loudness(&conn, std::slice::from_ref(&again)).unwrap();
+        assert_eq!(load_loudness(&conn).unwrap(), stored(&[&again, &b]));
+
+        conn.execute_batch(
+            "CREATE TEMP TRIGGER fail_bad BEFORE INSERT ON track_loudness \
+             WHEN NEW.path = CAST('/m/b.mp3' AS BLOB) BEGIN SELECT RAISE(ABORT, 'boom'); END;",
+        )
+        .unwrap();
+        let two = [row("/m/a.mp3", (7, 8), 4.0), row("/m/b.mp3", (7, 8), 5.0)];
+        assert!(store_loudness(&conn, &two).is_err());
+        assert_eq!(load_loudness(&conn).unwrap(), stored(&[&again, &b]));
+    }
+
+    #[test]
+    fn tags_written_follows_the_file() {
+        const OLD: (i64, i64) = (1, 2);
+        const NEW: (i64, i64) = (10, 20);
+        const ADDED: i64 = 12345;
+        #[derive(Clone, Copy, PartialEq)]
+        enum Then {
+            /// The loudness row is as before, or still absent.
+            Untouched,
+            /// New stamp, all four values.
+            Followed,
+            /// New stamp, track gain and peak only.
+            LostAlbum,
+        }
+        use Then::{Followed, LostAlbum, Untouched};
+        type Edit = fn(&mut Track);
+        /// Name, set-up of the track, the edit, library row, stamp of the loudness row, outcome.
+        type Case = (&'static str, Edit, Edit, bool, Option<(i64, i64)>, Then);
+        let keep: Edit = |_| {};
+        let other_title: Edit = |t| t.title = Some("New".into());
+        let other_artist: Edit = |t| t.artist = Some("B".into());
+        let with_album_artist: Edit = |t| t.album_artist = Some("AA".into());
+        let no_album: Edit = |t| t.album = None;
+        let cases: [Case; 12] = [
+            ("title", keep, other_title, true, Some(OLD), Followed),
+            (
+                "album",
+                keep,
+                |t| t.album = Some("Y".into()),
+                true,
+                Some(OLD),
+                LostAlbum,
+            ),
+            (
+                "album artist",
+                with_album_artist,
+                |t| t.album_artist = Some("BB".into()),
+                true,
+                Some(OLD),
+                LostAlbum,
+            ),
+            (
+                "artist under an album artist",
+                with_album_artist,
+                other_artist,
+                true,
+                Some(OLD),
+                Followed,
+            ),
+            ("artist", keep, other_artist, true, Some(OLD), LostAlbum),
+            (
+                "case and outer spaces",
+                keep,
+                |t| t.album = Some(" x ".into()),
+                true,
+                Some(OLD),
+                Followed,
+            ),
+            ("no album", no_album, other_title, true, Some(OLD), Followed),
+            (
+                "stale loudness row",
+                keep,
+                |t| t.album = Some("Y".into()),
+                true,
+                Some((1, 3)),
+                Untouched,
+            ),
+            ("no loudness row", keep, other_title, true, None, Untouched),
+            (
+                "no library row",
+                keep,
+                other_title,
+                false,
+                Some(OLD),
+                LostAlbum,
+            ),
+            (
+                "same stamp",
+                keep,
+                |t| {
+                    t.title = Some("New".into());
+                    t.meta = Meta::Read { mtime: OLD.0 };
+                    t.size = OLD.1;
+                },
+                true,
+                Some(OLD),
+                Followed,
+            ),
+            (
+                "file cannot be stat'ed",
+                keep,
+                |t| {
+                    t.title = Some("New".into());
+                    t.meta = Meta::Missing;
+                },
+                true,
+                Some(OLD),
+                Untouched,
+            ),
+        ];
+        let gain = ReplayGain {
+            track_gain_db: Some(-1.5),
+            track_peak: Some(0.25),
+            album_gain_db: Some(-2.5),
+            album_peak: Some(0.5),
+        };
+        for (name, setup, edit, in_library, loudness, then) in cases {
+            let conn = open_memory().unwrap();
+            let path = PathBuf::from("/m/a.mp3");
+            let mut before = Track {
+                album: Some("X".into()),
+                ..track("/m/a.mp3", "Old")
+            };
+            setup(&mut before);
+            if in_library {
+                upsert_one(&conn, &before).unwrap();
+                conn.execute("UPDATE tracks SET added_at = ?1", [ADDED])
+                    .unwrap();
+            }
+            if let Some(stamp) = loudness {
+                let row = Loudness {
+                    path: path.clone(),
+                    stamp,
+                    gain,
+                };
+                store_loudness(&conn, &[row]).unwrap();
+            }
+            let mut after = before.clone();
+            (after.meta, after.size) = (Meta::Read { mtime: NEW.0 }, NEW.1);
+            edit(&mut after);
+            let stored = load_loudness(&conn).unwrap();
+            let listed = get_track(&conn, &path).unwrap();
+
+            tags_written(&conn, OLD, &after).unwrap();
+
+            let stamp = after.meta.db_mtime().map(|mtime| (mtime, after.size));
+            let mut expected = stored;
+            if then != Untouched {
+                let row = expected.get_mut(&path).unwrap();
+                row.stamp = stamp.unwrap();
+                if then == LostAlbum {
+                    row.gain.album_gain_db = None;
+                    row.gain.album_peak = None;
+                }
+            }
+            assert_eq!(load_loudness(&conn).unwrap(), expected, "{name}");
+
+            let track_row = match stamp {
+                Some(stamp) if in_library => Some(Track {
+                    added_at: Some(ADDED),
+                    measured: expected
+                        .get(&path)
+                        .filter(|row| row.stamp == stamp)
+                        .map(|row| row.gain)
+                        .unwrap_or_default(),
+                    ..after
+                }),
+                _ => listed,
+            };
+            assert_eq!(get_track(&conn, &path).unwrap(), track_row, "{name}");
+        }
     }
 
     #[test]

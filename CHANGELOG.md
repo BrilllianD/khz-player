@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **Breaking:** the library database moves to schema 9 at the first start. 0.8 refuses the
+  upgraded database. To be able to go back, copy `library.db`, and `library.db-wal` if there
+  is one, before the update, while the player is closed (README, Files).
+
 ## 0.8.0 — 2026-12-30
 
 - The library has four new views: Recently added, Recently played, Most played (200 tracks each

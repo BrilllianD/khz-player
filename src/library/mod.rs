@@ -69,6 +69,9 @@ pub struct Track {
     pub sample_rate: Option<u32>,
     pub channels: Option<u8>,
     pub replay_gain: ReplayGain,
+    /// Measured by the player for this version of the file, set only by the readers of the
+    /// database; never stored from here.
+    pub measured: ReplayGain,
     /// Unix seconds when the track first entered the library; `None` for tracks not in the
     /// library and for library rows not re-read since the v7 migration.
     pub added_at: Option<i64>,
@@ -129,6 +132,15 @@ impl Track {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or("Unknown Album")
+    }
+
+    /// The album of the library grouping as `(artist, album)` keys; `None` without an album.
+    pub fn album_key(&self) -> Option<(String, String)> {
+        self.album.as_deref().filter(|a| !a.trim().is_empty())?;
+        Some((
+            group_key(self.group_artist()),
+            group_key(self.group_album()),
+        ))
     }
 }
 

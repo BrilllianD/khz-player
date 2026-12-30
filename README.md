@@ -288,7 +288,7 @@ played and Never played are made from them; they list only tracks of the library
 follow the file's path: a moved or renamed file starts at zero.
 
 A newer version may upgrade `library.db` at its first start, after which older versions refuse
-it (0.8 upgrades the file of 0.7). To be able to go back, copy `library.db`, and
+it (0.9 upgrades the file of 0.8 and older). To be able to go back, copy `library.db`, and
 `library.db-wal` if there is one, while the player is closed and before the update.
 Going back works only with such a copy. Close the player, move `library.db`, `library.db-wal`
 and `library.db-shm` to another folder, put the copies in their place, and then start the older
