@@ -8,6 +8,7 @@ Plan approved by the user 2026-12-29, run without the user: /home/bronnikov/.cla
 - Loop spike for 218 done: /mem/projects/khz-player/notes/ab-loop-spike.md, throwaway branch prototype/218-loop (pushed).
 
 ## Next steps
+0. When the user says "начинаем ручные проверки": walk them through the hand checks of 0.7.0 to 0.9.0 (267, 287, 292, 298, 301, 305) by the approved plan /mem/projects/khz-player/runs/khz-0.9.0-hand-checks-walkthrough.md. Not started; do not start without their word.
 1. With the user: design session of 218 (0.10.0), start from the spike note. Bugs from the hand checks go first.
 2. Open small tasks: 303, 306 (seek in M4A, MP3, Opus), 302, 304 (user decides), 294 to 297, 299.
 The `manual-tester` role takes only web stacks; for the player give the brief to a general-purpose agent.
