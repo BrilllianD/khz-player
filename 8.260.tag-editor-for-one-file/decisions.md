@@ -14,3 +14,11 @@ why: the dialog cannot close over a running write, and a stray click loses no te
 evidence: inferred: egui should_close is true for Esc and for a backdrop click
 result: open
 
+## 2026-12-30T06:26:40Z — Bronnikov Aleksandr
+
+phase: -
+decision: Closing the player drops unsaved text and a save that still waits; the file in work gets up to 5 s
+why: smallest reversible default, closing stays quick; a waiting save has not touched its file
+evidence: guess: the user was not available to choose
+result: open
+
