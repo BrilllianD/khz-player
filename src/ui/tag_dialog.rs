@@ -6,7 +6,10 @@ use std::fmt::Display;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 
-use egui::{Button, Id, Label, Modal, ProgressBar, RichText, ScrollArea, TextEdit, TextStyle, Ui};
+use egui::{
+    Button, Id, Label, Modal, PointerButton, ProgressBar, Response, RichText, ScrollArea, TextEdit,
+    TextStyle, Ui,
+};
 
 use crate::app::{App, TagReport, TagRunId};
 use crate::job::{self, Job, Poll, Terminal};
@@ -18,6 +21,8 @@ use crate::ui::{confirm_dialog, settings, widgets};
 /// The fields, in the order of `TagDialog::fields`.
 const NAMES: [&str; 5] = ["artist", "album", "album artist", "year", "genre"];
 const YEAR: usize = 3;
+/// How long after the confirmation opened a click on "Write tags" is ignored, in seconds.
+const CLICK_GUARD: f64 = 0.6;
 
 pub struct TagDialog {
     paths: Vec<PathBuf>,
@@ -39,6 +44,19 @@ struct FieldEdit {
     now: Now,
 }
 
+impl FieldEdit {
+    /// Puts the value all files share into an empty field. Never into a ticked field or over
+    /// typed text.
+    fn show_common(&mut self) {
+        if let Now::One(value) = &self.now
+            && !self.change
+            && self.text.is_empty()
+        {
+            self.text = value.clone();
+        }
+    }
+}
+
 /// What the files read so far hold in a field.
 #[derive(Debug, Default, PartialEq)]
 enum Now {
@@ -51,8 +69,9 @@ enum Now {
 
 enum Stage {
     Fields,
-    /// What was shown for confirmation, and so what is written.
-    Confirm(TagEdit),
+    /// What was shown for confirmation, and so what is written; and the input time at which
+    /// the confirmation opened.
+    Confirm(TagEdit, f64),
     Running {
         id: TagRunId,
         stopping: bool,
@@ -159,6 +178,15 @@ fn lines(edit: &TagEdit) -> Vec<String> {
     .collect()
 }
 
+/// Whether the click may have been meant for the button that was at this place before: in a
+/// small window "Write tags" lies where "Continue" was. A click from the keyboard is not one.
+fn stray_click(ui: &Ui, button: &Response, opened: f64) -> bool {
+    button.clicked_by(PointerButton::Primary)
+        && (button.double_clicked()
+            || button.triple_clicked()
+            || ui.input(|i| i.time) - opened < CLICK_GUARD)
+}
+
 fn files(n: usize) -> String {
     if n == 1 {
         "1 file".to_string()
@@ -249,12 +277,7 @@ impl TagDialog {
                 Poll::Event(ReadEvent::Done) => {
                     // Never into a ticked field or over typed text.
                     for field in &mut self.fields {
-                        if let Now::One(value) = &field.now
-                            && !field.change
-                            && field.text.is_empty()
-                        {
-                            field.text = value.clone();
-                        }
+                        field.show_common();
                     }
                     ended = true;
                 }
@@ -301,7 +324,12 @@ impl TagDialog {
     fn fields_ui(&mut self, ui: &mut Ui, theme: &Theme) {
         ui.label(RichText::new(files(self.paths.len())).color(theme.text_dim));
         for i in 0..NAMES.len() {
-            ui.checkbox(&mut self.fields[i].change, format!("Change {}", NAMES[i]));
+            let label = format!("Change {}", NAMES[i]);
+            let tick = ui.checkbox(&mut self.fields[i].change, label);
+            // Unticked after the read: nothing else fills the field then.
+            if tick.changed() && self.read.is_none() && self.read_done == self.paths.len() {
+                self.fields[i].show_common();
+            }
             let hint = self.hint(&self.fields[i]);
             let field = &mut self.fields[i];
             let mut input = TextEdit::singleline(&mut field.text)
@@ -334,7 +362,11 @@ impl TagDialog {
             ui.set_width(420f32.min(room.x));
             let title = match &self.stage {
                 Stage::Fields => "Edit tags".to_string(),
-                Stage::Confirm(_) => format!("Change {}?", files(self.paths.len())),
+                Stage::Confirm(edit, _) => {
+                    let n = lines(edit).len();
+                    let fields = if n == 1 { "field" } else { "fields" };
+                    format!("Change {n} {fields} in {}?", files(self.paths.len()))
+                }
                 Stage::Running { .. } => "Writing tags".to_string(),
                 Stage::Report(_) => "Tag report".to_string(),
             };
@@ -366,7 +398,7 @@ impl TagDialog {
                         }
                     });
                 }
-                Stage::Confirm(edit) => {
+                Stage::Confirm(edit, opened) => {
                     widgets::scroll_body(ui, theme, area("tag-confirm", room.y), |ui| {
                         for line in lines(edit) {
                             ui.add(Label::new(line).wrap());
@@ -377,7 +409,8 @@ impl TagDialog {
                         if ui.button("Back").clicked() {
                             act = Act::Back;
                         }
-                        if confirm_dialog::warn_button(ui, theme, "Write tags").clicked() {
+                        let write = confirm_dialog::warn_button(ui, theme, "Write tags");
+                        if write.clicked() && !stray_click(ui, &write, *opened) {
                             act = Act::Write;
                         }
                     });
@@ -429,7 +462,7 @@ impl TagDialog {
         if escape && matches!(act, Act::Stay) {
             act = match self.stage {
                 Stage::Fields | Stage::Report(_) => Act::Close,
-                Stage::Confirm(_) => Act::Back,
+                Stage::Confirm(..) => Act::Back,
                 Stage::Running { .. } => Act::Stay,
             };
         }
@@ -468,7 +501,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
             return;
         }
         Act::Continue(edit) => {
-            dialog.stage = Stage::Confirm(edit);
+            dialog.stage = Stage::Confirm(edit, ctx.input(|i| i.time));
             drop_focus(ctx);
         }
         Act::Back => {
@@ -476,7 +509,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
             drop_focus(ctx);
         }
         Act::Write => {
-            if let Stage::Confirm(edit) = &dialog.stage
+            if let Stage::Confirm(edit, _) = &dialog.stage
                 && let Some(id) = app.write_tags(dialog.paths.clone(), edit.clone())
             {
                 if let Some(read) = dialog.read.take() {

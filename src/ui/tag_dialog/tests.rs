@@ -47,6 +47,9 @@ struct Rig {
     files: Vec<PathBuf>,
     /// What "Copy report" put on the clipboard.
     copied: Vec<String>,
+    size: egui::Vec2,
+    /// The input time of the next frame.
+    time: f64,
 }
 
 impl Rig {
@@ -79,6 +82,8 @@ impl Rig {
             root,
             files,
             copied: Vec::new(),
+            size: SIZE,
+            time: 0.0,
         }
     }
 
@@ -91,10 +96,12 @@ impl Rig {
 
     fn frame(&mut self, events: Vec<Event>) -> Texts {
         let input = egui::RawInput {
-            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, SIZE)),
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, self.size)),
+            time: Some(self.time),
             events,
             ..Default::default()
         };
+        self.time += 1.0 / 60.0;
         let app = &mut self.app;
         let out = self.ctx.run_ui(input, |ui| {
             app.handle_tag_events();
@@ -161,7 +168,28 @@ impl Rig {
     #[track_caller]
     fn click(&mut self, name: &str) {
         let at = self.at(name);
+        // A user reads before a click; "Write tags" counts on that.
+        self.time += 1.0;
         self.click_at(at);
+    }
+
+    /// A click whose release is at input time `time`.
+    #[track_caller]
+    fn click_when(&mut self, pos: Pos2, time: f64) {
+        let button = |pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        let press = time - 1.0 / 60.0;
+        assert!(press >= self.time, "{time} is past");
+        self.time = press;
+        self.frame(vec![Event::PointerMoved(pos), button(true)]);
+        self.frame(vec![button(false)]);
+        // The new stage takes its place, as it does before the next click of a user.
+        self.frame(Vec::new());
+        self.frame(Vec::new());
     }
 
     fn key(&mut self, key: Key) {
@@ -398,7 +426,7 @@ fn a_late_value_leaves_typed_text_and_the_confirmed_edit() {
         album: Change::Clear,
         ..Default::default()
     };
-    assert!(matches!(&rig.dialog().stage, Stage::Confirm(e) if *e == confirmed));
+    assert!(matches!(&rig.dialog().stage, Stage::Confirm(e, _) if *e == confirmed));
     assert!(rig.shows("Artist: Typed"));
     assert!(rig.shows("Album: removed from the files"));
 }
@@ -441,7 +469,12 @@ fn the_confirmation_names_each_field_and_the_number_of_files() {
     let shown = rig.texts();
     assert_eq!(
         shown,
-        ["Change 3 files?", "Genre: Jazz", "Back", "Write tags"]
+        [
+            "Change 1 field in 3 files?",
+            "Genre: Jazz",
+            "Back",
+            "Write tags"
+        ]
     );
 }
 
@@ -468,7 +501,7 @@ fn declining_writes_nothing() {
     rig.read();
     rig.click("Change genre");
     rig.type_into(4, "Jazz");
-    let confirms = |rig: &mut Rig| matches!(rig.dialog().stage, Stage::Confirm(_));
+    let confirms = |rig: &mut Rig| matches!(rig.dialog().stage, Stage::Confirm(..));
 
     // Enter twice on Continue, also in one frame, and held.
     let enter = |repeat| Event::Key {
@@ -546,7 +579,7 @@ fn the_report_names_every_failure() {
     rig.click("Change genre");
     rig.type_into(4, "Jazz");
     rig.click("Continue");
-    assert!(rig.shows("Change 4 files?"));
+    assert!(rig.shows("Change 1 field in 4 files?"));
     rig.click("Write tags");
     rig.report();
 
@@ -734,7 +767,7 @@ fn only_what_was_confirmed_is_written() {
     refresh_library(&mut rig.app);
 
     rig.click("Continue");
-    assert!(rig.shows("Change 30 files?"));
+    assert!(rig.shows("Change 1 field in 30 files?"));
     // The events of this scan are not taken yet, so the run waits for it.
     rig.app
         .request_scan(ScanRequest::Full { force: false }, true);
@@ -778,4 +811,121 @@ fn only_what_was_confirmed_is_written() {
         .collect();
     assert!(held.len() >= 29, "{}", held.len());
     assert_eq!(selected(&rig.app), held);
+}
+
+#[test]
+fn the_title_of_the_confirmation_counts_the_fields() {
+    let mut rig = Rig::new("counts");
+    rig.files.truncate(1);
+    rig.open();
+    rig.read();
+    rig.click("Change genre");
+    rig.click("Continue");
+    assert!(rig.shows("Change 1 field in 1 file?"));
+    rig.click("Back");
+    rig.click("Change artist");
+    rig.click("Continue");
+    assert!(rig.shows("Change 2 fields in 1 file?"));
+}
+
+/// In the smallest window "Write tags" lies partly where "Continue" was.
+#[test]
+fn a_double_click_on_continue_writes_nothing() {
+    let mut rig = Rig::new("double-click");
+    rig.size = vec2(560.0, 206.0);
+    let before = rig.states();
+    rig.open();
+    rig.read();
+    let genre = &mut rig.dialog().fields[4];
+    genre.change = true;
+    genre.text = "a long genre ".repeat(40);
+    let confirms = |rig: &mut Rig| matches!(rig.dialog().stage, Stage::Confirm(..));
+
+    // The buttons are their texts with the padding around them.
+    let button = |rig: &mut Rig, name: &str| {
+        let found = rig.settle();
+        let text = found.iter().find(|(t, _)| t == name);
+        let pad = rig.ctx.global_style().spacing.button_padding;
+        text.unwrap_or_else(|| panic!("no {name:?}: {found:?}"))
+            .1
+            .expand2(pad)
+    };
+    let next = button(&mut rig, "Continue");
+    rig.click("Continue");
+    let write = button(&mut rig, "Write tags");
+    let both = next.intersect(write);
+    assert!(both.is_positive(), "{next:?} {write:?}");
+    let at = both.center();
+
+    for later in [0.1, 0.45] {
+        rig.click("Back");
+        rig.settle();
+        let first = rig.time + 1.0;
+        rig.click_when(at, first);
+        assert!(
+            confirms(&mut rig),
+            "{later}: the first click is on Continue"
+        );
+        rig.click_when(at, first + later);
+        rig.settle();
+        assert!(confirms(&mut rig), "{later}");
+        assert_eq!(rig.app.tag_runs_asked(), 0, "{later}");
+    }
+
+    // A third click of one chain comes after the guard time and is still ignored.
+    rig.click("Back");
+    rig.settle();
+    let first = rig.time + 1.0;
+    for later in [0.0, 0.5, 0.7] {
+        rig.click_when(at, first + later);
+    }
+    rig.settle();
+    assert!(confirms(&mut rig));
+    assert_eq!(rig.app.tag_runs_asked(), 0);
+    assert!(rig.states() == before);
+
+    rig.click_when(at, first + 1.7);
+    rig.report();
+    assert_eq!(rig.app.tag_runs_asked(), 1);
+    assert!(rig.states() != before);
+}
+
+/// The keyboard needs no wait.
+#[test]
+fn the_keyboard_writes_at_once() {
+    let mut rig = Rig::new("keyboard");
+    rig.open();
+    rig.read();
+    rig.click("Change genre");
+    rig.click("Continue");
+    tab_to(&mut rig, "Write tags");
+    rig.key(Key::Enter);
+    rig.report();
+    assert_eq!(rig.app.tag_runs_asked(), 1);
+}
+
+#[test]
+fn an_unticked_empty_field_shows_the_common_value_again() {
+    let mut rig = Rig::new("untick");
+    rig.open();
+    let tx = rig.fake_read();
+    rig.click("Change artist");
+    rig.click("Change album");
+    rig.type_into(1, "Typed");
+    for _ in 0..3 {
+        tx.send(ReadEvent::File(values(["Read", "Read", "", "1", ""])))
+            .unwrap();
+    }
+    tx.send(ReadEvent::Done).unwrap();
+    rig.read();
+    assert_eq!(texts_of(rig.dialog()), ["", "Typed", "", "1", ""]);
+    rig.click("Change artist");
+    rig.click("Change album");
+    assert_eq!(texts_of(rig.dialog()), ["Read", "Typed", "", "1", ""]);
+
+    rig.click("Change year");
+    rig.type_into(YEAR, "");
+    assert_eq!(texts_of(rig.dialog())[YEAR], "");
+    rig.click("Change year");
+    assert_eq!(texts_of(rig.dialog())[YEAR], "1");
 }

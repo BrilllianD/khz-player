@@ -30,7 +30,7 @@ pub struct Selection {
 
 impl Selection {
     /// Moves every track key to the index `to` gives for it in a new library;
-    /// a track with none is gone. Group keys stay.
+    /// a track with none is gone. Group keys stay until [`Selection::retain_groups`].
     pub fn remap(&mut self, to: impl Fn(usize) -> Option<usize>) {
         let key = |k: Key| match k {
             Key::Track(i) => to(i).map(Key::Track),
@@ -48,6 +48,29 @@ impl Selection {
             .take()
             .map(|set| set.into_iter().filter_map(key).collect::<HashSet<_>>())
             .filter(|set| set.len() > 1);
+    }
+
+    /// Whether any key, held for a restore ones too, is of a group of `view`.
+    pub fn has_groups(&self, view: LibraryView) -> bool {
+        self.set
+            .iter()
+            .chain(&self.anchor)
+            .chain(&self.cursor)
+            .chain(self.before.iter().flatten())
+            .any(|k| matches!(k, Key::Group(v, _) if *v == view))
+    }
+
+    /// Drops the group keys of `view` whose id `exists` denies.
+    pub fn retain_groups(&mut self, view: LibraryView, exists: impl Fn(&str) -> bool) {
+        let stays = |k: &Key| !matches!(k, Key::Group(v, id) if *v == view && !exists(id));
+        self.set.retain(&stays);
+        self.anchor = self.anchor.take().filter(&stays);
+        self.cursor = self.cursor.take().filter(&stays);
+        // A double click restores only a multi-key set.
+        self.before = self.before.take().and_then(|mut set| {
+            set.retain(&stays);
+            (set.len() > 1).then_some(set)
+        });
     }
 
     pub fn is_empty(&self) -> bool {
@@ -550,5 +573,89 @@ mod tests {
             [8, 9, 10, 11, 12, 2],
             "back in the tree both resolve in display order"
         );
+    }
+
+    fn click_key(c: &mut Cache, key: &Key, mods: ClickMods) {
+        let keys = c.line_keys(false);
+        let pos = keys.iter().position(|k| k == key).expect("the row");
+        c.sel.click(&keys, pos, mods);
+    }
+
+    /// The key of the top group whose tracks include library index `i`.
+    fn artist_of(c: &mut Cache, i: usize) -> Key {
+        let keys = c.line_keys(false);
+        let rows: Vec<Row> = c.lines(false).iter().map(|line| line.row).collect();
+        let pos = rows.iter().position(|&row| c.row_tracks(row).contains(&i));
+        keys[pos.expect("a group")].clone()
+    }
+
+    fn two_artists() -> Vec<Track> {
+        vec![
+            album_track("Alpha", "A1", 1, "one"),
+            album_track("Zeta", "Z1", 1, "two"),
+        ]
+    }
+
+    #[test]
+    fn a_group_that_comes_back_is_not_selected() {
+        let lib = two_artists();
+        let mut c = Cache::default();
+        refresh(&mut c, &lib, 1, "", &aa());
+        let (alpha, zeta) = (artist_of(&mut c, 0), artist_of(&mut c, 1));
+        click_key(&mut c, &alpha, ClickMods::default());
+        click_key(&mut c, &zeta, ctrl());
+        // A plain click keeps the two as the set a double click restores.
+        click_key(&mut c, &zeta, ClickMods::default());
+        click_key(&mut c, &alpha, ctrl());
+
+        refresh(&mut c, &lib[..1], 2, "", &aa());
+        assert!(!c.sel.contains(&zeta));
+        assert_eq!(c.sel.len(), 1);
+        assert_eq!(c.sel.anchor, Some(alpha.clone()));
+        assert_eq!(c.sel.before, None, "one key is nothing to restore");
+        refresh(&mut c, &lib, 3, "", &aa());
+        assert!(!c.sel.contains(&zeta));
+        assert_eq!(c.sel.tracks(&c), [0]);
+    }
+
+    #[test]
+    fn a_group_the_search_hides_during_a_reload_stays_selected() {
+        let lib = two_artists();
+        let mut c = Cache::default();
+        refresh(&mut c, &lib, 1, "", &aa());
+        let zeta = artist_of(&mut c, 1);
+        click_key(&mut c, &zeta, ClickMods::default());
+
+        refresh(&mut c, &lib, 1, "alpha", &aa());
+        refresh(&mut c, &lib, 2, "alpha", &aa());
+        refresh(&mut c, &lib, 2, "", &aa());
+        assert!(c.sel.contains(&zeta));
+        assert_eq!(c.sel.tracks(&c), [1]);
+
+        // Gone from the library under the search: not only hidden.
+        refresh(&mut c, &lib, 2, "alpha", &aa());
+        refresh(&mut c, &lib[..1], 3, "alpha", &aa());
+        assert!(!c.sel.contains(&zeta));
+        assert_eq!(c.sel.cursor(), None);
+    }
+
+    #[test]
+    fn group_keys_of_another_view_are_judged_when_it_is_built() {
+        let lib = two_artists();
+        let albums = Spec {
+            view: LibraryView::AlbumList,
+            ..Spec::default()
+        };
+        let mut c = Cache::default();
+        refresh(&mut c, &lib, 1, "", &aa());
+        let zeta = artist_of(&mut c, 1);
+        click_key(&mut c, &zeta, ClickMods::default());
+
+        refresh(&mut c, &lib, 1, "", &albums);
+        refresh(&mut c, &lib[..1], 2, "", &albums);
+        assert!(c.sel.contains(&zeta), "its view is not built");
+        refresh(&mut c, &lib[..1], 2, "", &aa());
+        assert!(!c.sel.contains(&zeta));
+        assert!(c.sel.is_empty());
     }
 }

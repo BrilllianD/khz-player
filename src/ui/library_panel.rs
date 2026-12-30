@@ -68,6 +68,10 @@ pub struct Cache {
     /// Tracks the view holds before the search.
     total: usize,
     groups: Vec<Group>,
+    /// The ids of `groups`.
+    ids: HashSet<String>,
+    /// Views whose group keys in `sel` were checked against the library of `generation`.
+    judged: HashSet<LibraryView>,
     /// Top-level groups, as indices into `groups`.
     top: Vec<usize>,
     /// Tracks listed outside every group (Track list), library indices.
@@ -152,6 +156,7 @@ pub fn refresh(cache: &mut Cache, library: &[Track], generation: u64, query: &st
     if cache.generation != Some(generation) {
         cache.generation = Some(generation);
         cache.hay.clear();
+        cache.judged.clear();
         let new: HashMap<&Path, usize> = library
             .iter()
             .enumerate()
@@ -190,7 +195,23 @@ pub fn refresh(cache: &mut Cache, library: &[Track], generation: u64, query: &st
     let mut groups = Vec::new();
     let mut top = Vec::new();
     flatten(&tree.nodes, 0, &mut groups, &mut top);
+    cache.ids = groups.iter().map(|g| g.id.clone()).collect();
     cache.groups = groups;
+    // A group that left the library leaves the selection. One the search hides stays, so
+    // under a search the tree of the whole library is asked.
+    if cache.judged.insert(spec.view) && cache.sel.has_groups(spec.view) {
+        if terms.is_empty() {
+            cache
+                .sel
+                .retain_groups(spec.view, |id| cache.ids.contains(id));
+        } else {
+            let all = views::members(spec.view, library, spec.plays);
+            let whole = views::build(spec.view, library, &all, &roots);
+            let mut ids = HashSet::new();
+            node_ids(&whole.nodes, &mut ids);
+            cache.sel.retain_groups(spec.view, |id| ids.contains(id));
+        }
+    }
     cache.top = top;
     cache.loose = tree.loose;
     // The tree has the view's order; `resolves` searches `keep` by halves.
@@ -223,6 +244,13 @@ impl Cache {
     ) -> Option<Act> {
         refresh(self, library, generation, query, spec);
         key(self, !query.trim().is_empty(), k)
+    }
+}
+
+fn node_ids<'a>(nodes: &'a [Node], out: &mut HashSet<&'a str>) {
+    for node in nodes {
+        out.insert(&node.id);
+        node_ids(&node.children, out);
     }
 }
 
@@ -792,9 +820,7 @@ impl Cache {
     /// or one hidden by the search, does not resolve.
     pub(crate) fn resolves(&self, k: &Key) -> bool {
         match k {
-            Key::Group(view, id) => {
-                *view == self.built_view() && self.groups.iter().any(|g| &g.id == id)
-            }
+            Key::Group(view, id) => *view == self.built_view() && self.ids.contains(id),
             Key::Track(i) => self.keep.binary_search(i).is_ok(),
         }
     }
