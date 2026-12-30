@@ -362,7 +362,8 @@ at the next start, also with the switch off. Limits:
   library, right after a start) can wait for the next full scan.
 - When the player could not see the files go (it was closed, or very many files changed at once),
   a music folder left without any audio file keeps its tracks: its drive may only be away.
-- A folder that is moved away and at once made again empty keeps its tracks until a full scan.
+- A folder that is moved away or deleted and at once made again empty keeps its tracks until a full
+  scan.
 - A full scan drops the tracks of a drive that is mounted *inside* a listed folder and is away at
   that moment, also when the player starts that scan itself. List such a drive as a folder of its
   own to keep its tracks.
