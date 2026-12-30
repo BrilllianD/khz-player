@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.8.0 — 2026-12-30
+
 - The library has four new views: Recently added, Recently played, Most played (200 tracks each
   at most) and Never played. A track counts as played once half of it, at most 4 minutes, was
   heard; counting starts with this version.
