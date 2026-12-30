@@ -307,6 +307,7 @@ unchecked, only the audio is downloaded, in the site's own codec (no transcode).
 | `~/.config/khz-player/eq_presets.toml` | Your equalizer presets |
 | `~/.local/share/khz-player/library.db` | Library, playlists, per-track AUTO presets, play counts, measured loudness |
 | `~/.cache/khz-player/art` | Embedded cover cache (Settings > Library > Clear cover cache) |
+| `~/.local/state/khz-player/khz-player.log` | Messages of the player; above 1 MiB it is moved to `khz-player.log.old` at the next start |
 
 Changing tags writes a copy beside the music file and puts it in the file's place. If the player
 is killed during a write, a hidden copy `.khz-tag-*.tmp` can be left beside the file; delete it
@@ -325,7 +326,8 @@ Going back works only with such a copy. Close the player, move `library.db`, `li
 and `library.db-shm` to another folder, put the copies in their place, and then start the older
 version. What changed since the update is not in the copy.
 
-The three directories follow `XDG_CONFIG_HOME`, `XDG_DATA_HOME` and `XDG_CACHE_HOME` when set.
+The directories follow `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_CACHE_HOME` and `XDG_STATE_HOME`
+when set.
 
 A pre-rename `~/.config/rmp` or `~/.local/share/rmp` is moved to the new
 location automatically on first start.
@@ -512,6 +514,9 @@ cannot be rewound over MPRIS), `C` pause/resume, `V` stop, `B` next, `Space` pla
 change khz-player's MPRIS `Rate`, which it publishes from 0.6.0 on.
 
 ## Logging
+
+Messages go to the standard output and to `~/.local/state/khz-player/khz-player.log`. For more
+detail, the lines of yt-dlp included:
 
 ```sh
 RUST_LOG=khz_player=debug khz-player

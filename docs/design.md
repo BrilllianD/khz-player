@@ -21,6 +21,7 @@ Key choices: glow over wgpu (compile time, binary size); own audio engine (symph
 
 ```
 src/
+  log_file.rs        log file in the state directory: open, trim at start-up (module of the binary)
   main.rs            tracing init, load config, spawn engine/mpris/theme-watcher, eframe::run_native
   lib.rs             library crate: every module except the entry point, so benches can reach it
   app/mod.rs         App (eframe::App): owns state, frame loop, dispatches to ui/*; `audio` and `video` are private, ui/* reaches playback only through App methods (`t_*`, `position`, `speed`)

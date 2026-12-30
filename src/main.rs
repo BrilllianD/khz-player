@@ -1,3 +1,5 @@
+mod log_file;
+
 use std::ffi::OsString;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
@@ -8,7 +10,8 @@ use khz_player::{
     App, Config, Forward, OWNER_WAIT, forward_to_running, initial_viewport, migrate_legacy_dirs,
     project_dirs, sweep_stale_jobs, temp_root,
 };
-use tracing_subscriber::EnvFilter;
+use tracing_subscriber::prelude::*;
+use tracing_subscriber::{EnvFilter, fmt};
 
 const ICON_PNG: &[u8] = include_bytes!("../assets/icons/dark/png/khz-icon-dark-256.png");
 
@@ -81,6 +84,27 @@ fn try_instance_lock(path: &Path) -> std::io::Result<Option<std::fs::File>> {
     }
 }
 
+/// Messages go to the standard output and to the log file; without the file, to the output only.
+fn init_log() {
+    let path = log_file::path();
+    let file = path.as_deref().map(log_file::open);
+    let (file, error) = match file {
+        Some(Ok(f)) => (Some(f), None),
+        Some(Err(e)) => (None, Some(e)),
+        None => (None, None),
+    };
+    tracing_subscriber::registry()
+        .with(
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("khz_player=info")),
+        )
+        .with(fmt::layer())
+        .with(file.map(|f| fmt::layer().with_ansi(false).with_writer(Arc::new(f))))
+        .init();
+    if let (Some(path), Some(e)) = (path, error) {
+        tracing::warn!("cannot open the log file {}: {e}", path.display());
+    }
+}
+
 fn main() -> eframe::Result {
     let paths = match parse_args(std::env::args_os().skip(1)) {
         Cli::Run(paths) => paths,
@@ -98,11 +122,7 @@ fn main() -> eframe::Result {
             std::process::exit(2);
         }
     };
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("khz_player=info")),
-        )
-        .init();
+    init_log();
 
     // Taken before the config, the database and the window; held until `main` returns.
     let (lock, wait) = match lock_path().map(|p| try_instance_lock(&p).map_err(|e| (p, e))) {
@@ -129,6 +149,11 @@ fn main() -> eframe::Result {
     if lock.is_some() {
         // The instance lock proves no other instance owns these dirs.
         sweep_stale_jobs(&temp_root());
+        if let Some(log) = log_file::path()
+            && let Err(e) = log_file::trim(&log, log_file::MAX_LEN)
+        {
+            tracing::warn!("cannot trim {}: {e}", log.display());
+        }
     }
     migrate_legacy_dirs();
     let (cfg, cfg_error) = Config::load();

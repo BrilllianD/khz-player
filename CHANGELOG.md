@@ -5,6 +5,8 @@
 - Downloads work behind a proxy when the player is started from a launcher: without proxy
   variables in its environment, it gives yt-dlp the HTTP proxy of the GNOME settings
   (`org.gnome.system.proxy`, mode "manual"). A proxy in the yt-dlp config still wins.
+- Messages, the cause of a failed download among them, are also written to
+  `~/.local/state/khz-player/khz-player.log`.
 
 ## 0.9.0 — 2026-12-30
 
