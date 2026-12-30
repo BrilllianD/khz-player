@@ -640,15 +640,7 @@ const WRITTEN: &[&str] = &[
 /// Ogg file passes: finding one reads the whole file, which `write` does.
 pub fn supported(path: &Path) -> Result<(), TagWriteError> {
     let real = std::fs::canonicalize(path).map_err(failed(Step::Open))?;
-    file_type(&real)?;
-    // `file_type` takes the extension's word for content that has no known start.
-    let start = File::open(&real).map_err(failed(Step::Open))?;
-    let named = Probe::new(io::BufReader::new(start))
-        .options(tags::parse_opts())
-        .guess_file_type()
-        .map_err(failed(Step::Open))?
-        .file_type();
-    named.map(drop).ok_or(TagWriteError::Unsupported)
+    file_type(&real).map(drop)
 }
 
 /// The type of a file that may be written: what its extension says, if its content agrees.
@@ -660,9 +652,13 @@ fn file_type(real: &Path) -> Result<FileType, TagWriteError> {
     let kind = FileType::from_path(real)
         .filter(|_| written)
         .ok_or(TagWriteError::Unsupported)?;
-    let content = Probe::open(real)
-        .and_then(|p| Ok(p.options(tags::parse_opts()).guess_file_type()?.file_type()))
-        .map_err(|e| TagWriteError::Format(e.to_string()))?;
+    // Not `Probe::open`: it takes the extension's word for content that has no known start.
+    let start = File::open(real).map_err(failed(Step::Open))?;
+    let content = Probe::new(io::BufReader::new(start))
+        .options(tags::parse_opts())
+        .guess_file_type()
+        .map_err(failed(Step::Open))?
+        .file_type();
     if content != Some(kind) || tags::has_video(real) {
         return Err(TagWriteError::Unsupported);
     }
@@ -871,6 +867,7 @@ fn date_frame(date: Timestamp) -> Frame<'static> {
     ))
 }
 
+/// As `edit_vorbis`, removes with `retain`: `Id3v2Tag::remove` swaps the frames that stay.
 fn edit_id3(tag: &mut Id3v2Tag, edit: &TagEdit) -> Result<(), TagWriteError> {
     let text = |id, value: String| {
         Frame::Text(TextInformationFrame::new(
@@ -884,7 +881,7 @@ fn edit_id3(tag: &mut Id3v2Tag, edit: &TagEdit) -> Result<(), TagWriteError> {
             continue;
         }
         let id = field.names(FileType::Mpeg)[0];
-        tag.remove(&frame_id(id)).for_each(drop);
+        tag.retain(|frame| frame.id() != &frame_id(id));
         if field == Field::AlbumArtist {
             tag.retain(|frame| {
                 !matches!(frame, Frame::UserText(t)
@@ -899,7 +896,7 @@ fn edit_id3(tag: &mut Id3v2Tag, edit: &TagEdit) -> Result<(), TagWriteError> {
     }
     if !edit.year.is_keep() {
         for id in ["TYER", "TDAT", "TIME", "TDRC"] {
-            tag.remove(&frame_id(id)).for_each(drop);
+            tag.retain(|frame| frame.id() != &frame_id(id));
         }
         if let Some(&year) = edit.year.set() {
             // `set_date` inserts a text frame, which the 2.3 writer drops.
@@ -911,7 +908,7 @@ fn edit_id3(tag: &mut Id3v2Tag, edit: &TagEdit) -> Result<(), TagWriteError> {
     }
     if !edit.track_no.is_keep() {
         let old = tag.get_text(&frame_id("TRCK")).map(str::to_string);
-        tag.remove(&frame_id("TRCK")).for_each(drop);
+        tag.retain(|frame| frame.id() != &frame_id("TRCK"));
         if let Some(n) = edit.track_no.set() {
             let rest = old.as_deref().map_or("", after_number);
             tag.insert(text("TRCK", format!("{n}{rest}")));
@@ -920,13 +917,44 @@ fn edit_id3(tag: &mut Id3v2Tag, edit: &TagEdit) -> Result<(), TagWriteError> {
     Ok(())
 }
 
-fn edit_vorbis(comments: &mut VorbisComments, edit: &TagEdit) {
-    let mut put = |field: Field, value: Option<String>| {
-        for name in field.names(FileType::Vorbis) {
+/// Removes the comments of `names` and leaves the others in their order, which
+/// `VorbisComments::remove` does not: it swaps them.
+fn remove_comments(comments: &mut VorbisComments, names: &[&str]) {
+    let named = |key: &str| names.iter().any(|n| n.eq_ignore_ascii_case(key));
+    if !comments.items().any(|(k, _)| named(k)) {
+        return;
+    }
+    // A key that the reader took and `push` would drop: then the list cannot be built anew,
+    // and the check refuses the file if `remove` changes an order that counts.
+    let pushable =
+        |k: &str| !k.is_empty() && k.bytes().all(|b| (0x20..=0x7d).contains(&b) && b != b'=');
+    if !comments.items().all(|(k, _)| pushable(k)) {
+        for name in names {
             comments.remove(name).for_each(drop);
         }
-        if let Some(value) = value {
-            comments.push(field.names(FileType::Vorbis)[0].to_string(), value);
+        return;
+    }
+    let items: Vec<(String, String)> = comments.take_items().collect();
+    for (key, value) in items.into_iter().filter(|(k, _)| !named(k)) {
+        comments.push(key, value);
+    }
+}
+
+fn edit_vorbis(comments: &mut VorbisComments, edit: &TagEdit) {
+    // What follows the old track number, read before the edits borrow the list.
+    let rest = comments
+        .get("TRACKNUMBER")
+        .or_else(|| comments.get("TRACKNUM"))
+        .map_or_else(String::new, |v| after_number(v).to_string());
+    let mut put = |field: Field, value: Option<String>| {
+        let names = field.names(FileType::Vorbis);
+        match value {
+            // `insert` removes the comments of its key in order, whatever the other keys are.
+            Some(value) => {
+                remove_comments(comments, &names[1..]);
+                comments.insert(names[0].to_string(), value);
+            }
+            None => remove_comments(comments, names),
         }
     };
     for (field, change) in edit.texts() {
@@ -938,19 +966,12 @@ fn edit_vorbis(comments: &mut VorbisComments, edit: &TagEdit) {
         put(Field::Year, edit.year.set().map(u32::to_string));
     }
     if !edit.track_no.is_keep() {
-        let rest = comments
-            .get("TRACKNUMBER")
-            .or_else(|| comments.get("TRACKNUM"))
-            .map_or_else(String::new, |v| after_number(v).to_string());
-        for name in Field::Track.names(FileType::Vorbis) {
-            comments.remove(name).for_each(drop);
-        }
-        if let Some(n) = edit.track_no.set() {
-            comments.push("TRACKNUMBER".to_string(), format!("{n}{rest}"));
-        }
+        let value = edit.track_no.set().map(|n| format!("{n}{rest}"));
+        put(Field::Track, value);
     }
 }
 
+/// As `edit_id3`: `Ilst::remove` swaps the atoms that stay, and `set_track` calls it.
 fn edit_ilst(list: &mut Ilst, edit: &TagEdit) -> Result<(), TagWriteError> {
     let mut put = |field: Field, value: Option<String>| {
         let name = field.names(FileType::Mp4)[0];
@@ -959,9 +980,9 @@ fn edit_ilst(list: &mut Ilst, edit: &TagEdit) -> Result<(), TagWriteError> {
             *byte = c as u8;
         }
         let ident = AtomIdent::Fourcc(four);
-        list.remove(&ident).for_each(drop);
+        list.retain(|atom| atom.ident() != &ident);
         if field == Field::Genre {
-            list.remove(&AtomIdent::Fourcc(*b"gnre")).for_each(drop);
+            list.retain(|atom| atom.ident() != &AtomIdent::Fourcc(*b"gnre"));
         }
         if let Some(value) = value {
             list.insert(Atom::new(ident, AtomData::UTF8(value)));
@@ -975,12 +996,20 @@ fn edit_ilst(list: &mut Ilst, edit: &TagEdit) -> Result<(), TagWriteError> {
     if !edit.year.is_keep() {
         put(Field::Year, edit.year.set().map(u32::to_string));
     }
-    match edit.track_no {
-        Change::Keep => {}
-        Change::Clear => list.remove_track(),
-        Change::Set(n) => {
+    if !edit.track_no.is_keep() {
+        let trkn = AtomIdent::Fourcc(*b"trkn");
+        // The number is set in a list of its own, which keeps the total of the old atom.
+        let mut number = Ilst::default();
+        if let Some(&n) = edit.track_no.set() {
             u16::try_from(n).map_err(format_error)?;
-            list.set_track(n);
+            if let Some(old) = list.get(&trkn) {
+                number.insert(old.clone());
+            }
+            number.set_track(n);
+        }
+        list.retain(|atom| atom.ident() != &trkn);
+        for atom in number {
+            list.insert(atom);
         }
     }
     Ok(())
@@ -1161,7 +1190,8 @@ fn expected_value(
     })
 }
 
-/// The items of the tag: the unedited ones as they were, the edited ones once, as asked.
+/// The items of the tag: the unedited ones as they were and, of one key, in their order; the
+/// edited ones once, as asked.
 fn same_items(
     old: &raw::Listing,
     new: &raw::Listing,
@@ -1184,7 +1214,8 @@ fn same_items(
             })
             .cloned()
             .collect();
-        items.sort();
+        // Stable: entries that share key and status stay as the file has them.
+        items.sort_by(|a, b| (&a.key, a.status).cmp(&(&b.key, b.status)));
         items
     };
     let mut was = others(old);
@@ -1198,12 +1229,15 @@ fn same_items(
     if !was.iter().any(|i| i.key == "meta:hdlr") {
         is.retain(|i| i.key != "meta:hdlr");
     }
+    // `was` is found in `is` in its order; what stays in `is` is new.
+    let mut from = 0;
     for item in &was {
-        match is.binary_search(item) {
-            Ok(i) => {
-                is.remove(i);
+        match is[from..].iter().position(|i| i == item) {
+            Some(i) => {
+                from += i;
+                is.remove(from);
             }
-            Err(_) => return Err(differs(format!("item {} is lost or changed", item.key))),
+            None => return Err(differs(format!("item {} is lost or changed", item.key))),
         }
     }
     // A new tag has more: what the shown tag held.

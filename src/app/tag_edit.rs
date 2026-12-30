@@ -278,7 +278,7 @@ impl App {
             .collect();
         // Older reads that wait must not bring the old tags back.
         for (track, _) in &fresh {
-            if let Some(pending) = self.dl.pending.iter_mut().find(|t| t.path == track.path) {
+            for pending in self.dl.pending.iter_mut().filter(|t| t.path == track.path) {
                 *pending = track.clone();
             }
             if self.add_job.is_some() {

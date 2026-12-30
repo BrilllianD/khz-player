@@ -5,7 +5,7 @@ use super::{Confirm, JumpState, Prompt};
 use crate::library::Track;
 use crate::playlist::Move;
 use crate::shortcuts::Action;
-use crate::ui::info_dialog::InfoEdit;
+use crate::ui::info_dialog::{InfoEdit, InfoFile};
 use crate::ui::settings::Section;
 
 /// The open state of every modal. Opened only by the `App` openers; the UI closes one by
@@ -22,6 +22,8 @@ pub struct Modals {
     pub info: Option<Track>,
     /// The fields of that dialog, while they are open.
     pub info_edit: Option<InfoEdit>,
+    /// What the file of that dialog tells, once read; asked anew at each opening.
+    pub(crate) info_file: Option<InfoFile>,
     /// The settings dialog.
     pub settings_open: bool,
     /// The section Settings shows when it is painted next; `None` keeps the last one.
@@ -45,6 +47,7 @@ impl Modals {
             info,
             // `info` gates it: there are no fields without the dialog.
             info_edit: _,
+            info_file: _,
             settings_open,
             settings_section: _,
             jobs_open,

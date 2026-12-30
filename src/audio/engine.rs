@@ -6411,8 +6411,15 @@ mod tests {
                     2,
                 ))))
                 .unwrap();
-                // The open of the next file has its time before the write.
-                std::thread::sleep(Duration::from_millis(100));
+                // Written only once the next file is open: no handle but the engine's is on it.
+                let real = std::fs::canonicalize(&next).unwrap();
+                wait_until(
+                    || {
+                        let mut open = std::fs::read_dir("/proc/self/fd").unwrap().flatten();
+                        open.any(|fd| std::fs::read_link(fd.path()).is_ok_and(|p| p == real))
+                    },
+                    5,
+                );
             } else {
                 wait_until(|| t.pos() > Duration::from_millis(200), 5);
             }

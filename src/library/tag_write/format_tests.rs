@@ -326,6 +326,163 @@ fn list_of(bytes: &[u8], dir: &Path, ext: &str) -> Vec<Item> {
     list(&put(dir, &format!("list.{ext}"), bytes)).items
 }
 
+/// The values of the comments `key`, in the order of the file.
+fn values_of(path: &Path, key: &str) -> Vec<String> {
+    let items = list(path).items.into_iter().filter(|i| i.key == key);
+    items.map(|i| String::from_utf8(i.value).unwrap()).collect()
+}
+
+/// A FLAC, Ogg Vorbis or Opus file with exactly these comments, in their order.
+fn commented(test: &str, ext: &str, comments: &[(&str, &str)]) -> Option<Vec<u8>> {
+    use lofty::config::WriteOptions;
+    use lofty::ogg::{OpusFile, VorbisFile};
+
+    if ext == "flac" {
+        let lines: Vec<String> = comments.iter().map(|(k, v)| format!("{k}={v}")).collect();
+        let lines: Vec<&[u8]> = lines.iter().map(String::as_bytes).collect();
+        return Some(flac(&sound(test, ext)?, b"v", Some(&lines), &[]));
+    }
+    let dir = crate::config::test_dir(&format!("tag-commented-{test}-{ext}"));
+    let path = put(&dir, &format!("a.{ext}"), &sound_tagged(test, ext, &[])?);
+    let mut reader = std::fs::File::open(&path).unwrap();
+    macro_rules! set {
+        ($kind:ty) => {{
+            let mut file = <$kind>::read_from(&mut reader, ParseOptions::default()).unwrap();
+            let tag = file.vorbis_comments_mut();
+            tag.take_items().for_each(drop);
+            for (key, value) in comments {
+                tag.push(key.to_string(), value.to_string());
+            }
+            file.save_to_path(&path, WriteOptions::default()).unwrap();
+        }};
+    }
+    match ext {
+        "opus" => set!(OpusFile),
+        _ => set!(VorbisFile),
+    }
+    Some(std::fs::read(path).unwrap())
+}
+
+#[test]
+fn comments_that_are_not_edited_keep_their_order() {
+    let dir = crate::config::test_dir("tag-write-order");
+    for ext in ["flac", "ogg", "opus"] {
+        let artists = [("TITLE", "Old"), ("ARTIST", "One"), ("ARTIST", "Two")];
+        // Removing the title of this one swaps the two composers, and no error tells it.
+        let composers = [("COMPOSER", "One"), ("COMPOSER", "Two"), ("TITLE", "Old")];
+        for (name, comments, key) in [
+            ("artists", artists, "ARTIST"),
+            ("composers", composers, "COMPOSER"),
+        ] {
+            let Some(bytes) = commented("order", ext, &comments) else {
+                return;
+            };
+            let path = put(&dir, &format!("{name}.{ext}"), &bytes);
+            assert_eq!(values_of(&path, key), ["One", "Two"], "{ext} {name}");
+            for new in ["First", "Second", "Third"] {
+                write(&path, &title(new)).unwrap_or_else(|e| panic!("{ext} {name} {new}: {e}"));
+                assert_eq!(values_of(&path, key), ["One", "Two"], "{ext} {name} {new}");
+                assert_eq!(values_of(&path, "TITLE"), [new], "{ext} {name}");
+            }
+        }
+    }
+}
+
+#[test]
+fn entries_of_one_key_that_change_places_are_refused() {
+    let listing = |values: &[&str], tagged| Listing {
+        items: values
+            .iter()
+            .map(|v| Item {
+                key: "COMPOSER".into(),
+                value: v.as_bytes().to_vec(),
+                status: 0,
+            })
+            .collect(),
+        tagged,
+        ..Default::default()
+    };
+    let edit = TagEdit::default();
+    let same = |new: &[&str], tagged| {
+        let old = listing(&["One", "Two"], tagged);
+        same_items(&old, &listing(new, tagged), None, FileType::Flac, &edit)
+    };
+    same(&["One", "Two"], true).unwrap();
+    for new in [&["Two", "One"][..], &["One"], &["One", "Two", "Three"]] {
+        assert!(same(new, true).is_err(), "{new:?}");
+    }
+    // A new tag may hold more, around what was there.
+    same(&["Zero", "One", "Three", "Two"], false).unwrap();
+    assert!(same(&["Two", "Zero", "One"], false).is_err());
+}
+
+/// Entries that repeat under one key, in every format that has them, stay in their order and
+/// the file is not refused.
+#[test]
+fn repeated_entries_of_every_format_are_written() {
+    let dir = crate::config::test_dir("tag-write-repeated");
+    let texts = |id: &str, values: [&[u8]; 2]| values.map(|v| frame(3, id, v));
+    for &ext in WRITTEN {
+        let bytes = match ext {
+            "m4a" | "mp4" => {
+                let Some(bare) = sound_tagged("repeated", ext, &[("title", "Old")]) else {
+                    return;
+                };
+                let two: [(u32, u32, &[u8]); 2] = [(1, 0, b"Two"), (1, 0, b"One")];
+                let mut items = ilst_item(b"\xa9wrt", &two);
+                items.extend(ilst_item(
+                    b"covr",
+                    &[(14, 0, PNG), (13, 0, b"\xff\xd8\xff\xe0j")],
+                ));
+                with_items(&bare, &items)
+            }
+            "flac" => {
+                let Some(bare) = sound("repeated", ext) else {
+                    return;
+                };
+                flac(
+                    &bare,
+                    b"v",
+                    Some(&[b"ARTIST=Two", b"TITLE=Old", b"ARTIST=One"]),
+                    &[
+                        (6, flac_picture(4, "image/png", "back", 1, PNG)),
+                        (6, flac_picture(3, "image/png", "front", 1, PNG)),
+                    ],
+                )
+            }
+            "ogg" | "opus" => {
+                let comments = [("ARTIST", "Two"), ("TITLE", "Old"), ("ARTIST", "One")];
+                let Some(bytes) = commented("repeated", ext, &comments) else {
+                    return;
+                };
+                bytes
+            }
+            _ => {
+                let Some(bare) = sound("repeated", ext) else {
+                    return;
+                };
+                // The title is behind the frames that repeat.
+                let mut frames = Vec::new();
+                frames.push(frame(3, "APIC", &apic(4, "back", "image/png", PNG)));
+                frames.push(frame(3, "APIC", &apic(3, "front", "image/png", PNG)));
+                frames.extend(texts("TXXX", [b"\0Zed\0z", b"\0Abc\0a"]));
+                frames.extend(texts("COMM", [b"\0rus\0two", b"\0eng\0one"]));
+                frames.push(frame(3, "TIT2", &latin("Old")));
+                let tag = id3(3, &frames);
+                match ext {
+                    "wav" => with_chunk(&bare, b"id3 ", &tag),
+                    "aif" | "aiff" | "aifc" => with_chunk(&bare, b"ID3 ", &tag),
+                    _ => [tag, bare].concat(),
+                }
+            }
+        };
+        let path = put(&dir, &format!("a.{ext}"), &bytes);
+        for new in ["First", "Second"] {
+            write(&path, &title(new)).unwrap_or_else(|e| panic!("{ext} {new}: {e}"));
+        }
+    }
+}
+
 #[test]
 fn a_link_is_followed_and_its_path_is_returned() {
     let dir = crate::config::test_dir("tag-write-link");
@@ -371,7 +528,8 @@ fn what_is_not_written_is_refused_before_the_copy() {
         "admit-video.mp4",
     )
     .unwrap();
-    let cases: [(&str, Vec<u8>); 6] = [
+    let cases: [(&str, Vec<u8>); 7] = [
+        ("text.mp3", b"just some words, no sound\n".to_vec()),
         ("a.txt", mp3.clone()),
         ("a.webm", mp3.clone()),
         ("flac.oga", std::fs::read(oga).unwrap()),

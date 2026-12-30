@@ -324,6 +324,8 @@ fn a_pending_upsert_cannot_bring_the_old_tags_back() {
     let old = l.app.library[0].clone();
     let release = hold(&mut l.app);
     l.app.write_tags(l.files.clone(), title("New"));
+    // The same file downloaded twice.
+    l.app.dl.pending.push(old.clone());
     l.app.dl.pending.push(old);
     release.send(()).unwrap();
     finish(&mut l.app);

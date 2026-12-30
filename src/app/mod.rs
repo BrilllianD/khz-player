@@ -1078,6 +1078,7 @@ impl App {
         let p = t.path.clone();
         self.ui.modals.info = Some(t);
         self.ui.modals.info_edit = None;
+        self.ui.modals.info_file = None;
         self.request_cover(events::CoverSlot::Info, p);
     }
 

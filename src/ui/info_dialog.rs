@@ -23,6 +23,9 @@ const FIELDS: [&str; 7] = [
 
 const CANNOT_FIND: &str = "The file cannot be found";
 
+/// The source address of the file, and why its tags cannot be written.
+pub(crate) type InfoFile = (Option<String>, Option<String>);
+
 /// The fields of the dialog, while they are open.
 #[derive(Debug, Default)]
 pub struct InfoEdit {
@@ -155,20 +158,11 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         return;
     };
     let path = t.path.clone();
-    let src_id = Id::new("info-source");
-    // What the file tells: the source, and why its tags cannot be written.
-    type FromFile = (PathBuf, Option<String>, Option<String>);
-    let cached = ctx.data(|d| d.get_temp::<FromFile>(src_id));
-    let (source, refusal) = match cached {
-        Some((p, source, refusal)) if p == path => (source, refusal),
-        _ => {
-            let source = tags::source_url(&path);
-            let refusal = tag_write::supported(&path).err().map(|e| e.to_string());
-            let found: FromFile = (path.clone(), source.clone(), refusal.clone());
-            ctx.data_mut(|d| d.insert_temp(src_id, found));
-            (source, refusal)
-        }
-    };
+    let (source, refusal) = app.ui.modals.info_file.get_or_insert_with(|| {
+        let refusal = tag_write::supported(&path).err().map(|e| e.to_string());
+        (tags::source_url(&path), refusal)
+    });
+    let (source, refusal) = (source.clone(), refusal.clone());
     let mut rows = rows(t, source.as_deref());
     app.ui.info_cover.sync(ctx, app.ui.info_art.as_deref());
     let theme = app.theme.clone();
@@ -201,6 +195,8 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
             None => missing.then(|| (CANNOT_FIND.to_string(), true)),
         };
         // The message takes its lines from the body, so that the buttons stay in the window.
+        // A long one scrolls in a part of the room.
+        let limit = room.y / 2.0;
         let taken = message(&edit).map_or(0.0, |(text, _)| {
             let galley = WidgetText::from(text).into_galley(
                 ui,
@@ -208,7 +204,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 ui.available_width(),
                 TextStyle::Body,
             );
-            galley.size().y + ui.spacing().item_spacing.y
+            galley.size().y.min(limit) + ui.spacing().item_spacing.y
         });
         let height = room.y - taken;
         let area = egui::ScrollArea::vertical()
@@ -250,7 +246,14 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         });
         if let Some((text, failure)) = message(&edit) {
             let color = if failure { theme.warn } else { theme.text_dim };
-            ui.add(egui::Label::new(RichText::new(text).color(color)).wrap());
+            egui::ScrollArea::vertical()
+                .id_salt("info-message")
+                .auto_shrink([false, true])
+                .max_height(limit)
+                .min_scrolled_height(limit)
+                .show(ui, |ui| {
+                    ui.add(egui::Label::new(RichText::new(text).color(color)).wrap());
+                });
         }
         ui.horizontal(|ui| {
             if let Some(e) = &edit {
@@ -339,7 +342,6 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     if close {
         app.close_info();
         ctx.data_mut(|d| {
-            d.remove::<FromFile>(src_id);
             d.remove::<PathBuf>(copied_id);
             d.remove::<PathBuf>(missing_id);
         });
@@ -698,6 +700,8 @@ mod tests {
 
     /// The dialog over one WAV of its own, driven as `App` drives it: the job, the keys, the UI.
     struct Rig {
+        /// The window.
+        size: egui::Vec2,
         app: App,
         ctx: egui::Context,
         root: PathBuf,
@@ -738,6 +742,7 @@ mod tests {
             app.theme.apply(&ctx);
             app.open_info(track);
             let mut rig = Self {
+                size: SIZE,
                 app,
                 ctx,
                 root,
@@ -751,7 +756,7 @@ mod tests {
         /// One frame; the texts it painted.
         fn frame(&mut self, events: Vec<Event>) -> Vec<(String, Rect)> {
             let input = egui::RawInput {
-                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, SIZE)),
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, self.size)),
                 events,
                 ..Default::default()
             };
@@ -1080,6 +1085,39 @@ mod tests {
     }
 
     #[test]
+    fn a_long_error_keeps_the_buttons_in_the_smallest_window() {
+        let mut rig = Rig::new("long-error");
+        rig.click("Edit");
+        rig.size = vec2(crate::ui::MAIN_W, crate::ui::MAIN_H);
+        let edit = rig.app.ui.modals.info_edit.as_mut().unwrap();
+        edit.error = Some("the check of the copy failed: ".repeat(40));
+        rig.settle();
+        let found = rig.settle();
+        let window = Rect::from_min_size(Pos2::ZERO, rig.size);
+        for button in ["File info", "Save", "Cancel"] {
+            let rect = found.iter().find(|(t, _)| t == button);
+            let rect = rect.unwrap_or_else(|| panic!("no {button}: {found:?}")).1;
+            assert!(window.contains_rect(rect), "{button}: {rect:?}");
+        }
+        rig.click("Cancel");
+        assert!(rig.app.ui.modals.info_edit.is_none() && rig.open());
+    }
+
+    #[test]
+    fn what_the_file_tells_is_asked_at_each_opening() {
+        let mut rig = Rig::new("asked-anew");
+        let path = rig.root.join("b.wav");
+        std::fs::write(&path, b"not audio").unwrap();
+        rig.app.open_info(Track::from_path(path.clone()));
+        rig.click("Edit");
+        assert!(rig.app.ui.modals.info_edit.is_none(), "not a sound file");
+        std::fs::copy(&rig.file, &path).unwrap();
+        rig.app.open_info(Track::from_path(path));
+        rig.click("Edit");
+        assert_eq!(rig.edit().text[0], "Title one");
+    }
+
+    #[test]
     fn opening_the_dialog_again_drops_the_fields() {
         let mut rig = Rig::new("reopen");
         rig.click("Edit");
@@ -1165,8 +1203,10 @@ mod tests {
                     "GENRE",
                 ],
             };
+            // `None` only without ffmpeg.
             let Some(before) = rich_full("info-alone", ext) else {
-                return;
+                eprintln!("skip: no {ext} fixture");
+                continue;
             };
             for (name, typed, edit) in &cases {
                 let what = format!("{ext} {name}");
@@ -1194,7 +1234,6 @@ mod tests {
                 let others = |items: &[String]| {
                     let mut others: Vec<String> = items.to_vec();
                     others.retain(|i| !i.starts_with(&own));
-                    others.sort();
                     others
                 };
                 assert!(was.iter().any(|i| i.starts_with(&own)), "{what}: {was:?}");

@@ -71,6 +71,14 @@ fn pushed(test: &str, ext: &str, bytes: &[u8]) -> Vec<u8> {
         ($kind:ty) => {{
             let mut file = <$kind>::read_from(&mut reader, ParseOptions::default()).unwrap();
             let comments = file.vorbis_comments_mut();
+            // One artist before the title, the other behind it.
+            let items: Vec<(String, String)> = comments.take_items().collect();
+            let (first, rest): (Vec<_>, Vec<_>) = items
+                .into_iter()
+                .partition(|(k, _)| k.eq_ignore_ascii_case("ARTIST"));
+            for (key, value) in first.into_iter().chain(rest) {
+                comments.push(key, value);
+            }
             comments.push("ARTIST".to_string(), "Two".to_string());
             comments.push("MY KEY".to_string(), "x".to_string());
             file.save_to_path(&path, WriteOptions::default()).unwrap();
@@ -142,6 +150,8 @@ fn fixture(test: &str, ext: &str, full: bool) -> Option<Vec<u8>> {
                 b"MY KEY=x",
             ];
             if full {
+                // One artist before the title, the other behind it.
+                comments.swap(0, 1);
                 comments.insert(2, b"ARTIST=Two");
             }
             flac(&sound(test, ext)?, b"v", Some(&comments), &[(6, picture)])
@@ -233,14 +243,15 @@ fn pictures_and_fields(path: &Path, edit: &TagEdit) -> (Vec<Vec<u8>>, Vec<String
 }
 
 /// The items of the tag that is edited, as the raw list shows them: each starts with its key and
-/// a space.
+/// a space. They are sorted by key and status; entries that share both stay as the file has them.
 pub(crate) fn raw_items(path: &Path) -> Vec<String> {
     let kind = FileType::from_path(path).unwrap();
     let mut file = fs::File::open(path).unwrap();
     let listing = raw::list(&mut file, kind).unwrap_or_else(|e| panic!("{path:?}: {e}"));
-    assert!(!listing.items.is_empty(), "{path:?}: no items");
-    listing
-        .items
+    let mut items = listing.items;
+    assert!(!items.is_empty(), "{path:?}: no items");
+    items.sort_by(|a, b| (&a.key, a.status).cmp(&(&b.key, b.status)));
+    items
         .iter()
         .map(|i| format!("{} {} {}", i.key, i.status, i.value.escape_ascii()))
         .collect()
