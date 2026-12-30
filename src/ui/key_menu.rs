@@ -986,6 +986,44 @@ mod tests {
     }
 
     #[test]
+    fn edit_tags_is_offered_for_a_group_and_for_several_rows() {
+        let files = |names: &[&str]| -> Vec<PathBuf> {
+            names
+                .iter()
+                .map(|n| format!("{DIR}{n}.mp3").into())
+                .collect()
+        };
+        let edit = |rig: &mut Rig| {
+            let found = rig.shift_f10();
+            assert!(has(&found, "Edit tags…"), "{found:?}");
+            rig.press(Key::End);
+            rig.press(Key::Enter);
+            let dialog = rig.app.ui.modals.tags.as_ref().expect("the window is open");
+            dialog.paths().to_vec()
+        };
+        // A group, of one selected line.
+        let mut rig = Rig::library(two_groups());
+        rig.open_all();
+        rig.click_line(4, one());
+        assert_eq!(edit(&mut rig), files(&["b1", "b2"]));
+
+        // Several rows: all of them, not only the menu's.
+        let mut rig = Rig::library(two_groups());
+        rig.open_all();
+        rig.click_line(2, one());
+        rig.click_line(6, ctrl());
+        assert_eq!(edit(&mut rig), files(&["a1", "b1"]));
+
+        // One track is edited in File info.
+        let mut rig = Rig::library(two_groups());
+        rig.open_all();
+        rig.click_line(3, one());
+        let found = rig.shift_f10();
+        assert!(has(&found, "File info"), "{found:?}");
+        assert!(!has(&found, "Edit tags…"), "{found:?}");
+    }
+
+    #[test]
     fn tree_track_menu_has_file_info() {
         let mut rig = Rig::library(two_groups());
         rig.open_all();

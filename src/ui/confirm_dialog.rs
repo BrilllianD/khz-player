@@ -66,7 +66,7 @@ fn answer(ctx: &egui::Context, theme: &Theme, title: &str, line: &str, verb: &st
 
 /// A button in the warning colour. A focused one looks like every other button, so the focus
 /// shows.
-fn warn_button(ui: &mut egui::Ui, theme: &Theme, text: &str) -> egui::Response {
+pub(super) fn warn_button(ui: &mut egui::Ui, theme: &Theme, text: &str) -> egui::Response {
     let ground = theme.bg_dark;
     let fill = Theme::readable(ground.blend(theme.warn), ground, Theme::MARK_CONTRAST);
     let ink = Theme::readable(theme.bg_darker, fill, Theme::TEXT_CONTRAST);

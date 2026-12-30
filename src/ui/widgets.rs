@@ -102,6 +102,37 @@ pub(super) fn scroll_body<R>(
     area: egui::ScrollArea,
     add: impl FnOnce(&mut Ui) -> R,
 ) -> egui::scroll_area::ScrollAreaOutput<R> {
+    with_bar(ui, theme, |ui, content| {
+        area.show(ui, |ui| {
+            ui.set_style(content);
+            add(ui)
+        })
+    })
+}
+
+/// `scroll_body` for `rows` rows of `height` points, of which only the visible ones are added.
+pub(super) fn scroll_rows<R>(
+    ui: &mut Ui,
+    theme: &Theme,
+    area: egui::ScrollArea,
+    height: f32,
+    rows: usize,
+    add: impl FnOnce(&mut Ui, std::ops::Range<usize>) -> R,
+) -> egui::scroll_area::ScrollAreaOutput<R> {
+    with_bar(ui, theme, |ui, content| {
+        area.show_rows(ui, height, rows, |ui, range| {
+            ui.set_style(content);
+            add(ui, range)
+        })
+    })
+}
+
+/// Runs `show` with the style of a visible scroll bar, and gives it the style `ui` had.
+fn with_bar<T>(
+    ui: &mut Ui,
+    theme: &Theme,
+    show: impl FnOnce(&mut Ui, std::sync::Arc<egui::Style>) -> T,
+) -> T {
     let kept = ui.style().clone();
     ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
     let widgets = &mut ui.visuals_mut().widgets;
@@ -113,11 +144,7 @@ pub(super) fn scroll_body<R>(
     ] {
         state.bg_fill = theme.control;
     }
-    let content = kept.clone();
-    let out = area.show(ui, |ui| {
-        ui.set_style(content);
-        add(ui)
-    });
+    let out = show(ui, kept.clone());
     ui.set_style(kept);
     out
 }

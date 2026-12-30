@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- "Edit tags…", in the menu of several selected library rows or of a group, changes the artist,
+  album, album artist, year and genre of all those files at once. Only the ticked fields are
+  written, after a confirmation; a ticked empty field is removed from the files. The report names
+  every file that could not be changed, with its reason. There is no undo.
 - The selection in the library survives a reload of the library, for example after a scan found
   changes: the selected tracks that are still there stay selected.
 - "Edit" in File info changes the title, artist, album, album artist, track, year and genre of

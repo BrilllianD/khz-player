@@ -46,7 +46,7 @@ pub use downloads::{DownloadRow, DownloadState};
 pub(crate) use persist::TOO_SMALL;
 use persist::should_save;
 use playlists::{AddJob, AddRequest, AddTarget, DeadCheck, Removal};
-pub use tag_edit::TagReport;
+pub use tag_edit::{TagReport, TagRunId};
 // Nothing names `Modals` through `app` yet; yman 208 puts it next to `UiState` for the UI.
 #[expect(unused_imports)]
 pub use ui_state::Modals;
@@ -1077,7 +1077,7 @@ impl App {
         self.ui.info_art = None;
         let p = t.path.clone();
         self.ui.modals.info = Some(t);
-        self.ui.modals.info_edit = None;
+        self.drop_info_edit();
         self.ui.modals.info_file = None;
         self.request_cover(events::CoverSlot::Info, p);
     }
@@ -1085,9 +1085,17 @@ impl App {
     /// Closes the info dialog; a pending cover answer for it is dropped.
     pub fn close_info(&mut self) {
         self.ui.modals.info = None;
-        self.ui.modals.info_edit = None;
+        self.drop_info_edit();
         self.ui.info_art = None;
         self.cover_gens.bump(events::CoverSlot::Info);
+    }
+
+    /// Closes the fields of File info; a save that still runs keeps no report for them.
+    fn drop_info_edit(&mut self) {
+        let edit = self.ui.modals.info_edit.take();
+        if let Some(id) = edit.and_then(|edit| edit.saving()) {
+            self.forget_tag_run(id);
+        }
     }
 
     /// Interface scale 1 with double size off; a scale the slider still holds is dropped.

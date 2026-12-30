@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 use egui::{Button, Id, Key, Modal, RichText, TextEdit, TextStyle, TextWrapMode, WidgetText, vec2};
 
-use crate::app::{App, PATH_NOT_TEXT, TagReport, path_text};
+use crate::app::{App, PATH_NOT_TEXT, TagReport, TagRunId, path_text};
 use crate::library::tag_write::{self, Change, TagEdit};
 use crate::library::{Meta, Track, format_duration, tags};
 use crate::ui::{settings, widgets};
@@ -34,8 +34,8 @@ pub struct InfoEdit {
     text: [String; 7],
     /// Why the last save did not write.
     error: Option<String>,
-    /// A save waits or runs.
-    saving: bool,
+    /// The run of the save that waits or runs.
+    saving: Option<TagRunId>,
     /// The title field still has to take the focus.
     focus: bool,
 }
@@ -61,9 +61,13 @@ impl InfoEdit {
         }
     }
 
+    pub(crate) fn saving(&self) -> Option<TagRunId> {
+        self.saving
+    }
+
     /// The line above the buttons, and whether it is a failure.
     fn message(&self) -> Option<(String, bool)> {
-        if self.saving {
+        if self.saving.is_some() {
             return Some(("Saving…".to_string(), false));
         }
         let invalid = edit_of(&self.start, &self.text).err().map(String::from);
@@ -112,15 +116,16 @@ fn not_saved(report: TagReport) -> Option<String> {
 
 /// Ends a save that has its report: closes the fields, or gives them back with the reason.
 fn finish_save(app: &mut App) {
-    if !app.ui.modals.info_edit.as_ref().is_some_and(|e| e.saving) {
+    let edit = app.ui.modals.info_edit.as_ref();
+    let Some(id) = edit.and_then(InfoEdit::saving) else {
         return;
-    }
-    let Some(report) = app.take_tag_report() else {
+    };
+    let Some(report) = app.take_tag_report(id) else {
         return;
     };
     match (not_saved(report), &mut app.ui.modals.info_edit) {
         (Some(why), Some(edit)) => {
-            edit.saving = false;
+            edit.saving = None;
             edit.error = Some(why);
         }
         _ => app.ui.modals.info_edit = None,
@@ -229,7 +234,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                             let input = TextEdit::singleline(&mut e.text[i])
                                 .desired_width(f32::INFINITY)
                                 .id(Id::new(("info-edit", i)));
-                            let resp = ui.add_enabled(!e.saving, input);
+                            let resp = ui.add_enabled(e.saving.is_none(), input);
                             if i == 0 && e.focus {
                                 resp.request_focus();
                                 e.focus = false;
@@ -257,7 +262,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         }
         ui.horizontal(|ui| {
             if let Some(e) = &edit {
-                let can = !e.saving && edit_of(&e.start, &e.text).is_ok();
+                let can = e.saving.is_none() && edit_of(&e.start, &e.text).is_ok();
                 save |= ui.add_enabled(can, Button::new("Save")).clicked();
                 cancel |= ui.button("Cancel").clicked();
                 return;
@@ -300,20 +305,17 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     }
     if let Some(e) = &mut edit {
         if cancel {
-            if e.saving {
-                app.cancel_tag_run();
+            if let Some(id) = e.saving {
+                app.cancel_tag_run(id);
                 ctx.request_repaint();
             } else {
                 edit = None;
             }
-        } else if save && !e.saving {
+        } else if save && e.saving.is_none() {
             match edit_of(&e.start, &e.text) {
                 Ok(changes) if changes.is_empty() => edit = None,
                 Ok(changes) => {
-                    // A report that nobody took is not the one of this save.
-                    app.take_tag_report();
-                    app.write_tags(vec![path.clone()], changes);
-                    e.saving = true;
+                    e.saving = app.write_tags(vec![path.clone()], changes);
                     e.error = None;
                     ctx.request_repaint();
                 }
@@ -861,7 +863,7 @@ mod tests {
                 .modals
                 .info_edit
                 .as_ref()
-                .is_some_and(|e| e.saving)
+                .is_some_and(|e| e.saving.is_some())
             {
                 assert!(start.elapsed() < Duration::from_secs(10), "the save hangs");
                 self.frame(Vec::new());
@@ -931,7 +933,7 @@ mod tests {
         rig.click("Edit");
         rig.click("Save");
         assert!(rig.app.ui.modals.info_edit.is_none() && rig.open());
-        assert_eq!(rig.app.tag_run(), None);
+        assert_eq!(rig.app.tag_runs_asked(), 0);
         assert!(rig.state() == before);
     }
 
@@ -1006,6 +1008,41 @@ mod tests {
     }
 
     #[test]
+    fn a_save_takes_no_report_but_its_own() {
+        let mut rig = Rig::new("own-report");
+        rig.click("Edit");
+        rig.type_into(0, "Typed");
+        let gone = rig.root.join("gone.wav");
+        let title = TagEdit {
+            title: Change::Set("Other".into()),
+            ..Default::default()
+        };
+        let other = rig.app.write_tags(vec![gone], title).unwrap();
+        rig.click("Save");
+        rig.wait();
+        assert!(rig.app.ui.modals.info_edit.is_none(), "an error is shown");
+        assert_eq!(tags::read(&rig.file).title.as_deref(), Some("Typed"));
+        let report = rig.app.take_tag_report(other).expect("left alone");
+        assert_eq!((report.written, report.failed.len()), (0, 1));
+    }
+
+    #[test]
+    fn a_save_whose_dialog_opens_anew_leaves_no_report() {
+        let mut rig = Rig::new("reopened");
+        rig.click("Edit");
+        rig.type_into(0, "Typed");
+        // Its events are never taken, so the write waits for it.
+        rig.app
+            .request_scan(ScanRequest::Full { force: false }, true);
+        rig.click("Save");
+        let id = rig.edit().saving.expect("a run");
+        let track = rig.app.ui.modals.info.clone().unwrap();
+        rig.app.open_info(track);
+        rig.app.cancel_tag_run(id);
+        assert_eq!(rig.app.take_tag_report(id), None);
+    }
+
+    #[test]
     fn a_save_that_waits_can_be_cancelled() {
         for by_key in [true, false] {
             let mut rig = Rig::new(&format!("waits-{by_key}"));
@@ -1016,11 +1053,13 @@ mod tests {
             rig.app
                 .request_scan(ScanRequest::Full { force: false }, true);
             rig.click("Save");
-            assert_eq!(rig.app.tag_run(), Some((0, 1)));
+            let id = rig.edit().saving.expect("a run");
+            assert_eq!(rig.app.tag_run(id), Some((0, 1)));
             assert!(rig.shows("Saving…"));
             assert!(!rig.field(0).enabled());
             rig.click("Save");
-            assert_eq!(rig.app.tag_run(), Some((0, 1)));
+            assert_eq!(rig.edit().saving, Some(id));
+            assert_eq!(rig.app.tag_run(id), Some((0, 1)));
 
             if by_key {
                 rig.key(Key::Escape, Modifiers::NONE);
@@ -1028,7 +1067,7 @@ mod tests {
                 rig.click("Cancel");
             }
             rig.wait();
-            assert_eq!(rig.app.tag_run(), None);
+            assert_eq!(rig.app.tag_run(id), None);
             assert!(rig.shows("Not saved") && rig.open());
             assert_eq!(rig.edit().text[0], "Typed");
             assert!(rig.field(0).enabled());
@@ -1048,7 +1087,7 @@ mod tests {
         let at = rig.field(5).rect.center();
         rig.click_at(at);
         rig.key(Key::Enter, Modifiers::NONE);
-        assert_eq!(rig.app.tag_run(), None);
+        assert_eq!(rig.app.tag_runs_asked(), 0);
         assert_eq!(rig.edit().text[5], "20x3");
         rig.type_into(5, "");
         rig.type_into(4, "65536");

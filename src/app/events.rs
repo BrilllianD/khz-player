@@ -3484,7 +3484,9 @@ mod tests {
         // Writes, and lets the watcher and its scan have their say.
         let write = |app: &mut App, path: &Path, edit: TagEdit| {
             let scans = app.scans_started;
-            app.write_tags(vec![path.to_path_buf()], edit);
+            let run = app
+                .write_tags(vec![path.to_path_buf()], edit)
+                .expect("a run");
             let start = Instant::now();
             let mut quiet = Instant::now();
             while app.tags_busy()
@@ -3503,7 +3505,7 @@ mod tests {
                     "no scan after the write"
                 );
             }
-            let report = app.take_tag_report().expect("a report");
+            let report = app.take_tag_report(run).expect("a report");
             assert_eq!((report.written, report.failed), (1, Vec::new()));
         };
         let reads = || -> i64 {

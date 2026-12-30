@@ -105,8 +105,10 @@ fn report(written: usize, failed: &[&Path], not_tried: usize) -> (usize, Vec<Pat
 
 #[track_caller]
 fn take_report(app: &mut App) -> (usize, Vec<PathBuf>, usize) {
-    let r = app.take_tag_report().expect("no report");
-    assert_eq!(app.take_tag_report(), None);
+    assert_eq!(app.tags.reports.len(), 1, "one report waits");
+    let id = *app.tags.reports.keys().next().unwrap();
+    let r = app.take_tag_report(id).expect("no report");
+    assert_eq!(app.take_tag_report(id), None);
     let failed = r.failed.into_iter().map(|(p, _)| p).collect();
     (r.written, failed, r.not_tried)
 }
@@ -114,11 +116,11 @@ fn take_report(app: &mut App) -> (usize, Vec<PathBuf>, usize) {
 #[test]
 fn an_empty_list_or_edit_starts_nothing() {
     let mut l = lib("empty", &["a.wav"]);
-    l.app.write_tags(Vec::new(), title("New"));
-    l.app.write_tags(l.files.clone(), TagEdit::default());
-    assert_eq!(l.app.tag_run(), None);
+    assert_eq!(l.app.write_tags(Vec::new(), title("New")), None);
+    let none = l.app.write_tags(l.files.clone(), TagEdit::default());
+    assert_eq!(none, None);
     assert!(!l.app.tags_busy());
-    assert_eq!(l.app.take_tag_report(), None);
+    assert!(l.app.tags.reports.is_empty());
 }
 
 #[test]
@@ -155,8 +157,12 @@ fn the_new_tags_show_everywhere_without_a_scan() {
     while l.ports.mpris.try_recv().is_ok() {}
     let library_gen = l.app.library_gen;
 
-    l.app.write_tags(l.files.clone(), title("New title"));
-    assert_eq!(l.app.tag_run(), Some((0, 2)));
+    let id = l
+        .app
+        .write_tags(l.files.clone(), title("New title"))
+        .unwrap();
+    assert_eq!(l.app.tag_run(id), Some((0, 2)));
+    assert!(!l.app.tag_run_waits(id));
     finish(&mut l.app);
 
     let new = [Some("New title"); 2];
@@ -203,10 +209,11 @@ fn a_run_waits_for_the_scan_and_goes_before_the_queued_one() {
     l.app
         .request_scan(ScanRequest::Full { force: false }, false);
     let before = bytes(&l.files[0]);
-    l.app.write_tags(l.files.clone(), title("New"));
+    let id = l.app.write_tags(l.files.clone(), title("New")).unwrap();
     l.app.handle_tag_events();
     assert!(l.app.tags.active.is_none());
-    assert_eq!(l.app.tag_run(), Some((0, 1)));
+    assert_eq!(l.app.tag_run(id), Some((0, 1)));
+    assert!(l.app.tag_run_waits(id));
     assert!(bytes(&l.files[0]) == before);
     let notices = l.app.ui.toasts.len();
 
@@ -422,10 +429,10 @@ fn one_failure_does_not_stop_the_other_files() {
     std::fs::remove_file(&l.files[1]).unwrap();
     let mut paths = l.files.clone();
     paths.push(l.files[0].clone());
-    l.app.write_tags(paths, title("New"));
-    assert_eq!(l.app.tag_run(), Some((0, 3)), "a path counts once");
+    let id = l.app.write_tags(paths, title("New")).unwrap();
+    assert_eq!(l.app.tag_run(id), Some((0, 3)), "a path counts once");
     finish(&mut l.app);
-    let why = &l.app.tags.report.as_ref().unwrap().failed[0].1;
+    let why = &l.app.tags.reports.values().next().unwrap().failed[0].1;
     assert!(why.starts_with("opening the file failed"), "{why}");
     assert_eq!(take_report(&mut l.app), report(2, &[&l.files[1]], 0));
     for file in [&l.files[0], &l.files[2]] {
@@ -442,7 +449,7 @@ fn a_panic_of_the_writer_fails_that_file_only() {
     }));
     l.app.write_tags(l.files.clone(), title("New"));
     finish(&mut l.app);
-    let why = &l.app.tags.report.as_ref().unwrap().failed[0].1;
+    let why = &l.app.tags.reports.values().next().unwrap().failed[0].1;
     assert_eq!(why, "the tag writer panicked");
     assert_eq!(take_report(&mut l.app), report(1, &[&l.files[0]], 0));
     assert!(bytes(&l.files[0]) == before);
@@ -479,13 +486,19 @@ fn cancel_stops_after_the_file_in_work() {
     let mut l = lib("cancel", &["a.wav", "b.wav", "c.wav"]);
     let before: Vec<Vec<u8>> = l.files.iter().map(|f| bytes(f)).collect();
     let files = l.files.clone();
-    let release = hold_first_file(&mut l.app, |a| a.write_tags(files, title("New")), None);
-    l.app.cancel_tag_run();
+    let mut id = None;
+    let release = hold_first_file(&mut l.app, |a| id = a.write_tags(files, title("New")), None);
+    l.app.cancel_tag_run(id.unwrap());
     release.send(()).unwrap();
     finish(&mut l.app);
     assert_eq!(take_report(&mut l.app), report(1, &[], 2));
     assert_eq!(file_title(&l.files[0]).as_deref(), Some("New"));
     assert!(bytes(&l.files[1]) == before[1] && bytes(&l.files[2]) == before[2]);
+    let copies = std::fs::read_dir(&l.root).unwrap().filter(|e| {
+        let name = e.as_ref().unwrap().file_name();
+        name.to_string_lossy().starts_with(".khz-tag-")
+    });
+    assert_eq!(copies.count(), 0, "a copy was left behind");
 }
 
 #[test]
@@ -494,14 +507,68 @@ fn a_waiting_run_can_be_cancelled() {
     let before = bytes(&l.files[0]);
     l.app.owe_reload();
     l.app.handle_download_events();
-    l.app.write_tags(l.files.clone(), title("New"));
+    let id = l.app.write_tags(l.files.clone(), title("New")).unwrap();
     l.app.request_scan(ScanRequest::Full { force: false }, true);
-    l.app.cancel_tag_run();
-    assert_eq!(l.app.tag_run(), None);
+    l.app.cancel_tag_run(id);
+    assert_eq!(l.app.tag_run(id), None);
     assert_eq!(take_report(&mut l.app), report(0, &[], 2));
     assert!(bytes(&l.files[0]) == before);
     assert_eq!(l.app.scans_started, 1, "the queued scan is left behind");
     assert!(l.app.wait_for_scan());
+}
+
+#[test]
+fn a_run_has_its_own_report_and_cancel() {
+    let mut l = lib("own", &["a.wav", "b.wav", "c.wav"]);
+    let before = bytes(&l.files[2]);
+    let release = hold(&mut l.app);
+    let a = l.app.write_tags(l.files[..2].to_vec(), title("A")).unwrap();
+    let b = l.app.write_tags(l.files[2..].to_vec(), title("B")).unwrap();
+    let c = l.app.write_tags(l.files.clone(), title("C")).unwrap();
+    assert!(a != b && b != c && a != c);
+    assert_eq!(l.app.tag_run(c), Some((0, 3)));
+    assert!(!l.app.tag_run_waits(a) && l.app.tag_run_waits(c));
+
+    l.app.cancel_tag_run(c);
+    assert_eq!(l.app.tag_run(c), None);
+    assert_eq!(l.app.tag_run(b), Some((0, 1)), "B still waits");
+    l.app.cancel_tag_run(b);
+    assert_eq!(l.app.tag_run(b), None);
+    assert_eq!(l.app.tag_run(a), Some((0, 2)));
+    assert_eq!(l.app.take_tag_report(a), None, "A has not ended");
+
+    release.send(()).unwrap();
+    finish(&mut l.app);
+    let counts = |app: &mut App, id| {
+        let r = app.take_tag_report(id)?;
+        Some((r.written, r.failed.len(), r.not_tried))
+    };
+    assert_eq!(counts(&mut l.app, c), Some((0, 0, 3)));
+    assert_eq!(counts(&mut l.app, b), Some((0, 0, 1)));
+    assert_eq!(counts(&mut l.app, a), Some((2, 0, 0)), "A goes on");
+    assert_eq!(counts(&mut l.app, a), None);
+    assert_eq!(file_title(&l.files[0]).as_deref(), Some("A"));
+    assert!(bytes(&l.files[2]) == before);
+}
+
+#[test]
+fn a_forgotten_run_goes_on_and_leaves_no_report() {
+    let mut l = lib("forgotten", &["a.wav", "b.wav"]);
+    let release = hold(&mut l.app);
+    let active = l.app.write_tags(l.files.clone(), title("One")).unwrap();
+    let waits = l.app.write_tags(l.files.clone(), title("Two")).unwrap();
+    l.app.forget_tag_run(active);
+    l.app.forget_tag_run(waits);
+    release.send(()).unwrap();
+    finish(&mut l.app);
+    assert_eq!(file_title(&l.files[1]).as_deref(), Some("Two"));
+    assert!(l.app.tags.reports.is_empty() && l.app.tags.unread.is_empty());
+
+    // Forgotten after it ended.
+    let ended = l.app.write_tags(l.files.clone(), title("Three")).unwrap();
+    finish(&mut l.app);
+    l.app.forget_tag_run(ended);
+    assert!(l.app.tags.reports.is_empty() && l.app.tags.unread.is_empty());
 }
 
 #[test]
@@ -521,7 +588,7 @@ fn a_second_run_follows_the_first() {
 fn a_lost_job_fails_the_file_in_work() {
     let mut l = lib("lost", &["a.wav", "b.wav", "c.wav"]);
     let (tx, job) = job::fake();
-    l.app.tags.active = Some(Run::new(job, l.files.clone()));
+    l.app.tags.active = Some(Run::new(TagRunId(1), job, l.files.clone()));
     let mut track = tags::read(&l.files[0]);
     track.title = Some("New".into());
     let followed = Followed {
@@ -530,10 +597,10 @@ fn a_lost_job_fails_the_file_in_work() {
     };
     tx.send(TagEvent::File(Ok(Box::new(followed)))).unwrap();
     l.app.handle_tag_events();
-    assert_eq!(l.app.tag_run(), Some((1, 3)));
+    assert_eq!(l.app.tag_run(TagRunId(1)), Some((1, 3)));
     drop(tx);
     l.app.handle_tag_events();
-    let why = &l.app.tags.report.as_ref().unwrap().failed[0].1;
+    let why = &l.app.tags.reports.values().next().unwrap().failed[0].1;
     assert_eq!(why, "stopped unexpectedly");
     assert_eq!(take_report(&mut l.app), report(1, &[&l.files[1]], 1));
     assert_eq!(l.app.playlists[0].tracks[0].title.as_deref(), Some("New"));
@@ -547,7 +614,13 @@ fn closing_lets_the_file_in_work_end() {
     let second = bytes(&l.files[1]);
     let files = l.files.clone();
     let wait = Some(Duration::from_millis(300));
-    hold_first_file(&mut l.app, |a| a.write_tags(files, title("New")), wait);
+    hold_first_file(
+        &mut l.app,
+        |a| {
+            a.write_tags(files, title("New"));
+        },
+        wait,
+    );
     l.app.write_tags(vec![l.files[1].clone()], title("Waiting"));
     eframe::App::on_exit(&mut l.app, None);
     assert!(l.app.tags.waiting.is_empty());
@@ -567,7 +640,13 @@ fn closing_lets_the_file_in_work_end() {
 fn closing_does_not_wait_for_a_write_that_hangs() {
     let mut l = lib("quit-hangs", &["a.wav"]);
     let files = l.files.clone();
-    let release = hold_first_file(&mut l.app, |a| a.write_tags(files, title("New")), None);
+    let release = hold_first_file(
+        &mut l.app,
+        |a| {
+            a.write_tags(files, title("New"));
+        },
+        None,
+    );
     let start = Instant::now();
     l.app.wait_tag_run(Duration::from_millis(50));
     let took = start.elapsed();

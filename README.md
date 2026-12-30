@@ -34,6 +34,8 @@ A Winamp-classic style music player for Linux, written in Rust.
 - MPRIS, so media keys and desktop widgets can control it, with cover art.
 - File info dialog (Alt+3 or right-click): tags, format, ReplayGain and cover, with buttons to
   edit the tags, copy the path and open the folder.
+- "Edit tags…" in the library changes artist, album, album artist, year and genre of several
+  files at once.
 - Optional cover of the current track in the main window (off by default).
 - Uses the current Omarchy theme colors and follows theme switches;
   falls back to the classic Winamp palette elsewhere.
@@ -240,6 +242,13 @@ keys to the player.
   question. Tags can be written to MP3, MP2, MP1, AAC, WAV, AIFF, FLAC, Ogg Vorbis (`.ogg`),
   Opus and M4A/MP4 with sound only; not to video, WebM, `.oga` or chained Ogg files. A save waits
   for a running library scan.
+- "Edit tags…", in the menu of several selected library rows or of a group, opens a window for
+  their files. Tick "Change …" at each field to write: the text is set in every file, and a ticked
+  empty field is removed from the files; unticked fields stay as they are. "Continue" shows what
+  will be written and to how many files, and "Write tags" writes it. "Stop" lets the file being
+  written finish and leaves the rest. The report, which can be copied, counts the files and names
+  each failed one with its reason: video, WebM, missing and read-only files cannot be changed,
+  nor can the others that "Edit" refuses. There is no undo.
 - Double-click a library track (or right-click > Play now) to replace the active playlist with it and play it; right-click > Add to playlist appends it instead.
 - Drag tracks to reorder them; a selection moves as one block.
 - Shift-click and Ctrl-click select ranges and single tracks.

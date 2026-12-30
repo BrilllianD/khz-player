@@ -14,6 +14,7 @@ pub mod prompt_dialog;
 pub mod row_motion;
 pub mod search;
 pub mod settings;
+pub mod tag_dialog;
 pub mod widgets;
 
 use std::time::Instant;
@@ -284,6 +285,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     confirm_dialog::show(app, &ctx);
     jump_dialog::show(app, &ctx);
     info_dialog::show(app, &ctx);
+    tag_dialog::show(app, &ctx);
     jobs_dialog::show(app, &ctx);
     settings::show(app, &ctx);
     about_dialog::show(app, &ctx);
@@ -2379,12 +2381,17 @@ mod tests {
         app.request_confirm(crate::app::Confirm::ClearPlaylist(app.active));
     }
 
+    fn open_tags(app: &mut App) {
+        app.library = some_tracks(3).collect();
+        app.apply_library_act(crate::app::Act::EditTags(vec![0, 1, 2]));
+    }
+
     const JUMP_HINT: &str =
         "Enter play · Ctrl+Enter enqueue · Esc close · ↑↓ PgUp PgDn Ctrl+Home/End select";
 
     const INFO_BUTTONS: [&str; 4] = ["Edit", "Copy path", "Open folder", "Close"];
 
-    fn dialog_cases() -> [DialogCase; 7] {
+    fn dialog_cases() -> [DialogCase; 8] {
         use crate::app::PromptKind;
 
         let case = |id, title, inside, width, open| DialogCase {
@@ -2408,6 +2415,13 @@ mod tests {
                 a.open_info(long_track())
             }),
             case("jobs", "Downloads", &["Close"], 520.0, open_downloads),
+            case(
+                "tags",
+                "Edit tags",
+                &["Continue", "Close"],
+                420.0,
+                open_tags,
+            ),
             case(
                 "confirm",
                 "Clear playlist",
@@ -2709,8 +2723,8 @@ mod tests {
     /// A dialog's title and what opens it.
     type Opened = (&'static str, fn(&mut App));
 
-    /// The five dialogs with a scroll area, each with more in it than a low window holds.
-    fn scroll_dialogs() -> [Opened; 5] {
+    /// The six dialogs with a scroll area, each with more in it than a low window holds.
+    fn scroll_dialogs() -> [Opened; 6] {
         [
             ("About kHz player", |a| a.open_about()),
             ("File info", |a| a.open_info(long_track())),
@@ -2725,6 +2739,7 @@ mod tests {
                 a.open_jump();
             }),
             ("Settings", |a| a.ui.modals.settings_open = true),
+            ("Edit tags", open_tags),
         ]
     }
 

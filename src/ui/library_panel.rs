@@ -1141,6 +1141,11 @@ fn selection_menu(
         *act = Some(Act::Replace(tracks(cache)));
         ui.close();
     }
+    // One track is edited in File info.
+    if (multi || matches!(row, Row::Group(_))) && entry(ui, ids, "Edit tags…", None) {
+        *act = Some(Act::EditTags(tracks(cache)));
+        ui.close();
+    }
 }
 
 #[cfg(test)]

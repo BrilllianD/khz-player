@@ -2,6 +2,7 @@ use super::*;
 use crate::job::{self, Terminal};
 use crate::shortcuts::key_of;
 use crate::ui::row_motion::Motion;
+use crate::ui::tag_dialog::TagDialog;
 
 /// More changed paths than this become one full scan.
 const MAX_SCAN_PATHS: usize = 1000;
@@ -786,6 +787,20 @@ impl App {
         }
     }
 
+    /// Fixes the files by path now: the indices hold only until the library is loaded again.
+    fn open_tag_dialog(&mut self, indices: &[usize]) {
+        let mut seen = std::collections::HashSet::new();
+        let paths: Vec<PathBuf> = indices
+            .iter()
+            .filter_map(|&i| self.library.get(i))
+            .map(|t| t.path.clone())
+            .filter(|p| seen.insert(p.clone()))
+            .collect();
+        if !paths.is_empty() {
+            self.ui.modals.tags = Some(TagDialog::new(paths, &self.ctx));
+        }
+    }
+
     /// Executes a requested library action; shared by the library panel and `App::route_key`.
     pub fn apply_library_act(&mut self, act: Act) {
         match act {
@@ -797,6 +812,7 @@ impl App {
                     self.open_info(t)
                 }
             }
+            Act::EditTags(v) => self.open_tag_dialog(&v),
         }
     }
 

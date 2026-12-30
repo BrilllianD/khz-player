@@ -7,6 +7,7 @@ use crate::playlist::Move;
 use crate::shortcuts::Action;
 use crate::ui::info_dialog::{InfoEdit, InfoFile};
 use crate::ui::settings::Section;
+use crate::ui::tag_dialog::TagDialog;
 
 /// The open state of every modal. Opened only by the `App` openers; the UI closes one by
 /// writing `None` or `false`.
@@ -24,6 +25,8 @@ pub struct Modals {
     pub info_edit: Option<InfoEdit>,
     /// What the file of that dialog tells, once read; asked anew at each opening.
     pub(crate) info_file: Option<InfoFile>,
+    /// The window that edits the tags of several files.
+    pub tags: Option<TagDialog>,
     /// The settings dialog.
     pub settings_open: bool,
     /// The section Settings shows when it is painted next; `None` keeps the last one.
@@ -48,6 +51,7 @@ impl Modals {
             // `info` gates it: there are no fields without the dialog.
             info_edit: _,
             info_file: _,
+            tags,
             settings_open,
             settings_section: _,
             jobs_open,
@@ -58,6 +62,7 @@ impl Modals {
             || confirm.is_some()
             || jump.is_some()
             || info.is_some()
+            || tags.is_some()
             || *settings_open
             || *jobs_open
             || *about_open
@@ -176,6 +181,8 @@ pub enum Act {
     Enqueue(Vec<usize>),
     /// Open the file info dialog for one track (library index).
     Info(usize),
+    /// Open the window that edits the tags of these tracks (library indices).
+    EditTags(Vec<usize>),
 }
 
 /// What a row key means in the library tree.
@@ -255,6 +262,10 @@ mod tests {
             },
             Modals {
                 info: Some(Track::default()),
+                ..d()
+            },
+            Modals {
+                tags: Some(TagDialog::new(Vec::new(), &egui::Context::default())),
                 ..d()
             },
             Modals {

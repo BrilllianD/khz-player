@@ -10,6 +10,10 @@ use super::*;
 use crate::job::{self, Terminal};
 use crate::library::tag_write::{self, TagEdit};
 
+/// Names one run of `write_tags`, so that whoever asked for it sees and stops only its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct TagRunId(u64);
+
 /// What one run of `write_tags` did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TagReport {
@@ -41,6 +45,7 @@ impl Terminal for TagEvent {
 
 /// The run whose job is active.
 struct Run {
+    id: TagRunId,
     job: Job<TagEvent>,
     paths: Vec<PathBuf>,
     /// Files finished, written or failed.
@@ -51,8 +56,9 @@ struct Run {
 }
 
 impl Run {
-    fn new(job: Job<TagEvent>, paths: Vec<PathBuf>) -> Self {
+    fn new(id: TagRunId, job: Job<TagEvent>, paths: Vec<PathBuf>) -> Self {
         Self {
+            id,
             job,
             paths,
             done: 0,
@@ -76,10 +82,14 @@ impl Run {
 
 #[derive(Default)]
 pub(super) struct TagRuns {
-    waiting: VecDeque<(Vec<PathBuf>, TagEdit)>,
+    /// The id of the last run asked for.
+    last: u64,
+    waiting: VecDeque<(TagRunId, Vec<PathBuf>, TagEdit)>,
     active: Option<Run>,
-    /// Of the last run that ended, until it is taken.
-    report: Option<TagReport>,
+    /// Of the runs that ended, until each is taken.
+    reports: HashMap<TagRunId, TagReport>,
+    /// Runs that have not ended and whose report nobody will take.
+    unread: HashSet<TagRunId>,
     /// Written tracks by path, for the running add job: it may have read a file before the write.
     pub(super) overtaken: HashMap<PathBuf, Track>,
     /// Run by the next job thread before its first file.
@@ -87,50 +97,92 @@ pub(super) struct TagRuns {
     before_run: Option<Box<dyn FnOnce() + Send>>,
 }
 
+impl TagRuns {
+    fn keep_report(&mut self, id: TagRunId, report: TagReport) {
+        if !self.unread.remove(&id) {
+            self.reports.insert(id, report);
+        }
+    }
+
+    /// The run is active or waits.
+    fn has(&self, id: TagRunId) -> bool {
+        self.active.as_ref().is_some_and(|run| run.id == id)
+            || self.waiting.iter().any(|(waits, ..)| *waits == id)
+    }
+}
+
 impl App {
     /// Writes `edit` to each of `paths` on a job, once per path and in their order. A run waits
-    /// for the scan, the upsert and the runs before it.
-    pub fn write_tags(&mut self, paths: Vec<PathBuf>, edit: TagEdit) {
+    /// for the scan, the upsert and the runs before it. `None`: there is nothing to do.
+    pub fn write_tags(&mut self, paths: Vec<PathBuf>, edit: TagEdit) -> Option<TagRunId> {
         let mut seen = HashSet::new();
         let paths: Vec<PathBuf> = paths
             .into_iter()
             .filter(|p| seen.insert(p.clone()))
             .collect();
         if paths.is_empty() || edit.is_empty() {
-            return;
+            return None;
         }
-        self.tags.waiting.push_back((paths, edit));
+        self.tags.last += 1;
+        let id = TagRunId(self.tags.last);
+        self.tags.waiting.push_back((id, paths, edit));
         self.start_next_tag_run();
+        Some(id)
     }
 
-    /// Files done and in all, of the active run or else of the first waiting one.
-    pub fn tag_run(&self) -> Option<(usize, usize)> {
-        match &self.tags.active {
-            Some(run) => Some((run.done, run.paths.len())),
-            None => self.tags.waiting.front().map(|(paths, _)| (0, paths.len())),
+    /// Files done and in all of the run; `None` once it has ended.
+    pub fn tag_run(&self, id: TagRunId) -> Option<(usize, usize)> {
+        if let Some(run) = self.tags.active.as_ref().filter(|run| run.id == id) {
+            return Some((run.done, run.paths.len()));
         }
+        let waiting = self.tags.waiting.iter().find(|(waits, ..)| *waits == id);
+        waiting.map(|(_, paths, _)| (0, paths.len()))
     }
 
-    /// Ends the active run after the file in work, or drops the first waiting one.
-    pub fn cancel_tag_run(&mut self) {
-        if let Some(run) = &self.tags.active {
+    /// The run has not started: a scan, an upsert or another run is before it.
+    pub fn tag_run_waits(&self, id: TagRunId) -> bool {
+        self.tags.waiting.iter().any(|(waits, ..)| *waits == id)
+    }
+
+    /// Ends the run after the file in work, or drops it while it waits.
+    pub fn cancel_tag_run(&mut self, id: TagRunId) {
+        if let Some(run) = self.tags.active.as_ref().filter(|run| run.id == id) {
             run.job.cancel();
             return;
         }
-        let Some((paths, _)) = self.tags.waiting.pop_front() else {
+        let at = self
+            .tags
+            .waiting
+            .iter()
+            .position(|(waits, ..)| *waits == id);
+        let Some((_, paths, _)) = at.and_then(|at| self.tags.waiting.remove(at)) else {
             return;
         };
-        self.tags.report = Some(TagReport {
+        let report = TagReport {
             written: 0,
             failed: Vec::new(),
             not_tried: paths.len(),
-        });
+        };
+        self.tags.keep_report(id, report);
         self.release_queued_scan();
     }
 
-    /// The report of the last run that ended, once.
-    pub fn take_tag_report(&mut self) -> Option<TagReport> {
-        self.tags.report.take()
+    /// The report of the run once it has ended, once.
+    pub fn take_tag_report(&mut self, id: TagRunId) -> Option<TagReport> {
+        self.tags.reports.remove(&id)
+    }
+
+    /// The window of the run is gone: the run goes on, and its report is not kept.
+    pub(crate) fn forget_tag_run(&mut self, id: TagRunId) {
+        if self.tags.reports.remove(&id).is_none() && self.tags.has(id) {
+            self.tags.unread.insert(id);
+        }
+    }
+
+    /// How many runs were ever asked for.
+    #[cfg(test)]
+    pub(crate) fn tag_runs_asked(&self) -> u64 {
+        self.tags.last
     }
 
     /// A run is active or waits.
@@ -141,7 +193,9 @@ impl App {
     /// Starts no further run and asks the active one to stop after its file.
     pub(super) fn quit_tag_runs(&mut self) {
         self.tags.waiting.clear();
-        self.cancel_tag_run();
+        if let Some(run) = &self.tags.active {
+            run.job.cancel();
+        }
     }
 
     /// For shutdown only: waits for the active job, whose events are lost.
@@ -165,11 +219,11 @@ impl App {
         if self.tags.active.is_some() || self.scan.is_some() || self.dl.upserting() {
             return;
         }
-        let Some((paths, edit)) = self.tags.waiting.pop_front() else {
+        let Some((id, paths, edit)) = self.tags.waiting.pop_front() else {
             return;
         };
         let job = self.spawn_tag_job(paths.clone(), edit);
-        self.tags.active = Some(Run::new(job, paths));
+        self.tags.active = Some(Run::new(id, job, paths));
     }
 
     fn spawn_tag_job(&mut self, paths: Vec<PathBuf>, edit: TagEdit) -> Job<TagEvent> {
@@ -312,11 +366,12 @@ impl App {
             *info = track.clone();
         }
         let not_tried = run.paths.len() - run.written - run.failed.len();
-        self.tags.report = Some(TagReport {
+        let report = TagReport {
             written: run.written,
             failed: run.failed,
             not_tried,
-        });
+        };
+        self.tags.keep_report(run.id, report);
         self.start_next_tag_run();
         self.release_queued_scan();
         // An owed reload starts only in the next frame.
