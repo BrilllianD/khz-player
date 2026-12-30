@@ -1,0 +1,933 @@
+//! What is written into each format, what is kept and what is refused.
+
+use std::path::PathBuf;
+
+use super::fixtures::*;
+use super::raw::{Item, Listing};
+use super::*;
+
+fn list(path: &Path) -> Listing {
+    let kind = FileType::from_path(path).expect("a known extension");
+    raw::list(&mut File::open(path).unwrap(), kind).unwrap_or_else(|e| panic!("{path:?}: {e}"))
+}
+
+/// The bytes outside the tag, joined.
+fn outside(path: &Path, listing: &Listing) -> Vec<u8> {
+    let bytes = std::fs::read(path).unwrap();
+    listing
+        .rest
+        .iter()
+        .flat_map(|r| &bytes[r.start as usize..r.end as usize])
+        .copied()
+        .collect()
+}
+
+fn put(dir: &Path, name: &str, bytes: &[u8]) -> PathBuf {
+    let path = dir.join(name);
+    std::fs::write(&path, bytes).unwrap();
+    path
+}
+
+fn no_temp_files(dir: &Path) {
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let name = entry.unwrap().file_name();
+        assert!(!name.to_string_lossy().starts_with('.'), "left: {name:?}");
+    }
+}
+
+fn title(value: &str) -> TagEdit {
+    TagEdit {
+        title: Change::Set(value.into()),
+        ..Default::default()
+    }
+}
+
+/// Writes `edit` and compares the raw lists: everything that was not edited is still there.
+fn kept(path: &Path, edit: &TagEdit) -> (Listing, Listing, Written) {
+    let before = list(path);
+    let sound = outside(path, &before);
+    let written = write(path, edit).unwrap_or_else(|e| panic!("{path:?}: {e}"));
+    let after = list(path);
+    assert!(outside(path, &after) == sound, "{path:?}: outside the tag");
+    assert_eq!(after.offsets, before.offsets, "{path:?}");
+    let kind = FileType::from_path(path).unwrap();
+    let edited: Vec<&str> = Field::ALL
+        .into_iter()
+        .filter(|&f| edit.changes(f))
+        .flat_map(|f| f.names(kind).iter().copied())
+        .collect();
+    let others = |l: &Listing| {
+        let mut items: Vec<Item> = l
+            .items
+            .iter()
+            .filter(|i| !named(&i.key, &edited) && i.key != "meta:hdlr")
+            .cloned()
+            .collect();
+        items.sort();
+        items
+    };
+    let (was, mut is) = (others(&before), others(&after));
+    for item in was {
+        let found = is.iter().position(|i| *i == item);
+        is.remove(found.unwrap_or_else(|| panic!("{path:?}: lost {item:?}")));
+    }
+    if before.tagged {
+        assert_eq!(is, [], "{path:?}: new items");
+    }
+    (before, after, written)
+}
+
+fn refused(path: &Path, edit: &TagEdit) -> TagWriteError {
+    let bytes = std::fs::read(path).unwrap();
+    let error = match write(path, edit) {
+        Ok(_) => panic!("{path:?} was written"),
+        Err(e) => e,
+    };
+    assert!(std::fs::read(path).unwrap() == bytes, "{path:?} changed");
+    no_temp_files(path.parent().unwrap());
+    error
+}
+
+const OLD_FRAMES: &[(&str, &str)] = &[
+    ("TIT2", "Old"),
+    ("TPE1", "One"),
+    ("TALB", "Alb"),
+    ("TPE2", "Band"),
+    ("TCON", "Rock"),
+    ("TYER", "2003"),
+    ("TRCK", "3/12"),
+];
+
+fn old_frames(v: u8) -> Vec<Vec<u8>> {
+    OLD_FRAMES
+        .iter()
+        .map(|(id, value)| frame(v, id, &latin(value)))
+        .collect()
+}
+
+/// A file of the extension `ext` with all seven fields, or with none of them.
+fn fixture(test: &str, ext: &str, tagged: bool) -> Option<Vec<u8>> {
+    if !tagged {
+        let bare = sound(test, ext)?;
+        // An AAC file without a tag cannot be given one (see `an_aac_without_a_tag_is_refused`):
+        // its fields are set into a tag that holds something else.
+        return Some(match ext {
+            "aac" => [id3(3, &[frame(3, "PRIV", b"o\0x")]), bare].concat(),
+            _ => bare,
+        });
+    }
+    let named = [
+        ("title", "Old"),
+        ("artist", "One"),
+        ("album", "Alb"),
+        ("album_artist", "Band"),
+        ("genre", "Rock"),
+        ("date", "2003"),
+        ("track", "3/12"),
+    ];
+    Some(match ext {
+        "ogg" | "opus" | "m4a" | "mp4" => sound_tagged(test, ext, &named)?,
+        "flac" => flac(
+            &sound(test, ext)?,
+            b"v",
+            Some(&[
+                b"TITLE=Old",
+                b"ARTIST=One",
+                b"ALBUM=Alb",
+                b"ALBUMARTIST=Band",
+                b"GENRE=Rock",
+                b"DATE=2003",
+                b"TRACKNUMBER=3/12",
+                b"MY KEY=x",
+            ]),
+            &[(6, flac_picture(3, "image/png", "front", 1, PNG))],
+        ),
+        _ => {
+            let mut frames = old_frames(3);
+            frames.push(frame(3, "COMM", b"\0eng\0hello"));
+            frames.push(frame(3, "PRIV", b"owner\0\x01\x02\xff\x00\x03"));
+            let tag = id3(3, &frames);
+            let bare = sound(test, ext)?;
+            match ext {
+                "wav" => with_chunk(&bare, b"id3 ", &tag),
+                "aif" | "aiff" | "aifc" => with_chunk(&bare, b"ID3 ", &tag),
+                _ => [tag, bare].concat(),
+            }
+        }
+    })
+}
+
+fn edit_of(field: Field) -> (TagEdit, String) {
+    let mut edit = TagEdit::default();
+    let text = "Новый é".to_string();
+    let value = match field {
+        Field::Year => {
+            edit.year = Change::Set(1999);
+            "1999".to_string()
+        }
+        Field::Track => {
+            edit.track_no = Change::Set(7);
+            "7".to_string()
+        }
+        _ => {
+            *match field {
+                Field::Title => &mut edit.title,
+                Field::Artist => &mut edit.artist,
+                Field::Album => &mut edit.album,
+                Field::AlbumArtist => &mut edit.album_artist,
+                _ => &mut edit.genre,
+            } = Change::Set(text.clone());
+            text
+        }
+    };
+    (edit, value)
+}
+
+fn cleared(field: Field) -> TagEdit {
+    let mut edit = TagEdit::default();
+    match field {
+        Field::Title => edit.title = Change::Clear,
+        Field::Artist => edit.artist = Change::Clear,
+        Field::Album => edit.album = Change::Clear,
+        Field::AlbumArtist => edit.album_artist = Change::Clear,
+        Field::Genre => edit.genre = Change::Clear,
+        Field::Year => edit.year = Change::Clear,
+        Field::Track => edit.track_no = Change::Clear,
+    }
+    edit
+}
+
+fn shows(track: &Track, field: Field) -> Option<String> {
+    match field {
+        Field::Title => track.title.clone(),
+        Field::Artist => track.artist.clone(),
+        Field::Album => track.album.clone(),
+        Field::AlbumArtist => track.album_artist.clone(),
+        Field::Genre => track.genre.clone(),
+        Field::Year => track.year.map(|y| y.to_string()),
+        Field::Track => track.track_no.map(|n| n.to_string()),
+    }
+}
+
+/// The value the raw list has for a field written as `value`, over a total of 12 or none.
+fn raw_value(kind: FileType, field: Field, value: &str, total: bool) -> Vec<u8> {
+    match (kind, field) {
+        (FileType::Mp4, Field::Track) => {
+            let number: u16 = value.parse().unwrap();
+            let total: u16 = if total { 12 } else { 0 };
+            [&[0; 10][..], &number.to_be_bytes(), &total.to_be_bytes()].concat()
+        }
+        (FileType::Mp4, _) => [&[0, 0, 0, 1, 0, 0, 0, 0], value.as_bytes()].concat(),
+        (_, Field::Track) if total => format!("{value}/12").into_bytes(),
+        _ => value.as_bytes().to_vec(),
+    }
+}
+
+#[test]
+fn every_format_sets_changes_and_clears_every_field() {
+    let dir = crate::config::test_dir("tag-write-table");
+    let mut failures = Vec::new();
+    for &ext in WRITTEN {
+        let (Some(bare), Some(full)) = (fixture("table", ext, false), fixture("table", ext, true))
+        else {
+            return;
+        };
+        for field in Field::ALL {
+            for mode in ["set", "change", "clear"] {
+                let what = format!("{ext} {mode} {field:?}");
+                let (edit, value) = match mode {
+                    "clear" => (cleared(field), None),
+                    _ => {
+                        let (edit, value) = edit_of(field);
+                        (edit, Some(value))
+                    }
+                };
+                let original = if mode == "set" { &bare } else { &full };
+                let path = put(&dir, &format!("{ext}-{mode}-{field:?}.{ext}"), original);
+                let kind = FileType::from_path(&path).unwrap();
+                let outcome = std::panic::catch_unwind(|| {
+                    let (before, after, written) = kept(&path, &edit);
+                    assert_eq!(shows(&written.track, field), value, "{what}: read back");
+                    assert_eq!(written.track.path, path);
+                    assert_eq!(written.old_stamp.1, original.len() as i64);
+                    let names = field.names(kind);
+                    let found: Vec<&Item> = after
+                        .items
+                        .iter()
+                        .filter(|i| named(&i.key, names))
+                        .collect();
+                    match &value {
+                        Some(value) => {
+                            let total = before.items.iter().any(|i| i.key == names[0]);
+                            let want = Item {
+                                key: names[0].into(),
+                                value: raw_value(kind, field, value, total),
+                            };
+                            assert_eq!(found, [&want], "{what}");
+                        }
+                        None => assert!(found.is_empty(), "{what}: {found:?}"),
+                    }
+                });
+                if outcome.is_err() {
+                    failures.push(what);
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+    no_temp_files(&dir);
+}
+
+#[test]
+fn an_empty_edit_writes_nothing_and_blank_text_clears() {
+    let dir = crate::config::test_dir("tag-write-empty");
+    let Some(full) = fixture("empty", "mp3", true) else {
+        return;
+    };
+    let path = put(&dir, "a.mp3", &full);
+    let inode = std::fs::metadata(&path).unwrap().ino();
+    let written = write(&path, &TagEdit::default()).unwrap();
+    assert_eq!(std::fs::metadata(&path).unwrap().ino(), inode);
+    assert_eq!(written.track.title.as_deref(), Some("Old"));
+    assert_eq!(written.old_stamp.1, full.len() as i64);
+
+    let (_, after, written) = kept(&path, &title("  "));
+    assert_eq!(written.track.title, None);
+    assert!(!after.items.iter().any(|i| i.key == "TIT2"));
+}
+
+#[test]
+fn the_same_edit_twice_and_back_again_gives_the_same_items() {
+    let dir = crate::config::test_dir("tag-write-twice");
+    for ext in ["mp3", "flac", "ogg", "m4a"] {
+        let Some(full) = fixture("twice", ext, true) else {
+            return;
+        };
+        let path = put(&dir, &format!("a.{}", ext.to_uppercase()), &full);
+        let sorted = |mut items: Vec<Item>| {
+            items.retain(|i| i.key != "meta:hdlr");
+            items.sort();
+            items
+        };
+        let (_, first, _) = kept(&path, &title("New"));
+        let (_, second, _) = kept(&path, &title("New"));
+        assert_eq!(sorted(first.items), sorted(second.items), "{ext}");
+        let (_, back, _) = kept(&path, &title("Old"));
+        assert_eq!(
+            sorted(back.items),
+            sorted(list_of(&full, &dir, ext)),
+            "{ext}"
+        );
+    }
+}
+
+fn list_of(bytes: &[u8], dir: &Path, ext: &str) -> Vec<Item> {
+    list(&put(dir, &format!("list.{ext}"), bytes)).items
+}
+
+#[test]
+fn a_link_is_followed_and_its_path_is_returned() {
+    let dir = crate::config::test_dir("tag-write-link");
+    let Some(full) = fixture("link", "mp3", true) else {
+        return;
+    };
+    let real = put(&dir, "real.mp3", &full);
+    let link = dir.join("link.mp3");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    let written = write(&link, &title("New")).unwrap();
+    assert_eq!(written.track.path, link);
+    assert_eq!(written.track.added_at, None);
+    assert!(std::fs::symlink_metadata(&link).unwrap().is_symlink());
+    assert_eq!(tags::read(&real).title.as_deref(), Some("New"));
+}
+
+#[test]
+fn what_is_not_written_is_refused_before_the_copy() {
+    let dir = crate::config::test_dir("tag-write-admit");
+    let (Some(mp3), Some(opus)) = (sound("admit", "mp3"), sound("admit", "opus")) else {
+        return;
+    };
+    let oga = crate::audio::decoder::fixtures::ffmpeg_fixture(
+        &["-f", "lavfi", "-i", "sine=duration=0.2", "-c:a", "flac"],
+        "admit.oga",
+    )
+    .unwrap();
+    let video = crate::audio::decoder::fixtures::ffmpeg_fixture(
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=s=64x64:d=0.5",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=duration=0.5",
+            "-c:v",
+            "mpeg4",
+            "-c:a",
+            "aac",
+        ],
+        "admit-video.mp4",
+    )
+    .unwrap();
+    let cases: [(&str, Vec<u8>); 6] = [
+        ("a.txt", mp3.clone()),
+        ("a.webm", mp3.clone()),
+        ("flac.oga", std::fs::read(oga).unwrap()),
+        ("opus.ogg", opus),
+        ("sound.flac", mp3),
+        ("video.mp4", std::fs::read(video).unwrap()),
+    ];
+    for (name, bytes) in cases {
+        let path = put(&dir, name, &bytes);
+        let error = refused(&path, &title("New"));
+        assert!(
+            matches!(error, TagWriteError::Unsupported),
+            "{name}: {error}"
+        );
+    }
+    let links = crate::audio::decoder::fixtures::chained_fixture(
+        &[("libvorbis", 44100, "0.2"), ("libvorbis", 48000, "0.2")],
+        "admit-chained.ogg",
+    )
+    .unwrap();
+    let chained = put(&dir, "chained.ogg", &std::fs::read(links).unwrap());
+    let error = refused(&chained, &title("New"));
+    assert!(matches!(error, TagWriteError::Chained), "{error}");
+}
+
+/// lofty estimates the duration of an AAC file from its length, and counts the ten bytes of the
+/// header of an ID3v2 tag as sound: with a new tag the file reads as longer than it was.
+#[test]
+fn an_aac_without_a_tag_is_refused() {
+    let dir = crate::config::test_dir("tag-write-aac");
+    let Some(bare) = sound("aac", "aac") else {
+        return;
+    };
+    let path = put(&dir, "a.aac", &bare);
+    let error = refused(&path, &title("New"));
+    assert!(error.to_string().contains("duration"), "{error}");
+}
+
+/// Old Russian text as CP1251 bytes under the name of Latin-1.
+fn cp1251() -> Vec<Vec<u8>> {
+    vec![
+        frame(3, "TIT2", b"\0\xcf\xe5\xf1\xed\xff"),
+        frame(3, "TPE1", b"\0\xc3\xf0\xf3\xef\xef\xe0"),
+    ]
+}
+
+/// Frames a tag may hold beside the seven fields.
+fn odd(v: u8) -> Vec<Vec<u8>> {
+    let pic = |id, mime, description| frame(v, "APIC", &apic(id, description, mime, PNG));
+    vec![
+        frame(v, "TXXX", b"\0MusicBrainz Album Id\0abc-1"),
+        frame(v, "COMM", b"\0eng\0hello"),
+        frame(v, "COMM", b"\0engid3v2\0two"),
+        frame(v, "PRIV", b"owner\0\x01\x02\xff\x00\x03"),
+        frame(v, "UFID", b"http://mb.org\0id-7"),
+        frame(v, "USLT", b"\0eng\0la la\nla"),
+        frame(v, "POPM", b"me@x\0\xc4\0\0\0\x05"),
+        frame(v, "WOAR", b"http://a.b"),
+        frame(v, "WXXX", b"\0d\0http://c.d"),
+        frame(v, "MCDI", b"\x01\x02\x03"),
+        frame(v, "GEOB", b"\0a/b\0f\0d\0xyz"),
+        frame(v, "PCNT", b"\0\0\0\x07"),
+        frame(v, "XXXY", b"\x01\x02zz"),
+        pic(3, "image/png", "front"),
+        pic(4, "image/jpeg", "back"),
+        pic(3, "image/jpg", "front2"),
+    ]
+}
+
+fn tagged(v: u8, more: Vec<Vec<u8>>) -> Vec<u8> {
+    let mut frames = old_frames(v);
+    frames.extend(more);
+    id3(v, &frames)
+}
+
+#[test]
+fn id3_tags_are_kept_or_refused() {
+    let dir = crate::config::test_dir("tag-write-id3");
+    let Some(bare) = sound("id3", "mp3") else {
+        return;
+    };
+    let with = |tag: Vec<u8>| [tag, bare.clone()].concat();
+    let chapter = [
+        b"c1\0".to_vec(),
+        [0, 900, u32::MAX, u32::MAX]
+            .into_iter()
+            .flat_map(u32::to_be_bytes)
+            .collect(),
+        frame(3, "TIT2", &latin("Ch")),
+    ]
+    .concat();
+    let mut v23 = vec![
+        frame(3, "TDAT", &latin("0605")),
+        frame(3, "TIME", &latin("1230")),
+        frame(3, "CHAP", &chapter),
+    ];
+    v23.extend(odd(3));
+    let mut v24 = vec![
+        frame(4, "TDRC", &utf8("2003-05-06")),
+        frame(4, "TCOM", &utf8("One\0Two")),
+        frame(4, "RVA2", b"track\0\x01\0\x10\0"),
+        frame(4, "TMCL", &utf8("bass\0Al")),
+        frame(4, "TDRL", &utf8("2004-01-01")),
+    ];
+    v24.extend(odd(4));
+    let v22 = id3(
+        2,
+        &[
+            frame(2, "TT2", &latin("Old")),
+            frame(2, "TP1", &latin("One")),
+            frame(2, "TAL", &latin("Alb")),
+            frame(2, "TRK", &latin("3/12")),
+            frame(2, "TYE", &latin("2003")),
+            frame(2, "TCO", &latin("(17)")),
+            frame(2, "TXX", b"\0k\0v"),
+            frame(2, "COM", b"\0eng\0hi"),
+            frame(2, "PIC", &[b"\0PNG\x03\0", PNG].concat()),
+        ],
+    );
+    let v24_multi = id3(
+        4,
+        &[
+            frame(4, "TIT2", &utf8("Old")),
+            frame(4, "TPE1", &utf8("One\0Two")),
+            frame(4, "TCON", &utf8("Rock\0Pop")),
+        ],
+    );
+    let one = |id: &str, content: &[u8]| tagged(3, vec![frame(3, id, content)]);
+    // Sizes are those before unsynchronisation, which puts a NUL after each 0xFF.
+    let unsynced: Vec<u8> = [
+        frame(3, "TIT2", b"\x01\xff\xfeO\0l\0d\0"),
+        frame(3, "PRIV", b"o\0\xff\xfb\x01"),
+    ]
+    .concat()
+    .into_iter()
+    .flat_map(|b| std::iter::once(b).chain((b == 0xff).then_some(0)))
+    .collect();
+    let keep = [
+        ("v23", with(tagged(3, v23))),
+        ("v24", with(tagged(4, v24))),
+        ("v24multi", with(v24_multi)),
+        ("v22", with(v22)),
+        ("cp1251", with(id3(3, &cp1251()))),
+        ("number", with(one("TLEN", &latin("3000")))),
+        (
+            "badyear",
+            with(id3(3, &[frame(3, "TYER", &latin("unknown"))])),
+        ),
+        (
+            "year0",
+            with(tagged(3, vec![frame(3, "TDAT", &latin("0000"))])),
+        ),
+        ("jpg", with(one("APIC", &apic(3, "", "image/jpg", PNG)))),
+        ("trail", with(one("TCOM", b"\x01\xff\xfeA\0\0\0"))),
+        ("unsync", with(id3_flagged(3, 0x80, &unsynced))),
+        ("rvad", with(one("RVAD", b"\x03\x10\0\x01\0\x01\0\0\0\0"))),
+        ("none", bare.clone()),
+        ("v1only", [bare.clone(), id3v1()].concat()),
+        (
+            "apeonly",
+            [
+                bare.clone(),
+                ape(&[("Title", "Old ape"), ("Custom", "keep")]),
+            ]
+            .concat(),
+        ),
+        (
+            "v2ape1",
+            [
+                with(tagged(3, odd(3))),
+                ape(&[("Title", "Old ape"), ("REPLAYGAIN_TRACK_GAIN", "-3 dB")]),
+                id3v1(),
+            ]
+            .concat(),
+        ),
+    ];
+    for (name, bytes) in &keep {
+        let path = put(&dir, &format!("{name}.mp3"), bytes);
+        let was = tags::read(&path);
+        let (_, after, written) = kept(&path, &title("New"));
+        assert_eq!(written.track.title.as_deref(), Some("New"), "{name}");
+        assert_eq!(written.track.artist, was.artist, "{name}");
+        assert_eq!(written.track.year, was.year, "{name}");
+        assert_eq!(written.track.track_no, was.track_no, "{name}");
+        let version = match *name {
+            "v24" | "v24multi" | "none" | "v1only" | "apeonly" => 4,
+            _ => 3,
+        };
+        assert_eq!(after.id3_version, Some(version), "{name}");
+    }
+    // Frames that only 2.4 has make the tag 2.4.
+    for (name, id) in [("tsop", "TSOP"), ("tsoa", "TSOA"), ("tdrc", "TDRC")] {
+        let mut frames = vec![
+            frame(3, "TIT2", &latin("Old")),
+            frame(3, id, &latin("2003")),
+        ];
+        frames.push(frame(3, "TORY", &latin("1990")));
+        frames.push(frame(3, "IPLS", &latin("prod\0Bob")));
+        let path = put(&dir, &format!("{name}.mp3"), &with(id3(3, &frames)));
+        let (_, after, _) = kept(&path, &title("New"));
+        assert_eq!(after.id3_version, Some(4), "{name}");
+    }
+
+    let cut = |content: &[u8]| one("COMM", content);
+    let refuse = [
+        (
+            "dupcomm",
+            tagged(
+                3,
+                vec![
+                    frame(3, "COMM", b"\0eng\0one"),
+                    frame(3, "COMM", b"\0eng\0two"),
+                ],
+            ),
+        ),
+        (
+            "duptxxx",
+            tagged(
+                3,
+                vec![frame(3, "TXXX", b"\0k\0one"), frame(3, "TXXX", b"\0k\0two")],
+            ),
+        ),
+        (
+            "duptpe1",
+            tagged(4, vec![frame(4, "TPE1", &utf8("Second"))]),
+        ),
+        ("empty", one("TENC", b"")),
+        (
+            "datalength",
+            tagged(
+                4,
+                vec![frame_flagged(
+                    4,
+                    "TCOM",
+                    &[&syncsafe(4)[..], &utf8("abc")].concat(),
+                    1,
+                )],
+            ),
+        ),
+        (
+            "outdated",
+            id3(
+                2,
+                &[
+                    frame(2, "TT2", &latin("Old")),
+                    frame(2, "CRM", b"o\0c\0\x01"),
+                ],
+            ),
+        ),
+        ("shortcomm", cut(b"\0en")),
+        ("shortpic", one("APIC", b"\0image/png")),
+    ];
+    for (name, tag) in refuse {
+        let path = put(&dir, &format!("{name}.mp3"), &with(tag));
+        refused(&path, &title("New"));
+    }
+    // Text the reader changes does not read back.
+    for value in ["??", "Ïåñíÿ", "a\0b"] {
+        let path = put(&dir, "lost.mp3", &with(tagged(3, vec![])));
+        let error = refused(&path, &title(value));
+        assert!(
+            matches!(error, TagWriteError::CheckFailed(_)),
+            "{value:?}: {error}"
+        );
+    }
+    // With the last frame gone, the ID3v1 tag would show.
+    let shadow = [
+        id3(3, &[frame(3, "TIT2", &latin("Old"))]),
+        bare.clone(),
+        id3v1(),
+    ]
+    .concat();
+    let path = put(&dir, "shadow.mp3", &shadow);
+    let clear = cleared(Field::Title);
+    let error = refused(&path, &clear);
+    assert!(matches!(error, TagWriteError::CheckFailed(_)), "{error}");
+
+    // At 44.1 kHz lofty cannot find the frames of Layer I.
+    let mut layer1 = vec![0xff, 0xff, 0xc0, 0];
+    layer1.resize(416, 0);
+    let path = put(
+        &dir,
+        "a.mp1",
+        &[tagged(3, vec![]), layer1.repeat(60)].concat(),
+    );
+    refused(&path, &title("New"));
+}
+
+#[test]
+fn chunk_files_keep_their_other_chunks_and_old_tags() {
+    let dir = crate::config::test_dir("tag-write-chunks");
+    for (ext, magic) in [("wav", "info"), ("aiff", "text")] {
+        let Some(bare) = sound("chunks", ext) else {
+            return;
+        };
+        let old = match magic {
+            "info" => with_chunk(&bare, b"LIST", b"INFOINAM\x04\0\0\0Old\0"),
+            _ => with_chunk(&bare, b"NAME", b"Old"),
+        };
+        let path = put(&dir, &format!("{magic}.{ext}"), &old);
+        assert_eq!(tags::read(&path).title.as_deref(), Some("Old"));
+        let edit = TagEdit {
+            artist: Change::Set("New".into()),
+            ..Default::default()
+        };
+        let (_, after, written) = kept(&path, &edit);
+        assert_eq!(written.track.title.as_deref(), Some("Old"), "{ext}");
+        assert_eq!(after.id3_version, Some(4), "{ext}");
+    }
+}
+
+#[test]
+fn flac_and_ogg_comments_are_kept_or_refused() {
+    let dir = crate::config::test_dir("tag-write-vorbis");
+    let Some(bare) = sound("vorbis", "flac") else {
+        return;
+    };
+    let comments: &[&[u8]] = &[
+        b"TITLE=Old",
+        b"ARTIST=One",
+        b"ARTIST=Two",
+        b"Album=Alb",
+        b"GENRE=Rock",
+        b"GENRE=Pop",
+        b"tracknumber=03/12",
+        b"DISCNUMBER=1/2",
+        b"DATE=2003-05-06",
+        b"MY KEY=x",
+        b"PURL=http://a.b",
+        b"replaygain_track_gain=-3.00 dB",
+        b"COMMENT=a\nb",
+    ];
+    let picture = |kind, mime: &str, side| (6, flac_picture(kind, mime, "d", side, PNG));
+    let full = flac(
+        &bare,
+        b"v",
+        Some(comments),
+        &[
+            picture(3, "image/png", 1),
+            picture(4, "image/jpg", 1),
+            picture(3, "image/webp", 1),
+        ],
+    );
+    // A cue sheet holds at least its lead-out, track 170.
+    let mut cue_sheet = vec![0; 396 + 36];
+    cue_sheet[395] = 1;
+    cue_sheet[396 + 8] = 170;
+    let old: Vec<Vec<u8>> = old_frames(3);
+    let keep = [
+        ("full", full.clone()),
+        ("behind-id3", [id3(3, &old), full.clone()].concat()),
+        ("noblock", flac(&bare, b"v", None, &[])),
+        (
+            "picture-only",
+            flac(&bare, b"v", None, &[picture(3, "image/png", 1)]),
+        ),
+        (
+            "id3-only",
+            [id3(3, &old), flac(&bare, b"v", None, &[])].concat(),
+        ),
+        (
+            "blocks",
+            flac(
+                &bare,
+                b"a vendor",
+                Some(&[b"TITLE=Old"]),
+                &[
+                    (2, b"testdata".to_vec()),
+                    (5, cue_sheet),
+                    (1, vec![0; 5000]),
+                ],
+            ),
+        ),
+        (
+            "nosize",
+            flac(&bare, b"v", Some(&[b"TITLE=Old"]), &[picture(3, "", 0)]),
+        ),
+    ];
+    for (name, bytes) in &keep {
+        let path = put(&dir, &format!("{name}.flac"), bytes);
+        let (_, _, written) = kept(&path, &title("New"));
+        assert_eq!(written.track.title.as_deref(), Some("New"), "{name}");
+    }
+    let refuse: [(&str, &[u8]); 4] = [
+        ("noequals", b"noequals"),
+        ("empty", b"EMPTY="),
+        ("notutf8", b"BAD=\xff\xfe"),
+        ("badpicture", b"METADATA_BLOCK_PICTURE=!!!"),
+    ];
+    for (name, comment) in refuse {
+        let bytes = flac(&bare, b"v", Some(&[b"TITLE=Old", comment]), &[]);
+        let path = put(&dir, &format!("{name}.flac"), &bytes);
+        refused(&path, &title("New"));
+    }
+
+    for ext in ["ogg", "opus"] {
+        let Some(full) = sound_tagged(
+            "vorbis",
+            ext,
+            &[
+                ("title", "Old"),
+                ("MY KEY", "x"),
+                ("comment", "a\nb"),
+                ("track", "3/12"),
+            ],
+        ) else {
+            return;
+        };
+        let path = put(&dir, &format!("full.{ext}"), &full);
+        kept(&path, &title("New"));
+        let mut pages = Vec::new();
+        let mut p = 0;
+        while p < full.len() {
+            pages.push(p);
+            let segments = usize::from(full[p + 26]);
+            let body: usize = full[p + 27..p + 27 + segments]
+                .iter()
+                .map(|&s| usize::from(s))
+                .sum();
+            p += 27 + segments + body;
+        }
+        for (name, at) in [
+            ("mid", pages[pages.len() / 2]),
+            ("last", pages[pages.len() - 1]),
+        ] {
+            let mut damaged = full.clone();
+            damaged[at..at + 4].copy_from_slice(b"XXXX");
+            let path = put(&dir, &format!("{name}.{ext}"), &damaged);
+            refused(&path, &title("New"));
+        }
+    }
+}
+
+#[test]
+fn mp4_atoms_are_kept_or_refused() {
+    let dir = crate::config::test_dir("tag-write-mp4");
+    let named = [("title", "Old"), ("track", "3/12"), ("date", "2003-05-06")];
+    let Some(tail) = sound_tagged("atoms", "m4a", &named) else {
+        return;
+    };
+    let text = |name: &[u8], value: &str| ilst_item(name, &[(1, 0, value.as_bytes())]);
+    let free = |name: &[u8], kind, value: &[u8]| {
+        let full = |part: &[u8]| [&[0; 4][..], part].concat();
+        let data = [&u32::to_be_bytes(kind)[..], &[0; 4], value].concat();
+        atom(
+            b"----",
+            &[
+                atom(b"mean", &full(b"com.apple.iTunes")),
+                atom(b"name", &full(name)),
+                atom(b"data", &data),
+            ]
+            .concat(),
+        )
+    };
+    let items = [
+        ilst_item(b"\xa9ART", &[(1, 0, b"One"), (1, 0, b"Two")]),
+        ilst_item(b"disk", &[(0, 0, b"\0\0\0\x01\0\x02")]),
+        ilst_item(b"cpil", &[(21, 0, b"\x01")]),
+        ilst_item(b"tmpo", &[(21, 0, b"\0\x78")]),
+        ilst_item(b"cnID", &[(21, 0, b"\0\0\0\x4d")]),
+        ilst_item(b"covr", &[(14, 0, PNG), (13, 0, PNG)]),
+        free(b"MB Id", 1, b"abc"),
+        free(b"BIN", 0, b"\x01\x02\xff"),
+        text(b"purl", "http://a.b"),
+    ]
+    .concat();
+    let mut keep = vec![("tail", with_items(&tail, &items))];
+    for ext in ["alac.m4a", "front.m4a", "frag.mp4"] {
+        let Some(bytes) = sound("atoms", ext) else {
+            return;
+        };
+        keep.push((ext, bytes));
+    }
+    let fragmented = keep.pop().unwrap().1;
+    for (name, bytes) in &keep {
+        let path = put(&dir, &format!("keep-{name}.m4a"), bytes);
+        let (_, _, written) = kept(&path, &title("New"));
+        assert_eq!(written.track.title.as_deref(), Some("New"), "{name}");
+    }
+    let refuse = [
+        (
+            "locale",
+            ilst_item(b"\xa9wrt", &[(1, 0x5553_0409, b"Composer")]),
+        ),
+        ("emptyatom", text(b"\xa9cmt", "")),
+        ("nodata", b"\0\0\0\x0cabcd\x01\x02\x03\x04".to_vec()),
+    ];
+    for (name, items) in refuse {
+        let path = put(&dir, &format!("{name}.m4a"), &with_items(&tail, &items));
+        refused(&path, &title("New"));
+    }
+    let path = put(&dir, "frag.mp4", &fragmented);
+    refused(&path, &title("New"));
+}
+
+/// The check of `copy` as the edited copy of `original`.
+fn checked(dir: &Path, name: &str, original: &[u8], copy: &[u8]) -> Result<(), TagWriteError> {
+    let real = put(dir, name, original);
+    let copy = put(dir, &format!("copy-of-{name}"), copy);
+    let kind = FileType::from_path(&real).unwrap();
+    check(&real, &copy, kind, &TagEdit::default())
+}
+
+fn replaced(bytes: &[u8], from: &[u8], to: &[u8]) -> Vec<u8> {
+    let at = bytes
+        .windows(from.len())
+        .position(|w| w == from)
+        .expect("in the fixture");
+    let mut out = bytes.to_vec();
+    out.splice(at..at + from.len(), to.iter().copied());
+    out
+}
+
+#[test]
+fn the_check_refuses_a_changed_byte_item_or_picture() {
+    let dir = crate::config::test_dir("tag-write-check");
+    let Some(bare) = sound("check", "wav") else {
+        return;
+    };
+    let twice = frame(3, "PRIV", b"same\0one");
+    let mut frames = old_frames(3);
+    frames.extend([
+        twice.clone(),
+        twice.clone(),
+        frame(3, "APIC", &apic(3, "front", "image/png", PNG)),
+    ]);
+    let original = with_chunk(
+        &with_chunk(&bare, b"JUNK", b"keep me!"),
+        b"id3 ",
+        &id3(3, &frames),
+    );
+    checked(&dir, "same.wav", &original, &original).unwrap();
+
+    let why = |copy: &[u8]| match checked(&dir, "a.wav", &original, copy) {
+        Err(TagWriteError::CheckFailed(why)) => why,
+        other => panic!("{other:?}"),
+    };
+    let mut sound_changed = original.clone();
+    let at = 44 + 1000;
+    sound_changed[at] ^= 0xff;
+    assert!(
+        why(&sound_changed).contains("sound"),
+        "{}",
+        why(&sound_changed)
+    );
+    let item = replaced(&original, b"Band", b"Bond");
+    assert!(why(&item).contains("TPE2"), "{}", why(&item));
+    let picture = replaced(&original, b"IEND", b"IENE");
+    assert!(why(&picture).contains("APIC"), "{}", why(&picture));
+    let rest = replaced(&original, b"keep me!", b"keep me?");
+    assert!(why(&rest).contains("outside"), "{}", why(&rest));
+    // One of two equal frames is gone.
+    frames.remove(frames.len() - 2);
+    let once = with_chunk(
+        &with_chunk(&bare, b"JUNK", b"keep me!"),
+        b"id3 ",
+        &id3(3, &frames),
+    );
+    assert!(why(&once).contains("PRIV"), "{}", why(&once));
+}

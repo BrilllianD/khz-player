@@ -3,6 +3,7 @@
 use std::path::Path;
 
 use lofty::config::{ParseOptions, ParsingMode};
+use lofty::file::FileType;
 use lofty::prelude::*;
 use lofty::probe::Probe;
 use lofty::tag::{Tag, TagType};
@@ -164,7 +165,7 @@ fn apply_tag(t: &mut Track, tag: &Tag) {
 }
 
 /// Relaxed: skip malformed frames (e.g. a bogus TDRC date) instead of failing the file.
-fn parse_opts() -> ParseOptions {
+pub(super) fn parse_opts() -> ParseOptions {
     ParseOptions::new()
         .parsing_mode(ParsingMode::Relaxed)
         .read_cover_art(false)
@@ -174,30 +175,43 @@ fn parse_opts() -> ParseOptions {
 /// Reads metadata; on failure returns a track with only path and file stamp,
 /// so the title falls back to the file stem.
 pub fn read(path: &Path) -> Track {
-    let (meta, size) = match file_stamp(path) {
+    read_as(path, path)
+}
+
+/// `read` for a file whose content will be `name`'s: the rules that go by the extension follow
+/// `name`, which is also the path of the track; bytes and stamp come from `file`.
+pub(super) fn read_as(file: &Path, name: &Path) -> Track {
+    let (meta, size) = match file_stamp(file) {
         Some((mtime, size)) => (Meta::Read { mtime }, size),
         None => (Meta::Missing, 0),
     };
     let mut t = Track {
-        path: path.to_path_buf(),
+        path: name.to_path_buf(),
         meta,
         size,
         ..Default::default()
     };
-    let tagged = match Probe::open(path).and_then(|p| p.options(parse_opts()).read()) {
+    let probe = Probe::open(file).map(|p| {
+        let p = p.options(parse_opts());
+        match FileType::from_path(name) {
+            Some(kind) => p.set_file_type(kind),
+            None => p,
+        }
+    });
+    let tagged = match probe.and_then(Probe::read) {
         Ok(f) => f,
         Err(e) => {
-            tracing::debug!("tags {}: {e}", path.display());
+            tracing::debug!("tags {}: {e}", file.display());
             // lofty cannot parse Matroska; the container still gives the length and the title.
-            let matroska = path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+            let matroska = name.extension().and_then(|e| e.to_str()).is_some_and(|e| {
                 ["mkv", "webm", "mka"]
                     .iter()
                     .any(|m| e.eq_ignore_ascii_case(m))
             });
             if matroska {
-                t.duration_ms = matroska_ms(path);
+                t.duration_ms = matroska_ms(file, name);
                 t.title = clean(
-                    super::matroska::title(path).map(std::borrow::Cow::Owned),
+                    super::matroska::title(file).map(std::borrow::Cow::Owned),
                     false,
                 );
             }
@@ -211,18 +225,18 @@ pub fn read(path: &Path) -> Track {
     }
     // lofty divides the last link's granule by the first link's rate, so for a chained Ogg
     // the result is neither link's length: sum the links instead.
-    let is_ogg = path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+    let is_ogg = name.extension().and_then(|e| e.to_str()).is_some_and(|e| {
         ["ogg", "oga", "opus"]
             .iter()
             .any(|o| e.eq_ignore_ascii_case(o))
     });
-    if is_ogg && let Some(links) = crate::audio::decoder::scan_chain_path(path) {
+    if is_ogg && let Some(links) = crate::audio::decoder::scan_chain_path(file) {
         let ms = crate::audio::decoder::chain_duration(&links).as_millis();
         t.duration_ms = Some(u64::try_from(ms).unwrap_or(u64::MAX));
     }
     // lofty's bitrate of an mp4 counts the picture too: ask for the audio track's own.
-    let audio = (tagged.file_type() == lofty::file::FileType::Mp4)
-        .then(|| crate::audio::decoder::mp4_audio_kbps(path))
+    let audio = (tagged.file_type() == FileType::Mp4)
+        .then(|| crate::audio::decoder::mp4_audio_kbps(file))
         .flatten();
     t.bitrate = audio
         .or_else(|| props.audio_bitrate())
@@ -316,15 +330,16 @@ fn is_real_video(t: &SymTrack) -> bool {
 /// Matroska attachments) are not tracks; a cover stored as an MJPEG or one-frame
 /// video stream is ignored too. Blocking file I/O.
 pub fn has_video(path: &Path) -> bool {
-    open_format(path).is_some_and(|r| r.tracks().iter().any(is_real_video))
+    open_format(path, path).is_some_and(|r| r.tracks().iter().any(is_real_video))
 }
 
-/// The container reader of `path`; `None` when it cannot be opened or recognised.
-fn open_format(path: &Path) -> Option<Box<dyn FormatReader>> {
-    let file = std::fs::File::open(path).ok()?;
+/// The container reader of `file`, hinted by the extension of `name`; `None` when it cannot be
+/// opened or recognised.
+pub(super) fn open_format(file: &Path, name: &Path) -> Option<Box<dyn FormatReader>> {
+    let file = std::fs::File::open(file).ok()?;
     let mss = MediaSourceStream::new(Box::new(file), Default::default());
     let mut hint = Hint::new();
-    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+    if let Some(ext) = name.extension().and_then(|e| e.to_str()) {
         hint.with_extension(ext);
     }
     symphonia::default::get_probe()
@@ -338,8 +353,8 @@ fn open_format(path: &Path) -> Option<Box<dyn FormatReader>> {
 }
 
 /// The length a Matroska container declares, in ms.
-fn matroska_ms(path: &Path) -> Option<u64> {
-    let reader = open_format(path)?;
+fn matroska_ms(file: &Path, name: &Path) -> Option<u64> {
+    let reader = open_format(file, name)?;
     let info = reader.media_info();
     let secs = info.time_base?.calc_duration(info.duration?)?.as_secs_f64();
     let dur = crate::audio::decoder::track_duration(Some(secs))?;
@@ -348,15 +363,42 @@ fn matroska_ms(path: &Path) -> Option<u64> {
 
 #[cfg(test)]
 mod tests {
-    use super::read;
     use super::{
         AUDIO_EXTENSIONS, CODEC_ID_MJPEG, CodecParameters, SymTrack, apply_tag, decode_cp1251,
         fix_cp1251, is_audio, is_lost, is_real_video, parse_rg, pick_replay_gain, url_from_tag,
     };
+    use super::{read, read_as};
     use crate::library::{Meta, ReplayGain, Track};
     use lofty::prelude::*;
     use lofty::tag::{Tag, TagType};
     use std::path::Path;
+
+    #[test]
+    fn a_copy_under_another_name_reads_as_its_original() {
+        let Some(original) = crate::audio::decoder::fixtures::ffmpeg_fixture(
+            &[
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=duration=0.3",
+                "-metadata",
+                "title=Name",
+                "-c:a",
+                "libvorbis",
+            ],
+            "read-as.ogg",
+        ) else {
+            return;
+        };
+        let copy = original.with_file_name("read-as.tmp");
+        std::fs::copy(&original, &copy).unwrap();
+        let mut want = read(&original);
+        let mut got = read_as(&copy, &original);
+        assert_eq!(want.title.as_deref(), Some("Name"));
+        // The copy has a time of its own.
+        (want.meta, got.meta) = (Meta::Missing, Meta::Missing);
+        assert_eq!(got, want);
+    }
 
     #[test]
     fn read_meta_missing_and_read() {

@@ -1,15 +1,34 @@
 //! The only code of the player that writes to a music file. A file is never changed in place:
 //! a copy beside it is edited and checked, and takes its name only when it is whole.
 
+mod raw;
+
+use std::borrow::Cow;
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::ffi::{CStr, CString};
 use std::fmt;
 use std::fs::{File, Metadata, OpenOptions, Permissions};
-use std::io::{self, Seek};
+use std::io::{self, Read, Seek, SeekFrom};
 use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+
+use lofty::TextEncoding;
+use lofty::config::{ParseOptions, ParsingMode, WriteOptions};
+use lofty::file::{AudioFile, FileType};
+use lofty::id3::v2::{Frame, FrameId, Id3v2Tag, TextInformationFrame, TimestampFrame};
+use lofty::mp4::{Atom, AtomData, AtomIdent, Ilst, Mp4File};
+use lofty::ogg::OggPictureStorage;
+use lofty::ogg::tag::VorbisComments;
+use lofty::picture::Picture;
+use lofty::prelude::*;
+use lofty::probe::Probe;
+use lofty::tag::items::Timestamp;
+use lofty::tag::{Tag, TagType};
+
+use super::{Track, tags};
 
 /// Why a file was left as it was. Each message is one sentence that fits after the file name.
 #[derive(Debug)]
@@ -383,6 +402,813 @@ fn remove_attribute(file: &File, name: &CStr) -> io::Result<()> {
         _ => Err(io::Error::last_os_error()),
     }
 }
+
+/// What to do with one field.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum Change<T> {
+    #[default]
+    Keep,
+    Clear,
+    Set(T),
+}
+
+impl<T> Change<T> {
+    fn is_keep(&self) -> bool {
+        matches!(self, Self::Keep)
+    }
+
+    fn set(&self) -> Option<&T> {
+        match self {
+            Self::Set(v) => Some(v),
+            _ => None,
+        }
+    }
+
+    /// What a field that was `old` is after the change.
+    fn applied(&self, old: Option<T>) -> Option<T>
+    where
+        T: Clone,
+    {
+        match self {
+            Self::Keep => old,
+            _ => self.set().cloned(),
+        }
+    }
+}
+
+/// The fields a write may change.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TagEdit {
+    pub title: Change<String>,
+    pub artist: Change<String>,
+    pub album: Change<String>,
+    pub album_artist: Change<String>,
+    pub genre: Change<String>,
+    pub year: Change<u32>,
+    pub track_no: Change<u32>,
+}
+
+impl TagEdit {
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// Text is trimmed; to set it to nothing is to clear it.
+    fn normalized(&self) -> Self {
+        let text = |c: &Change<String>| match c {
+            Change::Set(v) if v.trim().is_empty() => Change::Clear,
+            Change::Set(v) => Change::Set(v.trim().to_string()),
+            c => c.clone(),
+        };
+        Self {
+            title: text(&self.title),
+            artist: text(&self.artist),
+            album: text(&self.album),
+            album_artist: text(&self.album_artist),
+            genre: text(&self.genre),
+            year: self.year.clone(),
+            track_no: self.track_no.clone(),
+        }
+    }
+
+    fn texts(&self) -> [(Field, &Change<String>); 5] {
+        [
+            (Field::Title, &self.title),
+            (Field::Artist, &self.artist),
+            (Field::Album, &self.album),
+            (Field::AlbumArtist, &self.album_artist),
+            (Field::Genre, &self.genre),
+        ]
+    }
+
+    fn changes(&self, field: Field) -> bool {
+        !match field {
+            Field::Title => self.title.is_keep(),
+            Field::Artist => self.artist.is_keep(),
+            Field::Album => self.album.is_keep(),
+            Field::AlbumArtist => self.album_artist.is_keep(),
+            Field::Genre => self.genre.is_keep(),
+            Field::Year => self.year.is_keep(),
+            Field::Track => self.track_no.is_keep(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Field {
+    Title,
+    Artist,
+    Album,
+    AlbumArtist,
+    Genre,
+    Year,
+    Track,
+}
+
+impl Field {
+    const ALL: [Self; 7] = [
+        Self::Title,
+        Self::Artist,
+        Self::Album,
+        Self::AlbumArtist,
+        Self::Genre,
+        Self::Year,
+        Self::Track,
+    ];
+
+    /// Every name the reader takes for the field in a tag of `kind`, the one written first.
+    fn names(self, kind: FileType) -> &'static [&'static str] {
+        match kind {
+            FileType::Flac | FileType::Vorbis | FileType::Opus => match self {
+                Self::Title => &["TITLE"],
+                Self::Artist => &["ARTIST"],
+                Self::Album => &["ALBUM"],
+                Self::AlbumArtist => &["ALBUMARTIST", "ALBUM ARTIST"],
+                Self::Genre => &["GENRE"],
+                Self::Year => &["DATE", "YEAR"],
+                Self::Track => &["TRACKNUMBER", "TRACKNUM"],
+            },
+            FileType::Mp4 => match self {
+                Self::Title => &["\u{a9}nam"],
+                Self::Artist => &["\u{a9}ART"],
+                Self::Album => &["\u{a9}alb"],
+                Self::AlbumArtist => &["aART"],
+                Self::Genre => &["\u{a9}gen", "gnre"],
+                Self::Year => &["\u{a9}day"],
+                Self::Track => &["trkn"],
+            },
+            // ID3v2, with the keys of the raw list.
+            _ => match self {
+                Self::Title => &["TIT2"],
+                Self::Artist => &["TPE1"],
+                Self::Album => &["TALB"],
+                Self::AlbumArtist => &["TPE2", "TXXX:ALBUMARTIST", "TXXX:ALBUM ARTIST"],
+                Self::Genre => &["TCON"],
+                Self::Year => &["date", "TYER", "TDAT", "TIME"],
+                Self::Track => &["TRCK"],
+            },
+        }
+    }
+
+    fn item_keys(self) -> &'static [ItemKey] {
+        match self {
+            Self::Title => &[ItemKey::TrackTitle],
+            Self::Artist => &[ItemKey::TrackArtist],
+            Self::Album => &[ItemKey::AlbumTitle],
+            Self::AlbumArtist => &[ItemKey::AlbumArtist],
+            Self::Genre => &[ItemKey::Genre],
+            Self::Year => &[ItemKey::RecordingDate, ItemKey::Year],
+            Self::Track => &[ItemKey::TrackNumber],
+        }
+    }
+}
+
+/// A file whose tags have been written.
+#[derive(Debug)]
+pub struct Written {
+    /// The file as it now reads, under the path that was given.
+    pub track: Track,
+    /// `(mtime, size)` of the file before the write.
+    pub old_stamp: (i64, i64),
+}
+
+/// Changes the tags of `path` as `edit` asks and nothing else, or leaves the file as it is.
+/// Blocking file I/O.
+pub fn write(path: &Path, edit: &TagEdit) -> Result<Written, TagWriteError> {
+    let edit = edit.normalized();
+    if edit.is_empty() {
+        let old_stamp = tags::file_stamp(path)
+            .ok_or_else(|| failed(Step::Open)(io::Error::from(io::ErrorKind::NotFound)))?;
+        return Ok(Written {
+            track: tags::read(path),
+            old_stamp,
+        });
+    }
+    // Set by the admission, which `replace` runs first.
+    let kind = Cell::new(FileType::Mpeg);
+    let ((), old_stamp) = replace(
+        path,
+        |real| admit(real).map(|k| kind.set(k)),
+        |file| edit_tags(file, kind.get(), &edit),
+        |real, copy| check(real, copy, kind.get(), &edit),
+    )?;
+    Ok(Written {
+        track: tags::read(path),
+        old_stamp,
+    })
+}
+
+/// Extensions whose tags are written.
+const WRITTEN: &[&str] = &[
+    "mp3", "mp2", "mp1", "aac", "wav", "aif", "aiff", "aifc", "flac", "ogg", "opus", "m4a", "mp4",
+];
+
+/// The type of a file that may be written: what its extension says, if its content agrees.
+fn admit(real: &Path) -> Result<FileType, TagWriteError> {
+    let written = real
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| WRITTEN.iter().any(|w| w.eq_ignore_ascii_case(e)));
+    let kind = FileType::from_path(real)
+        .filter(|_| written)
+        .ok_or(TagWriteError::Unsupported)?;
+    let content = Probe::open(real)
+        .and_then(|p| Ok(p.options(tags::parse_opts()).guess_file_type()?.file_type()))
+        .map_err(|e| TagWriteError::Format(e.to_string()))?;
+    if content != Some(kind) || tags::has_video(real) {
+        return Err(TagWriteError::Unsupported);
+    }
+    if matches!(kind, FileType::Vorbis | FileType::Opus)
+        && crate::audio::decoder::scan_chain_path(real).is_some_and(|links| links.len() > 1)
+    {
+        return Err(TagWriteError::Chained);
+    }
+    Ok(kind)
+}
+
+fn format_error(e: impl fmt::Display) -> TagWriteError {
+    TagWriteError::Format(e.to_string())
+}
+
+/// What lofty reads with while it edits; the same is given to it for the write.
+fn edit_options(implicit_conversions: bool) -> ParseOptions {
+    ParseOptions::new()
+        .parsing_mode(ParsingMode::Relaxed)
+        .max_junk_bytes(64 * 1024)
+        .implicit_conversions(implicit_conversions)
+}
+
+/// The tag that `tags::read` shows.
+fn shown_tag(file: &mut File, kind: FileType) -> Result<Option<Tag>, TagWriteError> {
+    file.rewind().map_err(failed(Step::Edit))?;
+    let tagged = Probe::new(io::BufReader::new(&mut *file))
+        .options(edit_options(true))
+        .set_file_type(kind)
+        .read()
+        .map_err(format_error)?;
+    Ok(tagged.primary_tag().or_else(|| tagged.first_tag()).cloned())
+}
+
+/// The part of a track number that follows the number itself, such as the total in `3/12`.
+fn after_number(value: &str) -> &str {
+    value.find('/').map_or("", |i| &value[i..])
+}
+
+fn edit_tags(file: &mut File, kind: FileType, edit: &TagEdit) -> Result<(), TagWriteError> {
+    let listing = raw::list(file, kind).map_err(format_error)?;
+    // A tag of an older version stays 2.3 unless it holds what only 2.4 can.
+    let older = matches!(listing.id3_version, Some(2 | 3));
+    let v23 = older && !listing.v24_only;
+    let options = edit_options(older && listing.v24_only);
+    let mut write = WriteOptions::new();
+    write.parse_options(options);
+    write.lossy_text_encoding(false);
+    let write = write.use_id3v23(v23);
+    // Without the tag that is edited, the one shown now becomes it.
+    let shown = if listing.tagged {
+        None
+    } else {
+        shown_tag(file, kind)?
+    };
+    file.rewind().map_err(failed(Step::Edit))?;
+    let f = file;
+    macro_rules! id3 {
+        ($type:ty) => {{
+            let parsed = <$type>::read_from(f, options).map_err(format_error)?;
+            let mut tag = match (parsed.id3v2(), shown) {
+                (Some(tag), _) => tag.clone(),
+                (None, Some(shown)) => converted_id3(shown, edit),
+                (None, None) => Id3v2Tag::default(),
+            };
+            edit_id3(&mut tag, edit)?;
+            f.rewind().map_err(failed(Step::Edit))?;
+            tag.save_to(f, write).map_err(format_error)?;
+        }};
+    }
+    macro_rules! ogg {
+        ($type:ty) => {{
+            let mut parsed = <$type>::read_from(f, options).map_err(format_error)?;
+            edit_vorbis(parsed.vorbis_comments_mut(), edit);
+            f.rewind().map_err(failed(Step::Edit))?;
+            parsed.save_to(f, write).map_err(format_error)?;
+        }};
+    }
+    match kind {
+        FileType::Mpeg => id3!(lofty::mpeg::MpegFile),
+        FileType::Aac => id3!(lofty::aac::AacFile),
+        FileType::Wav => id3!(lofty::iff::wav::WavFile),
+        FileType::Aiff => id3!(lofty::iff::aiff::AiffFile),
+        FileType::Flac => {
+            let mut parsed = lofty::flac::FlacFile::read_from(f, options).map_err(format_error)?;
+            // lofty would write an ID3v2 tag in front anew; left out, it stays as it is.
+            parsed.remove_id3v2();
+            if let Some(shown) = shown {
+                let mut comments = converted_vorbis(shown);
+                // The pictures of the file's own blocks are written from there.
+                for i in (0..comments.pictures().len()).rev() {
+                    let data = comments.pictures()[i].0.data();
+                    if parsed.pictures().iter().any(|(p, _)| p.data() == data) {
+                        comments.remove_picture(i);
+                    }
+                }
+                parsed.set_vorbis_comments(comments);
+            } else if parsed.vorbis_comments().is_none() {
+                parsed.set_vorbis_comments(VorbisComments::default());
+            }
+            if let Some(comments) = parsed.vorbis_comments_mut() {
+                edit_vorbis(comments, edit);
+            }
+            f.rewind().map_err(failed(Step::Edit))?;
+            parsed.save_to(f, write).map_err(format_error)?;
+        }
+        FileType::Vorbis => ogg!(lofty::ogg::VorbisFile),
+        FileType::Opus => ogg!(lofty::ogg::OpusFile),
+        FileType::Mp4 => {
+            let parsed = Mp4File::read_from(f, options).map_err(format_error)?;
+            let mut list = match (parsed.ilst(), shown) {
+                (Some(list), _) => list.clone(),
+                (None, Some(shown)) => Ilst::from(shown),
+                (None, None) => Ilst::default(),
+            };
+            edit_ilst(&mut list, edit)?;
+            f.rewind().map_err(failed(Step::Edit))?;
+            list.save_to(f, write).map_err(format_error)?;
+        }
+        _ => return Err(TagWriteError::Unsupported),
+    }
+    Ok(())
+}
+
+fn converted_id3(shown: Tag, edit: &TagEdit) -> Id3v2Tag {
+    // The year of ID3v1 and APE tags is not carried over by the conversion.
+    let date = shown.date().filter(|_| edit.year.is_keep());
+    let mut tag = Id3v2Tag::from(shown);
+    if let Some(date) = date
+        && tag.get(&frame_id("TDRC")).is_none()
+    {
+        tag.insert(date_frame(date));
+    }
+    tag
+}
+
+fn converted_vorbis(shown: Tag) -> VorbisComments {
+    // The reader repairs CP1251 text in ID3 tags only.
+    let legacy = matches!(shown.tag_type(), TagType::Id3v1 | TagType::Id3v2);
+    let mut comments = VorbisComments::from(shown);
+    if legacy {
+        let pairs: Vec<(String, String)> = comments
+            .items()
+            .map(|(k, v)| (k.to_string(), tags::fix_cp1251(v)))
+            .collect();
+        for (key, _) in &pairs {
+            comments.remove(key).for_each(drop);
+        }
+        for (key, value) in pairs {
+            comments.push(key, value);
+        }
+    }
+    comments
+}
+
+fn frame_id(id: &'static str) -> FrameId<'static> {
+    FrameId::Valid(Cow::Borrowed(id))
+}
+
+fn date_frame(date: Timestamp) -> Frame<'static> {
+    Frame::Timestamp(TimestampFrame::new(
+        frame_id("TDRC"),
+        TextEncoding::UTF8,
+        date,
+    ))
+}
+
+fn edit_id3(tag: &mut Id3v2Tag, edit: &TagEdit) -> Result<(), TagWriteError> {
+    let text = |id, value: String| {
+        Frame::Text(TextInformationFrame::new(
+            frame_id(id),
+            TextEncoding::UTF8,
+            value,
+        ))
+    };
+    for (field, change) in edit.texts() {
+        if change.is_keep() {
+            continue;
+        }
+        let id = field.names(FileType::Mpeg)[0];
+        tag.remove(&frame_id(id)).for_each(drop);
+        if field == Field::AlbumArtist {
+            tag.retain(|frame| {
+                !matches!(frame, Frame::UserText(t)
+                    if ["ALBUMARTIST", "ALBUM ARTIST"]
+                        .iter()
+                        .any(|d| t.description.eq_ignore_ascii_case(d)))
+            });
+        }
+        if let Some(value) = change.set() {
+            tag.insert(text(id, value.clone()));
+        }
+    }
+    if !edit.year.is_keep() {
+        for id in ["TYER", "TDAT", "TIME", "TDRC"] {
+            tag.remove(&frame_id(id)).for_each(drop);
+        }
+        if let Some(&year) = edit.year.set() {
+            // `set_date` inserts a text frame, which the 2.3 writer drops.
+            tag.insert(date_frame(Timestamp {
+                year: u16::try_from(year).map_err(format_error)?,
+                ..Default::default()
+            }));
+        }
+    }
+    if !edit.track_no.is_keep() {
+        let old = tag.get_text(&frame_id("TRCK")).map(str::to_string);
+        tag.remove(&frame_id("TRCK")).for_each(drop);
+        if let Some(n) = edit.track_no.set() {
+            let rest = old.as_deref().map_or("", after_number);
+            tag.insert(text("TRCK", format!("{n}{rest}")));
+        }
+    }
+    Ok(())
+}
+
+fn edit_vorbis(comments: &mut VorbisComments, edit: &TagEdit) {
+    let mut put = |field: Field, value: Option<String>| {
+        for name in field.names(FileType::Vorbis) {
+            comments.remove(name).for_each(drop);
+        }
+        if let Some(value) = value {
+            comments.push(field.names(FileType::Vorbis)[0].to_string(), value);
+        }
+    };
+    for (field, change) in edit.texts() {
+        if !change.is_keep() {
+            put(field, change.set().cloned());
+        }
+    }
+    if !edit.year.is_keep() {
+        put(Field::Year, edit.year.set().map(u32::to_string));
+    }
+    if !edit.track_no.is_keep() {
+        let rest = comments
+            .get("TRACKNUMBER")
+            .or_else(|| comments.get("TRACKNUM"))
+            .map_or_else(String::new, |v| after_number(v).to_string());
+        for name in Field::Track.names(FileType::Vorbis) {
+            comments.remove(name).for_each(drop);
+        }
+        if let Some(n) = edit.track_no.set() {
+            comments.push("TRACKNUMBER".to_string(), format!("{n}{rest}"));
+        }
+    }
+}
+
+fn edit_ilst(list: &mut Ilst, edit: &TagEdit) -> Result<(), TagWriteError> {
+    let mut put = |field: Field, value: Option<String>| {
+        let name = field.names(FileType::Mp4)[0];
+        let mut four = [0; 4];
+        for (byte, c) in four.iter_mut().zip(name.chars()) {
+            *byte = c as u8;
+        }
+        let ident = AtomIdent::Fourcc(four);
+        list.remove(&ident).for_each(drop);
+        if field == Field::Genre {
+            list.remove(&AtomIdent::Fourcc(*b"gnre")).for_each(drop);
+        }
+        if let Some(value) = value {
+            list.insert(Atom::new(ident, AtomData::UTF8(value)));
+        }
+    };
+    for (field, change) in edit.texts() {
+        if !change.is_keep() {
+            put(field, change.set().cloned());
+        }
+    }
+    if !edit.year.is_keep() {
+        put(Field::Year, edit.year.set().map(u32::to_string));
+    }
+    match edit.track_no {
+        Change::Keep => {}
+        Change::Clear => list.remove_track(),
+        Change::Set(n) => {
+            u16::try_from(n).map_err(format_error)?;
+            list.set_track(n);
+        }
+    }
+    Ok(())
+}
+
+fn differs(what: impl Into<String>) -> TagWriteError {
+    TagWriteError::CheckFailed(what.into())
+}
+
+/// Refuses a copy that differs from the original in more than the edit.
+fn check(real: &Path, copy: &Path, kind: FileType, edit: &TagEdit) -> Result<(), TagWriteError> {
+    if edit
+        .texts()
+        .iter()
+        .any(|(_, c)| c.set().is_some_and(|v| v.contains('\0')))
+    {
+        return Err(differs("a text holds a NUL"));
+    }
+    same_sound(real, copy)?;
+    let mut old_file = File::open(real).map_err(failed(Step::Check))?;
+    let mut new_file = File::open(copy).map_err(failed(Step::Check))?;
+    let old = raw::list(&mut old_file, kind).map_err(differs)?;
+    let new = raw::list(&mut new_file, kind).map_err(differs)?;
+    same_rest(&mut old_file, &old, &mut new_file, &new)?;
+    let shown = if old.tagged {
+        None
+    } else {
+        shown_tag(&mut old_file, kind)?
+    };
+    same_items(&old, &new, shown.as_ref(), kind, edit)?;
+    if let Some(shown) = shown {
+        let now = shown_tag(&mut new_file, kind)?;
+        kept_from(&shown, now.as_ref(), edit)?;
+    }
+    same_track(real, copy, edit)
+}
+
+/// The packets of every track, and what the container says about the tracks.
+fn same_sound(real: &Path, copy: &Path) -> Result<(), TagWriteError> {
+    let open =
+        |file| tags::open_format(file, real).ok_or_else(|| differs("the sound cannot be read"));
+    let (mut old, mut new) = (open(real)?, open(copy)?);
+    let tracks = |r: &dyn symphonia::core::formats::FormatReader| {
+        r.tracks()
+            .iter()
+            .map(|t| {
+                format!(
+                    "{:?}",
+                    (
+                        t.id,
+                        &t.codec_params,
+                        t.num_frames,
+                        t.duration,
+                        t.delay,
+                        t.padding,
+                        t.start_ts,
+                        t.time_base,
+                    )
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    if tracks(old.as_ref()) != tracks(new.as_ref()) {
+        return Err(differs("the tracks differ"));
+    }
+    let mut packets = 0_u64;
+    loop {
+        let read = |e: symphonia::core::errors::Error| differs(format!("the sound: {e}"));
+        match (
+            old.next_packet().map_err(read)?,
+            new.next_packet().map_err(read)?,
+        ) {
+            (Some(a), Some(b))
+                if (a.track_id, a.pts, a.dur, a.trim_start, a.trim_end)
+                    == (b.track_id, b.pts, b.dur, b.trim_start, b.trim_end)
+                    && a.data == b.data =>
+            {
+                packets += 1;
+            }
+            (None, None) if packets > 0 => return Ok(()),
+            (None, None) => return Err(differs("there is no sound")),
+            _ => return Err(differs(format!("packet {packets} of the sound differs"))),
+        }
+    }
+}
+
+/// Every byte outside the tag, and where the sound is.
+fn same_rest(
+    old_file: &mut File,
+    old: &raw::Listing,
+    new_file: &mut File,
+    new: &raw::Listing,
+) -> Result<(), TagWriteError> {
+    if old.offsets != new.offsets {
+        return Err(differs("the chunk offsets or block types differ"));
+    }
+    let lengths = |l: &raw::Listing| l.rest.iter().map(|r| r.end - r.start).collect::<Vec<_>>();
+    if lengths(old) != lengths(new) {
+        return Err(differs("the parts outside the tag differ in size"));
+    }
+    let mut a = vec![0; 64 * 1024];
+    let mut b = a.clone();
+    for (from, to) in old.rest.iter().zip(&new.rest) {
+        old_file
+            .seek(SeekFrom::Start(from.start))
+            .and_then(|_| new_file.seek(SeekFrom::Start(to.start)))
+            .map_err(failed(Step::Check))?;
+        let mut left = from.end - from.start;
+        while left > 0 {
+            let n = usize::try_from(left).map_or(a.len(), |l| l.min(a.len()));
+            old_file
+                .read_exact(&mut a[..n])
+                .and_then(|()| new_file.read_exact(&mut b[..n]))
+                .map_err(failed(Step::Check))?;
+            if a[..n] != b[..n] {
+                return Err(differs(format!(
+                    "bytes outside the tag differ, near byte {}",
+                    from.end - left
+                )));
+            }
+            left -= n as u64;
+        }
+    }
+    Ok(())
+}
+
+/// The value the raw list must have for an edited field; `None` when it is cleared.
+fn expected_value(
+    field: Field,
+    kind: FileType,
+    edit: &TagEdit,
+    old: &[raw::Item],
+    shown: Option<&Tag>,
+) -> Option<Vec<u8>> {
+    let old_item = |names: &[&str]| {
+        names
+            .iter()
+            .find_map(|n| old.iter().find(|i| i.key == *n))
+            .map(|i| i.value.as_slice())
+    };
+    let text = match field {
+        Field::Year => edit.year.set()?.to_string(),
+        Field::Track => {
+            let n = *edit.track_no.set()?;
+            if kind == FileType::Mp4 {
+                let total = old_item(&["trkn"])
+                    .and_then(|v| v.get(12..14))
+                    .map(<[u8]>::to_vec)
+                    .or_else(|| {
+                        let total = shown?.track_total()?;
+                        Some(u16::try_from(total).ok()?.to_be_bytes().to_vec())
+                    })
+                    .unwrap_or_else(|| vec![0, 0]);
+                let mut value = vec![0; 10];
+                value.extend(u16::try_from(n).ok()?.to_be_bytes());
+                value.extend(total);
+                return Some(value);
+            }
+            let rest = match old_item(field.names(kind)) {
+                Some(old) => after_number(&String::from_utf8_lossy(old)).to_string(),
+                None => shown
+                    .and_then(Tag::track_total)
+                    .map_or_else(String::new, |t| format!("/{t}")),
+            };
+            format!("{n}{rest}")
+        }
+        _ => edit
+            .texts()
+            .into_iter()
+            .find(|(f, _)| *f == field)
+            .and_then(|(_, c)| c.set().cloned())?,
+    };
+    Some(if kind == FileType::Mp4 {
+        // Type 1 is UTF-8; locale 0.
+        [&[0, 0, 0, 1, 0, 0, 0, 0], text.as_bytes()].concat()
+    } else {
+        text.into_bytes()
+    })
+}
+
+/// Whether `key` is one of `names`, with or without status flags.
+fn named(key: &str, names: &[&str]) -> bool {
+    names.iter().any(|n| {
+        key.strip_prefix(n)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('!'))
+    })
+}
+
+/// The items of the tag: the unedited ones as they were, the edited ones once, as asked.
+fn same_items(
+    old: &raw::Listing,
+    new: &raw::Listing,
+    shown: Option<&Tag>,
+    kind: FileType,
+    edit: &TagEdit,
+) -> Result<(), TagWriteError> {
+    let edited: Vec<Field> = Field::ALL
+        .into_iter()
+        .filter(|&f| edit.changes(f))
+        .collect();
+    let others = |listing: &raw::Listing| {
+        let mut items: Vec<raw::Item> = listing
+            .items
+            .iter()
+            .filter(|i| !edited.iter().any(|f| named(&i.key, f.names(kind))))
+            .cloned()
+            .collect();
+        items.sort();
+        items
+    };
+    let was = others(old);
+    let mut is = others(new);
+    // The first item of an MP4 list brings the handler of its box.
+    if !was.iter().any(|i| i.key == "meta:hdlr") {
+        is.retain(|i| i.key != "meta:hdlr");
+    }
+    for item in &was {
+        match is.binary_search(item) {
+            Ok(i) => {
+                is.remove(i);
+            }
+            Err(_) => return Err(differs(format!("item {} is lost or changed", item.key))),
+        }
+    }
+    // A new tag has more: what the shown tag held.
+    if old.tagged
+        && let Some(item) = is.first()
+    {
+        return Err(differs(format!("item {} is new or changed", item.key)));
+    }
+    for &field in &edited {
+        let names = field.names(kind);
+        let found: Vec<&raw::Item> = new.items.iter().filter(|i| named(&i.key, names)).collect();
+        let right = match expected_value(field, kind, edit, &old.items, shown) {
+            Some(value) => matches!(found[..], [i] if i.key == names[0] && i.value == value),
+            None => found.is_empty(),
+        };
+        if !right {
+            return Err(differs(format!("item {} is not what was asked", names[0])));
+        }
+    }
+    Ok(())
+}
+
+/// A new tag holds what the tag that was shown held, apart from the edited fields.
+fn kept_from(shown: &Tag, now: Option<&Tag>, edit: &TagEdit) -> Result<(), TagWriteError> {
+    let empty = Tag::new(TagType::Id3v2);
+    let now = now.unwrap_or(&empty);
+    let dates = [ItemKey::RecordingDate, ItemKey::Year];
+    let skipped = |key: ItemKey| {
+        // Compared below, as the formats differ in the names they use.
+        dates.contains(&key)
+            || matches!(key, ItemKey::TrackTotal | ItemKey::EncoderSoftware)
+            || Field::ALL
+                .into_iter()
+                .any(|f| edit.changes(f) && f.item_keys().contains(&key))
+    };
+    for item in shown.items().filter(|i| !skipped(i.key())) {
+        let same = |a: &str, b: &str| tags::fix_cp1251(a) == tags::fix_cp1251(b);
+        let kept = now.items().any(|n| {
+            n.key() == item.key()
+                && match (item.value().text(), n.value().text()) {
+                    (Some(a), Some(b)) => same(a, b),
+                    _ => item.value() == n.value(),
+                }
+        });
+        if !kept {
+            return Err(differs(format!("{:?} is not carried over", item.key())));
+        }
+    }
+    if edit.year.is_keep() && shown.date().is_some() && shown.date() != now.date() {
+        return Err(differs("the date is not carried over"));
+    }
+    if edit.track_no != Change::Clear && shown.track_total() != now.track_total() {
+        return Err(differs("the track total is not carried over"));
+    }
+    let lost = |p: &Picture| !now.pictures().iter().any(|n| n.data() == p.data());
+    if shown.pictures().iter().any(lost) {
+        return Err(differs("a picture is not carried over"));
+    }
+    Ok(())
+}
+
+/// The player reads of the copy what it read of the original, with the edit applied.
+fn same_track(real: &Path, copy: &Path, edit: &TagEdit) -> Result<(), TagWriteError> {
+    let mut want = tags::read_as(real, real);
+    let mut got = tags::read_as(copy, real);
+    want.title = edit.title.applied(want.title.take());
+    want.artist = edit.artist.applied(want.artist.take());
+    want.album = edit.album.applied(want.album.take());
+    want.album_artist = edit.album_artist.applied(want.album_artist.take());
+    want.genre = edit.genre.applied(want.genre.take());
+    want.year = edit.year.applied(want.year);
+    want.track_no = edit.track_no.applied(want.track_no);
+    // These go with the bytes of the tag.
+    (got.meta, got.size, got.bitrate) = (want.meta, want.size, want.bitrate);
+    if got != want {
+        let what = [
+            ("title", got.title != want.title),
+            ("artist", got.artist != want.artist),
+            ("album", got.album != want.album),
+            ("album artist", got.album_artist != want.album_artist),
+            ("genre", got.genre != want.genre),
+            ("year", got.year != want.year),
+            ("track number", got.track_no != want.track_no),
+            ("duration", got.duration_ms != want.duration_ms),
+        ];
+        let what = what.iter().find(|w| w.1).map_or("a property", |w| w.0);
+        return Err(differs(format!("{what} does not read back")));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod fixtures;
+#[cfg(test)]
+mod format_tests;
 
 #[cfg(test)]
 mod replace_tests {
