@@ -357,6 +357,10 @@ pub(super) struct FakeStart {
 }
 
 impl Downloads {
+    pub(super) fn upserting(&self) -> bool {
+        self.upsert.is_some()
+    }
+
     /// Files whose own upsert waits or runs: the database holds an older row for them.
     pub(super) fn unwritten(&self) -> HashSet<&Path> {
         let waiting = self.pending.iter().map(|t| t.path.as_path());
@@ -370,7 +374,7 @@ pub(super) struct Downloads {
     pub(super) queue: DownloadQueue,
     running: Option<Running>,
     /// Library-root files waiting for the scan to end before they are upserted.
-    pending: Vec<Track>,
+    pub(super) pending: Vec<Track>,
     upsert: Option<Upserting>,
     /// The library is older than the database, as after a reload that was dropped or lost;
     /// one runs once no scan and no upsert do.
@@ -620,7 +624,7 @@ impl App {
     }
 
     fn flush_download_pending(&mut self) {
-        if self.scan.is_some() || self.dl.upsert.is_some() || self.db.is_none() {
+        if self.scan.is_some() || self.dl.upserting() || self.tags_busy() || self.db.is_none() {
             return;
         }
         if !self.dl.pending.is_empty() {
@@ -758,6 +762,37 @@ pub(super) fn finish_upserts(app: &mut App) {
         f.tx.send(done).unwrap();
     }
     app.handle_download_events();
+}
+
+/// The next tracks announced since the last look, as path and gain. A measurement or a
+/// reload never loads the playing track again.
+#[cfg(test)]
+#[track_caller]
+pub(super) fn announced(
+    ports: &crate::app::TestPorts,
+) -> Vec<(PathBuf, crate::library::ReplayGain)> {
+    use crate::audio::Command;
+    let mut next = Vec::new();
+    for command in ports.commands.try_iter() {
+        match command {
+            Command::PrefetchNext(Some((path, gain, _))) => next.push((path, gain)),
+            Command::Load { .. } | Command::Resume { .. } => panic!("loaded again"),
+            _ => {}
+        }
+    }
+    next
+}
+
+#[cfg(test)]
+pub(super) fn now_playing(path: &Path) -> crate::audio::decoder::TrackInfo {
+    crate::audio::decoder::TrackInfo {
+        path: path.to_path_buf(),
+        sample_rate: 48_000,
+        channels: 2,
+        duration: None,
+        kbps: None,
+        codec: String::new(),
+    }
 }
 
 #[cfg(test)]
@@ -1471,33 +1506,6 @@ mod tests {
         DownloadEvent::File {
             path: p.to_path_buf(),
             track: Some(tags::read(p)),
-        }
-    }
-
-    /// The next tracks announced since the last look, as path and gain. A measurement or a
-    /// reload never loads the playing track again.
-    #[track_caller]
-    fn announced(ports: &crate::app::TestPorts) -> Vec<(PathBuf, crate::library::ReplayGain)> {
-        use crate::audio::Command;
-        let mut next = Vec::new();
-        for command in ports.commands.try_iter() {
-            match command {
-                Command::PrefetchNext(Some((path, gain, _))) => next.push((path, gain)),
-                Command::Load { .. } | Command::Resume { .. } => panic!("loaded again"),
-                _ => {}
-            }
-        }
-        next
-    }
-
-    fn now_playing(path: &Path) -> crate::audio::decoder::TrackInfo {
-        crate::audio::decoder::TrackInfo {
-            path: path.to_path_buf(),
-            sample_rate: 48_000,
-            channels: 2,
-            duration: None,
-            kbps: None,
-            codec: String::new(),
         }
     }
 

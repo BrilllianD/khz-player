@@ -3,7 +3,6 @@ pub mod art;
 pub mod db;
 mod matroska;
 pub mod scanner;
-#[cfg_attr(not(test), expect(dead_code, reason = "called by the tag editor"))]
 pub mod tag_write;
 pub mod tags;
 pub mod views;

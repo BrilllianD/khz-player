@@ -649,7 +649,6 @@ pub fn load_loudness(conn: &Connection) -> rusqlite::Result<HashMap<PathBuf, Lou
 /// the new stamp, as the audio is the same, and loses its album values when the album may be
 /// another one. Does nothing when the written file could not be stat'ed.
 /// Must not be called while the caller holds a transaction on `conn`.
-#[cfg_attr(not(test), expect(dead_code, reason = "used from Slice 4"))]
 pub fn tags_written(conn: &Connection, old: (i64, i64), t: &Track) -> rusqlite::Result<()> {
     let Meta::Read { mtime } = t.meta else {
         return Ok(());

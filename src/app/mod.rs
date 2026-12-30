@@ -38,6 +38,7 @@ mod playback;
 mod player;
 mod playlists;
 mod stats;
+mod tag_edit;
 mod transport;
 mod ui_state;
 
@@ -45,6 +46,8 @@ pub use downloads::{DownloadRow, DownloadState};
 pub(crate) use persist::TOO_SMALL;
 use persist::should_save;
 use playlists::{AddJob, AddRequest, AddTarget, DeadCheck, Removal};
+#[expect(unused_imports, reason = "named by File info")]
+pub use tag_edit::TagReport;
 // Nothing names `Modals` through `app` yet; yman 208 puts it next to `UiState` for the UI.
 #[expect(unused_imports)]
 pub use ui_state::Modals;
@@ -103,6 +106,9 @@ impl JumpState {
         self.hits_key = None;
     }
 }
+
+/// Longest wait at quit for the tag write of the file in work.
+const TAG_QUIT_WAIT: Duration = Duration::from_secs(5);
 
 /// The loudness measurement that runs.
 pub(crate) struct Measuring {
@@ -255,6 +261,7 @@ pub struct App {
     /// Removed rows and deleted lists that Ctrl+Z brings back, oldest first; in memory only.
     removals: std::collections::VecDeque<Removal>,
     dl: downloads::Downloads,
+    tags: tag_edit::TagRuns,
 
     mpris: Mpris,
     last_mpris_pos: Instant,
@@ -499,6 +506,7 @@ impl App {
             dead_checks: Vec::new(),
             removals: Default::default(),
             dl: Default::default(),
+            tags: Default::default(),
             mpris,
             last_mpris_pos: Instant::now(),
             mpris_caps: None,
@@ -1360,6 +1368,7 @@ impl eframe::App for App {
         self.handle_add_events();
         self.handle_dead_events();
         self.handle_download_events();
+        self.handle_tag_events();
         self.handle_opener();
         self.handle_dialog();
         self.handle_library_watch(now);
@@ -1415,9 +1424,11 @@ impl eframe::App for App {
         self.cancel_running_download();
         // Not waited for: each stored row is complete.
         self.cancel_loudness();
+        self.quit_tag_runs();
         self.save_now();
         self.kill_running_probes();
         self.wait_running_download(crate::download::QUIT_WAIT);
+        self.wait_tag_run(TAG_QUIT_WAIT);
         self.t_stop();
     }
 

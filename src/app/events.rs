@@ -593,7 +593,10 @@ impl App {
         self.scan = None;
         self.scan_progress = None;
         self.scan_quiet = false;
-        if let Some(ask) = again {
+        if self.tags_busy() {
+            // Told when it was asked for; it runs after the tag runs.
+            self.scan_queued = again;
+        } else if let Some(ask) = again {
             self.request_scan(ask.request, ask.quiet);
         }
     }

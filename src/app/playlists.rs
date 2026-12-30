@@ -69,6 +69,22 @@ pub(super) struct AddJob {
     unanswered: HashSet<PathBuf>,
 }
 
+#[cfg(test)]
+impl AddJob {
+    /// One with no thread, which appends to list `list`; the test sends its events.
+    pub(super) fn fake(list: usize) -> (crossbeam_channel::Sender<AddEvent>, Self) {
+        let (tx, job) = crate::job::fake();
+        let add = Self {
+            job,
+            target: AddTarget::List(list),
+            play: false,
+            played: false,
+            unanswered: HashSet::new(),
+        };
+        (tx, add)
+    }
+}
+
 /// Paths a `remove-dead` job found missing on disk.
 pub(super) struct DeadPaths(pub(super) HashSet<PathBuf>);
 
@@ -255,6 +271,18 @@ impl App {
                     continue;
                 }
             };
+            let ev = match ev {
+                // Read before a tag write that has ended since.
+                AddEvent::Tracks(mut tracks) => {
+                    for t in &mut tracks {
+                        if let Some(written) = self.tags.overtaken.get(&t.path) {
+                            *t = written.clone();
+                        }
+                    }
+                    AddEvent::Tracks(tracks)
+                }
+                other => other,
+            };
             match ev {
                 AddEvent::Tracks(tracks) => match target {
                     AddTarget::List(i) if i < self.playlists.len() => {
@@ -288,6 +316,7 @@ impl App {
             }
         }
         if finished {
+            self.tags.overtaken.clear();
             if let Some(job) = self.add_job.take() {
                 mark_missing(&mut self.playlists, &job.unanswered);
             }
@@ -793,7 +822,7 @@ impl App {
             self.start_scan = None;
         }
         let ask = ScanAsk { request, quiet };
-        if self.scan.is_some() {
+        if self.scan.is_some() || self.tags_busy() {
             self.scan_queued = Some(match self.scan_queued.take() {
                 Some(waiting) => waiting.merge(ask),
                 None => ask.capped(),
