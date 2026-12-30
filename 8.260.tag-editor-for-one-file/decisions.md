@@ -22,3 +22,11 @@ why: smallest reversible default, closing stays quick; a waiting save has not to
 evidence: guess: the user was not available to choose
 result: open
 
+## 2026-12-30T06:26:40Z — Bronnikov Aleksandr
+
+phase: -
+decision: Edit reads the tags from the file again instead of using the row
+why: a row can be older than the file, and only changed fields are sent
+evidence: inferred: rows are refreshed by scan only
+result: open
+
