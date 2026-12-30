@@ -1623,6 +1623,12 @@ mod tests {
                     },
                 };
                 db::store_loudness(conn, &[loudness]).unwrap();
+                let tags = ReplayGain {
+                    track_gain_db: Some(-7.0),
+                    ..Default::default()
+                };
+                let mut new = version("new", 2, 20);
+                new.replay_gain = tags;
                 app.start_download("https://e/x", false);
                 let download = |app: &mut App, t: Track| {
                     let path = t.path.clone();
@@ -1646,7 +1652,7 @@ mod tests {
                     }
                     _ => {}
                 }
-                download(&mut app, version("new", 2, 20));
+                download(&mut app, new);
 
                 let list = app.active;
                 app.playlists[list].tracks.retain(|t| t.path == file);
@@ -1689,9 +1695,9 @@ mod tests {
                     let now = app.now_track.as_ref().unwrap();
                     assert_eq!(now.title.as_deref(), Some("new"), "{what}");
                 } else {
-                    for (path, gain) in announced(&ports) {
-                        assert_eq!((path, gain), (file.clone(), Default::default()), "{what}");
-                    }
+                    // The one in force is the last one sent, before the old reload or after it.
+                    let next = announced(&ports).pop();
+                    assert_eq!(next, Some((file.clone(), tags)), "{what}");
                 }
 
                 // Its own upsert ends, and with it the reload that has its new row.

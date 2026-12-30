@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::fs::File;
+use std::io::Read;
 use std::os::unix::fs::MetadataExt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
@@ -125,7 +126,7 @@ fn run(
         for track in unit {
             let path = track.path.as_path();
             match measure(path, cancelled) {
-                Measured::Read(before, sound) => decoded.push((path, before, sound)),
+                Measured::Read(before, sound) => decoded.push((track, before, sound)),
                 Measured::Failed(reason) => report.fail(path, reason),
                 Measured::Cancelled => {
                     report.cancelled = true;
@@ -136,7 +137,8 @@ fn run(
             send(LoudnessEvent::Progress { done, total });
         }
         // Only now, as a file can change while a later member of its album is decoded.
-        decoded.retain(|(path, before, _)| {
+        decoded.retain(|(track, before, _)| {
+            let path = track.path.as_path();
             let same = version(path).as_ref() == Some(before);
             if !same {
                 report.fail(path, "changed while it was measured".into());
@@ -147,10 +149,10 @@ fn run(
             report.error = Some(e.to_string());
             return report;
         }
-        for (path, _, sound) in decoded {
+        for (track, _, sound) in decoded {
             match sound {
                 Ok(_) => report.measured += 1,
-                Err(reason) => report.fail(path, reason),
+                Err(reason) => report.fail(&track.path, reason),
             }
         }
     }
@@ -184,7 +186,7 @@ fn wants(track: &Track, rows: &HashMap<PathBuf, db::Loudness>) -> bool {
     // A row is fresh when it is of the version of the file that the library has read.
     let fresh = rows
         .get(&track.path)
-        .filter(|row| track.meta.db_mtime() == Some(row.stamp.0) && track.size == row.stamp.1);
+        .filter(|row| library_has_read(track, row.stamp));
     let Some(ReplayGain {
         track_gain_db,
         track_peak,
@@ -202,39 +204,47 @@ fn wants(track: &Track, rows: &HashMap<PathBuf, db::Loudness>) -> bool {
     }
 }
 
-/// A file as it was decoded: its path, its version before that, and what it sounds like or why
-/// it cannot be decoded.
-type Decoded<'a> = (&'a Path, Version, Result<Sound, String>);
+/// Whether the library row of `track` is of the version of the file with `stamp`.
+fn library_has_read(track: &Track, stamp: (i64, i64)) -> bool {
+    track.meta.db_mtime() == Some(stamp.0) && track.size == stamp.1
+}
+
+/// A file as it was decoded: its library row, its version before that, and what it sounds like
+/// or why it cannot be decoded.
+type Decoded<'a> = (&'a Track, Version, Result<Sound, String>);
 
 /// The rows of one unit; `album` says that its files share an album gain.
 fn unit_rows(decoded: &[Decoded], album: bool) -> Vec<db::Loudness> {
+    // A file that the library has read in another version may be on another album by now: it
+    // has no part in this one, and asks again once a scan has read it.
+    let member = |track, before: &Version| album && library_has_read(track, before.stamp);
     let sounds = || {
         decoded
             .iter()
+            .filter(|(track, before, _)| member(track, before))
             .filter_map(|(_, _, sound)| sound.as_ref().ok())
     };
-    let album_gain = if album {
-        let meters = sounds().filter_map(|s| s.meter.as_deref());
-        gain_of(EbuR128::loudness_global_multiple(meters))
-    } else {
-        None
-    };
+    let meters = sounds().filter_map(|s| s.meter.as_deref());
+    let album_gain = gain_of(EbuR128::loudness_global_multiple(meters));
     let album_peak = album_gain.map(|_| sounds().fold(0.0f32, |peak, s| peak.max(s.peak)));
     decoded
         .iter()
-        .map(|(path, before, sound)| db::Loudness {
-            path: path.to_path_buf(),
-            stamp: before.stamp,
-            // A row without values: the file is not tried again until it changes.
-            gain: match sound {
-                Ok(s) => ReplayGain {
-                    track_gain_db: s.gain,
-                    track_peak: s.gain.map(|_| s.peak),
-                    album_gain_db: album_gain,
-                    album_peak,
+        .map(|(track, before, sound)| {
+            let member = member(track, before);
+            db::Loudness {
+                path: track.path.clone(),
+                stamp: before.stamp,
+                // A row without values: the file is not tried again until it changes.
+                gain: match sound {
+                    Ok(s) => ReplayGain {
+                        track_gain_db: s.gain,
+                        track_peak: s.gain.map(|_| s.peak),
+                        album_gain_db: album_gain.filter(|_| member),
+                        album_peak: album_peak.filter(|_| member),
+                    },
+                    Err(_) => ReplayGain::default(),
                 },
-                Err(_) => ReplayGain::default(),
-            },
+            }
         })
         .collect()
 }
@@ -285,12 +295,25 @@ fn measure(path: &Path, cancelled: &dyn Fn() -> bool) -> Measured {
         Ok(None) => Measured::Cancelled,
         Err(e) => {
             // When the whole file cannot be read either, the drive failed and not the decoder.
-            let raw = File::open(path)
-                .and_then(|mut file| std::io::copy(&mut file, &mut std::io::sink()));
-            match raw {
-                Ok(_) => Measured::Read(before, Err(format!("{e:#}"))),
+            match read_whole(path, cancelled) {
+                Ok(true) => Measured::Read(before, Err(format!("{e:#}"))),
+                Ok(false) => Measured::Cancelled,
                 Err(e) => Measured::Failed(e.to_string()),
             }
+        }
+    }
+}
+
+/// Reads the bytes of `path` to the end; `false` when cancelled first.
+fn read_whole(path: &Path, cancelled: &dyn Fn() -> bool) -> std::io::Result<bool> {
+    let mut file = File::open(path)?;
+    loop {
+        if cancelled() {
+            return Ok(false);
+        }
+        let mut block = (&mut file).take(1 << 20);
+        if std::io::copy(&mut block, &mut std::io::sink())? == 0 {
+            return Ok(true);
         }
     }
 }
@@ -992,6 +1015,63 @@ mod tests {
             stamp: tags::file_stamp(&t.path).unwrap(),
             gain,
         }
+    }
+
+    #[test]
+    fn a_file_retagged_before_the_run_is_no_part_of_its_old_album() {
+        let dir = test_dir("loud-moved");
+        let member = |name: &str, peak, album| {
+            on_album(track(&dir.join(format!("{name}.wav")), peak), album)
+        };
+        let a = member("a", 0.25, "A");
+        let x = member("x", 0.5, "A");
+        let b = member("b", 0.125, "B");
+        let conn = db::open_memory().unwrap();
+        // Retagged to B on disk after the library was read.
+        spiked(&x.path, 1500, 0.75);
+
+        measure_all(&conn, &[a.clone(), x.clone(), b.clone()]);
+        let gain = |t: &Track| rows(&conn)[&t.path].gain;
+        assert_eq!(gain(&a).album_gain_db, gain(&a).track_gain_db);
+        assert_eq!(gain(&a).album_peak, Some(0.25));
+        assert!(gain(&x).track_gain_db.is_some());
+        assert_eq!(gain(&x).track_peak, Some(0.75));
+        assert_eq!((gain(&x).album_gain_db, gain(&x).album_peak), (None, None));
+        assert_eq!(
+            rows(&conn)[&x.path].stamp,
+            tags::file_stamp(&x.path).unwrap()
+        );
+
+        let x = on_album(tags::read(&x.path), "B");
+        decodings();
+        measure_all(&conn, &[a.clone(), x.clone(), b.clone()]);
+        assert_eq!(decodings(), [x.path.clone(), b.path.clone()]);
+        assert_eq!(gain(&x).album_gain_db, gain(&b).album_gain_db);
+        assert_ne!(gain(&b).album_gain_db, gain(&b).track_gain_db);
+        assert_eq!(gain(&b).album_peak, Some(0.75));
+    }
+
+    #[test]
+    fn a_cancel_stops_the_raw_read_of_a_file_that_cannot_be_decoded() {
+        let dir = test_dir("loud-cancel-raw");
+        let garbage = dir.join("garbage.wav");
+        std::fs::write(&garbage, "not audio").unwrap();
+        let tracks = [tags::read(&garbage)];
+        let conn = db::open_memory().unwrap();
+        // The first question is asked before the file is counted; the decoder cannot open the
+        // file, so the second one comes from the raw read.
+        let asked = Cell::new(0);
+        let cancelled = || {
+            asked.set(asked.get() + 1);
+            asked.get() > 1
+        };
+
+        decodings();
+        let report = run(&conn, &tracks, &cancelled, &|_| {});
+        assert_eq!(decodings(), std::slice::from_ref(&garbage));
+        assert!(report.cancelled, "{report:?}");
+        assert!(report.failed.is_empty(), "{report:?}");
+        assert!(rows(&conn).is_empty());
     }
 
     #[test]
