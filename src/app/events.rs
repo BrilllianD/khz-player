@@ -441,7 +441,7 @@ impl App {
         self.refresh_prefetch();
     }
 
-    pub(super) fn handle_scan_events(&mut self) {
+    pub(crate) fn handle_scan_events(&mut self) {
         let Some(job) = &mut self.scan else { return };
         let polled = job.poll();
         for ev in polled {

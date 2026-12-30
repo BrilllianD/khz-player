@@ -1,14 +1,20 @@
+use std::collections::BTreeSet;
 use std::os::unix::fs::PermissionsExt;
 use std::time::{Duration, Instant};
 
 use egui::{Event, Key, Modifiers, PointerButton, Pos2, Rect, vec2};
+use rusqlite::Connection;
 
 use super::*;
 use crate::app::Act as LibraryAct;
-use crate::config::{Config, test_dir};
-use crate::library::Track;
+use crate::audio::decoder::fixtures::ffmpeg_fixture;
+use crate::config::{Config, LibraryView, test_dir};
 use crate::library::scanner::ScanRequest;
 use crate::library::scanner::tests::write_wav;
+use crate::library::tag_write::tests::{Now as Whole, assert_whole, raw_items, rich_full};
+use crate::library::{Track, db};
+use crate::playlist::ClickMods;
+use crate::ui::library_panel::{self, Spec};
 
 const SIZE: egui::Vec2 = vec2(900.0, 800.0);
 type Texts = Vec<(String, Rect)>;
@@ -55,11 +61,15 @@ impl Rig {
         for (file, (album, album_artist)) in files.iter().zip([("A", "X"), ("B", ""), ("C", "X")]) {
             song(file, ["Same", album, album_artist, "1999", ""]);
         }
+        Self::over(root, files, None)
+    }
+
+    fn over(root: PathBuf, files: Vec<PathBuf>, db: Option<Connection>) -> Self {
         let cfg = Config {
             library_roots: vec![root.clone()],
             ..Config::default()
         };
-        let (mut app, _ports) = App::for_test(cfg, None);
+        let (mut app, _ports) = App::for_test(cfg, db);
         app.db_path = root.join("library.db");
         let ctx = egui::Context::default();
         app.theme.apply(&ctx);
@@ -507,6 +517,18 @@ fn declining_writes_nothing() {
     rig.key(Key::Escape);
     rig.key(Key::Escape);
     assert!(rig.app.ui.modals.tags.is_none());
+
+    // Back, then Close.
+    rig.open();
+    rig.read();
+    rig.click("Change genre");
+    rig.type_into(4, "Jazz");
+    rig.click("Continue");
+    assert!(confirms(&mut rig));
+    rig.click("Back");
+    rig.click("Close");
+    assert!(rig.app.ui.modals.tags.is_none());
+
     assert_eq!(rig.app.tag_runs_asked(), 0);
     assert!(rig.states() == before);
 }
@@ -584,4 +606,176 @@ fn a_run_that_waits_can_be_stopped() {
     assert!(rig.states() == before);
     rig.click("Close");
     assert!(rig.app.ui.modals.tags.is_none());
+}
+
+/// The paths of the rows selected in the library view.
+fn selected(app: &App) -> BTreeSet<PathBuf> {
+    let cache = &app.ui.library_cache;
+    let rows = cache.sel.tracks(cache);
+    rows.into_iter()
+        .map(|i| app.library[i].path.clone())
+        .collect()
+}
+
+fn refresh_library(app: &mut App) {
+    let spec = Spec {
+        view: LibraryView::TrackList,
+        ..Spec::default()
+    };
+    let cache = &mut app.ui.library_cache;
+    library_panel::refresh(cache, &app.library, app.library_gen, "", &spec);
+}
+
+/// The items of the tag without the genre, under the name each format gives it.
+fn but_genre(path: &Path) -> Vec<String> {
+    let mut items = raw_items(path);
+    items.retain(|item| {
+        let key = item.split(' ').next().unwrap_or_default();
+        !["TCON", "GENRE", "\u{a9}gen"]
+            .iter()
+            .any(|genre| key.eq_ignore_ascii_case(genre))
+    });
+    items
+}
+
+/// Thirty files are confirmed: each of the 26 that can be written changes in the genre alone,
+/// the report names the four others, and no other file is touched, although the library is
+/// built anew under the window and again under the run.
+#[test]
+fn only_what_was_confirmed_is_written() {
+    const EXTS: [&str; 6] = ["mp3", "flac", "opus", "m4a", "wav", "aiff"];
+    let fixtures: Option<Vec<_>> = EXTS.iter().map(|e| rich_full("confirmed", e)).collect();
+    let video = ffmpeg_fixture(
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=s=64x64:d=0.5",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=duration=0.5",
+            "-c:v",
+            "mpeg4",
+            "-c:a",
+            "aac",
+        ],
+        "confirmed-video.mp4",
+    );
+    let (Some(fixtures), Some(video)) = (fixtures, video) else {
+        eprintln!("skipped: no ffmpeg");
+        return;
+    };
+
+    let root = test_dir("tag-dialog-confirmed");
+    let put = |name: String, bytes: &[u8]| {
+        let path = root.join(name);
+        std::fs::write(&path, bytes).unwrap();
+        path
+    };
+    let good: Vec<PathBuf> = (0..26)
+        .map(|i| {
+            let ext = EXTS[i % EXTS.len()];
+            put(format!("good-{i:02}.{ext}"), &fixtures[i % EXTS.len()])
+        })
+        .collect();
+    let read_only = put("read-only.mp3".into(), &fixtures[0]);
+    let mode = std::fs::Permissions::from_mode(0o444);
+    std::fs::set_permissions(&read_only, mode).unwrap();
+    let linked = put("linked.flac".into(), &fixtures[1]);
+    // Without an audio extension, so the scan does not list the second name.
+    std::fs::hard_link(&linked, root.join("linked.other")).unwrap();
+    let clip = put("clip.mp4".into(), &std::fs::read(video).unwrap());
+    let gone = put("gone.wav".into(), &fixtures[4]);
+    let outside = put("outside.mp3".into(), &fixtures[0]);
+    let refused = [&read_only, &linked, &clip, &gone];
+    let mut confirmed = good.clone();
+    confirmed.extend(refused.map(PathBuf::clone));
+    let before: Vec<Vec<u8>> = good.iter().map(|p| std::fs::read(p).unwrap()).collect();
+    let items: Vec<Vec<String>> = good.iter().map(|p| but_genre(p)).collect();
+    let untouched = std::fs::read(&outside).unwrap();
+
+    let conn = db::open(&root.join("library.db")).unwrap();
+    for file in confirmed.iter().chain([&outside]) {
+        db::upsert_one(&conn, &tags::read(file)).unwrap();
+    }
+    let library = db::load_tracks(&conn).unwrap();
+    let mut rig = Rig::over(root, confirmed.clone(), Some(conn));
+    rig.app.library = library;
+    assert_eq!(rig.app.library.len(), 31);
+
+    refresh_library(&mut rig.app);
+    let library = &rig.app.library;
+    let cache = &mut rig.app.ui.library_cache;
+    let rows = cache.all_rows();
+    let keys: Vec<_> = rows.iter().map(|&row| cache.key(row)).collect();
+    let ctrl = ClickMods {
+        ctrl: true,
+        shift: false,
+    };
+    for (pos, &row) in rows.iter().enumerate() {
+        if library[cache.row_tracks(row)[0]].path != outside {
+            cache.sel.click(&keys, pos, ctrl);
+        }
+    }
+    let indices = cache.sel.tracks(cache);
+    assert_eq!(indices.len(), 30);
+    rig.app.apply_library_act(LibraryAct::EditTags(indices));
+    rig.read();
+    rig.click("Change genre");
+    rig.type_into(4, "Jazz");
+
+    // The library is built anew under the window.
+    let at = rig.app.library.iter().position(|t| t.path == outside);
+    let other = rig.app.library.remove(at.unwrap());
+    rig.app.library.reverse();
+    rig.app.library.insert(0, other);
+    rig.app.library_gen += 1;
+    refresh_library(&mut rig.app);
+
+    rig.click("Continue");
+    assert!(rig.shows("Change 30 files?"));
+    // The events of this scan are not taken yet, so the run waits for it.
+    rig.app
+        .request_scan(ScanRequest::Full { force: false }, true);
+    rig.click("Write tags");
+    assert!(rig.shows("Waiting for the library…"));
+    std::fs::remove_file(&gone).unwrap();
+    let start = Instant::now();
+    while !matches!(rig.dialog().stage, Stage::Report(_)) {
+        assert!(start.elapsed() < Duration::from_secs(60), "the run hangs");
+        rig.app.handle_scan_events();
+        rig.frame(Vec::new());
+        std::thread::sleep(Duration::from_millis(1));
+    }
+
+    let Stage::Report(report) = &rig.dialog().stage else {
+        unreachable!()
+    };
+    let failed: BTreeSet<&PathBuf> = report.failed.iter().map(|(path, _)| path).collect();
+    assert_eq!(failed, BTreeSet::from(refused), "{:?}", report.failed);
+    assert_eq!(report.failed.len(), 4, "{:?}", report.failed);
+    assert!(report.failed.iter().all(|(_, why)| !why.is_empty()));
+    assert_eq!((report.written, report.not_tried), (26, 0));
+
+    let edit = TagEdit {
+        genre: Change::Set("Jazz".into()),
+        ..Default::default()
+    };
+    for ((path, before), items) in good.iter().zip(&before).zip(&items) {
+        assert_eq!(assert_whole(before, path, &edit), Whole::Edited, "{path:?}");
+        assert_eq!(&but_genre(path), items, "{path:?}");
+    }
+    assert!(std::fs::read(&outside).unwrap() == untouched);
+
+    refresh_library(&mut rig.app);
+    let held: BTreeSet<PathBuf> = rig
+        .app
+        .library
+        .iter()
+        .map(|t| t.path.clone())
+        .filter(|p| confirmed.contains(p))
+        .collect();
+    assert!(held.len() >= 29, "{}", held.len());
+    assert_eq!(selected(&rig.app), held);
 }
