@@ -1074,7 +1074,9 @@ mod tests {
             library_roots: Vec::new(),
             ..Default::default()
         };
-        let (mut app, _ports) = App::for_test(cfg, None);
+        // The switch starts a watcher only with a database.
+        let db = crate::library::db::open_memory().unwrap();
+        let (mut app, _ports) = App::for_test(cfg, Some(db));
         let ctx = ctx();
         app.ui.modals.settings_open = true;
         ctx.data_mut(|d| d.insert_temp(Id::new("settings-section"), Section::Library));

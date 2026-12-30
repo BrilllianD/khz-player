@@ -494,7 +494,7 @@ impl App {
         if let Some(force) = force {
             self.request_scan(ScanRequest::Full { force }, false);
         }
-        if self.cfg.watch_library {
+        if self.cfg.watch_library && self.db.is_some() {
             self.watch_library(force.is_none());
         }
     }
@@ -510,7 +510,8 @@ impl App {
     /// The "Watch folders" switch.
     pub fn set_watch_library(&mut self, on: bool) {
         self.update_cfg(|c| c.watch_library = on);
-        if on {
+        // Without a database every reported change would be a failed scan.
+        if on && self.db.is_some() {
             self.watch_library(true);
         } else {
             self.library_watch = None;
@@ -2436,6 +2437,7 @@ mod tests {
         std::fs::create_dir(&root).unwrap();
         let (mut app, ports) = app_with_roots(vec![root.clone()]);
         app.db_path = dir.join("library.db");
+        app.db = Some(db::open(&app.db_path).unwrap());
         (app, ports, root)
     }
 
@@ -2533,6 +2535,48 @@ mod tests {
                             assert!(app.wait_for_scan(), "{what}");
                         }
                     }
+                }
+            }
+        }
+    }
+
+    /// The database did not open: a watcher would report every change as a failed scan.
+    #[test]
+    fn without_a_database_there_is_no_watcher() {
+        let dir = test_dir("start-no-db");
+        let root = dir.join("music");
+        std::fs::create_dir(&root).unwrap();
+        for filled in [false, true] {
+            for switch in [false, true] {
+                for folders in [true, false] {
+                    let what = format!("filled {filled}, switch {switch}, folders {folders}");
+                    let cfg = Config {
+                        library_roots: folders.then(|| root.clone()).into_iter().collect(),
+                        watch_library: switch,
+                        ..Config::default()
+                    };
+                    let (mut app, _ports) = App::for_test(cfg, None);
+                    app.db_path = dir.join("library.db");
+                    if filled {
+                        app.library = vec![Track {
+                            path: root.join("a.wav"),
+                            ..Default::default()
+                        }];
+                    }
+                    app.start_library();
+                    assert!(app.library_watch.is_none(), "{what}");
+                    assert_eq!(app.start_scan, None, "{what}");
+                    let scans = usize::from(folders && !filled);
+                    assert_eq!(app.scans_started, scans, "{what}");
+                    if app.scan.is_some() {
+                        assert!(app.wait_for_scan(), "{what}");
+                    }
+
+                    app.set_watch_library(!switch);
+                    app.set_watch_library(true);
+                    assert!(app.cfg.watch_library, "{what}");
+                    assert!(app.library_watch.is_none(), "{what}");
+                    assert_eq!(app.start_scan, None, "{what}");
                 }
             }
         }
@@ -2785,6 +2829,8 @@ mod tests {
 
         let (mut app, _ports) = app_with_roots(vec![root.clone()]);
         app.db_path = dir.join("library.db");
+        // The switch starts a watcher only with a database.
+        app.db = Some(db::open(&app.db_path).unwrap());
         let watcher = library_watch::start_fast(vec![root.clone()]);
         // Changes made before the folders are watched would not be reported.
         let ready = watcher.events.recv_timeout(Duration::from_secs(10));

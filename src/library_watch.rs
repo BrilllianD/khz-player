@@ -94,15 +94,15 @@ pub(crate) fn fake() -> (LibraryWatcher, Sender<WatchEvent>, Receiver<Vec<PathBu
     (watcher, event_tx, roots_rx)
 }
 
-fn mount_table() -> io::Result<String> {
-    std::fs::read("/proc/self/mountinfo").map(|b| String::from_utf8_lossy(&b).into_owned())
+fn mount_table() -> io::Result<Vec<u8>> {
+    std::fs::read("/proc/self/mountinfo")
 }
 
 fn start_with(
     roots: Vec<PathBuf>,
     repaint: egui::Context,
     times: Times,
-    mounts: impl FnMut() -> io::Result<String> + Send + 'static,
+    mounts: impl FnMut() -> io::Result<Vec<u8>> + Send + 'static,
 ) -> Option<LibraryWatcher> {
     let (event_tx, events) = unbounded();
     let (roots_tx, roots_rx) = unbounded();
@@ -136,7 +136,7 @@ fn run(
     send: impl Fn(Vec<WatchEvent>) -> bool,
     alive: Weak<()>,
     times: Times,
-    mounts: impl FnMut() -> io::Result<String>,
+    mounts: impl FnMut() -> io::Result<Vec<u8>>,
 ) {
     let (raw_tx, raw_rx) = unbounded::<notify::Result<Event>>();
     let watcher = notify::recommended_watcher(move |res: notify::Result<Event>| {
@@ -236,6 +236,14 @@ impl Pending {
         self.overflow = true;
         self.first.get_or_insert(now);
         self.newest = Some(now);
+    }
+
+    fn retain(&mut self, mut keep: impl FnMut(&Path) -> bool) {
+        self.paths.retain(|path, _| keep(path));
+        if self.paths.is_empty() && !self.overflow {
+            self.first = None;
+            self.newest = None;
+        }
     }
 
     fn due(&self) -> Option<Instant> {
@@ -345,16 +353,25 @@ impl<W: Watches> Folders<W> {
                         self.armed.insert(entry.into_path(), (m.dev(), m.ino()));
                     }
                 }
-                Err(e) if matches!(e.kind, notify::ErrorKind::MaxFilesWatch) => {
-                    // Once: every tick tries a root that is not watched.
-                    if !std::mem::replace(&mut self.out_of_watches, true) {
-                        tracing::warn!("library watch: {e}");
+                Err(e) => {
+                    if self.refused(entry.path(), &e) {
+                        break;
                     }
-                    break;
                 }
-                Err(e) => tracing::debug!("library watch: {}: {e}", entry.path().display()),
             }
         }
+    }
+
+    /// Records a watch that failed; `true` at the system limit.
+    fn refused(&mut self, path: &Path, e: &notify::Error) -> bool {
+        let limit = matches!(e.kind, notify::ErrorKind::MaxFilesWatch);
+        if !limit {
+            tracing::debug!("library watch: {}: {e}", path.display());
+        } else if !std::mem::replace(&mut self.out_of_watches, true) {
+            // Once: every tick tries a root that is not watched.
+            tracing::warn!("library watch: {e}");
+        }
+        limit
     }
 
     /// Stops watching the folders of `gone`. Two paths of one folder share its watch, so the
@@ -369,12 +386,17 @@ impl<W: Watches> Folders<W> {
             let _ = self.watches.unwatch(&path);
             shared.extend(self.armed.remove(&path));
         }
+        let mut failed = Vec::new();
         for (path, id) in &self.armed {
             if shared.contains(id)
                 && let Err(e) = self.watches.watch(path)
             {
-                tracing::debug!("library watch: {}: {e}", path.display());
+                failed.push((path.clone(), e));
             }
+        }
+        for (path, e) in failed {
+            self.armed.remove(&path);
+            self.refused(&path, &e);
         }
     }
 
@@ -398,15 +420,19 @@ impl<W: Watches> Folders<W> {
         match ev.kind {
             // A rename within the watched folders: its two halves came before.
             EventKind::Access(_) | EventKind::Modify(ModifyKind::Name(RenameMode::Both)) => {}
-            EventKind::Modify(kind @ (ModifyKind::Data(_) | ModifyKind::Metadata(_))) => {
-                let metadata = matches!(kind, ModifyKind::Metadata(_));
-                for path in &ev.paths {
-                    self.modified(path, metadata, now);
-                }
-            }
             kind => {
                 for path in &ev.paths {
-                    self.moved(path, kind, now);
+                    // Queued before its root left the list: it must arm nothing.
+                    if !self.roots.iter().any(|root| path.starts_with(root)) {
+                        continue;
+                    }
+                    match kind {
+                        EventKind::Modify(ModifyKind::Data(_)) => self.modified(path, false, now),
+                        EventKind::Modify(ModifyKind::Metadata(_)) => {
+                            self.modified(path, true, now);
+                        }
+                        _ => self.moved(path, kind, now),
+                    }
                 }
             }
         }
@@ -463,17 +489,18 @@ struct Mount {
     kind: String,
 }
 
-fn parse_mounts(table: &str) -> Vec<Mount> {
+fn parse_mounts(table: &[u8]) -> Vec<Mount> {
     table
-        .lines()
+        .split(|&byte| byte == b'\n')
         .filter_map(|line| {
             // id parent major:minor root point options [optional...] - type source options
-            let (head, tail) = line.split_once(" - ")?;
-            let mut head = head.split(' ');
-            let id = head.next()?.to_owned();
-            let device = head.nth(1)?.to_owned();
+            let dash = line.windows(3).position(|at| at == b" - ")?;
+            let mut head = line[..dash].split(|&byte| byte == b' ');
+            let text = |field: &[u8]| String::from_utf8_lossy(field).into_owned();
+            let id = text(head.next()?);
+            let device = text(head.nth(1)?);
             let point = unescape(head.nth(1)?);
-            let kind = tail.split(' ').next()?.to_owned();
+            let kind = text(line[dash + 3..].split(|&byte| byte == b' ').next()?);
             Some(Mount {
                 id,
                 device,
@@ -485,9 +512,9 @@ fn parse_mounts(table: &str) -> Vec<Mount> {
 }
 
 /// A path of the mount table, where space, tab, newline and backslash are written as `\ooo`.
-fn unescape(field: &str) -> PathBuf {
+fn unescape(field: &[u8]) -> PathBuf {
     let mut bytes = Vec::with_capacity(field.len());
-    let mut rest = field.as_bytes();
+    let mut rest = field;
     while let Some((&byte, tail)) = rest.split_first() {
         let octal = (byte == b'\\')
             .then(|| tail.get(..3))
@@ -516,14 +543,16 @@ struct State<W: Watches, M> {
     table: Option<Vec<Mount>>,
     /// The last known canonical path of each root.
     real: BTreeMap<PathBuf, PathBuf>,
-    /// Mount points under a root that went away.
+    /// Mount points that went away, as the mount table writes them.
     away: BTreeSet<PathBuf>,
+    /// Where each root that is a link pointed when it was armed.
+    links: BTreeMap<PathBuf, PathBuf>,
     told_limit: bool,
     told_network: BTreeSet<PathBuf>,
     out: Vec<WatchEvent>,
 }
 
-impl<W: Watches, M: FnMut() -> io::Result<String>> State<W, M> {
+impl<W: Watches, M: FnMut() -> io::Result<Vec<u8>>> State<W, M> {
     fn new(watches: W, alive: Weak<()>, times: Times, mounts: M) -> Self {
         Self {
             folders: Folders {
@@ -538,6 +567,7 @@ impl<W: Watches, M: FnMut() -> io::Result<String>> State<W, M> {
             table: None,
             real: BTreeMap::new(),
             away: BTreeSet::new(),
+            links: BTreeMap::new(),
             told_limit: false,
             told_network: BTreeSet::new(),
             out: Vec::new(),
@@ -570,6 +600,11 @@ impl<W: Watches, M: FnMut() -> io::Result<String>> State<W, M> {
     }
 
     fn arm_root(&mut self, root: &Path) {
+        // Before arming, so that a change meanwhile is seen at the next tick.
+        match std::fs::read_link(root) {
+            Ok(target) => self.links.insert(root.to_path_buf(), target),
+            Err(_) => self.links.remove(root),
+        };
         self.folders.arm(root);
         let Ok(real) = std::fs::canonicalize(root) else {
             return;
@@ -600,8 +635,9 @@ impl<W: Watches, M: FnMut() -> io::Result<String>> State<W, M> {
             .cloned()
             .collect();
         self.folders.drop_folders(gone);
+        self.folders.pending.retain(under);
         self.real.retain(|root, _| roots.contains(root));
-        self.away.retain(|path| under(path));
+        self.links.retain(|root, _| roots.contains(root));
         let old = std::mem::replace(&mut self.folders.roots, roots.clone());
         for root in roots.iter().filter(|root| !old.contains(root)) {
             self.arm_root(root);
@@ -637,12 +673,19 @@ impl<W: Watches, M: FnMut() -> io::Result<String>> State<W, M> {
         if changed.is_empty() {
             return;
         }
+        for &(mount, went) in &changed {
+            if !went {
+                self.away.remove(&mount.point);
+            } else if !new.iter().any(|other| other.point == mount.point) {
+                self.away.insert(mount.point.clone());
+            }
+        }
         for root in self.folders.roots.clone() {
             let before = self.real.get(&root).unwrap_or(&root).clone();
             let after = std::fs::canonicalize(&root).unwrap_or_else(|_| before.clone());
             let mut whole = false;
             let mut inside = BTreeSet::new();
-            for &(mount, went) in &changed {
+            for &(mount, _) in &changed {
                 if before.starts_with(&mount.point) || after.starts_with(&mount.point) {
                     whole = true;
                     continue;
@@ -654,13 +697,7 @@ impl<W: Watches, M: FnMut() -> io::Result<String>> State<W, M> {
                 else {
                     continue;
                 };
-                let path = root.join(rest);
-                if !went {
-                    self.away.remove(&path);
-                } else if !new.iter().any(|other| other.point == mount.point) {
-                    self.away.insert(path.clone());
-                }
-                inside.insert(path);
+                inside.insert(root.join(rest));
             }
             if whole {
                 self.folders.forget(&root);
@@ -681,7 +718,15 @@ impl<W: Watches, M: FnMut() -> io::Result<String>> State<W, M> {
     fn tick(&mut self, now: Instant) {
         self.check_mounts(now);
         for root in self.folders.roots.clone() {
-            if !self.folders.armed.contains_key(&root) {
+            // Only a link is read, so that no tick touches a drive or a share.
+            let moved = self
+                .links
+                .get(&root)
+                .is_some_and(|target| std::fs::read_link(&root).ok().as_ref() != Some(target));
+            if moved {
+                self.folders.forget(&root);
+            }
+            if moved || !self.folders.armed.contains_key(&root) {
                 self.arm_root(&root);
                 if self.folders.armed.contains_key(&root) {
                     self.folders.pending.note(root, now);
@@ -697,16 +742,20 @@ impl<W: Watches, M: FnMut() -> io::Result<String>> State<W, M> {
             return;
         }
         let away = &self.away;
-        self.folders.pending.paths.retain(|path, _| {
-            let near = away
+        self.folders.pending.retain(|path| {
+            if away.is_empty() || !missing(path) {
+                return true;
+            }
+            let real = resolved(path);
+            !away
                 .iter()
-                .any(|gone| path.starts_with(gone) || gone.starts_with(path));
-            !(near && missing(path))
+                .any(|gone| real.starts_with(gone) || gone.starts_with(&real))
         });
         match self.folders.pending.take(now) {
             Some(WatchEvent::Overflow) => {
-                // Created folders were lost too.
-                self.folders.armed.clear();
+                // Created folders were lost too, and moved ones keep their watch.
+                let armed = self.folders.armed.keys().cloned().collect();
+                self.folders.drop_folders(armed);
                 for root in self.folders.roots.clone() {
                     self.arm_root(&root);
                 }
@@ -717,6 +766,17 @@ impl<W: Watches, M: FnMut() -> io::Result<String>> State<W, M> {
     }
 }
 
+/// The canonical path of the nearest folder above `path` that exists, plus the rest.
+fn resolved(path: &Path) -> PathBuf {
+    path.ancestors()
+        .skip(1)
+        .find_map(|up| {
+            let real = std::fs::canonicalize(up).ok()?;
+            Some(real.join(path.strip_prefix(up).ok()?))
+        })
+        .unwrap_or_else(|| path.to_path_buf())
+}
+
 fn missing(path: &Path) -> bool {
     std::fs::symlink_metadata(path).is_err_and(|e| e.kind() == ErrorKind::NotFound)
 }
@@ -725,6 +785,7 @@ fn missing(path: &Path) -> bool {
 mod tests {
     use std::cell::RefCell;
     use std::fs;
+    use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::{PermissionsExt, symlink};
     use std::rc::Rc;
 
@@ -877,13 +938,15 @@ mod tests {
         }
     }
 
-    type Table = Rc<RefCell<Option<String>>>;
+    type Table = Rc<RefCell<Option<Vec<u8>>>>;
+
+    type Reader = Box<dyn FnMut() -> io::Result<Vec<u8>>>;
 
     struct Bed {
         dir: PathBuf,
         /// The mount table; `None` cannot be read.
         table: Table,
-        state: State<Fake, Box<dyn FnMut() -> io::Result<String>>>,
+        state: State<Fake, Reader>,
         _alive: Arc<()>,
     }
 
@@ -891,10 +954,10 @@ mod tests {
         /// A state over a fresh directory, not started.
         fn new(name: &str) -> Self {
             let dir = fs::canonicalize(test_dir(name)).unwrap();
-            let table: Table = Rc::new(RefCell::new(Some(line(1, "/", "ext4"))));
+            let table: Table = Rc::new(RefCell::new(Some(line(1, "/", "ext4").into_bytes())));
             let alive = Arc::new(());
             let read = table.clone();
-            let mounts: Box<dyn FnMut() -> io::Result<String>> =
+            let mounts: Reader =
                 Box::new(move || read.borrow().clone().ok_or_else(|| ErrorKind::Other.into()));
             let state = State::new(
                 Fake::default(),
@@ -970,7 +1033,7 @@ mod tests {
             for (id, rel) in points {
                 table += &line(*id, self.path(rel).to_str().unwrap(), "vfat");
             }
-            *self.table.borrow_mut() = Some(table);
+            *self.table.borrow_mut() = Some(table.into_bytes());
         }
     }
 
@@ -1155,7 +1218,7 @@ mod tests {
             // The later mount of one point hides the earlier one.
             + &at(&bed, 4, "over", "cifs")
             + &at(&bed, 5, "over", "ext4");
-        *bed.table.borrow_mut() = Some(table);
+        *bed.table.borrow_mut() = Some(table.into_bytes());
         let roots = bed.paths(&["nfs/music", "nfs/local", "disk", "over"]);
         bed.state.start(roots.clone());
         let told = WatchEvent::Limited(Limit::NoEvents(bed.path("nfs/music")));
@@ -1215,6 +1278,101 @@ mod tests {
         bed.state.on_raw(Ok(ev), Instant::now());
         assert_eq!(bed.hand_over(), [WatchEvent::Overflow]);
         assert_eq!(bed.armed(), bed.paths(&["m", "m/unseen"]));
+    }
+
+    #[test]
+    fn lost_events_leave_no_watch_of_a_folder_that_moved_away() {
+        let mut bed = Bed::new("watch-overflow-moved");
+        bed.mkdir("m/a");
+        bed.start(&["m"]);
+        fs::rename(bed.path("m/a"), bed.path("away")).unwrap();
+        let ev = Event::new(EventKind::Other).set_flag(Flag::Rescan);
+        bed.state.on_raw(Ok(ev), Instant::now());
+        assert_eq!(bed.hand_over(), [WatchEvent::Overflow]);
+        assert_eq!(
+            bed.log(),
+            [
+                (false, bed.path("m")),
+                (false, bed.path("m/a")),
+                (true, bed.path("m")),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_linked_root_pointed_elsewhere_is_armed_again() {
+        let mut bed = Bed::new("watch-relink");
+        bed.mkdir("old");
+        bed.mkdir("new/sub");
+        symlink(bed.path("old"), bed.path("m")).unwrap();
+        bed.start(&["m"]);
+        bed.state.tick(Instant::now());
+        assert_eq!(bed.log(), []);
+        assert_eq!(bed.noted(), Vec::<PathBuf>::new());
+
+        fs::remove_file(bed.path("m")).unwrap();
+        symlink(bed.path("new"), bed.path("m")).unwrap();
+        bed.state.tick(Instant::now());
+        assert_eq!(
+            bed.log(),
+            [
+                (false, bed.path("m")),
+                (true, bed.path("m")),
+                (true, bed.path("m/sub")),
+            ]
+        );
+        assert_eq!(bed.noted(), bed.paths(&["m"]));
+        bed.state.tick(Instant::now());
+        assert_eq!(bed.log(), []);
+    }
+
+    #[test]
+    fn a_removed_root_takes_its_waiting_paths_along() {
+        let mut bed = Bed::new("watch-roots-pending");
+        bed.mkdir("m");
+        bed.mkdir("other");
+        bed.start(&["m", "other"]);
+        bed.file("other/a.wav");
+        bed.event(CREATE_FILE, "other/a.wav");
+        bed.state.set_roots(bed.paths(&["m"]));
+        assert_eq!(bed.state.folders.pending.due(), None);
+        assert_eq!(bed.noted(), Vec::<PathBuf>::new());
+    }
+
+    #[test]
+    fn an_event_under_no_root_is_ignored() {
+        let mut bed = Bed::new("watch-roots-late");
+        bed.mkdir("m");
+        bed.mkdir("other");
+        bed.start(&["m", "other"]);
+        bed.state.set_roots(bed.paths(&["m"]));
+        bed.log();
+        // Queued before the folder left the list.
+        bed.mkdir("other/new");
+        bed.file("other/a.wav");
+        bed.event(CREATE_DIR, "other/new");
+        bed.event(DATA, "other/a.wav");
+        bed.event(ATTRIB, "other/new");
+        assert_eq!(bed.log(), []);
+        assert_eq!(bed.armed(), bed.paths(&["m"]));
+        assert_eq!(bed.noted(), Vec::<PathBuf>::new());
+    }
+
+    #[test]
+    fn a_folder_that_cannot_be_watched_again_is_tried_at_a_tick() {
+        let mut bed = Bed::new("watch-rewatch");
+        bed.mkdir("kept");
+        symlink(bed.path("kept"), bed.path("twin")).unwrap();
+        bed.start(&["kept", "twin"]);
+        // The unwatch of `twin` is logged; the watch after it fails.
+        bed.state.folders.watches.limit = Some(1);
+        bed.state.set_roots(bed.paths(&["kept"]));
+        assert_eq!(bed.armed(), Vec::<PathBuf>::new());
+        assert_eq!(bed.state.take_out(), [WatchEvent::Limited(Limit::Inotify)]);
+        bed.state.folders.watches.limit = None;
+        bed.state.tick(Instant::now());
+        assert_eq!(bed.armed(), bed.paths(&["kept"]));
+        assert_eq!(bed.noted(), bed.paths(&["kept"]));
     }
 
     #[test]
@@ -1293,6 +1451,54 @@ mod tests {
     }
 
     #[test]
+    fn a_drive_behind_a_link_that_went_is_not_handed_over() {
+        let mut bed = Bed::new("watch-drive-behind-link");
+        for rel in ["m", "media/one", "media/two", "media/plain"] {
+            bed.mkdir(rel);
+        }
+        symlink(bed.path("media"), bed.path("m/usb")).unwrap();
+        bed.mounted(&[(2, "media/one"), (3, "media/two")]);
+        bed.start(&["m"]);
+
+        // Unmounted and its folder removed, as udisks does; another folder deleted.
+        fs::remove_dir(bed.path("media/one")).unwrap();
+        fs::remove_dir(bed.path("media/plain")).unwrap();
+        bed.mounted(&[(3, "media/two")]);
+        bed.event(REMOVE_DIR, "m/usb/one");
+        bed.event(REMOVE_DIR, "m/usb/plain");
+        assert_eq!(
+            bed.hand_over(),
+            [WatchEvent::Changed(bed.paths(&["m/usb/plain"]))]
+        );
+
+        // Mounted again: what is deleted on it is handed over.
+        bed.mkdir("media/one");
+        bed.mounted(&[(3, "media/two"), (4, "media/one")]);
+        bed.state.tick(Instant::now());
+        bed.event(REMOVE_DIR, "m/usb/one/album");
+        assert_eq!(
+            bed.hand_over(),
+            [WatchEvent::Changed(bed.paths(&["m/usb/one/album"]))]
+        );
+    }
+
+    #[test]
+    fn a_mount_point_that_is_not_utf8_is_known() {
+        let mut bed = Bed::new("watch-drive-bytes");
+        bed.mkdir("m");
+        bed.start(&["m"]);
+        let disk = bed.path("m").join(OsString::from_vec(b"d\xff".to_vec()));
+        fs::create_dir(&disk).unwrap();
+        let mut table = line(1, "/", "ext4").into_bytes();
+        table.extend_from_slice(b"2 1 8:2 / ");
+        table.extend_from_slice(disk.as_os_str().as_bytes());
+        table.extend_from_slice(b" rw - vfat src rw\n");
+        *bed.table.borrow_mut() = Some(table);
+        bed.state.tick(Instant::now());
+        assert_eq!(bed.hand_over(), [WatchEvent::Changed(vec![disk])]);
+    }
+
+    #[test]
     fn a_mount_over_a_root_hands_the_root_over() {
         let mut bed = Bed::new("watch-drive-over");
         bed.mkdir("my disk/music");
@@ -1330,7 +1536,7 @@ mod tests {
 
     #[test]
     fn mount_points_are_unescaped() {
-        let mounts = parse_mounts("36 35 98:0 / /a\\040b\\134c rw master:1 - ext3 dev rw\nbad\n");
+        let mounts = parse_mounts(b"36 35 98:0 / /a\\040b\\134c rw master:1 - ext3 dev rw\nbad\n");
         assert_eq!(mounts.len(), 1);
         assert_eq!(mounts[0].point, PathBuf::from("/a b\\c"));
         assert_eq!(mounts[0].kind, "ext3");
@@ -1424,7 +1630,7 @@ mod tests {
         let mounts = move || {
             let _ = entered_tx.send(());
             let _ = released.recv();
-            Ok(String::new())
+            Ok(Vec::new())
         };
         let started = Instant::now();
         let watcher = start_with(
