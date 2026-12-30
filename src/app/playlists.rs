@@ -1016,18 +1016,21 @@ mod tests {
         use crate::library::scanner::Changes;
         use ScanRequest::{Full, Paths};
 
-        let changes = |paths: &[&str], left: &[&str]| {
+        let found = |paths: &[&str], left: &[&str], found: &[&str]| {
             let list = |names: &[&str]| names.iter().map(PathBuf::from).collect();
             Paths(Changes {
                 paths: list(paths),
                 left: list(left),
+                found: list(found),
             })
         };
+        let changes = |paths: &[&str], left: &[&str]| found(paths, left, &[]);
         let many = |range: std::ops::Range<usize>| {
             let list: Vec<PathBuf> = range.map(|i| format!("/m/{i:04}.wav").into()).collect();
             Paths(Changes {
                 paths: list.clone(),
                 left: list,
+                found: Vec::new(),
             })
         };
         let full = Full { force: false };
@@ -1047,8 +1050,38 @@ mod tests {
             (
                 "came back later",
                 changes(&["/m/a", "/m/b"], &["/m/a", "/m/b"]),
-                changes(&["/m/a"], &[]),
+                found(&["/m/a"], &[], &["/m/a"]),
                 changes(&["/m/a", "/m/b"], &["/m/b"]),
+            ),
+            (
+                "came back later, and only that is known",
+                changes(&["/m/a", "/m/b"], &["/m/a", "/m/b"]),
+                found(&[], &[], &["/m/a"]),
+                changes(&["/m/a", "/m/b"], &["/m/b"]),
+            ),
+            (
+                "came back later with its folder",
+                changes(&["/m/x"], &["/m/x/a.wav"]),
+                found(&["/m/x"], &[], &["/m/x"]),
+                changes(&["/m/x"], &[]),
+            ),
+            (
+                "a folder that has a file again",
+                changes(&["/m/x"], &["/m/x"]),
+                found(&["/m/x/a.wav"], &[], &["/m/x/a.wav"]),
+                changes(&["/m/x", "/m/x/a.wav"], &[]),
+            ),
+            (
+                "came back and left again",
+                changes(&["/m/a"], &["/m/a"]),
+                found(&["/m/a"], &["/m/a"], &["/m/a"]),
+                changes(&["/m/a"], &["/m/a"]),
+            ),
+            (
+                "listed later, not found",
+                changes(&["/m/a"], &["/m/a"]),
+                changes(&["/m/a"], &[]),
+                changes(&["/m/a"], &["/m/a"]),
             ),
             (
                 "left after a change",

@@ -556,6 +556,9 @@ impl App {
         for event in events {
             match event {
                 WatchEvent::Ready => {}
+                // Only what was found, which matters to a request that waits.
+                WatchEvent::Changed(changes)
+                    if changes.paths.is_empty() && self.scan_queued.is_none() => {}
                 WatchEvent::Changed(changes) => {
                     self.request_scan(ScanRequest::Paths(changes), true);
                 }
@@ -2685,6 +2688,38 @@ mod tests {
         app.handle_library_watch(Instant::now());
         assert_eq!((app.scans_started, app.scan_quiet), (2, true));
         assert!(app.wait_for_scan());
+    }
+
+    #[test]
+    fn what_was_only_found_starts_no_scan_and_reaches_the_one_that_waits() {
+        use crate::library::scanner::Changes;
+
+        let (mut app, _ports, root) = app_with_library("watch-found");
+        let (events, _roots) = fake_watch(&mut app);
+        let file = root.join("a.wav");
+        let found = WatchEvent::Changed(Changes {
+            found: vec![file.clone()],
+            ..Changes::default()
+        });
+        events.send(found.clone()).unwrap();
+        app.handle_library_watch(Instant::now());
+        assert_eq!((app.scans_started, app.scan_queued.is_none()), (0, true));
+
+        let (_tx, job) = crate::job::fake::<ScanEvent>();
+        app.scan = Some(job);
+        events.send(found.clone()).unwrap();
+        app.handle_library_watch(Instant::now());
+        assert_eq!(app.scan_queued, None);
+
+        let gone = Changes {
+            paths: vec![file.clone()],
+            left: vec![file.clone()],
+            found: Vec::new(),
+        };
+        events.send(WatchEvent::Changed(gone)).unwrap();
+        events.send(found).unwrap();
+        app.handle_library_watch(Instant::now());
+        assert_eq!(app.scan_queued, quiet_paths(&[file]));
     }
 
     #[test]
