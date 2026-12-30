@@ -1,11 +1,12 @@
-status: doing
+status: done
 tags:
 - library
 assignee: claude
 created: 2026-12-27T14:34:25Z
-updated: 2026-12-29T23:34:37Z
+updated: 2026-12-30T01:00:57Z
 attachments: []
 links: []
 related:
 - '247'
 type: feature
+closed: 2026-12-30T01:00:57Z
