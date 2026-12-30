@@ -95,11 +95,12 @@ class PluginTest(unittest.TestCase):
     def test_audio_link_forms(self):
         got = self.generic(
             '<a href="x.mp3" download="label.mp3" title="t/label.mp3">x</a> <i data-file="y.wma"></i>'
-            '<a href="http://[bad/z.mp3">bad</a> <a href="/1/in.mp3#t=30">1</a> <a href="/2/in.mp3">2</a>'
+            '<a href="http://[bad/z.mp3">bad</a> <a href="/1/in.mp3#t=30">1</a> <a href="/2/in.mp3?n=x.wav">2</a>'
             '<script>{"name": "label.mp3"}</script>')
         self.assertEqual(
             [e['url'].removeprefix('https://site.example') for e in got],
-            ['/a/x.mp3', '/a/y.wma', '/1/in.mp3', '/2/in.mp3'])
+            ['/a/x.mp3', '/a/y.wma', '/1/in.mp3', '/2/in.mp3?n=x.wav'])
+        self.assertEqual([e['ext'] for e in got], ['mp3', 'wma', 'mp3', 'mp3'])
         self.assertEqual(len({e['id'] for e in got}), 4)
 
     def test_audio_links_only_as_a_fallback(self):

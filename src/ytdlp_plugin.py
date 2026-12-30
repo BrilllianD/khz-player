@@ -97,7 +97,7 @@ class _AudioLinksIE(GenericIE, plugin_name='khz'):
     # A quoted string, with the name of the HTML attribute or variable that holds it.
     _AUDIO_LINK = r'''(?ix)
         (?:([\w-]+)\s*=\s*)?["']
-        ([^"'<>\s]+\.(mp3|flac|ogg|oga|opus|m4a|m4b|aac|wav|aiff?|wma|ape)(?:[?\#][^"'<>\s]*)?)["']'''
+        ([^"'<>\s]+?\.(mp3|flac|ogg|oga|opus|m4a|m4b|aac|wav|aiff?|wma|ape)(?:[?\#][^"'<>\s]*)?)["']'''
 
     def _extract_embeds(self, url, webpage, *, urlh=None, info_dict={}):
         embeds = list(super()._extract_embeds(url, webpage, urlh=urlh, info_dict=info_dict))
@@ -125,7 +125,7 @@ class _AudioLinksIE(GenericIE, plugin_name='khz'):
             name = name.rpartition('.')[0]
             files.setdefault(link, {
                 # The file name alone can repeat: /disc1/intro.mp3, /disc2/intro.mp3
-                'id': hashlib.md5(link.encode()).hexdigest()[:10],
+                'id': hashlib.md5(link.encode(errors='replace')).hexdigest()[:10],
                 'title': name.replace('_', ' ').strip() or 'audio',
                 'url': link,
                 'ext': ext.lower(),
