@@ -1933,6 +1933,109 @@ mod tests {
     }
 
     #[test]
+    fn only_the_users_size_is_saved_after_any_start() {
+        use crate::shortcuts::Action::{ToggleEq, ToggleLibrary, TogglePlaylist};
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Start {
+            Floating,
+            TileInTheFirstFrame,
+            TileAt(u64),
+        }
+        #[derive(Clone, Copy, Debug)]
+        enum Act {
+            Nothing,
+            Zoom,
+            Switch(crate::shortcuts::Action),
+        }
+        let starts = [
+            Start::Floating,
+            Start::TileInTheFirstFrame,
+            Start::TileAt(50),
+            Start::TileAt(1500),
+        ];
+        let acts = [
+            Act::Nothing,
+            Act::Zoom,
+            Act::Switch(ToggleEq),
+            Act::Switch(ToggleLibrary),
+            Act::Switch(TogglePlaylist),
+        ];
+        let mut runs = Vec::new();
+        for zoom in [1.0, 2.0] {
+            for show_library in [true, false] {
+                for start in starts {
+                    runs.extend(acts.map(|act| (zoom, show_library, start, act)));
+                }
+            }
+        }
+        for (zoom, show_library, start, act) in runs {
+            let state = format!("zoom {zoom}, library {show_library}, {start:?}, {act:?}");
+            let mut cfg = Config {
+                ui_scale: zoom,
+                show_library,
+                ..Default::default()
+            };
+            cfg.window.w = Some(880.0);
+            cfg.window.h = Some(800.0);
+            let t0 = Instant::now();
+            let (mut app, _ports) = App::for_test(cfg, None);
+            let saved = saved_all(&app);
+            let monitor = Some(egui::vec2(3840.0, 2400.0));
+            let tile = egui::vec2(1920.0, 1200.0) * zoom;
+            let first = (start == Start::TileInTheFirstFrame).then_some(tile);
+            let (mut window, ctx) = FakeWindow::start(&mut app, monitor, first);
+            window.frame(&mut app, &ctx, t0, Vec::new());
+            for ms in [50, 200, 1000, 1500, 1900] {
+                if start == Start::TileAt(ms) {
+                    window.tiled = true;
+                    window.px = tile;
+                }
+                if ms == 200 {
+                    match act {
+                        Act::Nothing => {}
+                        Act::Zoom => app.cfg.ui_scale = 3.0 - zoom,
+                        Act::Switch(action) => app.dispatch(&ctx, action),
+                    }
+                }
+                window.run(&mut app, &ctx, t0 + Duration::from_millis(ms));
+                assert_eq!(saved_all(&app), saved, "{state}: at {ms} ms");
+            }
+            settled(&mut app, &mut window, &ctx);
+            assert_eq!(saved_all(&app), saved, "{state}: settled");
+            go_through(&mut app, &mut window, &ctx, &state);
+            // No height is saved without the playlist.
+            app.cfg.show_playlist = true;
+            settled(&mut app, &mut window, &ctx);
+            assert_eq!(saved_all(&app), saved, "{state}: playlist");
+
+            window.px = egui::vec2(1500.0, 1000.0) * app.cfg.ui_scale;
+            window.run(&mut app, &ctx, Instant::now());
+            let w = if app.cfg.show_library { 1080.0 } else { 1500.0 };
+            let chosen = [Some(w), Some(1000.0), None, None];
+            assert_eq!(saved_all(&app), chosen, "{state}: resize");
+        }
+    }
+
+    #[test]
+    fn the_start_hold_ends_after_2_s() {
+        let (mut app, mut window, ctx, t0) = started_floating(true);
+        let end = app.start_hold.unwrap();
+        assert!(end >= t0 + Duration::from_secs(2));
+        assert!(end <= Instant::now() + Duration::from_secs(2));
+        let saved = saved_all(&app);
+
+        window.px = egui::vec2(1400.0, 900.0);
+        window.run(&mut app, &ctx, end - Duration::from_millis(1));
+        window.run(&mut app, &ctx, end);
+        assert_eq!(saved_all(&app), saved, "just before the end");
+
+        window.px = egui::vec2(1500.0, 1000.0);
+        window.run(&mut app, &ctx, end);
+        let chosen = [Some(1080.0), Some(1000.0), None, None];
+        assert_eq!(saved_all(&app), chosen, "at the end");
+    }
+
+    #[test]
     fn zoom_settles_on_size_or_deadline() {
         let t0 = Instant::now();
         let dl = t0 + Duration::from_secs(2);
