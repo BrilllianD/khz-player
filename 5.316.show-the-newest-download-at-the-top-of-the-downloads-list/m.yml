@@ -1,4 +1,4 @@
-status: doing
+status: done
 tags:
 - user-request
 - needs-agent
@@ -7,9 +7,10 @@ tags:
 - download
 assignee: claude
 created: 2026-12-30T21:37:07Z
-updated: 2026-12-31T00:39:29Z
+updated: 2026-12-31T02:54:55Z
 attachments: []
 links: []
 related:
 - '318'
 type: feature
+closed: 2026-12-31T02:54:55Z
