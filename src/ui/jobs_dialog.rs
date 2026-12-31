@@ -1,4 +1,5 @@
-//! "Downloads" modal: this session's download rows with Cancel or Retry, plus the yt-dlp/ffmpeg
+//! "Downloads" modal: this session's download rows with Cancel or Retry and
+//! "Clear" for the ended ones, plus the yt-dlp/ffmpeg
 //! probe.
 
 use std::time::Duration;
@@ -27,6 +28,8 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
 
     let jobs_row = app.ui.modals.jobs_row;
     let mut close = false;
+    let mut clear = false;
+    let ended = rows.len() > app.downloads_active();
     let mut scrolled = true;
     let mut action: Option<(u64, RowButton)> = None;
     let resp = Modal::new(Id::new("jobs")).show(ctx, |ui| {
@@ -46,7 +49,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
             tools_ui(ui, &tools[..2], &theme);
             ui.separator();
             if rows.is_empty() {
-                ui.label(RichText::new("No downloads this session.").color(theme.text_dim));
+                ui.label(RichText::new("No downloads.").color(theme.text_dim));
             }
             for (i, r) in rows.iter().rev().enumerate() {
                 if i > 0 {
@@ -63,15 +66,24 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         if let Some(y) = row_y {
             scrolled = widgets::scroll_to_line(ui, out, y, width);
         }
-        if ui.button("Close").clicked() {
-            close = true;
-        }
+        ui.horizontal(|ui| {
+            let button = egui::Button::new("Clear");
+            if ui.add_enabled(ended, button).clicked() {
+                clear = true;
+            }
+            if ui.button("Close").clicked() {
+                close = true;
+            }
+        });
     });
     if let Some((id, button)) = action {
         match button {
             RowButton::Cancel => app.cancel_download(id),
             RowButton::Retry => app.retry_download(id),
         }
+    }
+    if clear {
+        app.clear_downloads();
     }
     if scrolled {
         app.ui.modals.jobs_row = None;

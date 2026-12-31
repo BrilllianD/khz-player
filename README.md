@@ -288,8 +288,9 @@ AIFF become FLAC, which can hold the cover and the tags).
   needs yt-dlp from a package manager or pip: the standalone program (`yt-dlp_linux`) does not
   load it.
 - One download runs at a time, the rest wait. The footer shows `DL 42%` when there is room; click
-  it, or use ADD > "Downloads…", which always works, for the list with Cancel and the yt-dlp and
-  ffmpeg versions.
+  it, or use ADD > "Downloads…", which works whenever the list is not empty, for the list with
+  Cancel and the yt-dlp and ffmpeg versions. The newest download is on top. "Clear" removes the
+  finished, failed and cancelled ones from the list; their files stay.
 - A failed download says why in a message at the bottom of the window; its "Details" opens that
   list at this download, where the whole text and Retry are.
 - Destination: `[download] folder`, else `<first library folder>/Downloads`, else

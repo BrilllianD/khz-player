@@ -25,6 +25,11 @@ pub enum DownloadState {
 }
 
 impl DownloadState {
+    /// Waiting or running: the download has not ended.
+    pub(crate) fn is_active(&self) -> bool {
+        matches!(self, DownloadState::Queued | DownloadState::Running { .. })
+    }
+
     /// A fresh running state with every progress field empty.
     fn running_empty() -> DownloadState {
         DownloadState::Running {
@@ -220,15 +225,15 @@ impl DownloadQueue {
 
     /// Rows still waiting or running.
     pub(super) fn active(&self) -> usize {
-        self.rows
-            .iter()
-            .filter(|r| {
-                matches!(
-                    r.state,
-                    DownloadState::Queued | DownloadState::Running { .. }
-                )
-            })
-            .count()
+        self.rows.iter().filter(|r| r.state.is_active()).count()
+    }
+
+    /// Drops the ended rows with their requests and targets; their ids are not used again.
+    pub(super) fn clear_ended(&mut self) {
+        self.rows.retain(|r| r.state.is_active());
+        let kept: HashSet<u64> = self.rows.iter().map(|r| r.id).collect();
+        self.requests.retain(|id, _| kept.contains(id));
+        self.targets.retain(|id, _| kept.contains(id));
     }
 
     pub(super) fn lost(&mut self, id: u64) {
@@ -448,6 +453,11 @@ impl App {
         if self.dl.queue.retry(id) {
             self.start_next_download();
         }
+    }
+
+    /// Takes the finished, failed and cancelled downloads off the list; their files stay.
+    pub fn clear_downloads(&mut self) {
+        self.dl.queue.clear_ended();
     }
 
     /// Downloads still waiting or running.
@@ -898,6 +908,48 @@ mod tests {
         q.apply(1, &done());
         assert_eq!(q.pop_next().map(|x| x.id), Some(2));
         assert!(q.pop_next().is_none());
+    }
+
+    #[test]
+    fn clear_drops_only_ended_rows() {
+        let mut q = DownloadQueue::default();
+        for (i, url) in ["a", "b", "c", "d", "e", "f"].into_iter().enumerate() {
+            q.push(req(url), AddTarget::List(i + 1));
+        }
+        q.pop_next();
+        q.apply(1, &done());
+        assert!(q.cancel_waiting(3));
+        q.pop_next();
+        q.apply(2, &DownloadEvent::Failed("x".into()));
+        assert_eq!(q.pop_next().map(|x| x.id), Some(4));
+
+        let kept = q.rows()[3..].to_vec();
+        let check = |q: &DownloadQueue| {
+            assert_eq!(q.rows(), kept);
+            let mut ids: Vec<u64> = q.requests.keys().copied().collect();
+            ids.sort_unstable();
+            assert_eq!(ids, [4, 5, 6]);
+            let mut ids: Vec<u64> = q.targets.keys().copied().collect();
+            ids.sort_unstable();
+            assert_eq!(ids, [4, 5, 6]);
+            assert_eq!(q.active(), 3);
+        };
+        assert!(q.aims_at(2));
+        q.clear_ended();
+        check(&q);
+        assert!(!q.aims_at(2));
+        assert!(!q.retry(2));
+        q.clear_ended();
+        check(&q);
+
+        assert_eq!(q.push(req("g"), T), 7);
+        assert!(q.pop_next().is_none());
+        q.apply(4, &done());
+        for id in [5, 6, 7] {
+            assert_eq!(q.pop_next().map(|x| x.id), Some(id));
+            assert!(q.pop_next().is_none());
+            q.apply(id, &done());
+        }
     }
 
     #[test]

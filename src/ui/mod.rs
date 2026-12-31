@@ -2414,7 +2414,13 @@ mod tests {
             case("info", "File info", &INFO_BUTTONS, 460.0, |a| {
                 a.open_info(long_track())
             }),
-            case("jobs", "Downloads", &["Close"], 520.0, open_downloads),
+            case(
+                "jobs",
+                "Downloads",
+                &["Clear", "Close"],
+                520.0,
+                open_downloads,
+            ),
             case(
                 "tags",
                 "Edit tags",
@@ -2645,6 +2651,104 @@ mod tests {
         newest_first(&mut app);
         app.retry_download(1);
         newest_first(&mut app);
+    }
+
+    #[test]
+    fn clear_empties_the_downloads_list() {
+        let size = vec2(1000.0, 900.0);
+        let (mut app, _ports) = strip_app(false, false, "window-dialog-clear-dl");
+        let ctx = themed(&mut app, size, 1.0);
+        // How the labels of "Clear" and "Close" are painted: a disabled button is faded.
+        let paint = |app: &mut App| {
+            settle(app, &ctx, size, Vec::new(), 20);
+            with_output(app, &ctx, size, |out| {
+                let shapes = dialog_shapes(out, "Downloads");
+                ["Clear", "Close"].map(|name| {
+                    shapes
+                        .iter()
+                        .find_map(|(s, _)| match s {
+                            egui::Shape::Text(t) if t.galley.text() == name => {
+                                Some((t.fallback_color, t.override_text_color, t.opacity_factor))
+                            }
+                            _ => None,
+                        })
+                        .unwrap_or_else(|| panic!("no button {name:?}"))
+                })
+            })
+        };
+        let clear = |app: &mut App| {
+            let found = settle(app, &ctx, size, Vec::new(), 5);
+            let at = rect_of(&dialog_texts(found, "Downloads"), "Clear").center();
+            click(app, &ctx, size, at)
+        };
+        let urls = |app: &App| {
+            let rows = app.downloads().iter();
+            rows.map(|r| r.url.clone()).collect::<Vec<_>>()
+        };
+
+        open_downloads(&mut app);
+        let found = settle(&mut app, &ctx, size, Vec::new(), 5);
+        assert!(has(&found, "No downloads."), "{found:?}");
+        let [off, close] = paint(&mut app);
+        assert_ne!(off, close, "Clear is enabled on an empty list");
+
+        for i in 0..4 {
+            app.start_download(&format!("https://e/{i}"), false);
+        }
+        app.fail_download("HTTP Error 502");
+        app.cancel_download(4);
+        let [on, close] = paint(&mut app);
+        assert_eq!(on, close, "Clear is disabled beside ended rows");
+        let messages = app.ui.toasts.len();
+        assert_eq!(messages, 1);
+
+        let found = clear(&mut app);
+        assert_eq!(urls(&app), ["https://e/1", "https://e/2"]);
+        assert!(app.ui.modals.jobs_open);
+        assert!(!has(&found, "https://e/0") && !has(&found, "https://e/3"));
+        assert_eq!(app.ui.toasts.len(), messages);
+        assert_eq!(paint(&mut app)[0], off, "Clear beside active rows only");
+
+        app.fail_download("x");
+        app.fail_download("x");
+        let found = clear(&mut app);
+        assert!(app.downloads().is_empty());
+        assert!(has(&found, "No downloads."), "{found:?}");
+        assert!(app.ui.modals.jobs_open);
+    }
+
+    #[test]
+    fn clear_leaves_no_scroll_behind() {
+        let (mut app, _ports, ctx, size) = ten_failures(1.0, "ui-clear-scroll");
+        app.open_jobs();
+        settle(&mut app, &ctx, size, Vec::new(), 20);
+        let found = dialog_texts(wheel_down(&mut app, &ctx, size), "Downloads");
+        let at = rect_of(&found, "Clear").center();
+        click(&mut app, &ctx, size, at);
+        let found = settle(&mut app, &ctx, size, Vec::new(), 20);
+        let dialog = dialog_texts(found, "Downloads");
+        let (title, close) = (rect_of(&dialog, "Downloads"), rect_of(&dialog, "Close"));
+        let empty = rect_of(&dialog, "No downloads.");
+        assert!(
+            empty.top() >= title.bottom() && empty.bottom() <= close.top(),
+            "{empty:?} is not between {title:?} and {close:?}"
+        );
+
+        // "Details" of a cleared download opens the list and scrolls nowhere.
+        app.ui.modals.jobs_open = false;
+        settle(&mut app, &ctx, size, Vec::new(), 5);
+        let boxes = details_boxes(&mut app, &ctx, size);
+        click(&mut app, &ctx, size, boxes[0].center());
+        assert!(app.ui.modals.jobs_open);
+        assert_eq!(app.ui.modals.jobs_row, None);
+
+        // Cleared before the list could scroll to the row.
+        let (mut app, _ports, ctx, size) = ten_failures(1.0, "ui-clear-early");
+        app.open_jobs_at(1);
+        assert_eq!(app.ui.modals.jobs_row, Some(1));
+        app.clear_downloads();
+        settle(&mut app, &ctx, size, Vec::new(), 20);
+        assert_eq!(app.ui.modals.jobs_row, None);
     }
 
     #[test]
@@ -4438,8 +4542,8 @@ mod tests {
         // The end of the list: its last text and where that is.
         let last = |found: Vec<(String, Rect)>| {
             let dialog = dialog_texts(found, "Downloads");
-            let close = dialog.iter().position(|(t, _)| t == "Close").unwrap();
-            dialog[close - 1].clone()
+            let clear = dialog.iter().position(|(t, _)| t == "Clear").unwrap();
+            dialog[clear - 1].clone()
         };
         let left = last(found);
         app.ui.modals.jobs_open = false;
