@@ -28,15 +28,17 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
 
 /// Title, question line and action button label.
 fn question(c: Confirm, name: &str, n: usize) -> (&'static str, String, &'static str) {
+    let tracks = if n == 1 { "track" } else { "tracks" };
+    let all = if n == 1 { "" } else { "all " };
     match c {
         Confirm::DeletePlaylist(_) => (
             "Delete playlist",
-            format!("Delete \"{name}\" and its {n} tracks?"),
+            format!("Delete \"{name}\" and its {n} {tracks}?"),
             "Delete playlist",
         ),
         Confirm::ClearPlaylist(_) => (
             "Clear playlist",
-            format!("Remove all {n} tracks from \"{name}\"?"),
+            format!("Remove {all}{n} {tracks} from \"{name}\"?"),
             "Clear playlist",
         ),
     }
@@ -157,22 +159,28 @@ mod tests {
 
     #[test]
     fn question_texts() {
-        assert_eq!(
-            question(Confirm::ClearPlaylist(0), "Rock", 12),
-            (
-                "Clear playlist",
-                "Remove all 12 tracks from \"Rock\"?".to_string(),
-                "Clear playlist"
-            )
-        );
-        assert_eq!(
-            question(Confirm::DeletePlaylist(1), "Jazz", 3),
-            (
-                "Delete playlist",
-                "Delete \"Jazz\" and its 3 tracks?".to_string(),
-                "Delete playlist"
-            )
-        );
+        let delete = Confirm::DeletePlaylist(1);
+        let clear = Confirm::ClearPlaylist(0);
+        for (c, n, line) in [
+            (delete, 0, "Delete \"Rock\" and its 0 tracks?"),
+            (delete, 1, "Delete \"Rock\" and its 1 track?"),
+            (delete, 3, "Delete \"Rock\" and its 3 tracks?"),
+            (delete, 12, "Delete \"Rock\" and its 12 tracks?"),
+            (clear, 0, "Remove all 0 tracks from \"Rock\"?"),
+            (clear, 1, "Remove 1 track from \"Rock\"?"),
+            (clear, 3, "Remove all 3 tracks from \"Rock\"?"),
+            (clear, 12, "Remove all 12 tracks from \"Rock\"?"),
+        ] {
+            let what = match c {
+                Confirm::DeletePlaylist(_) => "Delete playlist",
+                Confirm::ClearPlaylist(_) => "Clear playlist",
+            };
+            assert_eq!(
+                question(c, "Rock", n),
+                (what, line.to_string(), what),
+                "{c:?}, {n}"
+            );
+        }
     }
 
     #[test]
