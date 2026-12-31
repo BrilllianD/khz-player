@@ -378,6 +378,7 @@ impl Decoder {
             .ok_or_else(|| anyhow!("no audio codec parameters"))?
             .clone();
         let mut timing = Timing::new(reader.as_ref(), track, &params);
+        let mkv = reader.format_info().format == FORMAT_ID_MKV;
         let trak = mp4.iter().find(|t| t.id == track_id);
         // Without a time base the ticks of an edit cannot be placed.
         let edit = time_base
@@ -407,13 +408,22 @@ impl Decoder {
                     let n = track.num_frames?;
                     let r = params.sample_rate?;
                     Some(n as f64 / r as f64)
+                })
+                // An mkv gives the length of the file only, in its own time base.
+                .or_else(|| {
+                    let media = reader.media_info();
+                    let tb = media.time_base.filter(|_| mkv)?;
+                    Some(tb.calc_duration(media.duration?)?.as_secs_f64())
                 }),
         };
         let duration = track_duration(secs);
         let duration = chain.as_deref().map(chain_duration).or(duration);
         if let Some(w) = edit {
-            // Never before the end of the pre-skip, which the decoder does not cut.
-            timing.origin = w.start.max(timing.origin);
+            // Never before the end of the pre-skip, which the decoder does not cut. An edit one
+            // tick short of it is the pre-skip rounded down.
+            if w.start >= timing.origin - 1 {
+                timing.origin = w.start;
+            }
         }
         let decoder = make_decoder(&params)?;
         // An mp4's sample table leaves out video, cover art and the container. It counts the
@@ -421,7 +431,8 @@ impl Decoder {
         let media = trak.and_then(|t| t.media);
         let (bytes, span) =
             bitrate_source(trak.and_then(|t| t.sample_bytes), media, size, duration);
-        let kbps = span.and_then(|d| average_kbps(bytes, d));
+        // The size of an mkv counts its video too.
+        let kbps = span.filter(|_| !mkv).and_then(|d| average_kbps(bytes, d));
         let codec = path
             .extension()
             .and_then(|e| e.to_str())
@@ -635,43 +646,38 @@ impl Decoder {
 
     /// The file opened anew, its next packet the first one of the lead of `pos`. symphonia's mkv
     /// reader (0.6.1) gives packets wrong times after a seek, up to the next cluster, and keeps
-    /// old packets. So a new reader is sent well before the lead, and the packets up to there
-    /// are skipped.
+    /// old packets. So a new reader is sent [`MKV_CLUSTER_TICKS`] before the lead, and the packets
+    /// up to there are skipped. A cue at or before that place is in a cluster whose wrong times
+    /// are at most the cue plus `i16::MAX`: none of them passes for a time in the lead.
     fn open_mkv_at(&self, pos: Duration) -> anyhow::Result<Self> {
         let t = self.timing;
         let clock = t.clock.context("seek failed: no time base")?;
         // The longest Opus packet is 0.06 s, or 0.12 s when it joins several.
         let from = t.target(pos)? - t.lead - ticks_in(clock, 60);
-        for back_ms in [Some(12_000), Some(60_000), None] {
-            let to = back_ms.map(|ms| t.reader_tick(from - ticks_in(clock, ms)));
-            // Within the first cluster a wrong time looks like a right one.
-            if to.is_some_and(|ts| ts < MKV_CLUSTER_TICKS) {
-                continue;
-            }
-            let mut fresh = self.reopen()?;
-            if let Some(ts) = to {
-                let to = SeekTo::Timestamp {
-                    ts: Timestamp::new(ts),
-                    track_id: fresh.track_id,
-                };
-                match fresh.reader.seek(SeekMode::Accurate, to) {
-                    Ok(at) if t.ticks(at.actual_ts) <= from => {}
-                    _ => continue,
-                }
-            }
-            loop {
-                let packet = fresh.reader.next_packet();
-                match packet.map_err(|e| anyhow!("seek failed: {e}"))? {
-                    Some(p) if p.track_id == fresh.track_id && t.ticks(p.pts) >= from => {
-                        fresh.head = Some(p);
-                        return Ok(fresh);
-                    }
-                    Some(_) => {}
-                    None => break,
-                }
+        let ts = t.reader_tick(from).saturating_sub(MKV_CLUSTER_TICKS);
+        let mut fresh = self.reopen()?;
+        if ts >= 0 {
+            let to = SeekTo::Timestamp {
+                ts: Timestamp::new(ts),
+                track_id: fresh.track_id,
+            };
+            match fresh.reader.seek(SeekMode::Accurate, to) {
+                Ok(at) if t.ticks(at.actual_ts) <= from => {}
+                // Read from the start; the seek may have moved the reader.
+                _ => fresh = self.reopen()?,
             }
         }
-        Err(anyhow!("seek failed: past the end"))
+        loop {
+            let packet = fresh.reader.next_packet();
+            match packet.map_err(|e| anyhow!("seek failed: {e}"))? {
+                Some(p) if p.track_id == fresh.track_id && t.ticks(p.pts) >= from => {
+                    fresh.head = Some(p);
+                    return Ok(fresh);
+                }
+                Some(_) => {}
+                None => return Err(anyhow!("seek failed: past the end")),
+            }
+        }
     }
 
     /// `seek` with the present reader, or with a new one for another link.
@@ -710,8 +716,7 @@ impl Decoder {
     }
 }
 
-/// A tick of an mkv below this can lie in its first cluster: a packet is at most `i16::MAX`
-/// ticks after its cluster.
+/// A packet of an mkv is at most `i16::MAX` ticks after its cluster; with some room.
 const MKV_CLUSTER_TICKS: i64 = i16::MAX as i64 + 1000;
 
 /// Decoded and dropped before the target of a seek, until the codec has settled.
@@ -794,7 +799,12 @@ impl Timing {
         };
         Timing {
             clock,
-            origin: if opus { start + pre_skip } else { 0 },
+            // The pre-skip is in frames of 48 kHz; an mp4 counts its ticks at its own rate.
+            origin: if opus {
+                start + clock.map_or(pre_skip, |c| frames_to_ticks(pre_skip, c, 48000))
+            } else {
+                0
+            },
             first: start - i64::from(delay),
             // Ogg counts its length from `start_ts`: without this its last frames are out of range.
             lead: clock.map_or(0, |c| ticks_in(c, lead_ms)) + (-start).max(0),
@@ -826,18 +836,22 @@ impl Timing {
     /// The packet time of a tick.
     fn reader_tick(&self, tick: i64) -> i64 {
         let Some(tb) = self.coarse else { return tick };
-        tick * i64::from(tb.denom.get()) / i64::from(tb.numer.get()) / 48000 - self.coarse_delay(tb)
+        let time =
+            i128::from(tick) * i128::from(tb.denom.get()) / i128::from(tb.numer.get()) / 48000;
+        let time = time.clamp(i64::MIN.into(), i64::MAX.into()) as i64;
+        time.saturating_sub(self.coarse_delay(tb))
     }
 
     /// The tick of position `pos`, rounded to nearest.
     fn target(&self, pos: Duration) -> anyhow::Result<i64> {
-        let tick = self.clock.and_then(|tb| {
+        let tb = self.clock.context("seek failed: no time base")?;
+        let tick = (|| {
             let d = u128::from(tb.numer.get()) * 1_000_000_000;
             let n = pos.as_nanos().checked_mul(u128::from(tb.denom.get()))?;
             i64::try_from((n + d / 2) / d)
                 .ok()?
                 .checked_add(self.origin)
-        });
+        })();
         tick.ok_or_else(|| anyhow!("seek time out of range: {pos:?}"))
     }
 
@@ -995,6 +1009,13 @@ fn bitrate_source(
         (Some(bytes), Some(media)) => (bytes, Some(media)),
         _ => (size, duration),
     }
+}
+
+/// Converts `frames` at `rate` to ticks of `tb`, rounded to nearest.
+fn frames_to_ticks(frames: i64, tb: TimeBase, rate: u32) -> i64 {
+    let n = i128::from(frames) * i128::from(tb.denom.get());
+    let d = i128::from(tb.numer.get()) * i128::from(rate);
+    ((n + d / 2) / d) as i64
 }
 
 /// Converts a span in time-base ticks to frames at `rate`, rounded to nearest.
@@ -2004,13 +2025,15 @@ mod tests {
         std::fs::remove_file(&p).unwrap();
     }
 
-    /// A straight decode: its frames, and each rate with the first frame that has it.
+    /// A straight decode: its frames, and each rate with the first frame that has it, listed
+    /// anew at each link of a chain.
     fn straight(p: &Path) -> (Vec<f32>, Vec<(usize, u32)>) {
         let mut d = Decoder::open(p).unwrap();
         let (mut out, mut rates) = (Vec::new(), Vec::<(usize, u32)>::new());
-        let mut from = 0;
+        let (mut from, mut link) = (0, 0);
         while d.next_frames(&mut out).unwrap() {
-            if rates.last().is_none_or(|r| r.1 != d.info.sample_rate) {
+            if rates.last().is_none_or(|r| r.1 != d.info.sample_rate) || d.link != link {
+                link = d.link;
                 rates.push((from, d.info.sample_rate));
             }
             from = out.len() / 2;
@@ -2450,6 +2473,139 @@ mod tests {
     #[test]
     fn key_check_seek_chained_opus() {
         check_chain("libopus", [48000, 48000], "opus", OPUS);
+    }
+
+    /// ffmpeg cues every subtitle line, so clusters of 30 s get cues far inside them.
+    #[test]
+    fn key_check_seek_mkv_long_clusters() {
+        let Some(audio) = noise("100", 48000, 1, "", &LIBOPUS, "audio.opus") else {
+            return;
+        };
+        let srt: String = (1..100)
+            .step_by(5)
+            .map(|s| {
+                let at = format!("00:{:02}:{:02}", s / 60, s % 60);
+                format!("{s}\n{at},000 --> {at},500\nx\n\n")
+            })
+            .collect();
+        let subs = audio.with_file_name("cues.srt");
+        std::fs::write(&subs, srt).unwrap();
+        let args = [
+            "-i",
+            audio.to_str().unwrap(),
+            "-i",
+            subs.to_str().unwrap(),
+            "-c",
+            "copy",
+            "-cluster_time_limit",
+            "30000",
+            "-cluster_size_limit",
+            "10000000",
+        ];
+        check_seeks(
+            &fixtures::ffmpeg_fixture(&args, "clusters.mkv").unwrap(),
+            OPUS,
+        );
+    }
+
+    #[test]
+    fn a_webm_and_an_mkv_report_their_duration_and_no_bitrate() {
+        for name in ["d.webm", "d.mkv"] {
+            let Some(p) = noise("3", 48000, 1, "", &LIBOPUS, name) else {
+                return;
+            };
+            let d = Decoder::open(&p).unwrap();
+            let secs = d.info.duration.expect(name).as_secs_f64();
+            assert!((secs - 3.0).abs() < 0.1, "{name}: {secs}");
+            assert_eq!(d.info.kbps, None, "{name}");
+        }
+    }
+
+    /// The pre-skip is counted at 48 kHz, the ticks of an mp4 at the rate of its `mdhd`.
+    #[test]
+    fn mp4_opus_with_a_millisecond_time_scale_drops_its_pre_skip() {
+        let Some(p) = noise("1", 48000, 1, "", &LIBOPUS, "scale.mp4") else {
+            return;
+        };
+        let want = straight(&p).0;
+        let mut bytes = std::fs::read(&p).unwrap();
+        let body = |b: &[u8], name: &[u8]| b.windows(4).rposition(|w| w == name).unwrap() + 4;
+        let get = |b: &[u8], at: usize| u32::from_be_bytes(b[at..at + 4].try_into().unwrap());
+        let put = |b: &mut [u8], at: usize, v: u32| b[at..at + 4].copy_from_slice(&v.to_be_bytes());
+        // From 48000 ticks per second to 1000.
+        let mdhd = body(&bytes, b"mdhd");
+        put(&mut bytes, mdhd + 12, 1000);
+        let duration = get(&bytes, mdhd + 16) / 48;
+        put(&mut bytes, mdhd + 16, duration);
+        let stts = body(&bytes, b"stts");
+        for entry in 0..get(&bytes, stts + 4) as usize {
+            let at = stts + 12 + entry * 8;
+            let delta = get(&bytes, at) / 48;
+            put(&mut bytes, at, delta);
+        }
+        let media_time = body(&bytes, b"elst") + 12;
+        assert_eq!(get(&bytes, media_time), 312);
+        // The pre-skip is 6.5 ticks. An edit of 6 wins over the rounded 7; an edit of 0 does not
+        // hold the pre-skip, so 7 ticks, 336 frames, go.
+        for (edit, frames) in [(6, 288), (0, 336)] {
+            put(&mut bytes, media_time, edit);
+            std::fs::write(&p, &bytes).unwrap();
+            let got = straight(&p).0;
+            // `want` starts at frame 312.
+            let (got_from, want_from) = if frames < 312 {
+                (312 - frames, 0)
+            } else {
+                (0, frames - 312)
+            };
+            let n = 40_000;
+            assert!(
+                got[got_from * 2..][..n] == want[want_from * 2..][..n],
+                "edit {edit}"
+            );
+            let mut d = Decoder::open(&p).unwrap();
+            assert_eq!(
+                d.seek(Duration::from_millis(500)).unwrap(),
+                Duration::from_millis(500)
+            );
+            let mut after = Vec::new();
+            while after.len() < 2000 && d.next_frames(&mut after).unwrap() {}
+            let off = after
+                .iter()
+                .zip(&got[48_000..])
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0, f32::max);
+            assert!(off <= OPUS, "edit {edit}: {off}");
+        }
+    }
+
+    /// Opus in mkv as `Timing::new` places it, with a pre-skip of 312 frames.
+    fn mkv_timing() -> Timing {
+        Timing {
+            clock: TimeBase::try_from_recip(48000),
+            origin: 312,
+            first: 0,
+            lead: 19_200,
+            pre_skip: 312,
+            coarse: TimeBase::try_from_recip(1000),
+        }
+    }
+
+    #[test]
+    fn a_track_without_a_time_base_cannot_seek() {
+        let timing = Timing {
+            clock: None,
+            coarse: None,
+            ..mkv_timing()
+        };
+        for secs in [0, 1] {
+            let e = timing.target(Duration::from_secs(secs)).unwrap_err();
+            assert_eq!(e.to_string(), "seek failed: no time base");
+        }
+    }
+
+    #[test]
+    fn the_reader_tick_of_a_huge_tick_does_not_overflow() {
+        assert_eq!(mkv_timing().reader_tick(i64::MAX), i64::MAX / 48 - 6);
     }
 
     /// A video file can start its audio after 0: the pre-skip still goes from its first packet.
