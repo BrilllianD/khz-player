@@ -20,7 +20,7 @@ pub mod widgets;
 use std::time::Instant;
 
 use egui::text::LayoutJob;
-use egui::{Button, Frame, Id, Margin, Panel, Pos2, Rect, Sense, pos2, vec2};
+use egui::{Button, Frame, Id, Margin, Order, Panel, Pos2, Rect, Sense, pos2, vec2};
 
 use crate::app::{App, Severity};
 use crate::config::Config;
@@ -295,8 +295,8 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     resize_grip(&ctx, &app.theme);
 }
 
-/// The messages, newest lowest, at the bottom right and over the panels. Only the "Details" of a
-/// failed download takes the pointer; the row id of the clicked one.
+/// The messages, newest lowest, at the bottom right, over the panels and the Downloads dialog.
+/// Only the "Details" of a failed download takes the pointer; the row id of the clicked one.
 fn toasts(app: &App, ctx: &egui::Context) -> Option<u64> {
     if app.ui.toasts.is_empty() {
         return None;
@@ -309,16 +309,24 @@ fn toasts(app: &App, ctx: &egui::Context) -> Option<u64> {
     if !room.is_positive() {
         return None;
     }
+    // Over the modal, whose backdrop would take the click and close it. Not over other dialogs.
+    let order = if app.ui.modals.jobs_open {
+        Order::Tooltip
+    } else {
+        Order::Middle
+    };
     // A non-interactable area lets clicks through. A button therefore has an area of its own,
     // exactly its size, kept above this one.
     let messages = egui::Area::new(Id::new("toasts"))
         .fixed_pos(room.min)
+        .order(order)
         .interactable(false)
         .show(ctx, |ui| paint_toasts(app, ui, room));
     let mut clicked = None;
     for (at, pos, id) in messages.inner {
         let button = egui::Area::new(Id::new(("toast-details", at)))
             .fixed_pos(pos)
+            .order(order)
             .sense(Sense::hover())
             .movable(false)
             .show(ctx, |ui| ui.add(details_button()).clicked());
@@ -4558,6 +4566,129 @@ mod tests {
         );
     }
 
+    /// The box of the "Details" of the newest message, also while the dialog is open and its rows
+    /// paint headers of the same name.
+    fn newest_details(app: &App, ctx: &egui::Context) -> Rect {
+        let at = app.ui.toasts.last().expect("a message").1;
+        ctx.memory(|m| m.area_rect(Id::new(("toast-details", at))))
+            .expect("its button")
+    }
+
+    #[test]
+    fn details_moves_open_downloads() {
+        for zoom in [0.75, 1.0, 2.0] {
+            for large in [true, false] {
+                let (mut app, _ports, ctx, low) = ten_failures(zoom, "ui-details-open");
+                let size = if large { vec2(1000.0, 900.0) } else { low };
+                let case = format!("zoom {zoom}, {size:?}");
+                settle(&mut app, &ctx, size, Vec::new(), 20);
+                let boxes = details_boxes(&mut app, &ctx, size);
+                assert_eq!(boxes.len(), 4, "{case}");
+                app.open_jobs();
+                let found = settle(&mut app, &ctx, size, Vec::new(), 20);
+                let title = rect_of(&dialog_texts(found, "Downloads"), "Downloads");
+                // A press inside the dialog lifts the modal within its order.
+                click(&mut app, &ctx, size, title.center());
+
+                // The list moves by whole pixels, which below zoom 1 are larger than a point.
+                let pixel = (1.0_f32 / zoom).max(1.0);
+                let mut places = Vec::new();
+                for button in [0, 3, 0] {
+                    wheel_down(&mut app, &ctx, size);
+                    click(&mut app, &ctx, size, boxes[button].center());
+                    assert!(app.ui.modals.jobs_open, "{case}, button {button}");
+                    let found = settle(&mut app, &ctx, size, Vec::new(), 20);
+                    places.push(row_place(&app, found, 6 + button));
+                }
+                assert!(
+                    places.iter().all(|p| (p - places[0]).abs() <= pixel),
+                    "{case}: {places:?}"
+                );
+
+                let inner = boxes[1].shrink(1.0);
+                let corners = [
+                    inner.left_top(),
+                    inner.right_top(),
+                    inner.left_bottom(),
+                    inner.right_bottom(),
+                ];
+                for at in corners {
+                    press_and_release(&mut app, &ctx, size, at, at);
+                    assert!(app.ui.modals.jobs_open, "{case}: {at:?}");
+                    settle(&mut app, &ctx, size, vec![Event::PointerGone], 20);
+                }
+                assert_eq!(app.ui.modals.jobs_row, None, "{case}");
+                let from = boxes[2].center();
+                press_and_release(&mut app, &ctx, size, from, from - vec2(40.0, 0.0));
+                assert!(app.ui.modals.jobs_open, "{case}: drag");
+                assert_eq!(app.ui.modals.jobs_row, None, "{case}: drag");
+
+                // The messages are painted over the dialog.
+                let found = settle(&mut app, &ctx, size, vec![Event::PointerGone], 20);
+                let close = found.iter().rposition(|(t, _)| t == "Close");
+                let message = found
+                    .iter()
+                    .rposition(|(t, _)| t.starts_with("Download failed"));
+                assert!(
+                    close.is_some() && close < message,
+                    "{case}: {close:?} {message:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn details_after_a_retry_in_the_open_dialog() {
+        let (mut app, _ports, ctx, size) = ten_failures(1.0, "ui-details-retry");
+        app.open_jobs();
+        settle(&mut app, &ctx, size, Vec::new(), 20);
+        wheel_down(&mut app, &ctx, size);
+        app.retry_download(1);
+        app.fail_download(&"word ".repeat(40));
+        settle(&mut app, &ctx, size, Vec::new(), 20);
+        let at = newest_details(&app, &ctx).center();
+        click(&mut app, &ctx, size, at);
+        assert!(app.ui.modals.jobs_open);
+        let found = settle(&mut app, &ctx, size, Vec::new(), 20);
+        row_place(&app, found, 0);
+    }
+
+    #[test]
+    fn messages_over_downloads_let_clicks_through() {
+        let low = vec2(MAIN_W, MAIN_H);
+        let (mut app, _ports) = strip_app(false, false, "window-details-through-dl");
+        app.start_download("https://e/0", false);
+        app.fail_download("HTTP Error 502");
+        app.start_download("https://e/1", false);
+        let ctx = themed(&mut app, low, 1.0);
+        app.open_jobs();
+        let long = "word ".repeat(200);
+        app.notice(long.clone());
+        let found = settle(&mut app, &ctx, low, Vec::new(), 20);
+        let clear = rect_of(&dialog_texts(found, "Downloads"), "Clear").center();
+        let out = output(&mut app, &ctx, low);
+        let (frame, _) = frame_of(&out, &long).expect("the message is painted");
+        out.drop_without_applying_deltas();
+        assert!(frame.contains(clear), "{clear:?} is not under {frame:?}");
+        click(&mut app, &ctx, low, clear);
+        assert_eq!(app.downloads().len(), 1);
+        assert!(app.ui.modals.jobs_open);
+
+        // Beside the button, over the backdrop: the click closes the dialog, as without messages.
+        let size = vec2(1000.0, 900.0);
+        app.ui.toasts.clear();
+        app.fail_download("HTTP Error 502");
+        settle(&mut app, &ctx, size, Vec::new(), 20);
+        let button = newest_details(&app, &ctx);
+        let beside = pos2(button.left() - 3.0, button.center().y);
+        let out = output(&mut app, &ctx, size);
+        let (frame, _) = frame_of(&out, &app.ui.toasts[0].0).expect("the message is painted");
+        out.drop_without_applying_deltas();
+        assert!(frame.contains(beside), "{beside:?} is not under {frame:?}");
+        click(&mut app, &ctx, size, beside);
+        assert!(!app.ui.modals.jobs_open);
+    }
+
     #[test]
     fn key_check_details_takes_only_its_own_clicks() {
         let mut reached = Vec::new();
@@ -4706,7 +4837,9 @@ mod tests {
             let at = button(&mut app, &ctx).center();
             click(&mut app, &ctx, size, at);
             settle(&mut app, &ctx, size, Vec::new(), 5);
-            assert!(!app.ui.modals.jobs_open, "downloads {downloads}");
+            // Downloads stays open, and there is no row 0 to move to.
+            assert_eq!(app.ui.modals.jobs_open, downloads, "downloads {downloads}");
+            assert_eq!(app.ui.modals.jobs_row, None, "downloads {downloads}");
             assert!(!app.ui.modals.about_open, "downloads {downloads}");
             assert_eq!(sent(&ports), Vec::<String>::new(), "downloads {downloads}");
         }
