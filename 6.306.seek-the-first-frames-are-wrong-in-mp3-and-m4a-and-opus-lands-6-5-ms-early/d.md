@@ -30,3 +30,7 @@ Fix wave in 4de18d9, pushed. The long-cluster fault did not exist: symphonia's w
 
 Re-review found a regression of the fix wave: seeks failed in files with an uneven time scale (mkvmerge, sound only). Fixed with a test, pushed. The reviewer checks it on its own files at 20833 ns.
 
+## 2026-12-31T04:44:18Z — claude
+
+Done in f9ca72c, 8f8edfd, a841dbb, 4de18d9, 9d8f4b8. Every seek equals a straight decode in 36 rows, with ffmpeg 9.1; the first 35 also with 6.1.1. Limits: AAC with PNS noise differs in the noise bands; other codecs than Opus in MKV are not exact (FLAC and PCM up to 21 frames, MP3 26 ms); an MKV with video reads about 34 s before the target.
+
