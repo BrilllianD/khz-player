@@ -7264,4 +7264,36 @@ mod tests {
         }
         assert!(worst <= 48, "silent run of {worst} frames");
     }
+
+    /// The decoder of the last track is done while the ring still plays.
+    #[test]
+    fn a_seek_back_after_the_end_of_an_m4a_plays_on() {
+        use crate::audio::decoder::fixtures::ffmpeg_fixture;
+        let src = "sine=frequency=440:sample_rate=48000:duration=2";
+        let args = ["-f", "lavfi", "-i", src, "-c:a", "aac", "-ac", "2"];
+        let Some(p) = ffmpeg_fixture(&args, "engine-seek-end.m4a") else {
+            return;
+        };
+        let (mut e, events, mut ring) = test_engine();
+        e.load(p, true, ReplayGain::default(), 1);
+        consume(&e, &mut ring, 0);
+        for _ in 0..2000 {
+            e.fill();
+            if e.eof {
+                break;
+            }
+            consume(&e, &mut ring, 777);
+        }
+        assert!(e.eof && ring.slots() > 0, "the end is not heard yet");
+        events.try_iter().for_each(drop);
+        e.handle(Command::Seek(Duration::from_secs(1)));
+        consume(&e, &mut ring, 0);
+        let from = e.consumed();
+        let evs = run_to_end(&mut e, &events, &mut ring);
+        let failed = evs.iter().any(|ev| matches!(ev, Event::Error { .. }));
+        assert!(!failed, "{evs:?}");
+        assert_eq!(count_ended(&evs), 1);
+        let played = e.consumed() - from;
+        assert!((played - 48000).abs() <= 4, "played {played}");
+    }
 }

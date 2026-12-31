@@ -12,6 +12,7 @@ use symphonia::core::codecs::audio::{AudioDecoder, AudioDecoderOptions};
 use symphonia::core::codecs::registry::CodecRegistry;
 use symphonia::core::errors::Error;
 use symphonia::core::formats::probe::Hint;
+use symphonia::core::formats::well_known::FORMAT_ID_ISOMP4;
 use symphonia::core::formats::{FormatOptions, FormatReader, SeekMode, SeekTo, TrackType};
 use symphonia::core::io::{MediaSource, MediaSourceStream};
 use symphonia::core::meta::MetadataOptions;
@@ -219,6 +220,8 @@ pub struct Decoder {
     tmp: Vec<f32>,
     /// After an accurate seek, frames before this timestamp are dropped.
     skip_until: Option<Timestamp>,
+    /// The reader came to the end, or a seek of it failed.
+    spent: bool,
     /// Set for an mp4 track with an edit list; positions count from `edit.start`.
     edit: Option<Window>,
     /// Links of a chained Ogg file; `None` for everything else.
@@ -429,6 +432,7 @@ impl Decoder {
             info,
             tmp: Vec::new(),
             skip_until: None,
+            spent: false,
             edit,
             chain,
             link: 0,
@@ -441,7 +445,10 @@ impl Decoder {
         loop {
             let packet = match self.reader.next_packet() {
                 Ok(Some(p)) => p,
-                Ok(None) => return Ok(false),
+                Ok(None) => {
+                    self.spent = true;
+                    return Ok(false);
+                }
                 // Chained Ogg: a new physical stream starts with its own
                 // track list and possibly another rate or channel count.
                 Err(Error::ResetRequired) => {
@@ -454,6 +461,7 @@ impl Decoder {
                     return Ok(false);
                 }
                 Err(Error::IoError(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+                    self.spent = true;
                     return Ok(false);
                 }
                 Err(e) => return Err(anyhow!("read error: {e}")),
@@ -574,9 +582,25 @@ impl Decoder {
         Ok((reader, setup))
     }
 
-    /// Seeks to `pos`; returns the position actually reached. A failed seek into another link
-    /// leaves `self` unchanged; a failed seek within the current link may move its reader.
+    /// The file opened anew. Not a named pipe, as its open waits for a writer.
+    fn reopen(&self) -> anyhow::Result<Self> {
+        let path = &self.info.path;
+        let meta = std::fs::metadata(path).with_context(|| format!("open {}", path.display()))?;
+        anyhow::ensure!(meta.is_file(), "{} is not a file", path.display());
+        Self::open(path)
+    }
+
+    /// Seeks to `pos`; returns the position actually reached. A failed seek into another link,
+    /// or one that opens the file anew, leaves `self` unchanged; a failed seek within the
+    /// current link may move its reader.
     pub fn seek(&mut self, pos: Duration) -> anyhow::Result<Duration> {
+        // symphonia's mp4 reader (0.6.1) gives no packets after its end.
+        if self.reader.format_info().format == FORMAT_ID_ISOMP4 && self.spent {
+            let mut fresh = self.reopen()?;
+            let reached = fresh.seek(pos)?;
+            *self = fresh;
+            return Ok(reached);
+        }
         let mut base = Duration::ZERO;
         let mut pos = pos;
         let mut target = None;
@@ -604,11 +628,15 @@ impl Decoder {
                 self.apply_setup(setup);
                 seeked
             }
-            None => seek_reader(
-                self.reader.as_mut(),
-                self.track_id,
-                pos.saturating_add(lead),
-            )?,
+            None => {
+                let seeked = seek_reader(
+                    self.reader.as_mut(),
+                    self.track_id,
+                    pos.saturating_add(lead),
+                );
+                self.spent |= seeked.is_err();
+                seeked?
+            }
         };
         self.decoder.reset();
         self.skip_until = Some(seeked.required_ts);
@@ -1712,5 +1740,71 @@ mod tests {
         assert_eq!(frames, 48000);
         assert_eq!(skipped, 72000);
         assert!((reached - 1.5).abs() <= 0.001, "reached {reached}");
+    }
+
+    /// 3 s of an AAC sine in an M4A; `flags` go to the muxer.
+    fn m4a(flags: &[&str], name: &str) -> Option<PathBuf> {
+        let src = "sine=frequency=440:sample_rate=48000:duration=3";
+        let mut args = vec!["-f", "lavfi", "-i", src, "-c:a", "aac", "-ac", "2"];
+        args.extend_from_slice(flags);
+        fixtures::ffmpeg_fixture(&args, name)
+    }
+
+    #[test]
+    fn an_m4a_read_to_its_end_seeks_again_and_again() {
+        let Some(p) = m4a(&[], "seek-end.m4a") else {
+            return;
+        };
+        let mut d = Decoder::open(&p).unwrap();
+        decode_all(&mut d);
+        d.seek(Duration::from_secs(1)).unwrap();
+        assert!(!d.spent, "the new reader is not spent");
+        assert!(d.next_frames(&mut Vec::new()).unwrap());
+        let reached = d.seek(Duration::from_secs(2)).unwrap();
+        assert!(near(reached, 2.0), "{reached:?}");
+        let frames = decode_all(&mut d);
+        assert!(frames.abs_diff(48_000) <= 4096, "{frames}");
+    }
+
+    #[test]
+    fn a_failed_seek_of_a_fragmented_m4a_does_not_stop_the_next() {
+        let flags = [
+            "-movflags",
+            "+frag_keyframe+empty_moov",
+            "-frag_duration",
+            "500000",
+        ];
+        let Some(p) = m4a(&flags, "seek-frag.m4a") else {
+            return;
+        };
+        let mut d = Decoder::open(&p).unwrap();
+        assert!(d.seek(Duration::from_secs(1000)).is_err());
+        d.seek(Duration::from_secs(1)).unwrap();
+        assert!(d.next_frames(&mut Vec::new()).unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_ended_m4a_that_is_gone_or_a_named_pipe_fails_to_seek() {
+        let Some(p) = m4a(&[], "seek-gone.m4a") else {
+            return;
+        };
+        let mut d = Decoder::open(&p).unwrap();
+        decode_all(&mut d);
+        std::fs::remove_file(&p).unwrap();
+        assert!(d.seek(Duration::from_secs(1)).is_err());
+        assert!(!d.next_frames(&mut Vec::new()).unwrap());
+
+        let made = std::process::Command::new("mkfifo").arg(&p).status();
+        assert!(made.is_ok_and(|s| s.success()));
+        // On its own thread: an open with no writer never returns and would hang the suite.
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let failed = d.seek(Duration::from_secs(1)).is_err();
+            let more = d.next_frames(&mut Vec::new()).unwrap();
+            tx.send((failed, more))
+        });
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok((true, false)));
+        std::fs::remove_file(&p).unwrap();
     }
 }

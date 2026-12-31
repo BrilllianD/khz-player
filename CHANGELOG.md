@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Seeking back in the last seconds of an M4A that is the last track works; playback stopped with
+  an error.
 - The questions before a playlist is deleted or cleared say "1 track", not "1 tracks".
 - An empty path from the folder dialog is no longer added as a music folder; one that is already
   in the settings is dropped at the start.
