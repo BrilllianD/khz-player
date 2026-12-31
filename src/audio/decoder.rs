@@ -657,8 +657,11 @@ impl Decoder {
         let ts = t.reader_tick(from).saturating_sub(MKV_CLUSTER_TICKS);
         let mut fresh = self.reopen()?;
         if ts >= 0 {
+            // The reader multiplies `ts` by the numerator of its time base before it looks for a
+            // cue, whose time is in plain ticks.
+            let numer = t.coarse.unwrap_or(clock).numer.get();
             let to = SeekTo::Timestamp {
-                ts: Timestamp::new(ts),
+                ts: Timestamp::new(ts / i64::from(numer)),
                 track_id: fresh.track_id,
             };
             match fresh.reader.seek(SeekMode::Accurate, to) {
@@ -2502,10 +2505,16 @@ mod tests {
             "-cluster_size_limit",
             "10000000",
         ];
-        check_seeks(
-            &fixtures::ffmpeg_fixture(&args, "clusters.mkv").unwrap(),
-            OPUS,
-        );
+        let clusters = fixtures::ffmpeg_fixture(&args, "clusters.mkv").unwrap();
+        check_seeks(&clusters, OPUS);
+        // mkvmerge gives a file with sound only a tick of about one frame, which is no whole part
+        // of a second. Here a tick is 999,999 ns: 0.1 ms off at the end, less than a packet.
+        let mut bytes = std::fs::read(&clusters).unwrap();
+        let scale = [0x2a, 0xd7, 0xb1, 0x83, 0x0f, 0x42, 0x40];
+        let at = bytes.windows(7).position(|w| w == scale).unwrap();
+        bytes[at + 6] = 0x3f;
+        std::fs::write(&clusters, bytes).unwrap();
+        check_seeks(&clusters, OPUS);
     }
 
     #[test]
