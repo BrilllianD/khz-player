@@ -12,8 +12,14 @@ var Key = {
   Up: 0x01000013,
   Right: 0x01000014,
   Down: 0x01000015,
+  Backspace: 0x01000003,
+  Plus: 0x2b,
+  Minus: 0x2d,
+  Equal: 0x3d,
   B: 0x42,
   C: 0x43,
+  R: 0x52,
+  S: 0x53,
   V: 0x56,
   X: 0x58,
   Z: 0x5a,
@@ -21,7 +27,7 @@ var Key = {
   BracketRight: 0x5d
 }
 
-// X11 key codes (evdev plus 8) of the letter and bracket keys of a US keyboard,
+// X11 key codes (evdev plus 8) of the letter and bracket keys of the table of a US keyboard,
 // for layouts that type no Latin character there.
 var ScanKey = {
   52: Key.Z,
@@ -30,11 +36,14 @@ var ScanKey = {
   55: Key.V,
   56: Key.B,
   34: Key.BracketLeft,
-  35: Key.BracketRight
+  35: Key.BracketRight,
+  39: Key.S,
+  27: Key.R
 }
 
 // Qt modifier flags.
 var Mod = {
+  Shift: 0x02000000,
   Control: 0x04000000,
   Alt: 0x08000000,
   Meta: 0x10000000
@@ -65,9 +74,27 @@ function pickPlayer(players) {
   return null
 }
 
+// Quickshell's MprisLoopState values.
+var LoopState = { None: 0, Track: 1, Playlist: 2 }
+
+// The repeat mode after `state`, in the order of the window: off, all, one, off.
+// An unknown state turns repeat off.
+function nextLoopState(state) {
+  if (state === LoopState.None) return LoopState.Playlist
+  if (state === LoopState.Playlist) return LoopState.Track
+  return LoopState.None
+}
+
+// Whether a held key does this action once only: repeating it would flip a
+// mode back and forth.
+function oncePerPress(action) {
+  return action === "shuffle" || action === "repeat" || action === "rateReset"
+}
+
 // {action, value} for a panel key press, or null. Ctrl, Alt and Meta reject so
 // khz-player's own Ctrl/Alt bindings never fire from the panel; Shift is
-// tolerated because some layouts need it for the bracket keys. Latin layouts act
+// tolerated because some layouts need it for the bracket keys, except with
+// Backspace: in the window that changes the speed mode, which MPRIS cannot carry. Latin layouts act
 // by letter, others by place: a key with no value, or one from 0x80 to 0x10ffff,
 // counts as the US key with its scan code.
 function keyAction(key, modifiers, scanCode) {
@@ -84,10 +111,16 @@ function keyAction(key, modifiers, scanCode) {
     case Key.Space: return { action: "togglePlaying" }
     case Key.Left: return { action: "seek", value: -5 }
     case Key.Right: return { action: "seek", value: 5 }
-    case Key.Up: return { action: "volume", value: 0.02 }
-    case Key.Down: return { action: "volume", value: -0.02 }
+    case Key.Up:
+    case Key.Plus:
+    case Key.Equal: return { action: "volume", value: 0.02 }
+    case Key.Down:
+    case Key.Minus: return { action: "volume", value: -0.02 }
     case Key.BracketRight: return { action: "rate", value: 1 }
     case Key.BracketLeft: return { action: "rate", value: -1 }
+    case Key.S: return { action: "shuffle" }
+    case Key.R: return { action: "repeat" }
+    case Key.Backspace: return m & Mod.Shift ? null : { action: "rateReset" }
     case Key.Escape: return { action: "close" }
     default: return null
   }
@@ -188,6 +221,9 @@ if (typeof module !== "undefined") module.exports = {
   isProxyPlayer: isProxyPlayer,
   pickPlayer: pickPlayer,
   keyAction: keyAction,
+  LoopState: LoopState,
+  nextLoopState: nextLoopState,
+  oncePerPress: oncePerPress,
   PlaybackState: PlaybackState,
   transportCall: transportCall,
   formatTime: formatTime,

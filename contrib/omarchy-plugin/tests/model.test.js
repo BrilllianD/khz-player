@@ -109,11 +109,47 @@ test("keyAction maps every row of the key table", () => {
     [Model.Key.Down, { action: "volume", value: -0.02 }],
     [Model.Key.BracketRight, { action: "rate", value: 1 }],
     [Model.Key.BracketLeft, { action: "rate", value: -1 }],
-    [Model.Key.Escape, { action: "close" }]
+    [Model.Key.Escape, { action: "close" }],
+    [Model.Key.S, { action: "shuffle" }],
+    [Model.Key.R, { action: "repeat" }],
+    [Model.Key.Backspace, { action: "rateReset" }],
+    [Model.Key.Plus, { action: "volume", value: 0.02 }],
+    [Model.Key.Equal, { action: "volume", value: 0.02 }],
+    [Model.Key.Minus, { action: "volume", value: -0.02 }]
   ]
   for (const [key, expected] of table) {
     assert.deepEqual(Model.keyAction(key, 0), expected, `key 0x${key.toString(16)}`)
   }
+})
+
+test("keyAction takes the new keys in ru, de and on the keypad", () => {
+  const table = [
+    ["ru S", 0x42b, 0, 39, { action: "shuffle" }],
+    ["ru R", 0x41a, 0, 27, { action: "repeat" }],
+    ["de +", 0x2b, 0, 35, { action: "volume", value: 0.02 }],
+    ["keypad +", 0x2b, 0x20000000, 86, { action: "volume", value: 0.02 }]
+  ]
+  for (const [name, key, modifiers, scan, expected] of table) {
+    assert.deepEqual(Model.keyAction(key, modifiers, scan), expected, name)
+  }
+})
+
+test("keyAction gives null for Shift+Backspace", () => {
+  assert.equal(Model.keyAction(Model.Key.Backspace, Model.Mod.Shift, 22), null)
+})
+
+test("nextLoopState steps off, all, one, off", () => {
+  const { None, Track, Playlist } = Model.LoopState
+  assert.deepEqual([None, Track, Playlist], [0, 1, 2])
+  assert.equal(Model.nextLoopState(None), Playlist)
+  assert.equal(Model.nextLoopState(Playlist), Track)
+  assert.equal(Model.nextLoopState(Track), None)
+  assert.equal(Model.nextLoopState(undefined), None)
+})
+
+test("only shuffle, repeat and speed reset act once per press", () => {
+  for (const action of ["shuffle", "repeat", "rateReset"]) assert.equal(Model.oncePerPress(action), true, action)
+  for (const action of ["volume", "seek", "rate", "next"]) assert.equal(Model.oncePerPress(action), false, action)
 })
 
 test("keyAction tolerates Shift", () => {

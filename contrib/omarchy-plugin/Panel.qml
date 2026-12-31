@@ -4,8 +4,9 @@ import qs.Commons as Commons
 import qs.Ui
 import "Model.js" as Model
 
-// The khz-player panel: art, title, artist, time, seek, transport, volume and
-// the playback rate, driven by the same keys as the player itself.
+// The khz-player panel: art, title, artist, time, seek, transport with shuffle
+// and repeat, volume and the playback rate, driven by the same keys as the
+// player itself.
 Panel {
   id: root
   moduleName: "brillliand.khz-player"
@@ -49,6 +50,9 @@ Panel {
       else if (call === "play") p.play()
       else if (call === "pause") p.pause()
     }
+    else if (a.action === "shuffle") { if (p.shuffleSupported) p.shuffle = !p.shuffle }
+    else if (a.action === "repeat") { if (p.loopSupported) p.loopState = Model.nextLoopState(p.loopState) }
+    else if (a.action === "rateReset") { p.rate = 1 }
     else if (a.action === "stop") { p.stop() }
     else if (a.action === "togglePlaying") { p.togglePlaying() }
     else if (a.action === "seek") { if (p.canSeek) p.seek(a.value) }
@@ -95,7 +99,7 @@ Panel {
       Keys.onPressed: function(event) {
         var a = Model.keyAction(event.key, event.modifiers, event.nativeScanCode)
         if (a) {
-          root.apply(a)
+          if (!event.isAutoRepeat || !Model.oncePerPress(a.action)) root.apply(a)
           event.accepted = true
         }
       }
@@ -175,10 +179,22 @@ Panel {
           anchors.horizontalCenter: parent.horizontalCenter
           visible: root.player !== null
           spacing: Style.space(6)
-          // Transport controls keep previous, play, next in every language,
-          // matching their glyphs; media controls are not mirrored.
+          // The row keeps shuffle, previous, play, next, repeat in every
+          // language, matching their glyphs; media controls are not mirrored.
           LayoutMirroring.enabled: false
           LayoutMirroring.childrenInherit: true
+
+          Button {
+            iconText: root.player && root.player.shuffle ? "\u{F049D}" : "\u{F049E}"
+            tooltipText: strings.t("tooltip.shuffle")
+            selected: !!root.player && root.player.shuffle
+            foreground: bar ? bar.foreground : Commons.Color.foreground
+            horizontalPadding: Style.spacing.controlPaddingX
+            verticalPadding: Style.spacing.controlPaddingY
+            enabled: !!root.player && root.player.shuffleSupported
+            opacity: enabled ? 1.0 : 0.4
+            onClicked: root.apply({ action: "shuffle" })
+          }
 
           Button {
             iconText: "\u{F04AE}"
@@ -209,6 +225,20 @@ Panel {
             enabled: !!root.player && root.player.canGoNext
             opacity: enabled ? 1.0 : 0.4
             onClicked: root.apply({ action: "next" })
+          }
+
+          Button {
+            iconText: !root.player || root.player.loopState === Model.LoopState.None ? "\u{F0457}"
+              : root.player.loopState === Model.LoopState.Track ? "\u{F0458}" : "\u{F0456}"
+            tooltipText: !root.player || root.player.loopState === Model.LoopState.None ? strings.t("tooltip.repeatOff")
+              : root.player.loopState === Model.LoopState.Track ? strings.t("tooltip.repeatOne") : strings.t("tooltip.repeatAll")
+            selected: !!root.player && root.player.loopState !== Model.LoopState.None
+            foreground: bar ? bar.foreground : Commons.Color.foreground
+            horizontalPadding: Style.spacing.controlPaddingX
+            verticalPadding: Style.spacing.controlPaddingY
+            enabled: !!root.player && root.player.loopSupported
+            opacity: enabled ? 1.0 : 0.4
+            onClicked: root.apply({ action: "repeat" })
           }
         }
 

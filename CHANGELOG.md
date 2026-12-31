@@ -3,6 +3,8 @@
 ## Unreleased
 
 - The keys of the Omarchy panel work with a non-English keyboard layout, such as Russian.
+- The Omarchy panel has keys and buttons for shuffle (`S`) and repeat (`R`), `Backspace` for normal
+  speed, and `+`/`-` for the volume.
 - Downloads from Mail.ru Music work: songs, search, playlists, albums and artists of
   `my.mail.ru/music`.
 - Bilibili addresses with a language, such as `bilibili.com/en/video/...`, are downloaded.

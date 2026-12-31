@@ -71,22 +71,37 @@ test("the key handler accepts every key the table handles", () => {
   assert.match(handler, /if\s*\(a\)\s*\{[^}]*root\.apply\(a\)\s*event\.accepted\s*=\s*true/)
 })
 
-test("the key handler passes the scan code of the event", () => {
+// Panel.qml's key handler, run on a press of `event`: what reached apply and
+// whether the event was accepted.
+function keyPress(event) {
   const markerIndex = panel.indexOf("Keys.onPressed:")
   assert.notEqual(markerIndex, -1, "Panel.qml has no key handler")
   const block = objectBlock(panel, panel.indexOf("{", markerIndex))
   assert.notEqual(block, null, "unclosed key handler")
   const handle = new Function("root", "Model", "event", block.slice(1, -1))
 
-  const press = (modifiers) => {
-    const applied = []
-    const event = { key: 0x42f, modifiers, nativeScanCode: 52, isAutoRepeat: false }
-    handle({ apply: (a) => applied.push(a) }, Model, event)
-    return { applied, accepted: event.accepted === true }
-  }
+  const applied = []
+  handle({ apply: (a) => applied.push(a) }, Model, event)
+  return { applied, accepted: event.accepted === true }
+}
+
+test("the key handler passes the scan code of the event", () => {
+  const press = (modifiers) => keyPress({ key: 0x42f, modifiers, nativeScanCode: 52, isAutoRepeat: false })
 
   assert.deepEqual(press(0), { applied: [{ action: "previous" }], accepted: true })
   assert.deepEqual(press(Model.Mod.Control), { applied: [], accepted: false })
+})
+
+test("a held key repeats the volume but not shuffle, repeat or speed reset", () => {
+  const held = (key) => keyPress({ key, modifiers: 0, nativeScanCode: 0, isAutoRepeat: true })
+
+  for (const name of ["S", "R", "Backspace"]) {
+    assert.deepEqual(held(Model.Key[name]), { applied: [], accepted: true }, name)
+  }
+  for (const name of ["Up", "Plus"]) {
+    const key = Model.Key[name]
+    assert.deepEqual(held(key), { applied: [{ action: "volume", value: 0.02 }], accepted: true }, name)
+  }
 })
 
 // A fake player that sends what Quickshell's MprisPlayer sends: play() and
@@ -108,18 +123,23 @@ function fakePlayer(playbackState, canSeek) {
   }
 }
 
-test("X and C send what the window would do in each state", () => {
+// Panel.qml's apply, run on `root` in place of the panel.
+function panelApply() {
   const marker = "function apply(a)"
   const markerIndex = panel.indexOf(marker)
   assert.notEqual(markerIndex, -1, "Panel.qml has no apply function")
   const block = objectBlock(panel, panel.indexOf("{", markerIndex))
   assert.notEqual(block, null, "unclosed apply function")
   const apply = new Function("root", "Model", "a", block.slice(1, -1))
+  return (root, a) => apply(root, Model, a)
+}
 
+test("X and C send what the window would do in each state", () => {
+  const apply = panelApply()
   const { Stopped, Playing, Paused } = Model.PlaybackState
   const sent = (key, state, canSeek = true) => {
     const player = fakePlayer(state, canSeek)
-    apply({ player }, Model, Model.keyAction(key, 0))
+    apply({ player }, Model.keyAction(key, 0))
     return player.calls
   }
 
@@ -131,4 +151,77 @@ test("X and C send what the window would do in each state", () => {
   assert.deepEqual(sent(Model.Key.C, Playing), ["Pause"])
   assert.deepEqual(sent(Model.Key.C, Paused), ["Play"])
   assert.deepEqual(sent(Model.Key.C, Stopped), [])
+})
+
+// A player as a plain object, so every value written to it stays readable.
+function modePlayer(values) {
+  return Object.assign(
+    { shuffle: false, shuffleSupported: true, loopState: Model.LoopState.None, loopSupported: true, rate: 1.5 },
+    values
+  )
+}
+
+test("shuffle, repeat and speed reset write the player's properties", () => {
+  const apply = panelApply()
+  const player = modePlayer()
+  const send = (action) => apply({ player }, { action })
+
+  send("shuffle")
+  assert.equal(player.shuffle, true)
+  send("shuffle")
+  assert.equal(player.shuffle, false)
+  send("repeat")
+  assert.equal(player.loopState, Model.LoopState.Playlist)
+  send("rateReset")
+  assert.equal(player.rate, 1)
+})
+
+test("shuffle and repeat write nothing when the player does not support them", () => {
+  const apply = panelApply()
+  const player = modePlayer({ shuffleSupported: false, loopSupported: false })
+  const before = { ...player }
+  apply({ player }, { action: "shuffle" })
+  apply({ player }, { action: "repeat" })
+  assert.deepEqual(player, before)
+})
+
+test("shuffle, repeat and speed reset do nothing without a player", () => {
+  const apply = panelApply()
+  for (const action of ["shuffle", "repeat", "rateReset"]) {
+    assert.doesNotThrow(() => apply({ player: null }, { action }), action)
+  }
+})
+
+test("repeat steps from the state the player shows", () => {
+  const apply = panelApply()
+  const { None, Track, Playlist } = Model.LoopState
+  const player = modePlayer()
+  const repeat = () => apply({ player }, { action: "repeat" })
+
+  repeat()
+  repeat()
+  assert.equal(player.loopState, Track)
+  player.loopState = Playlist // changed in the player's window
+  repeat()
+  assert.equal(player.loopState, Track)
+  repeat()
+  assert.equal(player.loopState, None)
+})
+
+test("the shuffle and repeat buttons show the player's state and call apply", () => {
+  const shuffle = objectAround(panel, "Button", 'root.apply({ action: "shuffle" })')
+  assert.match(shuffle, /selected:.*root\.player\.shuffle\b/)
+  assert.match(shuffle, /iconText:.*root\.player\.shuffle\b/)
+  assert.match(shuffle, /enabled:.*root\.player\.shuffleSupported/)
+
+  const repeat = objectAround(panel, "Button", 'root.apply({ action: "repeat" })')
+  assert.match(repeat, /selected:.*root\.player\.loopState/)
+  assert.match(repeat, /iconText:[^:]*root\.player\.loopState/)
+  assert.match(repeat, /enabled:.*root\.player\.loopSupported/)
+
+  const strings = require("../i18n/en.json")
+  for (const key of ["shuffle", "repeatOff", "repeatAll", "repeatOne"]) {
+    assert.ok(strings[`tooltip.${key}`], key)
+    assert.ok(panel.includes(`strings.t("tooltip.${key}")`), key)
+  }
 })

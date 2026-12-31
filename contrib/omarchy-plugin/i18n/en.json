@@ -1,5 +1,9 @@
 {
   "tooltip.playPause": "Play/pause",
+  "tooltip.shuffle": "Shuffle",
+  "tooltip.repeatOff": "Repeat: off",
+  "tooltip.repeatAll": "Repeat: all",
+  "tooltip.repeatOne": "Repeat: one",
   "panel.notRunning": "khz-player is not running",
   "panel.volume": "Volume",
   "panel.speed": "%1x"
