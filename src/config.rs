@@ -515,7 +515,8 @@ impl Config {
     }
 
     /// Pulls hand-edited values back into range. Returns the keys whose value
-    /// changed (a NaN counts as changed).
+    /// changed (a NaN counts as changed). Blank entries of `library_roots` are
+    /// dropped without being returned.
     pub fn clamp(&mut self) -> Vec<&'static str> {
         let same = |a: f32, b: f32| a.to_bits() == b.to_bits();
         let before = self.clone();
@@ -552,11 +553,12 @@ impl Config {
             .download
             .max_height
             .clamp(MIN_VIDEO_HEIGHT, MAX_VIDEO_HEIGHT);
-        self.download.folder = self
-            .download
-            .folder
-            .take()
-            .filter(|p| !p.as_os_str().to_string_lossy().trim().is_empty());
+        self.download.folder = self.download.folder.take().filter(|p| !is_blank(p));
+        let roots = self.library_roots.len();
+        self.library_roots.retain(|p| !is_blank(p));
+        if self.library_roots.len() < roots {
+            tracing::warn!("empty entries of library_roots ignored");
+        }
         let mut changed = Vec::new();
         let mut note = |key: &'static str, hit: bool| {
             if hit {
@@ -681,6 +683,11 @@ fn drop_bad_keys(table: &mut toml::Table) -> Vec<String> {
         bad.push(k);
     }
     bad
+}
+
+/// Whether `p` names no folder: it is empty or white space only.
+pub(crate) fn is_blank(p: &Path) -> bool {
+    p.as_os_str().to_string_lossy().trim().is_empty()
 }
 
 /// Clamps a finite `v` into `lo..=hi`; non-finite gives `fallback`.
@@ -2047,6 +2054,32 @@ mod tests {
             let (c, err) = Config::load_from(&path);
             assert!(err.is_none());
             assert_eq!(c.download.folder, want);
+        }
+    }
+
+    #[test]
+    fn empty_library_roots_are_dropped_on_load() {
+        let dir = test_dir("config-empty-roots");
+        let path = dir.join("config.toml");
+        for (written, bad, want) in [
+            (r#"["", "/music"]"#, "", vec![PathBuf::from("/music")]),
+            (r#"["", "  "]"#, "", Vec::new()),
+            (
+                r#"["", "/music"]"#,
+                "volume = \"loud\"\n",
+                vec![PathBuf::from("/music")],
+            ),
+        ] {
+            std::fs::write(&path, format!("library_roots = {written}\n{bad}")).unwrap();
+            let (c, err) = Config::load_from(&path);
+            assert_eq!(c.library_roots, want, "{written} {bad}");
+            if bad.is_empty() {
+                assert_eq!(err, None, "{written}");
+            } else {
+                let err = err.unwrap();
+                assert!(err.contains("invalid value for volume"), "{err}");
+                assert!(!err.contains("library_roots"), "{err}");
+            }
         }
     }
 

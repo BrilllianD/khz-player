@@ -1,6 +1,7 @@
 use super::playlists::{ScanAsk, keep_length, refresh_entries};
 use super::*;
 use crate::audio::OutputNotice;
+use crate::config::is_blank;
 use crate::library::art;
 use crate::loudness::LoudnessReport;
 use crate::playlist::Repeat;
@@ -966,11 +967,14 @@ fn video_event_applies(ev: &VideoEvent, cur: Option<&Path>) -> bool {
 /// Adds picked folders to the roots; returns whether any was added and the
 /// refused ones. TOML cannot store a non-UTF-8 path, so saving would fail
 /// forever with one in the config. A folder listed with `~` is the folder it stands
-/// for, and keeps its spelling.
+/// for, and keeps its spelling. An empty path, or one of white space, is no folder:
+/// it is neither added nor refused.
 fn add_library_roots(roots: &mut Vec<PathBuf>, picked: Vec<PathBuf>) -> (bool, Vec<PathBuf>) {
     let (mut added, mut refused) = (false, Vec::new());
     for p in picked {
-        if p.to_str().is_none() {
+        if is_blank(&p) {
+            tracing::info!("empty path from the folder dialog ignored");
+        } else if p.to_str().is_none() {
             refused.push(p);
         } else if !roots.iter().any(|r| expand_tilde(r) == p) {
             roots.push(p);
@@ -2279,6 +2283,37 @@ mod tests {
         assert_eq!(app.scan_queued, None, "one scan for the whole pick");
         assert_eq!(queued_notices(&app), 0);
         assert!(app.cfg_changed.is_some());
+    }
+
+    #[test]
+    fn an_empty_pick_adds_no_folder() {
+        for picked in [Vec::new(), vec![""], vec!["  "]] {
+            let what = format!("{picked:?}");
+            let (mut app, _ports) = app_with_roots(Vec::new());
+            let toasts = app.ui.toasts.len();
+            pick(&mut app, picked.into_iter().map(PathBuf::from).collect());
+            assert!(app.cfg.library_roots.is_empty(), "{what}");
+            assert!(app.scan.is_none(), "{what}");
+            assert_eq!(app.scan_queued, None, "{what}");
+            assert_eq!(app.cfg_changed, None, "{what}");
+            assert_eq!(app.ui.toasts.len(), toasts, "{what}");
+        }
+
+        let a = test_dir("empty-pick-a");
+        let (mut app, _ports) = app_with_roots(Vec::new());
+        pick(&mut app, vec![PathBuf::new(), a.clone()]);
+        assert!(app.scan.is_some());
+        assert_eq!(app.scan_roots, std::slice::from_ref(&a));
+        assert_eq!(app.cfg.library_roots, std::slice::from_ref(&a));
+
+        let old = test_dir("empty-pick-old");
+        let (mut app, _ports) = app_with_roots(vec![old.clone()]);
+        let (_tx, job) = crate::job::fake::<ScanEvent>();
+        app.scan = Some(job);
+        app.scan_progress = Some((0, 0));
+        app.scan_roots = vec![old];
+        pick(&mut app, vec![PathBuf::new()]);
+        assert_eq!(app.scan_queued, None, "during a scan");
     }
 
     #[test]

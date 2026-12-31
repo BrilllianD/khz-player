@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- An empty path from the folder dialog is no longer added as a music folder; one that is already
+  in the settings is dropped at the start.
 - A start in a tile no longer replaces the saved size of the floating window.
 - A track picked after a file on a disk or network mount that does not answer starts at once, not
   after 5 s.
