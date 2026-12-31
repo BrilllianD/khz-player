@@ -326,6 +326,7 @@ cargo_version=$(sed -n 's/^version = "\(.*\)"$/\1/p' "$repo/Cargo.toml" | head -
 if [ -z "$plugin_version" ] || [ "$plugin_version" != "$cargo_version" ]; then
     fail "plugin manifest version $plugin_version, Cargo.toml $cargo_version"
 fi
+grep -qxF "v=$cargo_version" "$repo/README.md" || fail "README.md install pin is not v=$cargo_version"
 
 # The plugin in the archive and in both Arch packages.
 id_plugin=brillliand.khz-player

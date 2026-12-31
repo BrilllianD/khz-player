@@ -455,8 +455,8 @@ fn note_begun(mpv: &Mpv, last_load: &Mutex<Option<PathBuf>>, begun: &AtomicBool)
 /// mislabel: when a missing file A is loaded and then B, A's `StartFile` (and so A's error) can
 /// be labelled B. The app then reports B as failed and `skip_failed` skips it. This also happens
 /// when the live `path` is already B. It is rare, as it needs a fast double load of a missing
-/// file. Revisit when libmpv2 exposes `playlist_entry_id` on `StartFile`/`EndFile`, or when CI's
-/// mpv reaches 0.38 or later (`loadfile` returns the entry id there).
+/// file. Revisit when libmpv2 exposes `playlist_entry_id` on `StartFile`/`EndFile`, or when mpv
+/// 0.38 or later can be required (`loadfile` returns the entry id there).
 fn start_path(mpv: &Mpv, last_load: &Mutex<Option<PathBuf>>) -> Option<PathBuf> {
     let last = last_load.lock().unwrap();
     pick_start(

@@ -2,7 +2,17 @@
 
 Winamp-classic style music player in Rust. Design: `docs/design.md`.
 
-Before committing: `cargo test && cargo clippy --all-targets -- -D warnings`.
+Before committing: `cargo fmt --check && cargo test && cargo clippy --all-targets -- -D warnings`.
+
+There is no CI. Before a release, run the full list:
+
+    node --test contrib/omarchy-plugin/tests/
+    cargo fmt --check
+    cargo test --locked
+    cargo clippy --all-targets --locked -- -D warnings
+    cargo clippy --all-targets --locked --no-default-features -- -D warnings
+    cargo test --locked --no-default-features --lib video
+    scripts/package-guard-test.sh
 
 Changes in `scripts/`, `packaging/` or `contrib/` also run `node --test contrib/omarchy-plugin/tests/`
 and `scripts/package-guard-test.sh` (needs `appstreamcli`).
