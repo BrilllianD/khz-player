@@ -1,0 +1,4 @@
+## 2026-12-31T00:25:01Z — claude
+
+Slice 1 task 2 of 0.9.1 starts at 6dd8268. Plan: ~/.claude/plans/khz-0.9.1/slice-1.md
+
