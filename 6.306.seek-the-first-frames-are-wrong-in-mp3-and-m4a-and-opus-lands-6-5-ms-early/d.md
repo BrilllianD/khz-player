@@ -18,3 +18,7 @@ Task 3 done in 8f8edfd, pushed: WebM and MKV with Opus seek exactly. Not exact, 
 
 Key check done in a841dbb, pushed: 35 rows green with ffmpeg 9.1 and 6.1.1; medians on one-hour files at most 4.5 ms. Review of 2e309b4..a841dbb is running.
 
+## 2026-12-31T04:26:06Z — claude
+
+Reviews of 2e309b4..a841dbb: 4 yellow, no red. Fix wave: Opus in MP4 with a time scale other than 48000, WebM with clusters over 12 s, the length of WebM for the engine, missing tests.
+
