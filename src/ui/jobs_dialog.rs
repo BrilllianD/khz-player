@@ -48,7 +48,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
             if rows.is_empty() {
                 ui.label(RichText::new("No downloads this session.").color(theme.text_dim));
             }
-            for (i, r) in rows.iter().enumerate() {
+            for (i, r) in rows.iter().rev().enumerate() {
                 if i > 0 {
                     ui.separator();
                 }

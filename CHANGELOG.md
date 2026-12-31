@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- The Downloads list shows the newest download first.
 - The keys of the Omarchy panel work with a non-English keyboard layout, such as Russian.
 - The Omarchy panel has keys and buttons for shuffle (`S`) and repeat (`R`), `Backspace` for normal
   speed, and `+`/`-` for the volume.

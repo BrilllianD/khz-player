@@ -2590,10 +2590,61 @@ mod tests {
         }
         open_downloads(&mut app);
         let found = settle(&mut app, &ctx, size, Vec::new(), 5);
-        assert!(!has(&found, "https://e/2"), "{found:?}");
+        assert!(!has(&found, "https://e/x"), "{found:?}");
         let found = wheel_down(&mut app, &ctx, size);
-        let (last, close) = (rect_of(&found, "https://e/2"), rect_of(&found, "Close"));
+        let (last, close) = (rect_of(&found, "https://e/x"), rect_of(&found, "Close"));
         assert!(last.bottom() <= close.top(), "{last:?} under {close:?}");
+    }
+
+    #[test]
+    fn downloads_show_the_newest_first() {
+        let size = vec2(1000.0, 900.0);
+        let (mut app, _ports) = strip_app(false, false, "window-dialog-newest-dl");
+        let ctx = themed(&mut app, size, 1.0);
+        // The heights of the horizontal lines of the dialog and of the addresses in it.
+        let painted = |app: &mut App| {
+            settle(app, &ctx, size, Vec::new(), 5);
+            with_output(app, &ctx, size, |out| {
+                let (mut lines, mut addresses) = (Vec::new(), Vec::new());
+                for (shape, _) in dialog_shapes(out, "Downloads") {
+                    match shape {
+                        egui::Shape::LineSegment { points, .. } if points[0].y == points[1].y => {
+                            lines.push(points[0].y);
+                        }
+                        egui::Shape::Text(t) if t.galley.text().starts_with("https://e/") => {
+                            addresses.push((t.galley.text().to_owned(), t.pos.y));
+                        }
+                        _ => {}
+                    }
+                }
+                addresses.sort_by(|a, b| a.1.total_cmp(&b.1));
+                (lines, addresses)
+            })
+        };
+        app.start_download("https://e/0", false);
+        open_downloads(&mut app);
+        let (lines, _) = painted(&mut app);
+        assert_eq!(lines.len(), 1, "one row: {lines:?}");
+
+        for i in 1..3 {
+            app.start_download(&format!("https://e/{i}"), false);
+        }
+        app.fail_download("x");
+        app.fail_download("x");
+        let newest_first = |app: &mut App| {
+            let (lines, addresses) = painted(app);
+            let order: Vec<&str> = addresses.iter().map(|a| a.0.as_str()).collect();
+            assert_eq!(order, ["https://e/2", "https://e/1", "https://e/0"]);
+            for pair in addresses.windows(2) {
+                let between = lines.iter().filter(|&&y| y > pair[0].1 && y < pair[1].1);
+                assert_eq!(between.count(), 1, "{pair:?}: {lines:?}");
+            }
+            let ids: Vec<u64> = app.downloads().iter().map(|r| r.id).collect();
+            assert_eq!(ids, [1, 2, 3]);
+        };
+        newest_first(&mut app);
+        app.retry_download(1);
+        newest_first(&mut app);
     }
 
     #[test]
@@ -4347,6 +4398,12 @@ mod tests {
             places.iter().all(|p| (p - places[0]).abs() <= 1.0),
             "{places:?}"
         );
+
+        // The oldest download is the last row.
+        let (mut app, _ports, ctx, size) = ten_failures(1.0, "ui-details-oldest");
+        app.open_jobs_at(1);
+        let found = settle(&mut app, &ctx, size, Vec::new(), 20);
+        row_place(&app, found, 0);
 
         // All rows fit: nothing to scroll.
         let size = vec2(1000.0, 900.0);
