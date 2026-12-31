@@ -842,7 +842,7 @@ impl App {
     /// Opens the downloads dialog.
     pub fn open_jobs(&mut self) {
         if !self.ui.modals.jobs_open {
-            self.ui.modals.jobs_newest = self.downloads().last().map(|r| r.id);
+            self.ui.modals.jobs_newest = self.dl.queue.newest();
         }
         self.ui.modals.jobs_open = true;
         self.ui.modals.jobs_row = None;

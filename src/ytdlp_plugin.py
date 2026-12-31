@@ -120,8 +120,9 @@ class _OwnTagsPP(FFmpegPostProcessor):
             self.write_debug(f'own tags not read: {e}')
             return [], info
         own = set()
-        # Ogg has its tags in the stream.
-        for part in (*found.get('streams', []), found.get('format', {})):
+        # Ogg has its tags in the stream. A cover is a stream too, with a title of its own.
+        sound = [s for s in found.get('streams', []) if s.get('codec_type') == 'audio']
+        for part in (*sound, found.get('format', {})):
             own.update(k.lower() for k, v in part.get('tags', {}).items() if v.strip())
         if 'title' in own:
             info['track'] = ''  # is asked before `title`, and an empty value is not written

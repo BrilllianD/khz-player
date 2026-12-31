@@ -93,6 +93,11 @@ impl DownloadQueue {
         id
     }
 
+    /// The id of the newest download, cleared or not; 0 before the first.
+    pub(super) fn newest(&self) -> u64 {
+        self.next_id
+    }
+
     pub(super) fn target(&self, id: u64) -> Option<AddTarget> {
         self.targets.get(&id).copied()
     }
@@ -1110,6 +1115,28 @@ mod tests {
         let popped = q.pop_next().expect("runs again");
         assert_eq!(popped.id, 1);
         assert_eq!(popped.req, req);
+    }
+
+    #[test]
+    fn a_cleared_download_is_no_new_one() {
+        let mut app = app_abc(Path::new("/d"), 0);
+        for i in 0..2 {
+            app.start_download(&format!("https://e/{i}"), false);
+        }
+        app.open_jobs();
+        let seen = app.ui.modals.jobs_newest;
+        app.cancel_download(2);
+        app.clear_downloads();
+        app.ui.modals.jobs_open = false;
+        app.open_jobs();
+        assert_eq!(app.ui.modals.jobs_newest, seen);
+
+        app.start_download("https://e/2", false);
+        app.open_jobs();
+        assert_eq!(app.ui.modals.jobs_newest, seen, "the open list moves");
+        app.ui.modals.jobs_open = false;
+        app.open_jobs();
+        assert_ne!(app.ui.modals.jobs_newest, seen);
     }
 
     #[test]

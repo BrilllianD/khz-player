@@ -126,11 +126,15 @@ class PluginTest(unittest.TestCase):
         site, out = pathlib.Path(root.name, 'site'), pathlib.Path(root.name, 'out')
         site.mkdir()
         own = ['-metadata', 'title=Own Title', '-metadata', 'date=2020', '-metadata', 'artist=A']
-        for name, tags in (('own.mp3', own), ('own.wav', own), ('own.ogg', own), ('bare.mp3', [])):
+        # The cover of an MP3 has a title of its own.
+        cover = ['-f', 'lavfi', '-i', 'color=s=16x16:d=1', '-map', '0', '-map', '1', '-frames:v', '1',
+                 '-c:v', 'png', '-disposition:v', 'attached_pic', '-metadata:s:v', 'title=Front']
+        for name, tags in (('own.mp3', own), ('own.wav', own), ('own.ogg', own),
+                           ('id3.aiff', ['-write_id3v2', '1', *own]), ('bare.mp3', []), ('cover.mp3', cover)):
             subprocess.run(
                 ['ffmpeg', '-v', 'error', '-f', 'lavfi', '-i', 'sine=d=1', *tags, site / name], check=True)
         (site / 'page.html').write_text(
-            '<html>' + ''.join(f'<a href="{n}">x</a>' for n in ('own.mp3', 'own.wav', 'own.ogg', 'bare.mp3')))
+            '<html>' + ''.join(f'<a href="{n}">x</a>' for n in ('own.mp3', 'own.wav', 'own.ogg', 'id3.aiff')))
 
         class Quiet(http.server.SimpleHTTPRequestHandler):
             def log_message(self, *_):
@@ -150,24 +154,25 @@ class PluginTest(unittest.TestCase):
                     'format': 'bestaudio/best', 'outtmpl': f'{folder}/%(title)s.%(ext)s',
                     'postprocessors': [
                         {'key': 'FFmpegExtractAudio', 'preferredcodec': 'best'},
-                        {'key': 'FFmpegVideoConvertor', 'preferedformat': 'wav>flac'},
+                        {'key': 'FFmpegVideoConvertor', 'preferedformat': 'wav>flac/aiff>flac'},
                         {'key': 'FFmpegMetadata'}]}
                 with yt_dlp.YoutubeDL(opts) as ydl:
                     ydl.download([f'http://127.0.0.1:{server.server_port}/{page}'])
             shown = json.loads(subprocess.run(
                 ['ffprobe', '-v', 'error', '-show_format', '-show_streams', '-of', 'json', folder / name],
                 check=True, capture_output=True).stdout)
-            found = {**shown['streams'][0].get('tags', {}), **shown['format'].get('tags', {})}
+            audio = next(s for s in shown['streams'] if s['codec_type'] == 'audio')
+            found = {**audio.get('tags', {}), **shown['format'].get('tags', {})}
             found = {k.lower(): v for k, v in found.items()}
             return found.get('title'), found.get('date')
 
         # A page gives the files the same name, so each is alone in its format.
         for page, name in (('page.html', 'own.mp3'), ('page.html', 'own.flac'), ('page.html', 'own.ogg'),
-                           ('own.mp3', 'own.mp3'), ('own.wav', 'own.flac')):
+                           ('page.html', 'id3.flac'), ('own.mp3', 'own.mp3'), ('own.wav', 'own.flac')):
             self.assertEqual(tags(page, name), ('Own Title', '2020'), (page, name))
         # A file without a title still gets one from its name.
-        self.assertEqual(tags('page.html', 'bare.mp3')[0], 'bare')
-        self.assertEqual(tags('bare.mp3', 'bare.mp3')[0], 'bare')
+        for name in ('bare', 'cover'):
+            self.assertEqual(tags(f'{name}.mp3', f'{name}.mp3')[0], name)
 
     def test_generic_stays_last(self):
         ydl = yt_dlp.YoutubeDL({'quiet': True})

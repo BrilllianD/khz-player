@@ -36,7 +36,7 @@ pub struct Modals {
     /// The download row Downloads still has to scroll to; `None` leaves its list where it is.
     pub(crate) jobs_row: Option<u64>,
     /// The newest download when Downloads was opened: a newer one brings the list to its top.
-    pub(crate) jobs_newest: Option<u64>,
+    pub(crate) jobs_newest: u64,
     /// The About dialog.
     pub about_open: bool,
 }
