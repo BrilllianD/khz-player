@@ -10,3 +10,7 @@ Task 1 done in 474a411, pushed: for 2 s after a start no size is taken as the us
 
 Key check done in 2e309b4, pushed. Review of 6d6ad38..2e309b4 is running.
 
+## 2026-12-31T03:47:42Z — claude
+
+Done in 474a411, key check in 2e309b4: for 2 s after a start no size is taken as the user's. Limit: a tile in the one frame after a drag of the library's edge inside these 2 s is saved.
+
