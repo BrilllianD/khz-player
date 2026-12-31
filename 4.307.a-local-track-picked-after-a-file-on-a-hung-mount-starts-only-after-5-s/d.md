@@ -6,3 +6,7 @@ Slice 3 task 1 of 0.9.1. Plan: ~/.claude/plans/khz-0.9.1/slice-3.md
 
 Task 1 done in 6dc7b3f, pushed: one probe per path, at most 5 unanswered in all. Next: task 2, the key check.
 
+## 2026-12-31T03:30:32Z — claude
+
+Task 2, the key check, done in 26d0226, pushed. Review of 012650a..26d0226 is running.
+
