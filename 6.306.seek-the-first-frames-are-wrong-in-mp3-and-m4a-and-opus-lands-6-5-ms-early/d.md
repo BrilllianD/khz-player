@@ -10,3 +10,7 @@ Slice 5 task 2 of 0.9.1.
 
 Task 2 done in f9ca72c, pushed: exact frames after a seek in MP3, AAC and Opus in Ogg and MP4. Found on the way: Opus in MP4 lost its first 13.5 ms (pre-skip read with the wrong byte order), fixed too. A target less than one lead past the end now seeks and gives no frames; the engine never asks for one. Next: task 3, WebM and MKV.
 
+## 2026-12-31T04:05:07Z — claude
+
+Task 3 done in 8f8edfd, pushed: WebM and MKV with Opus seek exactly. Not exact, but no longer seconds away: FLAC and PCM in MKV up to 21 frames off, MP3 in MKV up to 1126 frames (26 ms). Next: task 4, the key check, with ffmpeg 6 and seek times.
+
