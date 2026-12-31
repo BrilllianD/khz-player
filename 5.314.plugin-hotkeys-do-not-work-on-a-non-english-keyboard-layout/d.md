@@ -10,3 +10,7 @@ Landed: 6dd8268, gates green. Stays open until the live check in slice 1 task 2 
 
 Live check in headless Quickshell passed: us and ru act the same.
 
+## 2026-12-31T00:39:26Z — claude
+
+6dd8268, 2a5a7ca. The panel keys act by place on layouts without Latin letters. Reviewed; checked in headless Quickshell for us and ru. Proof in the user's shell: a hand check of 0.9.1.
+

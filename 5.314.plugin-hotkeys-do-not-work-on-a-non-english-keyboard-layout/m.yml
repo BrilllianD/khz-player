@@ -1,13 +1,14 @@
-status: doing
+status: done
 tags:
 - user-request
 - needs-agent
 - bug
 assignee: claude
 created: 2026-12-30T21:05:54Z
-updated: 2026-12-31T00:35:59Z
+updated: 2026-12-31T00:39:26Z
 attachments: []
 links: []
 related:
 - '318'
 type: bug
+closed: 2026-12-31T00:39:26Z
