@@ -1630,14 +1630,25 @@ mod tests {
             return;
         };
         let over = with_segment_duration(&p, "over-patched.m4a", |_| i32::MAX as u32);
+        // The media duration of `mdhd` version 0: 49152 frames, or 49024 from ffmpeg 6, which
+        // writes the last packet short.
+        let bytes = std::fs::read(&over).unwrap();
+        let at = bytes.windows(4).rposition(|w| w == b"mdhd").unwrap() + 4;
+        assert_eq!(bytes[at], 0);
+        let media = u32::from_be_bytes(bytes[at + 16..at + 20].try_into().unwrap());
+        assert!([49024, 49152].contains(&media), "{media}");
         let frames = decode_all(&mut Decoder::open(&over).unwrap());
         let duration = Decoder::open(&over).unwrap().info.duration;
         for p in [p, over] {
             let _ = std::fs::remove_file(p);
         }
-        // All 49152 media frames but the 1024 of priming.
-        assert_eq!(frames, 48128);
-        assert!(near(duration.unwrap(), 48128.0 / 48000.0), "{duration:?}");
+        // All media frames but the 1024 of priming.
+        let expected = media - 1024;
+        assert_eq!(frames as u64, u64::from(expected));
+        assert!(
+            near(duration.unwrap(), f64::from(expected) / 48000.0),
+            "{duration:?}"
+        );
     }
 
     #[test]

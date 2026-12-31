@@ -881,7 +881,13 @@ mod tests {
     fn window_keys_reach_the_app() {
         let vp = player();
         let mut seen = Vec::new();
+        let names = vp.mpv().get_property::<String>("input-key-list").unwrap();
         for &(key, action) in WINDOW_KEYS {
+            // mpv before 0.39 has no such names: the keypad types `*` and `/` there.
+            let keypad = matches!(key, "KP_MULTIPLY" | "KP_DIVIDE");
+            if keypad && !names.split(',').any(|n| n == key) {
+                continue;
+            }
             match action {
                 Some(a) => {
                     press(&vp, "keypress", key);
