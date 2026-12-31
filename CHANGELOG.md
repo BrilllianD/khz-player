@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- A track picked after a file on a disk or network mount that does not answer starts at once, not
+  after 5 s.
 - The Downloads list shows the newest download first.
 - "Clear" in Downloads removes the finished, failed and cancelled downloads from the list. Files
   stay on disk, and waiting or running downloads go on.

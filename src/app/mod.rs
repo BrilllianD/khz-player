@@ -165,8 +165,9 @@ pub struct App {
     video_error: Option<String>,
     /// Whether a file has video, probed once per session.
     video_probe: HashMap<PathBuf, bool>,
-    /// Running video probes, at most one per purpose and one per path.
-    probes: Vec<(transport::Purpose, PathBuf, Instant, Job<transport::Probed>)>,
+    /// Running video probes, one per path, superseded ones included; with `hung` at most
+    /// `transport::MAX_PROBES`.
+    probes: Vec<(PathBuf, Instant, Job<transport::Probed>)>,
     /// Probes that passed the deadline: their paths play as audio until the blocked thread
     /// answers.
     hung: Vec<(PathBuf, Job<transport::Probed>)>,
