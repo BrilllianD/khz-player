@@ -193,10 +193,11 @@ fn footer_need(ui: &Ui, pl: &Playlist, k: f32, dl: Option<&str>) -> f32 {
     let width = |s: &str| text_width(ui, s, TextStyle::Monospace);
     let (n, total) = (pl.len(), pl.total_duration_ms());
     let total = format_duration(std::time::Duration::from_millis(total));
+    let tracks = widgets::tracks(n);
     let line = if n == 0 {
-        format!("{n} tracks {total}")
+        format!("{tracks} {total}")
     } else {
-        format!("{n} sel {total} / {n} tracks {total}")
+        format!("{n} sel {total} / {tracks} {total}")
     };
     let dl = dl.map_or(0.0, |d| DL_GAP * k + width(d).max(width("DL 100% +99")));
     width(&line) + dl
@@ -1152,7 +1153,7 @@ fn footer_info(app: &App, ui: &mut Ui, dl: Option<&str>) -> bool {
         )
     };
     let adding = if app.adding() { "adding… " } else { "" };
-    let totals = format!("{} tracks {}", pl.len(), format_duration(total));
+    let totals = format!("{} {}", widgets::tracks(pl.len()), format_duration(total));
     let gap = DL_GAP * k;
     let fit = footer_fit(adding, &sel, &totals, dl, avail, gap, width);
     let info = ui.add(

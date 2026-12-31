@@ -149,6 +149,11 @@ fn with_bar<T>(
     out
 }
 
+/// "1 track", "2 tracks".
+pub(super) fn tracks(n: usize) -> String {
+    format!("{n} {}", if n == 1 { "track" } else { "tracks" })
+}
+
 /// Scrolls an area shown by `scroll_body` in `width` points so that the line starting `y` points
 /// below the top of its content is the first in view, as far as the content allows. True once it
 /// is there and the layout is final: not in a measuring pass, and with the bar at full width.

@@ -35,6 +35,8 @@ pub struct Modals {
     pub jobs_open: bool,
     /// The download row Downloads still has to scroll to; `None` leaves its list where it is.
     pub(crate) jobs_row: Option<u64>,
+    /// The newest download when Downloads was opened: a newer one brings the list to its top.
+    pub(crate) jobs_newest: Option<u64>,
     /// The About dialog.
     pub about_open: bool,
 }
@@ -56,6 +58,7 @@ impl Modals {
             settings_section: _,
             jobs_open,
             jobs_row: _,
+            jobs_newest: _,
             about_open,
         } = self;
         prompt.is_some()

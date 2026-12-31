@@ -38,6 +38,8 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         widgets::title(ui, "Downloads");
         let body_h = BODY_H.min(room.y);
         let area = egui::ScrollArea::vertical()
+            // A new id after a new download, which is on top: the list starts there.
+            .id_salt(app.ui.modals.jobs_newest)
             .auto_shrink([false, true])
             .max_height(body_h)
             // Without it the body gets the height of the last frame and grows line by line.
@@ -217,6 +219,17 @@ pub(crate) fn details(r: &DownloadRow) -> Vec<(&'static str, String)> {
     out
 }
 
+/// The cause of a failed row, after the number of files that were saved all the same: one dead
+/// link of a page or a list fails the whole download.
+fn reason_text(cause: &str, saved: usize) -> String {
+    let saved = match saved {
+        0 => return if cause.trim().is_empty() { "" } else { cause }.to_string(),
+        1 => "1 file was saved.".to_string(),
+        n => format!("{n} files were saved."),
+    };
+    format!("{saved} {}", cause.trim()).trim_end().to_string()
+}
+
 /// Why a row failed, wrapped over the full width; past `REASON_ROWS` it ends in "…" and the
 /// `Label` shows the whole text on hover.
 fn reason_ui(ui: &mut egui::Ui, reason: &str, theme: &crate::theme::Theme) {
@@ -268,9 +281,10 @@ fn row_ui(ui: &mut egui::Ui, r: &DownloadRow, theme: &crate::theme::Theme) -> Op
     let address = if row_label(r) == r.url { " " } else { &r.url };
     ui.add(egui::Label::new(RichText::new(address).color(theme.text_dim)).truncate());
     if let DownloadState::Failed(m) = &r.state
-        && !m.trim().is_empty()
+        && let reason = reason_text(m, r.files.len())
+        && !reason.is_empty()
     {
-        reason_ui(ui, m, theme);
+        reason_ui(ui, &reason, theme);
     }
 
     if let DownloadState::Running {
@@ -608,6 +622,10 @@ mod tests {
         assert!(galley.rows.len() > 1, "{} rows", galley.rows.len());
         assert!(!galley.elided);
         assert!(galley.size().x > STATE_W && galley.size().x <= 520.0);
+
+        assert_eq!(reason_text("dead", 0), "dead");
+        assert_eq!(reason_text("dead", 1), "1 file was saved. dead");
+        assert_eq!(reason_text(" ", 5), "5 files were saved.");
 
         let (found, _) = reasons(DownloadState::Failed("e".repeat(5000)));
         assert_eq!(found[0].galley.rows.len(), 10);

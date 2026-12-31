@@ -28,17 +28,17 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
 
 /// Title, question line and action button label.
 fn question(c: Confirm, name: &str, n: usize) -> (&'static str, String, &'static str) {
-    let tracks = if n == 1 { "track" } else { "tracks" };
+    let tracks = super::widgets::tracks(n);
     let all = if n == 1 { "" } else { "all " };
     match c {
         Confirm::DeletePlaylist(_) => (
             "Delete playlist",
-            format!("Delete \"{name}\" and its {n} {tracks}?"),
+            format!("Delete \"{name}\" and its {tracks}?"),
             "Delete playlist",
         ),
         Confirm::ClearPlaylist(_) => (
             "Clear playlist",
-            format!("Remove {all}{n} {tracks} from \"{name}\"?"),
+            format!("Remove {all}{tracks} from \"{name}\"?"),
             "Clear playlist",
         ),
     }

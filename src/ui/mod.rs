@@ -2392,6 +2392,9 @@ mod tests {
     fn open_tags(app: &mut App) {
         app.library = some_tracks(3).collect();
         app.apply_library_act(crate::app::Act::EditTags(vec![0, 1, 2]));
+        // The notes of the read job change the height of the dialog when it ends.
+        let dialog = app.ui.modals.tags.as_mut().expect("the tag dialog");
+        dialog.finish_reading();
     }
 
     const JUMP_HINT: &str =
@@ -2723,6 +2726,34 @@ mod tests {
         assert!(app.downloads().is_empty());
         assert!(has(&found, "No downloads."), "{found:?}");
         assert!(app.ui.modals.jobs_open);
+    }
+
+    #[test]
+    fn downloads_open_at_a_new_download() {
+        let (mut app, _ports, ctx, size) = ten_failures(1.0, "ui-jobs-top");
+        app.open_jobs();
+        let first = settle(&mut app, &ctx, size, Vec::new(), 20);
+        let top = rect_of(&dialog_texts(first, "Downloads"), "yt-dlp").top();
+        let found = dialog_texts(wheel_down(&mut app, &ctx, size), "Downloads");
+        assert!(
+            found.iter().all(|(t, r)| t != "yt-dlp" || r.top() < top),
+            "the wheel did not move the list"
+        );
+        // "DL" of an open list moves nothing.
+        app.open_jobs();
+        let found = dialog_texts(settle(&mut app, &ctx, size, Vec::new(), 5), "Downloads");
+        assert!(found.iter().all(|(t, r)| t != "yt-dlp" || r.top() < top));
+
+        app.ui.modals.jobs_open = false;
+        settle(&mut app, &ctx, size, Vec::new(), 5);
+        app.start_download("https://e/new", false);
+        app.open_jobs();
+        let found = dialog_texts(settle(&mut app, &ctx, size, Vec::new(), 20), "Downloads");
+        assert!(
+            (rect_of(&found, "yt-dlp").top() - top).abs() < 0.5,
+            "{found:?}"
+        );
+        assert!(has(&found, "https://e/new"), "{found:?}");
     }
 
     #[test]

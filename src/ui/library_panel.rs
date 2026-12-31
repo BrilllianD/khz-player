@@ -404,7 +404,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
             let text = if searching {
                 format!("{n} of {total} shown")
             } else {
-                format!("{total} tracks")
+                widgets::tracks(total)
             };
             ui.label(RichText::new(text).small().color(theme.text_dim));
             let can_add = searching && n > 0;

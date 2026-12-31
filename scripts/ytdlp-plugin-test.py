@@ -3,11 +3,15 @@
 
 Run: scripts/ytdlp-plugin-test.py
 """
+import functools
+import http.server
 import json
 import pathlib
 import shutil
+import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -114,6 +118,56 @@ class PluginTest(unittest.TestCase):
         got = self.generic('<audio src="/player.mp3"></audio> <a href="/other.mp3">x</a>')
         self.assertEqual([e['formats'][0]['url'] for e in got], ['https://site.example/player.mp3'])
         self.assertEqual(self.generic('<p>nothing</p>'), [])
+
+    def test_own_title_and_date_stay(self):
+        """A page and a direct link, from a server on this machine, with the tags of the player."""
+        root = tempfile.TemporaryDirectory()
+        self.addCleanup(root.cleanup)
+        site, out = pathlib.Path(root.name, 'site'), pathlib.Path(root.name, 'out')
+        site.mkdir()
+        own = ['-metadata', 'title=Own Title', '-metadata', 'date=2020', '-metadata', 'artist=A']
+        for name, tags in (('own.mp3', own), ('own.wav', own), ('own.ogg', own), ('bare.mp3', [])):
+            subprocess.run(
+                ['ffmpeg', '-v', 'error', '-f', 'lavfi', '-i', 'sine=d=1', *tags, site / name], check=True)
+        (site / 'page.html').write_text(
+            '<html>' + ''.join(f'<a href="{n}">x</a>' for n in ('own.mp3', 'own.wav', 'own.ogg', 'bare.mp3')))
+
+        class Quiet(http.server.SimpleHTTPRequestHandler):
+            def log_message(self, *_):
+                pass
+
+        server = http.server.ThreadingHTTPServer(
+            ('127.0.0.1', 0), functools.partial(Quiet, directory=site))
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+
+        def tags(page, name):
+            folder = out / page
+            if not folder.exists():
+                opts = {
+                    'quiet': True, 'no_warnings': True, 'noprogress': True, 'proxy': '',
+                    'format': 'bestaudio/best', 'outtmpl': f'{folder}/%(title)s.%(ext)s',
+                    'postprocessors': [
+                        {'key': 'FFmpegExtractAudio', 'preferredcodec': 'best'},
+                        {'key': 'FFmpegVideoConvertor', 'preferedformat': 'wav>flac'},
+                        {'key': 'FFmpegMetadata'}]}
+                with yt_dlp.YoutubeDL(opts) as ydl:
+                    ydl.download([f'http://127.0.0.1:{server.server_port}/{page}'])
+            shown = json.loads(subprocess.run(
+                ['ffprobe', '-v', 'error', '-show_format', '-show_streams', '-of', 'json', folder / name],
+                check=True, capture_output=True).stdout)
+            found = {**shown['streams'][0].get('tags', {}), **shown['format'].get('tags', {})}
+            found = {k.lower(): v for k, v in found.items()}
+            return found.get('title'), found.get('date')
+
+        # A page gives the files the same name, so each is alone in its format.
+        for page, name in (('page.html', 'own.mp3'), ('page.html', 'own.flac'), ('page.html', 'own.ogg'),
+                           ('own.mp3', 'own.mp3'), ('own.wav', 'own.flac')):
+            self.assertEqual(tags(page, name), ('Own Title', '2020'), (page, name))
+        # A file without a title still gets one from its name.
+        self.assertEqual(tags('page.html', 'bare.mp3')[0], 'bare')
+        self.assertEqual(tags('bare.mp3', 'bare.mp3')[0], 'bare')
 
     def test_generic_stays_last(self):
         ydl = yt_dlp.YoutubeDL({'quiet': True})

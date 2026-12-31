@@ -252,6 +252,17 @@ impl TagDialog {
         &self.paths
     }
 
+    /// Waits until the read job has ended.
+    #[cfg(test)]
+    pub(crate) fn finish_reading(&mut self) {
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while self.read.is_some() {
+            assert!(std::time::Instant::now() < end, "the read job goes on");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            self.poll();
+        }
+    }
+
     /// Takes what the read job has found.
     fn poll(&mut self) {
         let Some(job) = &mut self.read else {

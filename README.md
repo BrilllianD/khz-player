@@ -269,7 +269,7 @@ the totals; a narrow window shortens this text, and the full text is in its
 tooltip. Its menus hold the rest: ADD, REM (remove missing files,
 duplicates by path or by tags), SEL, MISC (sort, reverse, randomize) and LIST
 (new, rename, delete, import and export M3U).
-Deleting a playlist (LIST or the tab's right-click menu) or clearing a non-empty one asks first.
+Deleting a playlist (LIST or the tab's right-click menu) or clearing it asks first, unless it is empty.
 `Ctrl+Z` undoes every REM action, Clear included, and the deletion of a playlist, but not replacing
 a playlist from the library.
 

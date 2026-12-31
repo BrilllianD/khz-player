@@ -12,6 +12,7 @@ from yt_dlp.extractor.common import InfoExtractor
 from yt_dlp.extractor.generic import GenericIE
 from yt_dlp.extractor.mailru import MailRuMusicIE as _SongIE
 from yt_dlp.extractor.mailru import MailRuMusicSearchIE as _SearchIE
+from yt_dlp.postprocessor.ffmpeg import FFmpegPostProcessor
 from yt_dlp.utils import ExtractorError, int_or_none, unescapeHTML
 
 # Else yt-dlp would take the imported classes for extractors of this plugin.
@@ -102,6 +103,33 @@ class BiliBiliLanguageIE(InfoExtractor):
         return self.url_result(f'https://www.bilibili.com/{self._match_id(url)}')
 
 
+class _OwnTagsPP(FFmpegPostProcessor):
+    """Keeps the title and the date of a plain audio file.
+
+    For such a file yt-dlp knows only its name and the date on the server, and would write these.
+    """
+
+    @classmethod
+    def pp_key(cls):
+        return 'Metadata'  # the player shows it as the stage
+
+    def run(self, info):
+        try:
+            found = self.get_metadata_object(info['filepath'])
+        except Exception as e:  # no ffprobe, or it cannot read the file: tags as before
+            self.write_debug(f'own tags not read: {e}')
+            return [], info
+        own = set()
+        # Ogg has its tags in the stream.
+        for part in (*found.get('streams', []), found.get('format', {})):
+            own.update(k.lower() for k, v in part.get('tags', {}).items() if v.strip())
+        if 'title' in own:
+            info['track'] = ''  # is asked before `title`, and an empty value is not written
+        if 'date' in own:
+            info.pop('upload_date', None)
+        return [], info
+
+
 class _AudioLinksIE(GenericIE, plugin_name='khz'):
     """The fallback for unknown pages: also takes the audio files that the page links to."""
 
@@ -109,6 +137,14 @@ class _AudioLinksIE(GenericIE, plugin_name='khz'):
     _AUDIO_LINK = r'''(?ix)
         (?:([\w-]+)\s*=\s*)?["']
         ([^"'<>\s]+?\.(mp3|flac|ogg|oga|opus|m4a|m4b|aac|wav|aiff?|wma|ape)(?:[?\#][^"'<>\s]*)?)["']'''
+
+    def _real_extract(self, url):
+        info = super()._real_extract(url)
+        if info.get('direct'):
+            # yt-dlp takes this key from the format that it downloads, not from the file's info.
+            for file in info.get('formats') or [info]:
+                file['__postprocessors'] = [_OwnTagsPP(self._downloader)]
+        return info
 
     def _extract_embeds(self, url, webpage, *, urlh=None, info_dict={}):
         embeds = list(super()._extract_embeds(url, webpage, urlh=urlh, info_dict=info_dict))
@@ -144,6 +180,7 @@ class _AudioLinksIE(GenericIE, plugin_name='khz'):
                 # yt-dlp fails on a relative address
                 'thumbnail': urllib.parse.urljoin(base, cover) if cover else None,
                 'http_headers': {'Referer': base},
+                '__postprocessors': [_OwnTagsPP(self._downloader)],
             })
         if files:
             self.report_detected('audio link', len(files))
