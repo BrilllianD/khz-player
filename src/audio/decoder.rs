@@ -19,6 +19,7 @@ use symphonia::core::formats::well_known::{FORMAT_ID_ISOMP4, FORMAT_ID_MKV};
 use symphonia::core::formats::{FormatOptions, FormatReader, SeekMode, SeekTo, Track, TrackType};
 use symphonia::core::io::{MediaSource, MediaSourceStream};
 use symphonia::core::meta::MetadataOptions;
+use symphonia::core::packet::Packet;
 use symphonia::core::units::{Duration as Ticks, TimeBase, Timestamp};
 
 /// Enabled symphonia codecs plus libopus for Opus.
@@ -225,6 +226,8 @@ pub struct Decoder {
     skip_until: Option<i64>,
     /// Opus in mkv, at the start: `skip_until` counts from the first packet, which can come late.
     skip_from_first: bool,
+    /// The next packet, when it is read already.
+    head: Option<Packet>,
     /// The reader came to the end, or a seek of it failed.
     spent: bool,
     /// Set for an mp4 track with an edit list; positions count from `edit.start`.
@@ -441,6 +444,7 @@ impl Decoder {
             timing,
             info,
             tmp: Vec::new(),
+            head: None,
             spent: false,
             edit,
             chain,
@@ -452,7 +456,11 @@ impl Decoder {
     /// Returns `Ok(false)` at end of stream.
     pub fn next_frames(&mut self, out: &mut Vec<f32>) -> anyhow::Result<bool> {
         loop {
-            let packet = match self.reader.next_packet() {
+            let packet = match self.head.take() {
+                Some(p) => Ok(Some(p)),
+                None => self.reader.next_packet(),
+            };
+            let packet = match packet {
                 Ok(Some(p)) => p,
                 Ok(None) => {
                     self.spent = true;
@@ -603,17 +611,67 @@ impl Decoder {
     }
 
     /// Seeks to `pos`; returns the position of the first frame `next_frames` then gives. A failed
-    /// seek into another link, or one that opens the file anew, leaves `self` unchanged; a failed
-    /// seek within the current link may move its reader.
+    /// seek into another link, or one that opens the file anew (mkv, an mp4 read to its end),
+    /// leaves `self` unchanged; another failed seek may move the reader.
     pub fn seek(&mut self, pos: Duration) -> anyhow::Result<Duration> {
-        // symphonia's mp4 reader (0.6.1) gives no packets after its end.
-        if self.reader.format_info().format == FORMAT_ID_ISOMP4 && self.spent {
-            let mut fresh = self.reopen()?;
-            let reached = fresh.seek_reader(pos)?;
-            *self = fresh;
-            return Ok(reached);
+        match self.reader.format_info().format {
+            FORMAT_ID_MKV => {
+                let mut fresh = self.open_mkv_at(pos)?;
+                let until = fresh.timing.target(pos)?;
+                let reached = fresh.sought(until);
+                *self = fresh;
+                Ok(reached)
+            }
+            // symphonia's mp4 reader (0.6.1) gives no packets after its end.
+            FORMAT_ID_ISOMP4 if self.spent => {
+                let mut fresh = self.reopen()?;
+                let reached = fresh.seek_reader(pos)?;
+                *self = fresh;
+                Ok(reached)
+            }
+            _ => self.seek_reader(pos),
         }
-        self.seek_reader(pos)
+    }
+
+    /// The file opened anew, its next packet the first one of the lead of `pos`. symphonia's mkv
+    /// reader (0.6.1) gives packets wrong times after a seek, up to the next cluster, and keeps
+    /// old packets. So a new reader is sent well before the lead, and the packets up to there
+    /// are skipped.
+    fn open_mkv_at(&self, pos: Duration) -> anyhow::Result<Self> {
+        let t = self.timing;
+        let clock = t.clock.context("seek failed: no time base")?;
+        // The longest Opus packet is 0.06 s, or 0.12 s when it joins several.
+        let from = t.target(pos)? - t.lead - ticks_in(clock, 60);
+        for back_ms in [Some(12_000), Some(60_000), None] {
+            let to = back_ms.map(|ms| t.reader_tick(from - ticks_in(clock, ms)));
+            // Within the first cluster a wrong time looks like a right one.
+            if to.is_some_and(|ts| ts < MKV_CLUSTER_TICKS) {
+                continue;
+            }
+            let mut fresh = self.reopen()?;
+            if let Some(ts) = to {
+                let to = SeekTo::Timestamp {
+                    ts: Timestamp::new(ts),
+                    track_id: fresh.track_id,
+                };
+                match fresh.reader.seek(SeekMode::Accurate, to) {
+                    Ok(at) if t.ticks(at.actual_ts) <= from => {}
+                    _ => continue,
+                }
+            }
+            loop {
+                let packet = fresh.reader.next_packet();
+                match packet.map_err(|e| anyhow!("seek failed: {e}"))? {
+                    Some(p) if p.track_id == fresh.track_id && t.ticks(p.pts) >= from => {
+                        fresh.head = Some(p);
+                        return Ok(fresh);
+                    }
+                    Some(_) => {}
+                    None => break,
+                }
+            }
+        }
+        Err(anyhow!("seek failed: past the end"))
     }
 
     /// `seek` with the present reader, or with a new one for another link.
@@ -651,6 +709,10 @@ impl Decoder {
         self.timing.position(until)
     }
 }
+
+/// A tick of an mkv below this can lie in its first cluster: a packet is at most `i16::MAX`
+/// ticks after its cluster.
+const MKV_CLUSTER_TICKS: i64 = i16::MAX as i64 + 1000;
 
 /// Decoded and dropped before the target of a seek, until the codec has settled.
 const LEAD_MS: i64 = 200;
@@ -2137,6 +2199,78 @@ mod tests {
         assert!(straight(&mp4).0 == want);
         // Without an edit list the padding of the last packet stays.
         assert!(straight(&frag).0.starts_with(&want));
+    }
+
+    #[test]
+    fn key_check_seek_webm() {
+        check_noise(48000, "", &LIBOPUS, "k.webm", OPUS);
+    }
+
+    #[test]
+    fn key_check_seek_webm_short() {
+        let args = ["-c:a", "libopus", "-frame_duration", "2.5"];
+        check_noise(48000, "", &args, "k25.webm", OPUS);
+    }
+
+    #[test]
+    fn key_check_seek_webm_long() {
+        let args = ["-c:a", "libopus", "-frame_duration", "60"];
+        check_noise(48000, "", &args, "k60.webm", OPUS);
+    }
+
+    #[test]
+    fn key_check_seek_mkv_opus() {
+        check_noise(48000, "", &LIBOPUS, "k.mkv", OPUS);
+    }
+
+    /// Several clusters, so that the seeks far in go by the cues.
+    #[test]
+    fn key_check_seek_long_webm() {
+        if let Some(p) = noise("110", 48000, 1, "", &LIBOPUS, "long.webm") {
+            check_seeks(&p, OPUS);
+        }
+    }
+
+    #[test]
+    fn key_check_seek_webm_without_cues() {
+        let args = ["-c:a", "libopus", "-live", "1"];
+        let Some(p) = noise("110", 48000, 1, "", &args, "live.webm") else {
+            return;
+        };
+        let bytes = std::fs::read(&p).unwrap();
+        assert!(!bytes.windows(4).any(|w| w == [0x1c, 0x53, 0xbb, 0x6b]));
+        check_seeks(&p, OPUS);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_webm_that_is_gone_or_a_named_pipe_fails_to_seek_and_plays_on() {
+        let Some(p) = noise("3", 48000, 1, "", &LIBOPUS, "gone.webm") else {
+            return;
+        };
+        let all = straight(&p).0;
+        let mut d = Decoder::open(&p).unwrap();
+        let mut got = Vec::new();
+        assert!(d.next_frames(&mut got).unwrap());
+        let past = d.seek(Duration::from_secs(1000)).unwrap_err();
+        assert_eq!(past.to_string(), "seek failed: past the end");
+        assert!(d.next_frames(&mut got).unwrap());
+        std::fs::remove_file(&p).unwrap();
+        assert!(d.seek(Duration::from_secs(1)).is_err());
+        assert!(d.next_frames(&mut got).unwrap());
+        let made = std::process::Command::new("mkfifo").arg(&p).status();
+        assert!(made.is_ok_and(|s| s.success()));
+        // On its own thread: an open with no writer never returns and would hang the suite.
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let failed = d.seek(Duration::from_secs(1)).is_err();
+            while d.next_frames(&mut got).unwrap() {}
+            tx.send((failed, got))
+        });
+        let (failed, got) = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(failed);
+        assert!(got == all);
+        std::fs::remove_file(&p).unwrap();
     }
 
     #[test]
