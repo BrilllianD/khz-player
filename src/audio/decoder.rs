@@ -8,15 +8,18 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 use anyhow::{Context, anyhow};
-use symphonia::core::codecs::audio::{AudioDecoder, AudioDecoderOptions};
+use symphonia::core::codecs::audio::well_known::{
+    CODEC_ID_AAC, CODEC_ID_MP1, CODEC_ID_MP2, CODEC_ID_MP3, CODEC_ID_OPUS,
+};
+use symphonia::core::codecs::audio::{AudioCodecParameters, AudioDecoder, AudioDecoderOptions};
 use symphonia::core::codecs::registry::CodecRegistry;
 use symphonia::core::errors::Error;
 use symphonia::core::formats::probe::Hint;
-use symphonia::core::formats::well_known::FORMAT_ID_ISOMP4;
-use symphonia::core::formats::{FormatOptions, FormatReader, SeekMode, SeekTo, TrackType};
+use symphonia::core::formats::well_known::{FORMAT_ID_ISOMP4, FORMAT_ID_MKV};
+use symphonia::core::formats::{FormatOptions, FormatReader, SeekMode, SeekTo, Track, TrackType};
 use symphonia::core::io::{MediaSource, MediaSourceStream};
 use symphonia::core::meta::MetadataOptions;
-use symphonia::core::units::{Duration as Ticks, Time, TimeBase, Timestamp};
+use symphonia::core::units::{Duration as Ticks, TimeBase, Timestamp};
 
 /// Enabled symphonia codecs plus libopus for Opus.
 fn codecs() -> &'static CodecRegistry {
@@ -215,11 +218,13 @@ pub struct Decoder {
     reader: Box<dyn FormatReader>,
     decoder: Box<dyn AudioDecoder>,
     track_id: u32,
-    time_base: Option<TimeBase>,
+    timing: Timing,
     pub info: TrackInfo,
     tmp: Vec<f32>,
-    /// After an accurate seek, frames before this timestamp are dropped.
-    skip_until: Option<Timestamp>,
+    /// Frames before this tick are dropped: the lead of a seek, the pre-skip of Opus.
+    skip_until: Option<i64>,
+    /// Opus in mkv, at the start: `skip_until` counts from the first packet, which can come late.
+    skip_from_first: bool,
     /// The reader came to the end, or a seek of it failed.
     spent: bool,
     /// Set for an mp4 track with an edit list; positions count from `edit.start`.
@@ -369,6 +374,7 @@ impl Decoder {
             .and_then(|p| p.audio())
             .ok_or_else(|| anyhow!("no audio codec parameters"))?
             .clone();
+        let mut timing = Timing::new(reader.as_ref(), track, &params);
         let trak = mp4.iter().find(|t| t.id == track_id);
         // Without a time base the ticks of an edit cannot be placed.
         let edit = time_base
@@ -402,9 +408,11 @@ impl Decoder {
         };
         let duration = track_duration(secs);
         let duration = chain.as_deref().map(chain_duration).or(duration);
-        let decoder = codecs()
-            .make_audio_decoder(&params, &AudioDecoderOptions::default())
-            .map_err(|e| anyhow!("unsupported codec: {e}"))?;
+        if let Some(w) = edit {
+            // Never before the end of the pre-skip, which the decoder does not cut.
+            timing.origin = w.start.max(timing.origin);
+        }
+        let decoder = make_decoder(&params)?;
         // An mp4's sample table leaves out video, cover art and the container. It counts the
         // whole media, also what an edit crops away.
         let media = trak.and_then(|t| t.media);
@@ -428,10 +436,11 @@ impl Decoder {
             reader,
             decoder,
             track_id,
-            time_base,
+            skip_until: timing.start_skip(),
+            skip_from_first: timing.coarse.is_some(),
+            timing,
             info,
             tmp: Vec::new(),
-            skip_until: None,
             spent: false,
             edit,
             chain,
@@ -469,6 +478,10 @@ impl Decoder {
             if packet.track_id != self.track_id {
                 continue;
             }
+            let pts = self.timing.ticks(packet.pts) + packet.trim_start.get() as i64;
+            if std::mem::take(&mut self.skip_from_first) {
+                self.skip_until = self.skip_until.map(|origin| origin.saturating_add(pts));
+            }
             let buf = match self.decoder.decode(&packet) {
                 Ok(b) => b,
                 Err(Error::DecodeError(e)) => {
@@ -494,9 +507,8 @@ impl Decoder {
             buf.copy_to_vec_interleaved(&mut self.tmp);
 
             // Frames of this packet to keep: `lo..hi`.
-            let pts = packet.pts.get();
             let frames_to =
-                |tick: i64| ticks_to_frames(tick.saturating_sub(pts), self.time_base, rate);
+                |tick: i64| ticks_to_frames(tick.saturating_sub(pts), self.timing.clock, rate);
             let mut lo = 0;
             let mut hi = frames as i64;
             if let Some(w) = self.edit {
@@ -506,7 +518,7 @@ impl Decoder {
                 }
             }
             if let Some(until) = self.skip_until {
-                let behind = frames_to(until.get());
+                let behind = frames_to(until);
                 if behind >= frames as i64 {
                     continue;
                 }
@@ -540,7 +552,7 @@ impl Decoder {
     fn apply_setup(&mut self, setup: TrackSetup) {
         self.decoder = setup.decoder;
         self.track_id = setup.track_id;
-        self.time_base = setup.time_base;
+        self.timing = setup.timing;
         self.edit = None;
         if let Some(rate) = setup.rate {
             self.info.sample_rate = rate;
@@ -548,7 +560,7 @@ impl Decoder {
         if let Some(ch) = setup.channels {
             self.info.channels = ch;
         }
-        self.skip_until = None;
+        self.skip_until = self.timing.start_skip();
         tracing::debug!(
             "{}: new stream, {} Hz, {} ch",
             self.info.path.display(),
@@ -590,91 +602,216 @@ impl Decoder {
         Self::open(path)
     }
 
-    /// Seeks to `pos`; returns the position actually reached. A failed seek into another link,
-    /// or one that opens the file anew, leaves `self` unchanged; a failed seek within the
-    /// current link may move its reader.
+    /// Seeks to `pos`; returns the position of the first frame `next_frames` then gives. A failed
+    /// seek into another link, or one that opens the file anew, leaves `self` unchanged; a failed
+    /// seek within the current link may move its reader.
     pub fn seek(&mut self, pos: Duration) -> anyhow::Result<Duration> {
         // symphonia's mp4 reader (0.6.1) gives no packets after its end.
         if self.reader.format_info().format == FORMAT_ID_ISOMP4 && self.spent {
             let mut fresh = self.reopen()?;
-            let reached = fresh.seek(pos)?;
+            let reached = fresh.seek_reader(pos)?;
             *self = fresh;
             return Ok(reached);
         }
+        self.seek_reader(pos)
+    }
+
+    /// `seek` with the present reader, or with a new one for another link.
+    fn seek_reader(&mut self, pos: Duration) -> anyhow::Result<Duration> {
         let mut base = Duration::ZERO;
         let mut pos = pos;
-        let mut target = None;
+        let mut k = self.link;
         if let Some(links) = &self.chain {
-            let k = links.iter().rposition(|l| l.start <= pos).unwrap_or(0);
+            // The time of a link's first frame, cut to nanoseconds, can lie before the link.
+            let at = pos.saturating_add(Duration::from_micros(1));
+            k = links.iter().rposition(|l| l.start <= at).unwrap_or(0);
             base = links[k].start;
             pos = pos.saturating_sub(base);
-            if k != self.link {
-                let (mut reader, setup) = self.open_link(k)?;
-                let seeked = seek_reader(reader.as_mut(), setup.track_id, pos)?;
-                target = Some((k, reader, setup, seeked));
-            }
         }
-        // An edited track's content starts `lead` into its media.
-        let start = self.edit.map_or(0, |w| w.start);
-        let lead = self
-            .time_base
-            .and_then(|tb| tb.calc_time(Timestamp::new(start)))
-            .and_then(|t| Duration::try_from_secs_f64(t.as_secs_f64().max(0.0)).ok())
-            .unwrap_or(Duration::ZERO);
-        let seeked = match target {
-            Some((k, reader, setup, seeked)) => {
-                self.reader = reader;
-                self.link = k;
-                self.apply_setup(setup);
-                seeked
-            }
-            None => {
-                let seeked = seek_reader(
-                    self.reader.as_mut(),
-                    self.track_id,
-                    pos.saturating_add(lead),
-                );
-                self.spent |= seeked.is_err();
-                seeked?
-            }
+        let until = if k == self.link {
+            let until = self.timing.seek(self.reader.as_mut(), self.track_id, pos);
+            self.spent |= until.is_err();
+            until?
+        } else {
+            let (mut reader, setup) = self.open_link(k)?;
+            let until = setup.timing.seek(reader.as_mut(), setup.track_id, pos)?;
+            self.reader = reader;
+            self.link = k;
+            self.apply_setup(setup);
+            until
         };
+        Ok(base.saturating_add(self.sought(until)))
+    }
+
+    /// The reader stands before `until`: drops the frames up to there. Returns its position.
+    fn sought(&mut self, until: i64) -> Duration {
         self.decoder.reset();
-        self.skip_until = Some(seeked.required_ts);
-        let reached = self
-            .time_base
-            .and_then(|tb| {
-                let ticks = seeked.required_ts.get().saturating_sub(start);
-                tb.calc_time(Timestamp::new(ticks))
-            })
-            .and_then(|t| Duration::try_from_secs_f64(t.as_secs_f64().max(0.0)).ok())
-            .unwrap_or(pos);
-        Ok(base.saturating_add(reached))
+        self.skip_until = Some(until);
+        self.skip_from_first = false;
+        self.timing.position(until)
     }
 }
 
-fn seek_reader(
-    reader: &mut dyn FormatReader,
-    track_id: u32,
-    pos: Duration,
-) -> anyhow::Result<symphonia::core::formats::SeekedTo> {
-    let time = Time::try_from_secs_f64(pos.as_secs_f64())
-        .ok_or_else(|| anyhow!("seek time out of range: {pos:?}"))?;
-    reader
-        .seek(
-            SeekMode::Accurate,
-            SeekTo::Time {
-                time,
-                track_id: Some(track_id),
-            },
-        )
-        .map_err(|e| anyhow!("seek failed: {e}"))
+/// Decoded and dropped before the target of a seek, until the codec has settled.
+const LEAD_MS: i64 = 200;
+const OPUS_LEAD_MS: i64 = 400;
+/// An MPEG audio frame at a low rate can take its bits from many frames back.
+const MP3_LOW_LEAD_MS: i64 = 2500;
+
+fn make_decoder(params: &AudioCodecParameters) -> anyhow::Result<Box<dyn AudioDecoder>> {
+    let mut params = params.clone();
+    if params.codec == CODEC_ID_OPUS {
+        // The adapter would cut the pre-skip from the first packet only; `Timing` places it.
+        params.extra_data = None;
+    }
+    codecs()
+        .make_audio_decoder(&params, &AudioDecoderOptions::default())
+        .map_err(|e| anyhow!("unsupported codec: {e}"))
+}
+
+fn ticks_in(clock: TimeBase, ms: i64) -> i64 {
+    ms * i64::from(clock.denom.get()) / i64::from(clock.numer.get()) / 1000
+}
+
+/// Places the packets of a track in time.
+#[derive(Debug, Clone, Copy)]
+struct Timing {
+    /// The unit of all ticks here: the track's, 1/48000 for Opus in mkv.
+    clock: Option<TimeBase>,
+    /// The tick of position 0.
+    origin: i64,
+    /// Where the reader's packets begin.
+    first: i64,
+    /// Decoded and dropped before the target of a seek.
+    lead: i64,
+    /// Opus: the frames before the content, from `OpusHead`.
+    pre_skip: i64,
+    /// Opus in mkv: the unit of the packet times, too coarse to count frames.
+    coarse: Option<TimeBase>,
+}
+
+impl Timing {
+    fn new(reader: &dyn FormatReader, track: &Track, params: &AudioCodecParameters) -> Self {
+        let codec = params.codec;
+        let opus = codec == CODEC_ID_OPUS;
+        let mpeg = [CODEC_ID_MP1, CODEC_ID_MP2, CODEC_ID_MP3].contains(&codec);
+        let mkv = reader.format_info().format == FORMAT_ID_MKV;
+        let coarse = track.time_base.filter(|_| opus && mkv);
+        let clock = match coarse {
+            Some(_) => TimeBase::try_from_recip(48000),
+            None => track.time_base,
+        };
+        // "OpusHead", version, channels, then the pre-skip. symphonia's mp4 reader (0.6.1) puts
+        // the magic before the `dOps` box, whose numbers are big-endian.
+        let mp4 = reader.format_info().format == FORMAT_ID_ISOMP4;
+        let pre_skip = match params.extra_data.as_deref() {
+            Some(head) if opus && head.starts_with(b"OpusHead") => {
+                head.get(10..12).map_or(0, |b| {
+                    let read = if mp4 {
+                        u16::from_be_bytes
+                    } else {
+                        u16::from_le_bytes
+                    };
+                    i64::from(read([b[0], b[1]]))
+                })
+            }
+            _ => 0,
+        };
+        let start = track.start_ts.get();
+        // An mp3's first packets come before 0, which `start_ts` leaves out.
+        let delay = if mpeg { track.delay.unwrap_or(0) } else { 0 };
+        let low_rate = params.sample_rate.is_some_and(|r| r < 32_000);
+        let lead_ms = if opus {
+            OPUS_LEAD_MS
+        } else if mpeg && low_rate {
+            MP3_LOW_LEAD_MS
+        } else if mpeg || codec == CODEC_ID_AAC {
+            LEAD_MS
+        } else {
+            0
+        };
+        Timing {
+            clock,
+            origin: if opus { start + pre_skip } else { 0 },
+            first: start - i64::from(delay),
+            // Ogg counts its length from `start_ts`: without this its last frames are out of range.
+            lead: clock.map_or(0, |c| ticks_in(c, lead_ms)) + (-start).max(0),
+            pre_skip,
+            coarse,
+        }
+    }
+
+    /// `skip_until` of a decode from the start.
+    fn start_skip(&self) -> Option<i64> {
+        (self.pre_skip > 0).then_some(self.origin)
+    }
+
+    /// mkv: the pre-skip in the reader's unit, which it has taken off each packet time.
+    fn coarse_delay(&self, tb: TimeBase) -> i64 {
+        self.pre_skip * i64::from(tb.denom.get()) / i64::from(tb.numer.get()) / 48000
+    }
+
+    /// The tick of a packet time.
+    fn ticks(&self, pts: Timestamp) -> i64 {
+        let Some(tb) = self.coarse else {
+            return pts.get();
+        };
+        // An Opus packet lasts a multiple of 2.5 ms, 120 frames.
+        let time = pts.get().saturating_add(self.coarse_delay(tb));
+        (ticks_to_frames(time, Some(tb), 48000) + 60).div_euclid(120) * 120
+    }
+
+    /// The packet time of a tick.
+    fn reader_tick(&self, tick: i64) -> i64 {
+        let Some(tb) = self.coarse else { return tick };
+        tick * i64::from(tb.denom.get()) / i64::from(tb.numer.get()) / 48000 - self.coarse_delay(tb)
+    }
+
+    /// The tick of position `pos`, rounded to nearest.
+    fn target(&self, pos: Duration) -> anyhow::Result<i64> {
+        let tick = self.clock.and_then(|tb| {
+            let d = u128::from(tb.numer.get()) * 1_000_000_000;
+            let n = pos.as_nanos().checked_mul(u128::from(tb.denom.get()))?;
+            i64::try_from((n + d / 2) / d)
+                .ok()?
+                .checked_add(self.origin)
+        });
+        tick.ok_or_else(|| anyhow!("seek time out of range: {pos:?}"))
+    }
+
+    fn position(&self, tick: i64) -> Duration {
+        let ticks = Timestamp::new(tick.saturating_sub(self.origin));
+        self.clock
+            .and_then(|tb| tb.calc_time(ticks))
+            .and_then(|t| Duration::try_from_secs_f64(t.as_secs_f64().max(0.0)).ok())
+            .unwrap_or_default()
+    }
+
+    /// Sends `reader` one lead before `pos`; returns the tick of `pos`.
+    fn seek(
+        &self,
+        reader: &mut dyn FormatReader,
+        track_id: u32,
+        pos: Duration,
+    ) -> anyhow::Result<i64> {
+        let target = self.target(pos)?;
+        let from = (target - self.lead).max(self.first).min(target);
+        let to = SeekTo::Timestamp {
+            ts: Timestamp::new(self.reader_tick(from)),
+            track_id,
+        };
+        reader
+            .seek(SeekMode::Accurate, to)
+            .map_err(|e| anyhow!("seek failed: {e}"))?;
+        Ok(target)
+    }
 }
 
 /// Codec and stream parameters of a reader's default audio track.
 struct TrackSetup {
     decoder: Box<dyn AudioDecoder>,
     track_id: u32,
-    time_base: Option<TimeBase>,
+    timing: Timing,
     rate: Option<u32>,
     channels: Option<usize>,
 }
@@ -688,13 +825,10 @@ impl TrackSetup {
         let Some(params) = track.codec_params.as_ref().and_then(|p| p.audio()) else {
             return Ok(None);
         };
-        let decoder = codecs()
-            .make_audio_decoder(params, &AudioDecoderOptions::default())
-            .map_err(|e| anyhow!("unsupported codec: {e}"))?;
         Ok(Some(Self {
-            decoder,
+            decoder: make_decoder(params)?,
             track_id: track.id,
-            time_base: track.time_base,
+            timing: Timing::new(reader, track, params),
             rate: params.sample_rate,
             channels: params.channels.as_ref().map(|c| c.count()),
         }))
@@ -1806,5 +1940,224 @@ mod tests {
         });
         assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok((true, false)));
         std::fs::remove_file(&p).unwrap();
+    }
+
+    /// A straight decode: its frames, and each rate with the first frame that has it.
+    fn straight(p: &Path) -> (Vec<f32>, Vec<(usize, u32)>) {
+        let mut d = Decoder::open(p).unwrap();
+        let (mut out, mut rates) = (Vec::new(), Vec::<(usize, u32)>::new());
+        let mut from = 0;
+        while d.next_frames(&mut out).unwrap() {
+            if rates.last().is_none_or(|r| r.1 != d.info.sample_rate) {
+                rates.push((from, d.info.sample_rate));
+            }
+            from = out.len() / 2;
+        }
+        (out, rates)
+    }
+
+    /// Seeks all over the file at `p` and compares the returned position and 1 s of frames with a
+    /// straight decode.
+    fn check_seeks(p: &Path, tolerance: f32) {
+        let (all, rates) = straight(p);
+        let total = all.len() / 2;
+        // The time in the file and the rate at a frame.
+        let time = |frame: usize| {
+            let (mut t, mut last) = (0.0, rates[0]);
+            for &r in rates.iter().take_while(|r| r.0 <= frame) {
+                t += (r.0 - last.0) as f64 / f64::from(last.1);
+                last = r;
+            }
+            (t + (frame - last.0) as f64 / f64::from(last.1), last.1)
+        };
+        let mut frames: Vec<usize> = [0, 480, 2400, 4800, 9100, 10_000].to_vec();
+        let mut x = 99u64;
+        for _ in 0..20 {
+            x = x
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            frames.push((x >> 33) as usize % total);
+        }
+        frames.extend([24_000, 14_000, 4800, 480].map(|back| total - back));
+        frames.extend(
+            rates
+                .iter()
+                .flat_map(|r| [r.0, r.0 + 100, r.0.saturating_sub(100)]),
+        );
+        let mut bad = Vec::new();
+        let mut check = |d: &mut Decoder, frame: usize, how: &str| {
+            let (at, rate) = time(frame);
+            let reached = match d.seek(Duration::from_secs_f64(at)) {
+                Ok(r) => r.as_secs_f64(),
+                Err(e) => return bad.push(format!("{how}{at:.4}: {e:#}")),
+            };
+            // The comparison starts at the frame of the returned time, at most one off.
+            let first = (0..3)
+                .map(|o| (frame + o).saturating_sub(1))
+                .min_by(|a, b| {
+                    let off = |f: &usize| (time(*f).0 - reached).abs();
+                    off(a).total_cmp(&off(b))
+                })
+                .unwrap();
+            let off = (time(first).0 - reached).abs() * f64::from(rate);
+            let rest = &all[first * 2..];
+            let want = rest.len().min(rate as usize * 2);
+            let mut got = Vec::new();
+            // To one frame past `want`, so that a frame past the end shows.
+            while got.len() < want + 2 && d.next_frames(&mut got).unwrap() {}
+            let most = got
+                .iter()
+                .zip(rest)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0, f32::max);
+            if off > 0.01 || most > tolerance || got.len() > rest.len() || got.len() < want {
+                bad.push(format!(
+                    "{how}{at:.4}: {reached:.4}, {} of {want}, difference {most}",
+                    got.len()
+                ));
+            }
+        };
+        let mut d = Decoder::open(p).unwrap();
+        for &f in &frames {
+            check(&mut d, f, "");
+        }
+        for f in [0, total / 2, total - 14_000] {
+            let mut rest = Vec::new();
+            while d.next_frames(&mut rest).unwrap() {}
+            check(&mut d, f, "after the end, ");
+        }
+        assert!(bad.is_empty(), "{}: {bad:#?}", p.display());
+    }
+
+    /// Stereo noise at `rate`, put through `filter` and encoded with `args`.
+    fn noise(
+        secs: &str,
+        rate: u32,
+        seed: u32,
+        filter: &str,
+        args: &[&str],
+        name: &str,
+    ) -> Option<PathBuf> {
+        let channel = |seed: u32| format!("anoisesrc=d={secs}:r={rate}:a=0.4:seed={seed}");
+        let src = format!(
+            "{}[l];{}[r];[l][r]amerge{filter}",
+            channel(seed),
+            channel(seed + 1)
+        );
+        let args = [&["-f", "lavfi", "-i", &src], args].concat();
+        fixtures::ffmpeg_fixture(&args, name)
+    }
+
+    const PAUSES: &str = ",volume=0:enable='gt(mod(t,2),1)'";
+    const OPUS: f32 = 0.0005;
+    const AAC: [&str; 4] = ["-c:a", "aac", "-aac_pns", "0"];
+    const LIBOPUS: [&str; 2] = ["-c:a", "libopus"];
+
+    /// `check_seeks` on 6 s of noise.
+    fn check_noise(rate: u32, filter: &str, args: &[&str], name: &str, tolerance: f32) {
+        if let Some(p) = noise("6", rate, 1, filter, args, name) {
+            check_seeks(&p, tolerance);
+        }
+    }
+
+    /// Two links of 4 s, at `rates`.
+    fn check_chain(codec: &str, rates: [u32; 2], ext: &str, tolerance: f32) {
+        let [a, b] = [0, 1].map(|i| {
+            let args = ["-c:a", codec];
+            noise(
+                "4",
+                rates[i],
+                7 + i as u32 * 2,
+                "",
+                &args,
+                &format!("c{i}.{ext}"),
+            )
+        });
+        let (Some(a), Some(b)) = (a, b) else { return };
+        let bytes = [std::fs::read(&a).unwrap(), std::fs::read(b).unwrap()].concat();
+        std::fs::write(&a, bytes).unwrap();
+        check_seeks(&a, tolerance);
+    }
+
+    #[test]
+    fn key_check_seek_mp3_variable() {
+        check_noise(44100, PAUSES, &["-q:a", "2"], "kv.mp3", 0.0);
+    }
+
+    #[test]
+    fn key_check_seek_m4a() {
+        check_noise(44100, "", &AAC, "k.m4a", 0.0);
+    }
+
+    #[test]
+    fn key_check_seek_m4a_edited() {
+        let Some(p) = noise("6", 44100, 1, "", &AAC, "e.m4a") else {
+            return;
+        };
+        // The edit starts 45000 frames into the media and lasts two thirds as long.
+        let mut bytes = std::fs::read(&p).unwrap();
+        let at = bytes.windows(4).rposition(|w| w == b"elst").unwrap() + 4;
+        let old = u32::from_be_bytes(bytes[at + 8..at + 12].try_into().unwrap());
+        bytes[at + 8..at + 12].copy_from_slice(&(old / 3 * 2).to_be_bytes());
+        bytes[at + 12..at + 16].copy_from_slice(&45_000u32.to_be_bytes());
+        std::fs::write(&p, bytes).unwrap();
+        check_seeks(&p, 0.0);
+    }
+
+    #[test]
+    fn key_check_seek_opus() {
+        check_noise(48000, "", &LIBOPUS, "k.opus", OPUS);
+    }
+
+    /// Packets shorter than the pre-skip.
+    #[test]
+    fn key_check_seek_opus_short() {
+        let args = ["-c:a", "libopus", "-frame_duration", "2.5"];
+        check_noise(48000, "", &args, "k25.opus", OPUS);
+    }
+
+    #[test]
+    fn key_check_seek_mp4_opus() {
+        check_noise(48000, "", &LIBOPUS, "ko.mp4", OPUS);
+    }
+
+    /// The `dOps` box of an mp4 is big-endian. With and without an edit list, position 0 is the
+    /// same sample as in Ogg.
+    #[test]
+    fn mp4_opus_starts_after_its_pre_skip() {
+        let flags = "+frag_keyframe+empty_moov";
+        let fragmented = ["-c:a", "libopus", "-movflags", flags];
+        let ogg = noise("1", 48000, 1, "", &LIBOPUS, "same.opus");
+        let mp4 = noise("1", 48000, 1, "", &LIBOPUS, "same.mp4");
+        let frag = noise("1", 48000, 1, "", &fragmented, "frag.mp4");
+        let (Some(ogg), Some(mp4), Some(frag)) = (ogg, mp4, frag) else {
+            return;
+        };
+        let want = straight(&ogg).0;
+        assert!(straight(&mp4).0 == want);
+        // Without an edit list the padding of the last packet stays.
+        assert!(straight(&frag).0.starts_with(&want));
+    }
+
+    #[test]
+    fn key_check_seek_chained_vorbis() {
+        check_chain("libvorbis", [44100, 32000], "ogg", 0.0);
+    }
+
+    #[test]
+    fn key_check_seek_chained_opus() {
+        check_chain("libopus", [48000, 48000], "opus", OPUS);
+    }
+
+    /// A video file can start its audio after 0: the pre-skip still goes from its first packet.
+    #[test]
+    fn mkv_opus_that_starts_late_drops_its_pre_skip() {
+        let late = ["-c:a", "libopus", "-output_ts_offset", "0.1"];
+        let on_time = noise("1", 48000, 1, "", &LIBOPUS, "on-time.mkv");
+        let late = noise("1", 48000, 1, "", &late, "late.mkv");
+        let (Some(on_time), Some(late)) = (on_time, late) else {
+            return;
+        };
+        assert!(straight(&late).0 == straight(&on_time).0);
     }
 }
