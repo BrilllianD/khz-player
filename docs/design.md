@@ -121,7 +121,7 @@ src/
 | `download` | job; yt-dlp child in its own process group, two pipe reader threads | `DownloadEvent` via `job::Sink` |
 | `library-upsert` | job; upserts downloaded tracks into the DB and reloads the library | `Upserted` |
 | `tool-probe` | one job per tool; asks `yt-dlp` and `ffmpeg` for their version, 5 s limit, and mpv through libmpv, no limit; the two programs are killed on exit | `Probed` |
-| `khz-probe` | job, one per path; checks whether a file has video (`tags::has_video`); a request waits only for the probe of its own path; after the deadline that path plays as audio and the thread is left waiting; at most 5 are unanswered in all, those of files no longer wanted included | `Probed` |
+| `khz-probe` | job, one per path; checks whether a file has video (`tags::has_video`); a request waits only for the probe of its own path, or for a free place when 5 are unanswered; after the deadline that path plays as audio and the thread is left waiting; at most 5 are unanswered in all, those of files no longer wanted included | `Probed` |
 | `cover` | cover lookup for the started track | result channel + repaint |
 | `cover-decode` | decodes the cover image | result channel + repaint |
 | `file-dialog` | portal file and folder pickers (`rfd`) | `Picked` |

@@ -1719,23 +1719,9 @@ mod tests {
         }
         assert_eq!(probed_paths(&app), [hung.clone(), local.clone()], "{row}");
 
-        let requests = |got: Vec<Command>| -> Vec<Command> {
-            got.into_iter()
-                .filter(|c| !matches!(c, Command::PrefetchNext(_)))
-                .collect()
-        };
         if local_answers {
             poll_probes_until_cached(&mut app, &local);
-            let got = requests(sent(&ports));
-            match &got[..] {
-                [
-                    Command::Load {
-                        path, play: true, ..
-                    },
-                ] if !resume => assert_eq!(*path, local, "{row}"),
-                [Command::Resume { path, .. }] if resume => assert_eq!(*path, local, "{row}"),
-                _ => panic!("{row}: {got:?}"),
-            }
+            assert_one_start(&requests(&ports), resume, "local.flac");
             assert_eq!(probed_paths(&app), std::slice::from_ref(&hung), "{row}");
             assert!(app.hung.is_empty(), "{row}");
         }
@@ -2266,10 +2252,13 @@ mod tests {
 
     /// Picks `h0.mkv` to `h19.mkv`, none of which answers.
     fn pick_twenty_hung(app: &mut App, ports: &crate::app::TestPorts) {
+        let before = unanswered(app).len();
         for i in 0..20 {
             load(app, &format!("h{i}.mkv"));
             app.handle_probe_events();
             check_probes(app, &format!("pick h{i}"));
+            let want = MAX_PROBES.min(before + i + 1);
+            assert_eq!(unanswered(app).len(), want, "h{i}");
             let got = requests(ports);
             assert!(got.is_empty(), "h{i}: {got:?}");
         }
@@ -2375,10 +2364,12 @@ mod tests {
         let others = (0..20).map(|i| format!("n{i}.mkv"));
         for name in others.chain(["local.flac".into()]) {
             load(&mut app, &name);
+            assert_one_start(&requests(&ports), false, &name);
             app.handle_probe_events();
             check_probes(&app, &name);
             assert_eq!(unanswered(&app), probe_paths(&hung), "{name}");
-            assert_one_start(&requests(&ports), false, &name);
+            let got = requests(&ports);
+            assert!(got.is_empty(), "{name}: {got:?}");
         }
     }
 
