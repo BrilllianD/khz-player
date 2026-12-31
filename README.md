@@ -292,7 +292,7 @@ AIFF become FLAC, which can hold the cover and the tags).
   Cancel and the yt-dlp and ffmpeg versions. The newest download is on top. "Clear" removes the
   finished, failed and cancelled ones from the list; their files stay.
 - A failed download says why in a message at the bottom of the window; its "Details" opens that
-  list at this download, where the whole text and Retry are.
+  list at this download, where the whole text and Retry are, unless it was cleared.
 - Destination: `[download] folder`, else `<first library folder>/Downloads`, else
   `~/Music/Downloads`. A file inside a library folder goes into the library; every file is
   appended to the playlist that was open when the download was requested, never started (to the

@@ -4642,7 +4642,7 @@ mod tests {
         let (mut app, _ports, ctx, size) = ten_failures(1.0, "ui-details-retry");
         app.open_jobs();
         settle(&mut app, &ctx, size, Vec::new(), 20);
-        wheel_down(&mut app, &ctx, size);
+        // The list stands at its top, so the oldest row is out of view until the click.
         app.retry_download(1);
         app.fail_download(&"word ".repeat(40));
         settle(&mut app, &ctx, size, Vec::new(), 20);

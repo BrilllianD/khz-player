@@ -69,7 +69,7 @@ pub(super) struct DownloadQueue {
     waiting: VecDeque<Queued>,
     running: Option<u64>,
     next_id: u64,
-    /// Every request ever pushed, by row id, so a failed row can be retried unchanged.
+    /// The request of every row in the list, by row id, so a failed row can be retried unchanged.
     requests: HashMap<u64, Request>,
     /// The playlist each row's files go to, by row id; kept for retries.
     targets: HashMap<u64, AddTarget>,
