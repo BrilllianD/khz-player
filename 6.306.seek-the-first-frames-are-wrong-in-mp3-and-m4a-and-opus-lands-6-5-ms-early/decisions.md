@@ -14,3 +14,11 @@ why: the adapter cuts it from the first packet after open only, so seeks land 31
 evidence: measured: Ogg, MP4, WebM and chained Opus with 2.5 to 60 ms packets equal a straight decode within 0.0005
 result: open
 
+## 2026-12-31T03:33:34Z — claude
+
+phase: -
+decision: Lead before a seek target: 0.2 s, but 0.4 s for Opus and 2.5 s for MP3 below 32 kHz
+why: 0.2 s leaves wrong sound after a seek in 8 of 10 Opus and 36 of 48 low-rate MP3 test files; the user's aim was exact sound within 10 ms. Decided by the agent, to be named in the final report
+evidence: measured: designer's table in slice-5.md, medians 0.1 to 4.6 ms on one-hour files
+result: keep
+
