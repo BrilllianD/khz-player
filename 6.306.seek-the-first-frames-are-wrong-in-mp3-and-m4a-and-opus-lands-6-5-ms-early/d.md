@@ -22,3 +22,7 @@ Key check done in a841dbb, pushed: 35 rows green with ffmpeg 9.1 and 6.1.1; medi
 
 Reviews of 2e309b4..a841dbb: 4 yellow, no red. Fix wave: Opus in MP4 with a time scale other than 48000, WebM with clusters over 12 s, the length of WebM for the engine, missing tests.
 
+## 2026-12-31T04:36:47Z — claude
+
+Fix wave in 4de18d9, pushed. The long-cluster fault did not exist: symphonia's wrong times are early, never late; the new start stays because it ends the triple read past the end. Re-review is running.
+
