@@ -14,3 +14,7 @@ Task 2 done in f9ca72c, pushed: exact frames after a seek in MP3, AAC and Opus i
 
 Task 3 done in 8f8edfd, pushed: WebM and MKV with Opus seek exactly. Not exact, but no longer seconds away: FLAC and PCM in MKV up to 21 frames off, MP3 in MKV up to 1126 frames (26 ms). Next: task 4, the key check, with ffmpeg 6 and seek times.
 
+## 2026-12-31T04:22:14Z — claude
+
+Key check done in a841dbb, pushed: 35 rows green with ffmpeg 9.1 and 6.1.1; medians on one-hour files at most 4.5 ms. Review of 2e309b4..a841dbb is running.
+
