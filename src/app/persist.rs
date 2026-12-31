@@ -91,6 +91,7 @@ impl App {
     }
 
     fn remember_window(&mut self, ctx: &egui::Context, now: Instant) {
+        self.start_hold = self.start_hold.filter(|end| now < *end);
         if self.zoom_pending {
             return;
         }
@@ -109,6 +110,10 @@ impl App {
             return;
         }
         for (held, size) in self.held.iter_mut().zip([content.x, content.y]) {
+            // A tile may come after the requested size was met. `None` is an edge just dragged.
+            if self.start_hold.is_some() && held.is_some() {
+                *held = Some(size);
+            }
             if held.is_some_and(|h| (size - h).abs() > 2.0) {
                 *held = None;
             }
@@ -146,6 +151,10 @@ impl App {
             self.cfg.window.w = Some(w);
             self.cfg.window.library_shown = shown;
             self.mark_cfg();
+        }
+        // A drag has saved its own frame; the size of a tile after it is held again.
+        if self.start_hold.is_some() {
+            self.held = [Some(content.x), Some(content.y)];
         }
     }
 
@@ -1864,6 +1873,63 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A floating window of a start with `w = 880, h = 800`, and its first frames at `t0`.
+    fn started_floating(show_library: bool) -> (App, FakeWindow, egui::Context, Instant) {
+        let mut cfg = Config {
+            show_library,
+            ..Default::default()
+        };
+        cfg.window.w = Some(880.0);
+        cfg.window.h = Some(800.0);
+        let t0 = Instant::now();
+        let (mut app, _ports) = App::for_test(cfg, None);
+        let monitor = Some(egui::vec2(1920.0, 1200.0));
+        let (mut window, ctx) = FakeWindow::start(&mut app, monitor, None);
+        window.run(&mut app, &ctx, t0);
+        assert!(!app.window_settling());
+        (app, window, ctx, t0)
+    }
+
+    #[test]
+    fn a_tile_after_the_first_frame_is_not_saved() {
+        for show_library in [true, false] {
+            for at in [50, 1500] {
+                let state = format!("library {show_library}, tile at {at} ms");
+                let (mut app, mut window, ctx, t0) = started_floating(show_library);
+                let saved = saved_all(&app);
+
+                window.tiled = true;
+                window.px = egui::vec2(1920.0, 1200.0);
+                window.run(&mut app, &ctx, t0 + Duration::from_millis(at));
+                settled(&mut app, &mut window, &ctx);
+                assert_eq!(saved_all(&app), saved, "{state}");
+
+                window.px = egui::vec2(1500.0, 1000.0);
+                window.run(&mut app, &ctx, Instant::now());
+                let w = if show_library { 1080.0 } else { 1500.0 };
+                let chosen = [Some(w), Some(1000.0), None, None];
+                assert_eq!(saved_all(&app), chosen, "{state}: resize");
+            }
+        }
+    }
+
+    #[test]
+    fn a_drag_of_the_library_edge_in_the_first_2_s_is_saved() {
+        let (mut app, mut window, ctx, t0) = started_floating(true);
+        let at = |ms| t0 + Duration::from_millis(ms);
+        // The window is 1300 points wide and the library's edge is at 880.
+        drag_edge(&mut app, &mut window, &ctx, at(500), 881.0, 981.0);
+        window.run(&mut app, &ctx, at(600));
+        let dragged = [Some(981.0), Some(800.0), Some(319.0), None];
+        assert_eq!(saved_all(&app), dragged);
+
+        window.tiled = true;
+        window.px = egui::vec2(1920.0, 1200.0);
+        window.run(&mut app, &ctx, at(1500));
+        settled(&mut app, &mut window, &ctx);
+        assert_eq!(saved_all(&app), dragged, "after the tile");
     }
 
     #[test]

@@ -282,6 +282,9 @@ pub struct App {
     last_frame: Instant,
     zoom_pending: bool,
     zoom_settle: Option<Instant>,
+    /// Until then every size the window takes counts as the compositor's, even after the requested
+    /// one was reached. `None` once it is over.
+    start_hold: Option<Instant>,
     /// The wait began with a start or a zoom change: the library is pinned while it lasts.
     settle_pins: bool,
     /// The zoom changed since the start; cleared when the window has settled after it.
@@ -523,6 +526,7 @@ impl App {
             zoom_pending: false,
             // A start settles too: the size the window opens with is not the user's choice.
             zoom_settle: Some(Instant::now() + ZOOM_SETTLE),
+            start_hold: Some(Instant::now() + ZOOM_SETTLE),
             settle_pins: true,
             zoom_changed: false,
             held: [None; 2],

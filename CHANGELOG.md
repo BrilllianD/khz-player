@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- A start in a tile no longer replaces the saved size of the floating window.
 - A track picked after a file on a disk or network mount that does not answer starts at once, not
   after 5 s.
 - The Downloads list shows the newest download first.
