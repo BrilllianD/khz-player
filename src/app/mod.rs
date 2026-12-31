@@ -173,6 +173,9 @@ pub struct App {
     hung: Vec<(PathBuf, Job<transport::Probed>)>,
     /// `transport::PROBE_DEADLINE`; tests shorten it.
     probe_deadline: Duration,
+    /// Set: probes run no thread and are recorded here with the sender of their answer.
+    #[cfg(test)]
+    fake_probes: Option<Vec<(PathBuf, crossbeam_channel::Sender<transport::Probed>)>>,
     /// The load, resume or reenable waiting for its probe; a newer load or a stop replaces it.
     deferred: Option<transport::Deferred>,
     /// The gapless successor waiting for its probe.
@@ -453,6 +456,8 @@ impl App {
             probes: Vec::new(),
             hung: Vec::new(),
             probe_deadline: transport::PROBE_DEADLINE,
+            #[cfg(test)]
+            fake_probes: None,
             deferred: None,
             prefetch_wait: None,
             opening: None,

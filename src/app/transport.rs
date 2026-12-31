@@ -344,14 +344,25 @@ impl App {
             if self.probes.len() + self.hung.len() >= MAX_PROBES {
                 break;
             }
-            let p = path.clone();
             // Before the spawn: the job's own repaint request must not come first.
             self.ctx.request_repaint_after(self.probe_deadline);
-            let job = crate::job::spawn("khz-probe", self.ctx.clone(), move |sink, _| {
-                sink.send(Probed(tags::has_video(&p)));
-            });
+            let job = self.spawn_probe(&path);
             self.probes.push((path, Instant::now(), job));
         }
+    }
+
+    /// Asks on a thread of its own whether `path` has video.
+    fn spawn_probe(&mut self, path: &Path) -> Job<Probed> {
+        #[cfg(test)]
+        if let Some(fakes) = &mut self.fake_probes {
+            let (tx, job) = crate::job::fake();
+            fakes.push((path.to_path_buf(), tx));
+            return job;
+        }
+        let path = path.to_path_buf();
+        crate::job::spawn("khz-probe", self.ctx.clone(), move |sink, _| {
+            sink.send(Probed(tags::has_video(&path)));
+        })
     }
 
     /// Collects the finished probes, the expired ones in `hung` included. A lost one answers
@@ -2171,5 +2182,359 @@ mod tests {
         app.set_video_enabled(false);
         assert_successor(&sent(&ports), "u.mkv");
         assert!(app.prefetch_wait.is_none());
+    }
+
+    /// `video_app` whose probes run no thread.
+    fn fake_app() -> (App, crate::app::TestPorts) {
+        let (mut app, ports) = video_app();
+        app.fake_probes = Some(Vec::new());
+        (app, ports)
+    }
+
+    /// The paths of the probes that got no answer. Counted apart from `probes` and `hung`, so
+    /// a probe that the app forgets is still seen.
+    fn unanswered(app: &App) -> Vec<PathBuf> {
+        let fakes = app.fake_probes.as_ref().unwrap();
+        fakes.iter().map(|(p, _)| p.clone()).collect()
+    }
+
+    fn probe_paths(names: &[&str]) -> Vec<PathBuf> {
+        names.iter().map(|n| probe_path(n)).collect()
+    }
+
+    fn answer(app: &mut App, name: &str, has_video: bool) {
+        let path = probe_path(name);
+        let fakes = app.fake_probes.as_mut().unwrap();
+        let i = fakes.iter().position(|(p, _)| *p == path);
+        let (_, tx) = fakes.remove(i.unwrap_or_else(|| panic!("no probe of {name}")));
+        tx.send(Probed(has_video)).unwrap();
+        app.handle_probe_events();
+    }
+
+    /// At most `MAX_PROBES` unanswered, one per path, and the app knows each of them.
+    fn check_probes(app: &App, step: &str) {
+        let mut threads = unanswered(app);
+        threads.sort();
+        assert!(threads.len() <= MAX_PROBES, "{step}: {threads:?}");
+        assert!(
+            threads.windows(2).all(|w| w[0] != w[1]),
+            "{step}: {threads:?}"
+        );
+        let mut known = probed_paths(app);
+        known.extend(hung_paths(app));
+        known.sort();
+        assert_eq!(threads, known, "{step}");
+    }
+
+    /// Puts the start of the probe of `name` `PROBE_DEADLINE` back.
+    fn age(app: &mut App, name: &str) {
+        let path = probe_path(name);
+        let probe = app.probes.iter_mut().find(|(p, ..)| *p == path);
+        probe.unwrap_or_else(|| panic!("no probe of {name}")).1 =
+            Instant::now().checked_sub(PROBE_DEADLINE).unwrap();
+    }
+
+    /// The commands but the successor announcements.
+    fn requests(ports: &crate::app::TestPorts) -> Vec<Command> {
+        let mut got = sent(ports);
+        got.retain(|c| !matches!(c, Command::PrefetchNext(_)));
+        got
+    }
+
+    fn assert_one_start(got: &[Command], resume: bool, name: &str) {
+        let want = probe_path(name);
+        match got {
+            [
+                Command::Load {
+                    path, play: true, ..
+                },
+            ] if !resume => assert_eq!(*path, want),
+            [Command::Resume { path, .. }] if resume => assert_eq!(*path, want),
+            _ => panic!("resume {resume}, {name}: {got:?}"),
+        }
+    }
+
+    fn mpv_loads(ports: &crate::app::TestPorts) -> Vec<PathBuf> {
+        let calls = ports.video.take_calls().into_iter();
+        calls
+            .filter_map(|c| match c {
+                MpvCall::Load { path, .. } => Some(path),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Picks `h0.mkv` to `h19.mkv`, none of which answers.
+    fn pick_twenty_hung(app: &mut App, ports: &crate::app::TestPorts) {
+        for i in 0..20 {
+            load(app, &format!("h{i}.mkv"));
+            app.handle_probe_events();
+            check_probes(app, &format!("pick h{i}"));
+            let got = requests(ports);
+            assert!(got.is_empty(), "h{i}: {got:?}");
+        }
+    }
+
+    #[test]
+    fn key_check_quick_picks_on_a_dead_mount() {
+        for resume in [false, true] {
+            for silent in [true, false] {
+                quick_picks_on_a_dead_mount(resume, silent);
+            }
+        }
+    }
+
+    /// Twenty hung picks, then `local.flac`. Without `silent` one hung file answers.
+    fn quick_picks_on_a_dead_mount(resume: bool, silent: bool) {
+        let row = format!("resume {resume}, silent {silent}");
+        let first_five = probe_paths(&["h0.mkv", "h1.mkv", "h2.mkv", "h3.mkv", "h4.mkv"]);
+        let (mut app, ports) = fake_app();
+        pick_twenty_hung(&mut app, &ports);
+        assert_eq!(unanswered(&app), first_five, "{row}");
+
+        if resume {
+            let at = Duration::from_secs(7);
+            app.t_resume(probe_path("local.flac"), at, ReplayGain::default());
+        } else {
+            load(&mut app, "local.flac");
+        }
+        app.handle_probe_events();
+        check_probes(&app, "local");
+        assert_eq!(unanswered(&app), first_five, "{row}");
+        let got = sent(&ports);
+        assert!(got.is_empty(), "{row}: {got:?}");
+
+        if !silent {
+            answer(&mut app, "h1.mkv", false);
+            check_probes(&app, "h1 answers");
+            let want = probe_paths(&["h0.mkv", "h2.mkv", "h3.mkv", "h4.mkv", "local.flac"]);
+            assert_eq!(unanswered(&app), want, "{row}");
+            let got = sent(&ports);
+            assert!(got.is_empty(), "{row}: {got:?}");
+            answer(&mut app, "local.flac", false);
+            check_probes(&app, "local answers");
+            assert_one_start(&requests(&ports), resume, "local.flac");
+            return;
+        }
+
+        for name in ["h0.mkv", "h1.mkv", "h2.mkv"] {
+            age(&mut app, name);
+            app.handle_probe_events();
+            check_probes(&app, name);
+            assert_eq!(unanswered(&app), first_five, "{row}");
+            assert!(app.pick_parked(), "{row}: {name}");
+            let got = sent(&ports);
+            assert!(got.is_empty(), "{row}: {got:?}");
+        }
+        age(&mut app, "h3.mkv");
+        app.handle_probe_events();
+        check_probes(&app, "h3.mkv");
+        assert_eq!(unanswered(&app), first_five, "{row}");
+        assert_one_start(&requests(&ports), resume, "local.flac");
+
+        ports.video.take_calls();
+        for (name, has_video) in [("h0.mkv", true), ("h1.mkv", false)] {
+            answer(&mut app, name, has_video);
+            check_probes(&app, name);
+            let got = requests(&ports);
+            assert!(got.is_empty(), "{row}: {got:?}");
+            assert!(mpv_loads(&ports).is_empty(), "{row}: {name}");
+        }
+        load(&mut app, "new.flac");
+        check_probes(&app, "new");
+        assert!(unanswered(&app).contains(&probe_path("new.flac")), "{row}");
+        answer(&mut app, "new.flac", false);
+        check_probes(&app, "new answers");
+        assert_one_start(&requests(&ports), false, "new.flac");
+    }
+
+    #[test]
+    fn key_check_picks_at_the_limit_and_with_a_hung_successor() {
+        picks_at_the_limit();
+        for full in [true, false] {
+            picks_beside_a_hung_successor(full);
+        }
+    }
+
+    /// With `MAX_HUNG` probes hung, every pick is sent at once and starts no probe.
+    fn picks_at_the_limit() {
+        let (mut app, ports) = fake_app();
+        let hung = ["h0.mkv", "h1.mkv", "h2.mkv", "h3.mkv"];
+        for name in hung {
+            load(&mut app, name);
+            check_probes(&app, name);
+        }
+        for name in hung {
+            age(&mut app, name);
+        }
+        app.handle_probe_events();
+        check_probes(&app, "expired");
+        assert_eq!(app.hung.len(), MAX_HUNG);
+        assert_one_start(&requests(&ports), false, "h3.mkv");
+
+        let others = (0..20).map(|i| format!("n{i}.mkv"));
+        for name in others.chain(["local.flac".into()]) {
+            load(&mut app, &name);
+            app.handle_probe_events();
+            check_probes(&app, &name);
+            assert_eq!(unanswered(&app), probe_paths(&hung), "{name}");
+            assert_one_start(&requests(&ports), false, &name);
+        }
+    }
+
+    /// The probe of the gapless successor hangs. With `full`, twenty hung picks follow.
+    fn picks_beside_a_hung_successor(full: bool) {
+        let (mut app, ports) = prefetch_app("s.mkv");
+        app.fake_probes = Some(Vec::new());
+        app.refresh_prefetch();
+        check_probes(&app, "successor");
+        assert_eq!(unanswered(&app), probe_paths(&["s.mkv"]));
+
+        if !full {
+            load(&mut app, "local.flac");
+            check_probes(&app, "local");
+            assert_eq!(unanswered(&app), probe_paths(&["s.mkv", "local.flac"]));
+            let got = requests(&ports);
+            assert!(got.is_empty(), "{got:?}");
+            answer(&mut app, "local.flac", false);
+            check_probes(&app, "local answers");
+            assert_one_start(&requests(&ports), false, "local.flac");
+            return;
+        }
+
+        pick_twenty_hung(&mut app, &ports);
+        let five = probe_paths(&["s.mkv", "h0.mkv", "h1.mkv", "h2.mkv", "h3.mkv"]);
+        assert_eq!(unanswered(&app), five);
+        // No pick parked ahead of it: the limit holds for a successor on its own.
+        app.deferred = None;
+        app.prefetch_wait = Some(probe_path("t.mkv"));
+        app.start_probes();
+        check_probes(&app, "successor without a pick");
+        assert_eq!(unanswered(&app), five);
+
+        load(&mut app, "local.flac");
+        check_probes(&app, "local");
+        assert!(app.pick_parked());
+
+        app.prefetch_wait = Some(probe_path("t.mkv"));
+        app.start_probes();
+        check_probes(&app, "another successor");
+        assert_eq!(unanswered(&app), five);
+        let got = requests(&ports);
+        assert!(got.is_empty(), "{got:?}");
+
+        for name in ["s.mkv", "h0.mkv", "h1.mkv", "h2.mkv"] {
+            let got = requests(&ports);
+            assert!(got.is_empty(), "{name}: {got:?}");
+            age(&mut app, name);
+            app.handle_probe_events();
+            check_probes(&app, name);
+        }
+        assert_eq!(unanswered(&app), five);
+        assert_one_start(&requests(&ports), false, "local.flac");
+    }
+
+    #[test]
+    fn key_check_a_slow_video_stays_a_video() {
+        let v = probe_path("v.mkv");
+        // `v.mkv` picked, superseded by `o.flac` and, with `again`, picked once more.
+        let picked = |again: bool| {
+            let (mut app, ports) = fake_app();
+            load(&mut app, "v.mkv");
+            let started = app.probes[0].1;
+            load(&mut app, "o.flac");
+            check_probes(&app, "o");
+            if again {
+                load(&mut app, "v.mkv");
+                check_probes(&app, "v again");
+            }
+            assert_eq!(unanswered(&app), probe_paths(&["v.mkv", "o.flac"]));
+            assert_eq!(app.probes[0].0, v);
+            assert_eq!(app.probes[0].1, started, "the start was renewed");
+            assert!(app.hung.is_empty());
+            let got = sent(&ports);
+            assert!(got.is_empty(), "{got:?}");
+            (app, ports)
+        };
+
+        // Picked again and answered in time: it plays in mpv.
+        let (mut app, ports) = picked(true);
+        answer(&mut app, "v.mkv", true);
+        check_probes(&app, "v answers");
+        assert_eq!(mpv_loads(&ports), std::slice::from_ref(&v));
+        let got = sent(&ports);
+        assert!(
+            !got.iter().any(|c| matches!(c, Command::Load { .. })),
+            "{got:?}"
+        );
+        answer(&mut app, "o.flac", false);
+        check_probes(&app, "o answers");
+        let got = sent(&ports);
+        assert!(
+            !got.iter().any(|c| matches!(c, Command::Load { .. })),
+            "{got:?}"
+        );
+        assert!(mpv_loads(&ports).is_empty());
+
+        // Answered while superseded: cached, and nothing starts.
+        let (mut app, ports) = picked(false);
+        answer(&mut app, "v.mkv", true);
+        check_probes(&app, "v answers superseded");
+        assert_eq!(app.video_probe.get(&v), Some(&true));
+        let got = sent(&ports);
+        assert!(got.is_empty(), "{got:?}");
+        assert!(mpv_loads(&ports).is_empty());
+        answer(&mut app, "o.flac", false);
+        assert_one_start(&requests(&ports), false, "o.flac");
+        assert!(mpv_loads(&ports).is_empty());
+        load(&mut app, "v.mkv");
+        check_probes(&app, "v cached");
+        assert!(unanswered(&app).is_empty());
+        assert_eq!(mpv_loads(&ports), std::slice::from_ref(&v));
+
+        // No answer by the deadline of its first start: it plays as audio.
+        let (mut app, ports) = picked(true);
+        age(&mut app, "v.mkv");
+        app.handle_probe_events();
+        check_probes(&app, "v expires");
+        assert_one_start(&requests(&ports), false, "v.mkv");
+        assert!(mpv_loads(&ports).is_empty());
+    }
+
+    /// The threads of real probes, blocked in `open` as on a hung mount, hold no pick back.
+    #[cfg(unix)]
+    #[test]
+    fn key_check_a_blocked_open_does_not_hold_a_pick() {
+        let dir = crate::config::test_dir("hung-pick-fifo");
+        let pipes: Vec<_> = (0..3).map(|i| dir.join(format!("p{i}.mkv"))).collect();
+        let made = std::process::Command::new("mkfifo")
+            .args(&pipes)
+            .status()
+            .is_ok_and(|s| s.success());
+        if !made {
+            return;
+        }
+        let (mut app, ports) = video_app();
+        for pipe in &pipes {
+            load(&mut app, pipe.to_str().unwrap());
+        }
+        load(&mut app, "local.flac");
+        poll_probes_until_cached(&mut app, &probe_path("local.flac"));
+        assert_one_load(&sent(&ports), "local.flac");
+        assert_eq!(probed_paths(&app), pipes);
+
+        for pipe in &pipes {
+            poll_until_cached(&mut app, pipe, || {
+                drop(
+                    std::fs::OpenOptions::new()
+                        .read(true)
+                        .write(true)
+                        .open(pipe)
+                        .unwrap(),
+                );
+            });
+        }
+        assert!(app.probes.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
