@@ -323,8 +323,8 @@ impl TagDialog {
 
     fn fields_ui(&mut self, ui: &mut Ui, theme: &Theme) {
         ui.label(RichText::new(files(self.paths.len())).color(theme.text_dim));
-        for i in 0..NAMES.len() {
-            let label = format!("Change {}", NAMES[i]);
+        for (i, name) in NAMES.iter().enumerate() {
+            let label = format!("Change {name}");
             let tick = ui.checkbox(&mut self.fields[i].change, label);
             // Unticked after the read: nothing else fills the field then.
             if tick.changed() && self.read.is_none() && self.read_done == self.paths.len() {
