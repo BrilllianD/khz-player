@@ -1,13 +1,14 @@
-status: doing
+status: done
 tags:
 - user-request
 - needs-agent
 - feature
 assignee: claude
 created: 2026-12-30T20:12:21Z
-updated: 2026-12-31T00:35:58Z
+updated: 2026-12-31T00:39:26Z
 attachments: []
 links: []
 related:
 - '318'
 type: feature
+closed: 2026-12-31T00:39:26Z
