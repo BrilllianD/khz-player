@@ -518,7 +518,9 @@ the cover, title, artist, time, seek, transport and volume. While it is open: `Z
 previous, `X` play (restarts a playing track; one of unknown length keeps playing, because it
 cannot be rewound over MPRIS), `C` pause/resume, `V` stop, `B` next, `Space` play/pause,
 `←`/`→` seek 5 s, `↑`/`↓` volume, `[`/`]` slower/faster, `Escape` close. The speed keys
-change khz-player's MPRIS `Rate`, which it publishes from 0.6.0 on.
+change khz-player's MPRIS `Rate`, which it publishes from 0.6.0 on. On a layout without Latin
+letters, such as Russian, the keys work by their place on a US keyboard; on other Latin layouts by
+their letter.
 
 ## Logging
 

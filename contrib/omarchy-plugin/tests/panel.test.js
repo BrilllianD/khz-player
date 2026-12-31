@@ -66,9 +66,27 @@ test("the key handler accepts every key the table handles", () => {
   assert.notEqual(markerIndex, -1, "Panel.qml has no key handler")
   const handler = objectBlock(panel, panel.indexOf("{", markerIndex))
   assert.notEqual(handler, null, "unclosed key handler")
-  assert.match(handler, /Model\.keyAction\(event\.key,\s*event\.modifiers\)/)
+  assert.match(handler, /Model\.keyAction\(event\.key,\s*event\.modifiers,\s*event\.nativeScanCode\)/)
   assert.equal((handler.match(/event\.accepted\s*=\s*true/g) || []).length, 1)
   assert.match(handler, /if\s*\(a\)\s*\{[^}]*root\.apply\(a\)\s*event\.accepted\s*=\s*true/)
+})
+
+test("the key handler passes the scan code of the event", () => {
+  const markerIndex = panel.indexOf("Keys.onPressed:")
+  assert.notEqual(markerIndex, -1, "Panel.qml has no key handler")
+  const block = objectBlock(panel, panel.indexOf("{", markerIndex))
+  assert.notEqual(block, null, "unclosed key handler")
+  const handle = new Function("root", "Model", "event", block.slice(1, -1))
+
+  const press = (modifiers) => {
+    const applied = []
+    const event = { key: 0x42f, modifiers, nativeScanCode: 52, isAutoRepeat: false }
+    handle({ apply: (a) => applied.push(a) }, Model, event)
+    return { applied, accepted: event.accepted === true }
+  }
+
+  assert.deepEqual(press(0), { applied: [{ action: "previous" }], accepted: true })
+  assert.deepEqual(press(Model.Mod.Control), { applied: [], accepted: false })
 })
 
 // A fake player that sends what Quickshell's MprisPlayer sends: play() and

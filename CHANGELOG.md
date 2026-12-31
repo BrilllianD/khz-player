@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- The keys of the Omarchy panel work with a non-English keyboard layout, such as Russian.
 - Downloads from Mail.ru Music work: songs, search, playlists, albums and artists of
   `my.mail.ru/music`.
 - Bilibili addresses with a language, such as `bilibili.com/en/video/...`, are downloaded.

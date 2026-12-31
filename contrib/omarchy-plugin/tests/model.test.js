@@ -126,6 +126,66 @@ test("keyAction rejects Ctrl, Alt and Meta", () => {
   assert.equal(Model.keyAction(Model.Key.Space, Model.Mod.Meta), null)
 })
 
+test("keyAction acts by place for the seven ru keys", () => {
+  const table = [
+    [0x42f, 52, { action: "previous" }],
+    [0x427, 53, { action: "play" }],
+    [0x421, 54, { action: "pauseToggle" }],
+    [0x41c, 55, { action: "stop" }],
+    [0x418, 56, { action: "next" }],
+    [0x425, 34, { action: "rate", value: -1 }],
+    [0x42a, 35, { action: "rate", value: 1 }]
+  ]
+  for (const [key, scan, expected] of table) {
+    assert.deepEqual(Model.keyAction(key, 0, scan), expected, `ru key 0x${key.toString(16)} at ${scan}`)
+  }
+})
+
+test("keyAction keeps the letters of de and fr layouts", () => {
+  const table = [
+    ["de Y", 0x59, 52, null],
+    ["de Z", 0x5a, 29, { action: "previous" }],
+    ["de Ü", 0xdc, 34, { action: "rate", value: -1 }],
+    ["fr W", 0x57, 52, null],
+    ["fr Z", 0x5a, 25, { action: "previous" }],
+    ["fr $", 0x24, 35, null]
+  ]
+  for (const [name, key, scan, expected] of table) {
+    assert.deepEqual(Model.keyAction(key, 0, scan), expected, name)
+  }
+})
+
+test("keyAction acts by place for a key without a value", () => {
+  assert.deepEqual(Model.keyAction(0, 0, 52), { action: "previous" })
+  assert.deepEqual(Model.keyAction(Model.Key.Unknown, 0, 53), { action: "play" })
+})
+
+test("keyAction needs a known scan code for a non-Latin key", () => {
+  for (const scan of [0, undefined, 29]) {
+    assert.equal(Model.keyAction(0x42f, 0, scan), null, `scan ${scan}`)
+  }
+})
+
+test("keyAction ignores a dead key at a known place", () => {
+  assert.equal(Model.keyAction(0x01001252, 0, 34), null)
+})
+
+test("keyAction tolerates Shift on a non-Latin layout", () => {
+  assert.deepEqual(Model.keyAction(0x42f, 0x02000000, 52), { action: "previous" })
+})
+
+test("keyAction rejects Ctrl, Alt and Meta on a non-Latin layout", () => {
+  for (const mod of [Model.Mod.Control, Model.Mod.Alt, Model.Mod.Meta]) {
+    assert.equal(Model.keyAction(0x41c, mod, 55), null, `modifier 0x${mod.toString(16)}`)
+  }
+})
+
+test("keyAction keeps no state between layouts", () => {
+  assert.deepEqual(Model.keyAction(0x42f, 0, 52), { action: "previous" })
+  assert.equal(Model.keyAction(0x59, 0, 52), null)
+  assert.deepEqual(Model.keyAction(0x42f, 0, 52), { action: "previous" })
+})
+
 test("keyAction ignores keys outside the table", () => {
   assert.equal(Model.keyAction(0x41, 0), null) // A
 })

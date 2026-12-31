@@ -93,7 +93,7 @@ Panel {
       focus: true
       Keys.priority: Keys.BeforeItem
       Keys.onPressed: function(event) {
-        var a = Model.keyAction(event.key, event.modifiers)
+        var a = Model.keyAction(event.key, event.modifiers, event.nativeScanCode)
         if (a) {
           root.apply(a)
           event.accepted = true

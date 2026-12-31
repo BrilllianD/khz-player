@@ -6,6 +6,7 @@ var IDENTITY = "khz-player"
 // Qt::Key values for the panel's key table.
 var Key = {
   Escape: 0x01000000,
+  Unknown: 0x01ffffff,
   Space: 0x20,
   Left: 0x01000012,
   Up: 0x01000013,
@@ -18,6 +19,18 @@ var Key = {
   Z: 0x5a,
   BracketLeft: 0x5b,
   BracketRight: 0x5d
+}
+
+// X11 key codes (evdev plus 8) of the letter and bracket keys of a US keyboard,
+// for layouts that type no Latin character there.
+var ScanKey = {
+  52: Key.Z,
+  53: Key.X,
+  54: Key.C,
+  55: Key.V,
+  56: Key.B,
+  34: Key.BracketLeft,
+  35: Key.BracketRight
 }
 
 // Qt modifier flags.
@@ -54,11 +67,15 @@ function pickPlayer(players) {
 
 // {action, value} for a panel key press, or null. Ctrl, Alt and Meta reject so
 // khz-player's own Ctrl/Alt bindings never fire from the panel; Shift is
-// tolerated because some layouts need it for the bracket keys.
-function keyAction(key, modifiers) {
+// tolerated because some layouts need it for the bracket keys. Latin layouts act
+// by letter, others by place: a key with no value, or one from 0x80 to 0x10ffff,
+// counts as the US key with its scan code.
+function keyAction(key, modifiers, scanCode) {
   var m = Number(modifiers) || 0
   if (m & (Mod.Control | Mod.Alt | Mod.Meta)) return null
-  switch (Number(key)) {
+  var k = Number(key)
+  if (k === 0 || k === Key.Unknown || (k >= 0x80 && k <= 0x10ffff)) k = ScanKey[scanCode]
+  switch (k) {
     case Key.Z: return { action: "previous" }
     case Key.X: return { action: "play" }
     case Key.C: return { action: "pauseToggle" }
@@ -166,6 +183,7 @@ function clampPosition(seconds, length) {
 if (typeof module !== "undefined") module.exports = {
   IDENTITY: IDENTITY,
   Key: Key,
+  ScanKey: ScanKey,
   Mod: Mod,
   isProxyPlayer: isProxyPlayer,
   pickPlayer: pickPlayer,
