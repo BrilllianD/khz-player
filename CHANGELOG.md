@@ -2,13 +2,16 @@
 
 ## Unreleased
 
+## 0.9.1 — 2026-12-31
+
 - Seeking back in the last seconds of an M4A that is the last track works; playback stopped with
   an error.
 - After a seek, MP3, M4A and Opus play the right sound from the first moment, and an Opus file
   no longer lands 6.5 ms early.
 - Opus in MP4 files no longer loses its first 13.5 ms.
-- Seeking in WebM and MKV files with Opus works; it failed or landed seconds away. A WebM or
-  MKV file deleted while it plays can no longer seek; it plays on.
+- Seeking works in WebM files with Opus, and in MKV videos with Opus that play without a video
+  window; it failed or landed seconds away. A WebM or MKV file deleted while it plays can no
+  longer seek; it plays on.
 - The playlist, the library and the questions before a playlist is deleted or cleared say
   "1 track", not "1 tracks".
 - An empty path from the folder dialog is no longer added as a music folder; one that is already
@@ -16,8 +19,7 @@
 - A start in a tile no longer replaces the saved size of the floating window.
 - A track picked after a file on a disk or network mount that does not answer starts at once, not
   after 5 s.
-- The Downloads list shows the newest download first, and opens at the top
-  after a new download.
+- The Downloads list shows the newest download first, and opens at the top after a new download.
 - A download of several files that fails for some of them says how many were saved.
 - "Clear" in Downloads removes the finished, failed and cancelled downloads from the list. Files
   stay on disk, and waiting or running downloads go on.
