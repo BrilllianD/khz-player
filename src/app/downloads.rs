@@ -2241,4 +2241,159 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn key_check_clear_keeps_the_queue() {
+        // The starts after the running one, as id and request, and the files of each list.
+        let run = |clear: bool, undo: bool| {
+            let dir = crate::config::test_dir(&format!("dl-key-queue-{clear}-{undo}"));
+            let file = |id: u64| dir.join(format!("{id}.opus"));
+            let mut app = app_abc(&dir, 0);
+            for (list, n) in [(0, 1), (0, 2), (0, 3), (1, 4), (1, 5), (2, 6)] {
+                app.active = list;
+                app.start_download(&format!("https://e/{n}"), false);
+            }
+            app.cancel_download(3);
+            send(&mut app, 0, file_event(&file(1)));
+            send(&mut app, 0, done());
+            send(&mut app, 1, DownloadEvent::Failed("x".into()));
+            if clear {
+                app.clear_downloads();
+                let rows: Vec<u64> = app.downloads().iter().map(|r| r.id).collect();
+                assert_eq!(rows, [4, 5, 6]);
+                let mut ids: Vec<u64> = app.dl.queue.requests.keys().copied().collect();
+                ids.sort_unstable();
+                assert_eq!(ids, [4, 5, 6]);
+                let mut ids: Vec<u64> = app.dl.queue.targets.keys().copied().collect();
+                ids.sort_unstable();
+                assert_eq!(ids, [4, 5, 6]);
+            }
+            app.active = 1;
+            app.start_download("https://e/7", false);
+            app.cancel_download(5);
+            app.retry_download(5);
+            app.delete_playlist(0);
+            if undo {
+                app.undo_removal();
+            }
+
+            // The third start is the one that runs since before the clear.
+            let mut starts = Vec::new();
+            let mut k = 2;
+            while k < app.dl.started.len() {
+                let id = app.dl.started[k].id;
+                let mut req = app.dl.started[k].req.clone();
+                req.dest = req.dest.strip_prefix(&dir).unwrap().to_path_buf();
+                starts.push((id, req));
+                send(&mut app, k, file_event(&file(id)));
+                send(&mut app, k, done());
+                k += 1;
+            }
+            let lists: Vec<(String, Vec<PathBuf>)> = app
+                .playlists
+                .iter()
+                .map(|p| {
+                    let paths = paths_in(&app, &p.name);
+                    let strip = |f: &PathBuf| f.strip_prefix(&dir).unwrap().to_path_buf();
+                    (p.name.clone(), paths.iter().map(strip).collect())
+                })
+                .collect();
+            (starts, lists)
+        };
+        let list = |name: &str, ids: &[u64]| {
+            let files = ids.iter().map(|id| PathBuf::from(format!("{id}.opus")));
+            (name.to_string(), files.collect::<Vec<_>>())
+        };
+
+        for undo in [false, true] {
+            let (starts, lists) = run(false, undo);
+            assert_eq!(
+                run(true, undo),
+                (starts.clone(), lists.clone()),
+                "undo {undo}"
+            );
+            let ids: Vec<u64> = starts.iter().map(|(id, _)| *id).collect();
+            assert_eq!(ids, [4, 6, 7, 5], "undo {undo}");
+            let mut want = vec![list("B", &[4, 7, 5]), list("C", &[6])];
+            if undo {
+                want.insert(0, list("A", &[1]));
+            }
+            assert_eq!(lists, want, "undo {undo}");
+        }
+    }
+
+    #[test]
+    fn key_check_clear_touches_no_file() {
+        let dir = crate::config::test_dir("dl-key-files");
+        let file = dir.join("in.opus");
+        let mut app = app_with_root(&dir, &dir);
+        let (_scan_tx, scan) = job::fake::<ScanEvent>();
+        app.scan = Some(scan);
+        app.start_download("https://e/1", false);
+        app.start_download("https://e/2", false);
+        send(&mut app, 0, read_event(&file));
+        send(&mut app, 0, done());
+        send(&mut app, 1, DownloadEvent::Failed("x".into()));
+
+        let kept = |app: &App| {
+            let toasts = app.ui.toasts.iter();
+            (
+                app.playlists[app.active].tracks.clone(),
+                app.dl.pending.clone(),
+                toasts.map(|(m, _, s)| (m.clone(), *s)).collect::<Vec<_>>(),
+                std::fs::read(&file).unwrap(),
+            )
+        };
+        let before = kept(&app);
+        assert_eq!((before.0.len(), before.1.len()), (1, 1));
+        assert!(!before.2.is_empty());
+        app.clear_downloads();
+        assert_eq!(kept(&app), before);
+        assert!(app.downloads().is_empty());
+
+        app.scan = None;
+        app.handle_download_events();
+        finish_upserts(&mut app);
+        assert!(app.library.iter().any(|t| t.path == file));
+    }
+
+    #[test]
+    fn key_check_clear_before_the_end_is_handled() {
+        let dir = crate::config::test_dir("dl-key-late-end");
+        let ids = |app: &App| -> Vec<u64> { app.downloads().iter().map(|r| r.id).collect() };
+        for (end, state) in [
+            (done(), DownloadState::Done),
+            (
+                DownloadEvent::Failed("x".into()),
+                DownloadState::Failed("x".into()),
+            ),
+            (DownloadEvent::Cancelled, DownloadState::Cancelled),
+        ] {
+            let mut app = app_abc(&dir, 0);
+            app.start_download("https://e/1", false);
+            app.start_download("https://e/2", false);
+            app.dl.started[0].tx.send(end).unwrap();
+            app.clear_downloads();
+            assert_eq!(ids(&app), [1, 2], "{state:?}");
+
+            app.handle_download_events();
+            assert_eq!(app.downloads()[0].state, state);
+            let second = &app.downloads()[1].state;
+            assert_eq!(*second, DownloadState::running_empty(), "{state:?}");
+            assert_eq!(app.dl.started.len(), 2, "{state:?}");
+            app.clear_downloads();
+            assert_eq!(ids(&app), [2], "{state:?}");
+
+            send(&mut app, 1, done());
+            for _ in 0..2 {
+                app.clear_downloads();
+                assert!(app.downloads().is_empty(), "{state:?}");
+            }
+
+            app.start_download("https://e/3", false);
+            assert_eq!(ids(&app), [3], "{state:?}");
+            assert_eq!(app.dl.started.len(), 3, "{state:?}");
+            assert_eq!(app.dl.started[2].id, 3, "{state:?}");
+        }
+    }
 }
