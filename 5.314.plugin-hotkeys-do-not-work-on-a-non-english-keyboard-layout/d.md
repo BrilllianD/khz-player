@@ -6,3 +6,7 @@ Slice 1 task 1 of 0.9.1 starts at 4405ace. Plan: ~/.claude/plans/khz-0.9.1/slice
 
 Landed: 6dd8268, gates green. Stays open until the live check in slice 1 task 2 and the review.
 
+## 2026-12-31T00:35:59Z — claude
+
+Live check in headless Quickshell passed: us and ru act the same.
+
