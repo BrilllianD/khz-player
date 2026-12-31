@@ -2142,6 +2142,175 @@ mod tests {
     }
 
     #[test]
+    fn key_check_seek_flac() {
+        check_noise(44100, "", &[], "k.flac", 0.0);
+    }
+
+    #[test]
+    fn key_check_seek_wav() {
+        check_noise(44100, "", &[], "k.wav", 0.0);
+    }
+
+    #[test]
+    fn key_check_seek_vorbis() {
+        check_noise(44100, "", &["-c:a", "libvorbis"], "k.ogg", 0.0);
+    }
+
+    #[test]
+    fn key_check_seek_alac() {
+        check_noise(44100, "", &["-c:a", "alac"], "ka.m4a", 0.0);
+    }
+
+    #[test]
+    fn key_check_seek_mp3_constant() {
+        check_noise(44100, "", &["-b:a", "192k"], "k192.mp3", 0.0);
+    }
+
+    #[test]
+    fn key_check_seek_mp3_48k() {
+        check_noise(48000, "", &["-b:a", "128k"], "k128.mp3", 0.0);
+    }
+
+    #[test]
+    fn key_check_seek_mp3_low() {
+        check_noise(44100, "", &["-b:a", "32k"], "k32.mp3", 0.0);
+    }
+
+    #[test]
+    fn key_check_seek_mp3_variable9() {
+        check_noise(44100, PAUSES, &["-q:a", "9"], "kv9.mp3", 0.0);
+    }
+
+    #[test]
+    fn key_check_seek_mp3_no_xing() {
+        check_noise(
+            44100,
+            PAUSES,
+            &["-q:a", "4", "-write_xing", "0"],
+            "kx.mp3",
+            0.0,
+        );
+    }
+
+    #[test]
+    fn key_check_seek_mp3_8k() {
+        check_noise(8000, "", &["-b:a", "16k"], "k8.mp3", 0.0);
+    }
+
+    #[test]
+    fn key_check_seek_mp3_16k() {
+        check_noise(16000, PAUSES, &["-q:a", "9"], "k16.mp3", 0.0);
+    }
+
+    #[test]
+    fn key_check_seek_m4a_48k() {
+        let args = [&AAC[..], &["-b:a", "48k"]].concat();
+        check_noise(44100, "", &args, "k48.m4a", 0.0);
+    }
+
+    #[test]
+    fn key_check_seek_m4a_8k() {
+        check_noise(8000, "", &AAC, "k8.m4a", 0.0);
+    }
+
+    #[test]
+    fn key_check_seek_m4a_fragmented() {
+        let args = [
+            &AAC[..],
+            &[
+                "-movflags",
+                "+frag_keyframe+empty_moov",
+                "-frag_duration",
+                "1000000",
+            ],
+        ]
+        .concat();
+        check_noise(44100, "", &args, "kf.m4a", 0.0);
+    }
+
+    #[test]
+    fn key_check_seek_mp4_video() {
+        let video = [
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=size=64x64:rate=25:duration=5",
+            "-map",
+            "0:a",
+            "-map",
+            "1:v",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+        ];
+        let args = [&video[..], &AAC].concat();
+        check_noise(48000, "", &args, "v.mp4", 0.0);
+    }
+
+    /// Noise bands (PNS) of an AAC are new noise at each decode: only the place is checked.
+    #[test]
+    fn key_check_seek_aac_noise_bands() {
+        let args = ["-c:a", "aac", "-ac", "1", "-b:a", "48k"];
+        let Some(p) = noise("6", 44100, 1, "", &args, "pns.m4a") else {
+            return;
+        };
+        let all = straight(&p).0;
+        let mut d = Decoder::open(&p).unwrap();
+        for frame in [0, 480, 9100, 77_777, 100_000, 201_234, 230_000] {
+            let target = Duration::from_secs_f64(frame as f64 / 44100.0);
+            let at = (d.seek(target).unwrap().as_secs_f64() * 44100.0).round() as usize;
+            assert!(at.abs_diff(frame) <= 1, "{at} for {frame}");
+            let mut got = Vec::new();
+            while got.len() < 20_000 && d.next_frames(&mut got).unwrap() {}
+            let error = |from: usize| -> f64 {
+                let pairs = got[..20_000].iter().zip(&all[from * 2..]);
+                pairs.map(|(a, b)| f64::from(a - b).powi(2)).sum()
+            };
+            let near = at.saturating_sub(50)..=at + 50;
+            let best = near.min_by(|a, b| error(*a).total_cmp(&error(*b)));
+            assert_eq!(best, Some(at), "seek to frame {frame}");
+        }
+    }
+
+    #[test]
+    fn key_check_seek_opus_long() {
+        let args = ["-c:a", "libopus", "-frame_duration", "60"];
+        check_noise(48000, "", &args, "k60.opus", OPUS);
+    }
+
+    #[test]
+    fn key_check_seek_opus_voip() {
+        let args = ["-c:a", "libopus", "-application", "voip", "-b:a", "12k"];
+        check_noise(48000, "", &args, "kvoip.opus", OPUS);
+    }
+
+    #[test]
+    fn key_check_seek_opus_hybrid() {
+        let args = ["-c:a", "libopus", "-application", "voip", "-b:a", "32k"];
+        check_noise(48000, "", &args, "khyb.opus", OPUS);
+    }
+
+    #[test]
+    fn key_check_seek_opus_offset() {
+        let args = ["-c:a", "libopus", "-output_ts_offset", "100"];
+        check_noise(48000, "", &args, "koff.opus", OPUS);
+    }
+
+    #[test]
+    fn key_check_seek_mp4_opus_fragmented() {
+        let args = [
+            "-c:a",
+            "libopus",
+            "-movflags",
+            "+frag_keyframe+empty_moov",
+            "-frag_duration",
+            "1000000",
+        ];
+        check_noise(48000, "", &args, "kof.mp4", OPUS);
+    }
+
+    #[test]
     fn key_check_seek_mp3_variable() {
         check_noise(44100, PAUSES, &["-q:a", "2"], "kv.mp3", 0.0);
     }
