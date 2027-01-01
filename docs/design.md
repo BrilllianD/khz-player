@@ -38,7 +38,9 @@ src/
   app/ui_state.rs    `UiState`, `Modals`: per-frame UI state and modal open flags
   job.rs             shared background job: named thread, event channel, cancel, `Poll::Lost`
   download.rs        yt-dlp argv, `KHZ|` line parser, process-group cancel, per-job temp dir, moves finished files into the download folder, tool probe
-  ytdlp_plugin.py    yt-dlp plugin (Mail.ru Music, pages with audio links), unpacked for every download
+  ytdlp/khz_links.py yt-dlp plugin: fallback for pages with audio links, unpacked for every download
+  ytdlp/khz_mailru.py yt-dlp plugin: Mail.ru Music
+  ytdlp/khz_bilibili.py yt-dlp plugin: Bilibili with a language in the address
   proxy.rs           proxy variables for yt-dlp from the GNOME settings, through `gsettings`
   dialog.rs          portal file and folder dialogs on their own thread
   video/mod.rs       VideoPlayer API, VideoEvent

@@ -11,7 +11,7 @@
 //! folder. Audio `.opus`, AAC only `.m4a`, video `.mp4`.
 //! Postprocessors: ExtractAudio, VideoConvertor (the WAV to FLAC step, reported for every audio
 //! download), FixupM4a, Merger, Metadata, EmbedThumbnail, MoveFiles.
-//! Sites that yt-dlp lacks come from the yt-dlp plugin `ytdlp_plugin.py`, see `unpack_plugin`.
+//! Sites that yt-dlp lacks come from the yt-dlp plugin modules in `src/ytdlp/`, see `unpack_plugin`.
 //!
 //! Event order: stdout and stderr are read by two threads, so order holds only within one
 //! stream; consumers must tolerate any order between the two.
@@ -49,8 +49,24 @@ pub const PROBE_LIMIT: Duration = Duration::from_secs(5);
 /// Poll interval of a version probe.
 const PROBE_TICK: Duration = Duration::from_millis(20);
 
-/// The yt-dlp plugin with the extractors of khz-player.
-const PLUGIN: &str = include_str!("ytdlp_plugin.py");
+/// The yt-dlp plugin of khz-player: module file stem, name for the user, source.
+const PLUGINS: &[(&str, &str, &str)] = &[
+    (
+        "khz_mailru",
+        "Mail.ru Music",
+        include_str!("ytdlp/khz_mailru.py"),
+    ),
+    (
+        "khz_bilibili",
+        "Bilibili",
+        include_str!("ytdlp/khz_bilibili.py"),
+    ),
+    (
+        "khz_links",
+        "audio links",
+        include_str!("ytdlp/khz_links.py"),
+    ),
+];
 
 static JOB_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -932,7 +948,9 @@ fn unpack_plugin(job_dir: &Path) -> std::io::Result<OsString> {
     let root = job_dir.join("plugin");
     let package = root.join("yt_dlp_plugins/extractor");
     std::fs::create_dir_all(&package)?;
-    std::fs::write(package.join("khz_player.py"), PLUGIN)?;
+    for (module, _, source) in PLUGINS {
+        std::fs::write(package.join(format!("{module}.py")), source)?;
+    }
     let mut path = std::env::var_os("PYTHONPATH").unwrap_or_default();
     if !path.is_empty() {
         path.push(":");
@@ -1285,6 +1303,18 @@ fn free_name(target: &Path) -> PathBuf {
     }
 }
 
+/// Name for the user of the plugin module whose import failed on this yt-dlp stderr line.
+fn broken_plugin_name(line: &str) -> Option<&'static str> {
+    let module = line
+        .strip_prefix("Error while importing module 'yt_dlp_plugins.extractor.")?
+        .strip_suffix('\'')?;
+    PLUGINS
+        .iter()
+        .find(|(m, _, _)| *m == module)
+        .map(|(_, name, _)| *name)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn handle_line(
     from_stderr: bool,
     raw: String,
@@ -1293,11 +1323,16 @@ fn handle_line(
     files: &mut Vec<PathBuf>,
     last_error: &mut Option<String>,
     last_stderr: &mut Option<String>,
+    broken_plugin: &mut Option<&'static str>,
 ) -> bool {
     let line = raw.trim_end_matches(['\r', '\n']);
     let trimmed = line.trim();
     if from_stderr && !trimmed.is_empty() && !trimmed.starts_with("KHZ|") {
         *last_stderr = Some(trimmed.to_string());
+        if let Some(name) = broken_plugin_name(trimmed) {
+            tracing::warn!("the yt-dlp plugin for {name} did not load");
+            *broken_plugin = Some(name);
+        }
     }
     if let Some(ev) = parse_line(line) {
         match ev {
@@ -1335,6 +1370,7 @@ fn drain_stop(
     files: &mut Vec<PathBuf>,
     last_error: &mut Option<String>,
     last_stderr: &mut Option<String>,
+    broken_plugin: &mut Option<&'static str>,
 ) {
     let deadline = Instant::now() + STOP_DRAIN;
     while Instant::now() < deadline {
@@ -1348,6 +1384,7 @@ fn drain_stop(
                     files,
                     last_error,
                     last_stderr,
+                    broken_plugin,
                 );
             }
             Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => break,
@@ -1414,6 +1451,7 @@ fn run(
     let mut files: Vec<PathBuf> = Vec::new();
     let mut last_error: Option<String> = None;
     let mut last_stderr: Option<String> = None;
+    let mut broken_plugin: Option<&'static str> = None;
     let mut clock = StallClock::new(Instant::now());
     let mut open = true;
     let mut exited: Option<Instant> = None;
@@ -1427,6 +1465,7 @@ fn run(
                 &mut files,
                 &mut last_error,
                 &mut last_stderr,
+                &mut broken_plugin,
             );
             return DownloadEvent::Cancelled;
         }
@@ -1443,6 +1482,7 @@ fn run(
                         &mut files,
                         &mut last_error,
                         &mut last_stderr,
+                        &mut broken_plugin,
                     );
                     if let Some(failure) = delivery.take_failure() {
                         return keep_home(temp_root, &home, failure);
@@ -1472,6 +1512,7 @@ fn run(
                     &mut files,
                     &mut last_error,
                     &mut last_stderr,
+                    &mut broken_plugin,
                 );
                 if let Some(failure) = delivery.take_failure() {
                     return keep_home(temp_root, &home, failure);
@@ -1495,6 +1536,7 @@ fn run(
                         &mut files,
                         &mut last_error,
                         &mut last_stderr,
+                        &mut broken_plugin,
                     );
                     if delivered {
                         clock.moved(Instant::now());
@@ -1529,6 +1571,7 @@ fn run(
                     &mut files,
                     &mut last_error,
                     &mut last_stderr,
+                    &mut broken_plugin,
                 );
             }
             Err(_) => break,
@@ -1548,11 +1591,17 @@ fn run(
     if st.success() {
         DownloadEvent::Done { files }
     } else {
-        DownloadEvent::Failed(failure_cause(
+        let cause = failure_cause(
             last_error.as_deref(),
             last_stderr.as_deref(),
             &format!("yt-dlp exited with {st}"),
-        ))
+        );
+        match broken_plugin {
+            Some(name) => DownloadEvent::Failed(format!(
+                "{cause} (the yt-dlp plugin for {name} did not load)"
+            )),
+            None => DownloadEvent::Failed(cause),
+        }
     }
 }
 
@@ -2236,6 +2285,40 @@ exit 0"#,
                     .into()
             ))
         );
+    }
+
+    #[test]
+    fn a_broken_plugin_is_named() {
+        let line = "Error while importing module 'yt_dlp_plugins.extractor.khz_mailru'";
+        let body = format!(
+            r#"echo "{line}" >&2
+echo 'ImportError: x' >&2
+echo 'ERROR: no songs' >&2
+exit 1"#
+        );
+        let (evs, _b, _r) = run_fake("broken-plugin", &body);
+        assert_eq!(
+            evs.last(),
+            Some(&DownloadEvent::Failed(
+                "no songs (the yt-dlp plugin for Mail.ru Music did not load)".into()
+            ))
+        );
+
+        let body = format!(r#"echo "{line}"; echo 'ERROR: no songs' >&2; exit 1"#);
+        let (evs, _b, _r) = run_fake("broken-plugin-stdout", &body);
+        assert_eq!(evs.last(), Some(&DownloadEvent::Failed("no songs".into())));
+
+        let long = "e".repeat(400);
+        let body = format!(
+            r#"echo "{line}" >&2
+echo 'ERROR: {long}' >&2
+exit 1"#
+        );
+        let (evs, _b, _r) = run_fake("broken-plugin-long", &body);
+        let mut want = "e".repeat(CAUSE_MAX - 1);
+        want.push('…');
+        want.push_str(" (the yt-dlp plugin for Mail.ru Music did not load)");
+        assert_eq!(evs.last(), Some(&DownloadEvent::Failed(want)));
     }
 
     #[test]
@@ -3244,7 +3327,7 @@ exit 0"#,
         let script = fake(
             &base,
             "yt-dlp",
-            r#"cat "${PYTHONPATH##*:}/yt_dlp_plugins/extractor/khz_player.py" > "$(dirname "$0")/seen""#,
+            r#"cat "${PYTHONPATH##*:}/yt_dlp_plugins/extractor/khz_mailru.py" "${PYTHONPATH##*:}/yt_dlp_plugins/extractor/khz_bilibili.py" "${PYTHONPATH##*:}/yt_dlp_plugins/extractor/khz_links.py" > "$(dirname "$0")/seen""#,
         );
         let root = base.join("root");
         let mut job = start(
@@ -3254,7 +3337,8 @@ exit 0"#,
             egui::Context::default(),
         );
         drain(&mut job);
-        assert_eq!(std::fs::read_to_string(base.join("seen")).unwrap(), PLUGIN);
+        let want: String = PLUGINS.iter().map(|(_, _, source)| *source).collect();
+        assert_eq!(std::fs::read_to_string(base.join("seen")).unwrap(), want);
         assert_eq!(std::fs::read_dir(root).unwrap().count(), 0);
     }
 

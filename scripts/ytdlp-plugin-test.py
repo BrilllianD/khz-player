@@ -1,26 +1,36 @@
 #!/usr/bin/env python3
-"""Offline test of src/ytdlp_plugin.py against the installed yt-dlp.
+"""Offline test of the yt-dlp plugin modules in src/ytdlp/ against the installed yt-dlp.
 
 Run: scripts/ytdlp-plugin-test.py
 """
 import functools
 import http.server
 import json
+import os
 import pathlib
 import shutil
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
+
+
+def copy_plugins(package):
+    """Copies the plugin modules of the repo into `package`, as `unpack_plugin` does."""
+    package.mkdir(parents=True, exist_ok=True)
+    for src in sorted((ROOT / 'src/ytdlp').glob('*.py')):
+        shutil.copy(src, package / src.name)
+
+
 # The yt-dlp program is a zip with the package; a pip install has it on sys.path already.
 sys.path.append(shutil.which('yt-dlp') or sys.exit('yt-dlp not found'))
 _dir = tempfile.TemporaryDirectory()
 _package = pathlib.Path(_dir.name, 'yt_dlp_plugins/extractor')
-_package.mkdir(parents=True)
-shutil.copy(ROOT / 'src/ytdlp_plugin.py', _package / 'khz_player.py')
+copy_plugins(_package)
 sys.path.append(_dir.name)
 
 import yt_dlp  # noqa: E402
@@ -113,6 +123,54 @@ class PluginTest(unittest.TestCase):
             ['/a/x.mp3', '/a/y.wma', '/1/in.mp3', '/2/in.mp3?n=x.wav'])
         self.assertEqual([e['ext'] for e in got], ['mp3', 'wma', 'mp3', 'mp3'])
         self.assertEqual(len({e['id'] for e in got}), 4)
+
+    def test_long_run_is_fast(self):
+        self.generic('')  # first YoutubeDL loads every extractor; time only the search
+        for page in ('a' * 20000 + '<a href="/x.mp3">x</a>',
+                     '"' + 'a' * 20000 + '" <a href="/x.mp3">x</a>'):
+            t0 = time.monotonic()
+            got = self.generic(page)
+            self.assertLess(time.monotonic() - t0, 1.0)
+            self.assertEqual([e['url'] for e in got], ['https://site.example/x.mp3'])
+        got = self.generic('<i data-' + 'a' * 65 + '="/y.mp3"></i>')
+        self.assertEqual([e['url'] for e in got], ['https://site.example/y.mp3'])
+
+    def test_a_broken_site_leaves_the_others(self):
+        """One module that fails to import must not take the audio-link fallback with it."""
+        root = tempfile.TemporaryDirectory()
+        self.addCleanup(root.cleanup)
+        site, plugins = pathlib.Path(root.name, 'site'), pathlib.Path(root.name, 'plugins')
+        site.mkdir()
+        package = plugins / 'yt_dlp_plugins/extractor'
+        copy_plugins(package)
+        mailru = package / 'khz_mailru.py'
+        mailru.write_text('from yt_dlp.extractor.mailru import Gone\n' + mailru.read_text())
+        for name in ('one.mp3', 'two.mp3'):
+            subprocess.run(
+                ['ffmpeg', '-v', 'error', '-f', 'lavfi', '-i', 'sine=d=1', site / name], check=True)
+        (site / 'page.html').write_text('<a href="one.mp3">x</a> <a href="two.mp3">x</a>')
+
+        class Quiet(http.server.SimpleHTTPRequestHandler):
+            def log_message(self, *_):
+                pass
+
+        server = http.server.ThreadingHTTPServer(
+            ('127.0.0.1', 0), functools.partial(Quiet, directory=site))
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+
+        env = {k: v for k, v in os.environ.items()
+               if k.lower() not in ('http_proxy', 'https_proxy', 'all_proxy')}
+        env['PYTHONPATH'] = str(plugins)
+        run = subprocess.run(
+            [shutil.which('yt-dlp'), '--ignore-config', '--proxy', '', '--simulate',
+             '--print', 'title', f'http://127.0.0.1:{server.server_port}/page.html'],
+            env=env, capture_output=True, text=True)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertEqual(sorted(run.stdout.splitlines()), ['one', 'two'])
+        self.assertIn("Error while importing module 'yt_dlp_plugins.extractor.khz_mailru'",
+                      run.stderr)
 
     def test_audio_links_only_as_a_fallback(self):
         got = self.generic('<audio src="/player.mp3"></audio> <a href="/other.mp3">x</a>')

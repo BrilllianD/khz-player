@@ -26,6 +26,7 @@
 - Stopping a download no longer leaves a cut file or removes an older one. A file with the same
   name from another address is kept; the new one is saved as `name (2)`.
 - Retry no longer adds a file to the playlist a second time.
+- One broken site plugin no longer disables the others, and a failed download names it.
 
 ## 0.9.1 — 2026-12-31
 
