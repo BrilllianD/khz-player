@@ -306,8 +306,10 @@ impl App {
         if skip_after_failure(current.as_deref(), path, len, &mut self.load_failures) {
             // The player skips by itself: what `next` says of a pick does not hold.
             let continues = self.listening.continues;
+            let failures = self.load_failures;
             self.next();
             self.listening.continues = continues;
+            self.load_failures = failures;
         }
     }
 
@@ -1303,6 +1305,66 @@ mod routing_tests {
         sent();
         app.on_load_failed(&paths[0], "bad".into(), true);
         assert_eq!(sent().first(), Some(&paths[1]));
+    }
+
+    #[test]
+    fn a_pick_counts_failures_anew() {
+        use crate::audio::Command;
+
+        let mut cfg = Config::default();
+        cfg.video.enabled = false;
+        cfg.repeat = Repeat::Off;
+        let (mut app, ports) = App::for_test(cfg, None);
+        let paths = ["/m/0.opus", "/m/1.opus", "/m/2.opus", "/m/3.opus"].map(PathBuf::from);
+        let mut list = Playlist::new("A");
+        list.add(paths[..3].iter().cloned().map(Track::from_path));
+        app.playlists = vec![list];
+        // The files sent to the engine to play, since the last call.
+        let loads = || -> Vec<PathBuf> {
+            std::iter::from_fn(|| ports.commands.try_recv().ok())
+                .filter_map(|c| match c {
+                    Command::Load { path, .. } => Some(path),
+                    _ => None,
+                })
+                .collect()
+        };
+
+        let mut all = Vec::new();
+        app.play_index(0, 1);
+        all.extend(loads());
+        app.on_load_failed(&paths[1], "bad".into(), true);
+        all.extend(loads());
+        app.on_load_failed(&paths[2], "bad".into(), true);
+        all.extend(loads());
+        app.playlists[0].add([Track::from_path(paths[3].clone())]);
+        app.play_index(0, 1);
+        all.extend(loads());
+        app.on_load_failed(&paths[1], "bad".into(), true);
+        all.extend(loads());
+        app.on_load_failed(&paths[2], "bad".into(), true);
+        all.extend(loads());
+        assert_eq!(
+            all,
+            vec![
+                paths[1].clone(),
+                paths[2].clone(),
+                paths[1].clone(),
+                paths[2].clone(),
+                paths[3].clone(),
+            ]
+        );
+
+        app.set_repeat(Repeat::All);
+        app.play_index(0, 0);
+        loads();
+        for p in &paths {
+            app.on_load_failed(p, "bad".into(), true);
+        }
+        let more = loads();
+        assert_eq!(
+            more,
+            vec![paths[1].clone(), paths[2].clone(), paths[3].clone()]
+        );
     }
 
     #[test]

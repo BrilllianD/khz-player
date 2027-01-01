@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- The sleep timer still pauses when a track ends in its fade, and the next track plays at the
+  faded volume instead of starting loud.
+- A track picked after several files failed to open is no longer given up too early.
 - Two fast clicks with Ctrl or Shift on a library track no longer replace the playlist, and on
   a playlist row they no longer start it.
 - Only the left mouse button drags playlist rows, Escape cancels the drag, and a list held at

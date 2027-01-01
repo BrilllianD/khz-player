@@ -159,6 +159,7 @@ impl App {
     pub fn play_index(&mut self, list: usize, index: usize) {
         // A pick begins a new session, unless the caller says otherwise afterwards.
         self.listening.continues = false;
+        self.load_failures = 0;
         let Some(pl) = self.playlists.get_mut(list) else {
             return;
         };
@@ -309,7 +310,11 @@ impl App {
     }
 
     pub(super) fn handle_sleep(&mut self, now: Instant) {
-        let (next, step) = sleep_step(self.sleep, now, self.state == PlayerState::Playing);
+        let (next, step) = sleep_step(
+            self.sleep,
+            now,
+            self.state == PlayerState::Playing || self.opening.is_some(),
+        );
         self.sleep = next;
         match step {
             SleepStep::Idle => {}
@@ -989,6 +994,123 @@ mod tests {
 
     fn sent(ports: &crate::app::TestPorts) -> Vec<Command> {
         ports.commands.try_iter().collect()
+    }
+
+    fn start(app: &mut App, row: usize) {
+        app.on_track_started(
+            TrackInfo {
+                path: PathBuf::from(format!("/m/{row}.mp3")),
+                sample_rate: 48_000,
+                channels: 2,
+                duration: None,
+                kbps: None,
+                codec: String::new(),
+            },
+            false,
+        );
+        app.set_state(PlayerState::Playing);
+    }
+
+    fn fading_app(t0: Instant) -> (App, crate::app::TestPorts) {
+        let (mut app, ports) = engine_app();
+        app.playlists = vec![list_of(3)];
+        app.play_index(0, 0);
+        start(&mut app, 0);
+        app.sleep = Sleep::Armed { deadline: t0 };
+        app.handle_sleep(t0);
+        app.handle_sleep(t0 + Duration::from_secs(5));
+        assert_eq!(app.sleep_gain, 0.25);
+        let _ = sent(&ports);
+        (app, ports)
+    }
+
+    fn toasts(app: &App) -> Vec<(String, Severity)> {
+        app.ui
+            .toasts
+            .iter()
+            .map(|(msg, _, severity)| (msg.clone(), *severity))
+            .collect()
+    }
+
+    #[test]
+    fn sleep_fade_goes_on_when_the_track_ends() {
+        let t0 = Instant::now();
+        let (mut app, ports) = fading_app(t0);
+        app.set_state(PlayerState::Stopped);
+        app.on_track_end();
+        let commands = sent_but_prefetch(&ports);
+        assert!(
+            matches!(&commands[..], [Command::Load { path, play: true, .. }]
+                if path == &PathBuf::from("/m/1.mp3")),
+            "{commands:?}"
+        );
+
+        app.handle_sleep(t0 + Duration::from_secs(6));
+        assert!(matches!(app.sleep, Sleep::Fading { .. }), "{:?}", app.sleep);
+        assert!(app.sleep_gain < 0.2, "{}", app.sleep_gain);
+        start(&mut app, 1);
+        assert!(app.sleep_gain < 0.2, "{}", app.sleep_gain);
+        assert!(ports.shared.sleep_gain.load() < 0.2);
+        app.handle_sleep(t0 + Duration::from_secs(9));
+        assert!(app.sleep_gain < 0.02, "{}", app.sleep_gain);
+        assert!(ports.shared.sleep_gain.load() < 0.02);
+
+        app.handle_sleep(t0 + Duration::from_secs(10));
+        let commands = sent_but_prefetch(&ports);
+        assert!(matches!(commands[..], [Command::Pause]), "{commands:?}");
+        assert_eq!(
+            toasts(&app),
+            [("Sleep timer: paused".to_string(), Severity::Notice)]
+        );
+        app.handle_sleep(t0 + Duration::from_millis(10_500));
+        assert_eq!(app.sleep_gain, 0.0);
+        assert_eq!(ports.shared.sleep_gain.load(), 0.0);
+
+        app.set_state(PlayerState::Paused);
+        app.handle_sleep(t0 + Duration::from_millis(10_600));
+        assert_eq!((app.sleep, app.sleep_gain), (Sleep::Off, 1.0));
+    }
+
+    #[test]
+    fn sleep_pauses_a_file_that_still_opens() {
+        let t0 = Instant::now();
+        let (mut app, ports) = fading_app(t0);
+        app.set_state(PlayerState::Stopped);
+        app.on_track_end();
+        let commands = sent_but_prefetch(&ports);
+        assert!(
+            matches!(&commands[..], [Command::Load { .. }]),
+            "{commands:?}"
+        );
+
+        app.handle_sleep(t0 + Duration::from_secs(10));
+        let commands = sent_but_prefetch(&ports);
+        assert!(matches!(&commands[..], [Command::Pause]), "{commands:?}");
+        app.handle_sleep(t0 + Duration::from_secs(11));
+        assert_eq!(app.sleep_gain, 0.0);
+        assert_eq!(ports.shared.sleep_gain.load(), 0.0);
+    }
+
+    #[test]
+    fn sleep_ends_when_nothing_follows() {
+        let t0 = Instant::now();
+        let (mut app, _ports) = fading_app(t0);
+        app.play_index(0, 2);
+        start(&mut app, 2);
+        app.set_state(PlayerState::Stopped);
+        app.on_track_end();
+        app.handle_sleep(t0 + Duration::from_secs(6));
+        app.handle_sleep(t0 + Duration::from_millis(6_200));
+        assert_eq!((app.sleep, app.sleep_gain), (Sleep::Off, 1.0));
+        assert!(app.ui.toasts.is_empty(), "{:?}", app.ui.toasts);
+
+        // The deadline falls while a file opens: the fade starts.
+        let (mut app, _ports) = engine_app();
+        app.playlists = vec![list_of(3)];
+        app.play_index(0, 0);
+        app.sleep = Sleep::Armed { deadline: t0 };
+        app.handle_sleep(t0);
+        assert!(matches!(app.sleep, Sleep::Fading { .. }), "{:?}", app.sleep);
     }
 
     #[test]
