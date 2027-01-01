@@ -6,8 +6,9 @@
 //! `[download] Got error:` line that mentions `Retrying` becomes `Retrying(text)`.
 //! R1 `--no-quiet` is passed because `--print` implies quiet, which hides the retry lines of the
 //! media download. R2 `NA` is the only token: nothing added. R3 `--embed-thumbnail` works for
-//! Opus with mutagen installed (cover in the `.opus`). R4 a repeated download still prints
-//! `KHZ|F`: no `--force-overwrites`. Audio `.opus`, AAC only `.m4a`, video `.mp4`.
+//! Opus with mutagen installed (cover in the `.opus`). R4 a repeated download is a new one and
+//! still prints `KHZ|F`: no `--force-overwrites`, and yt-dlp never writes into the download
+//! folder. Audio `.opus`, AAC only `.m4a`, video `.mp4`.
 //! Postprocessors: ExtractAudio, VideoConvertor (the WAV to FLAC step, reported for every audio
 //! download), FixupM4a, Merger, Metadata, EmbedThumbnail, MoveFiles.
 //! Sites that yt-dlp lacks come from the yt-dlp plugin `ytdlp_plugin.py`, see `unpack_plugin`.
@@ -15,8 +16,9 @@
 //! Event order: stdout and stderr are read by two threads, so order holds only within one
 //! stream; consumers must tolerate any order between the two.
 
-use std::ffi::OsString;
-use std::io::{BufRead, BufReader, Read};
+use std::ffi::{OsStr, OsString};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -25,6 +27,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::RecvTimeoutError;
+use walkdir::WalkDir;
 
 use crate::job::{self, Cancel, Job, Sink, Terminal};
 use crate::library::{Track, tags};
@@ -415,19 +418,20 @@ fn announced_pause(line: &str) -> Option<Duration> {
     Some(pause.min(PAUSE_MAX))
 }
 
-/// Bytes of the files in `job_dir`, plus their copies in `dest` while yt-dlp moves them there.
-fn bytes_on_disk(job_dir: &Path, dest: Option<&Path>) -> u64 {
-    let Ok(entries) = std::fs::read_dir(job_dir) else {
-        return 0;
+/// Bytes of the plain files in `job_dir` and in `home`, where yt-dlp moves them.
+fn bytes_on_disk(job_dir: &Path, home: &Path) -> u64 {
+    let plain = |dir: &Path| -> u64 {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return 0;
+        };
+        entries
+            .flatten()
+            .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
+            .filter_map(|e| e.metadata().ok())
+            .map(|m| m.len())
+            .sum()
     };
-    let len = |m: std::io::Result<std::fs::Metadata>| m.map_or(0, |m| m.len());
-    entries
-        .flatten()
-        .map(|e| {
-            let copy = dest.map_or(0, |d| len(std::fs::metadata(d.join(e.file_name()))));
-            len(e.metadata()) + copy
-        })
-        .sum()
+    plain(job_dir) + plain(home)
 }
 
 /// Clock behind the stall limit: it restarts only when the download moves on.
@@ -441,8 +445,6 @@ struct StallClock {
     /// Result of the last disk scan.
     disk: u64,
     retrying: bool,
-    /// `MoveFiles` is running.
-    moving: bool,
     /// Last retry or `ERROR:` text since real progress.
     reason: Option<String>,
 }
@@ -455,7 +457,6 @@ impl StallClock {
             bytes: 0,
             disk: 0,
             retrying: false,
-            moving: false,
             reason: None,
         }
     }
@@ -479,10 +480,6 @@ impl StallClock {
                     }
                     self.bytes = d;
                 }
-            }
-            Some(DownloadEvent::Stage(name)) => {
-                self.moving = name == "MoveFiles";
-                self.moved(now);
             }
             Some(_) => self.moved(now),
             None if line.starts_with("KHZ|S|") => self.moved(now),
@@ -686,7 +683,7 @@ fn prefixed(prefix: &str, path: &Path) -> OsString {
 }
 
 /// The yt-dlp argv for `req`; the user's yt-dlp config still applies (no `--ignore-config`).
-pub fn build_args(req: &Request, job_temp: &Path) -> Vec<OsString> {
+pub fn build_args(req: &Request, job_dir: &Path) -> Vec<OsString> {
     let mut a: Vec<OsString> = Vec::new();
     a.extend([
         "--newline",
@@ -708,9 +705,9 @@ pub fn build_args(req: &Request, job_temp: &Path) -> Vec<OsString> {
         "%(title).180B [%(id)s].%(ext)s",
     ].map(OsString::from));
     a.push("-P".into());
-    a.push(prefixed("home:", &req.dest));
+    a.push(prefixed("home:", &job_dir.join("home")));
     a.push("-P".into());
-    a.push(prefixed("temp:", job_temp));
+    a.push(prefixed("temp:", job_dir));
     let mut tail: Vec<String> = vec![
         if req.playlist {
             "--yes-playlist"
@@ -874,17 +871,38 @@ fn start_with(
     repaint: egui::Context,
     stall: Duration,
 ) -> Job<DownloadEvent> {
-    start_with_timing(req, tools, temp_root, repaint, stall, EXIT_DRAIN, None)
+    start_with_timing(
+        req,
+        tools,
+        temp_root,
+        repaint,
+        RunOpts {
+            stall,
+            exit_drain: EXIT_DRAIN,
+            cutoff_gate: None,
+            copy: false,
+            copy_gate: None,
+        },
+    )
 }
 
 /// Test hook run at the exit-drain cutoff, before draining: lets a test queue lines
 /// deterministically at the cutoff.
 type CutoffGate = Box<dyn FnOnce(&crossbeam_channel::Receiver<(bool, String)>) + Send>;
 
+/// Test hook called with the part file after each copied chunk.
+type CopyGate = Box<dyn FnMut(&Path) + Send>;
+
+/// Longest a stopped job waits for lines already in the channel before its terminal event.
+const STOP_DRAIN: Duration = Duration::from_millis(100);
+
 struct RunOpts {
     stall: Duration,
     exit_drain: Duration,
     cutoff_gate: Option<CutoffGate>,
+    /// Tests: every move goes through the copy path, as to another file system.
+    copy: bool,
+    copy_gate: Option<CopyGate>,
 }
 
 fn start_with_timing(
@@ -892,19 +910,12 @@ fn start_with_timing(
     tools: Tools,
     temp_root: PathBuf,
     repaint: egui::Context,
-    stall: Duration,
-    exit_drain: Duration,
-    cutoff_gate: Option<CutoffGate>,
+    opts: RunOpts,
 ) -> Job<DownloadEvent> {
     job::spawn("download", repaint, move |sink, cancel| {
         let n = JOB_COUNTER.fetch_add(1, Ordering::Relaxed);
         let job_dir = temp_root.join(format!("job-{}-{}", std::process::id(), n));
-        let opts = RunOpts {
-            stall,
-            exit_drain,
-            cutoff_gate,
-        };
-        let ev = run(&req, &tools, &job_dir, sink, cancel, opts);
+        let ev = run(&req, &tools, &temp_root, &job_dir, sink, cancel, opts);
         if let Err(e) = std::fs::remove_dir_all(&job_dir)
             && e.kind() != std::io::ErrorKind::NotFound
         {
@@ -930,17 +941,436 @@ fn unpack_plugin(job_dir: &Path) -> std::io::Result<OsString> {
     Ok(path)
 }
 
+/// The file and target of a delivery that failed without a stop.
+struct MoveFailure {
+    target: PathBuf,
+    error: String,
+}
+
+/// A delivered file's folder and stems, so extra files follow its final name.
+struct Delivered {
+    parent: PathBuf,
+    old_stem: OsString,
+    new_stem: OsString,
+}
+
+/// Moves finished files from yt-dlp's `home` into the download folder.
+struct Delivery<'a> {
+    dest: PathBuf,
+    home: PathBuf,
+    cancel: &'a Cancel,
+    /// Tests: every move goes through the copy path, as to another file system.
+    copy: bool,
+    copy_gate: Option<CopyGate>,
+    next_copy: u64,
+    failure: Option<MoveFailure>,
+    delivered: Vec<Delivered>,
+}
+
+impl Delivery<'_> {
+    /// One `KHZ|F|` path; `None` when the path is ignored or the move fails.
+    fn file(&mut self, src: &Path) -> Option<PathBuf> {
+        let meta = match std::fs::symlink_metadata(src) {
+            Ok(m) => m,
+            Err(e) => {
+                tracing::warn!("ignoring reported file {}: {e}", src.display());
+                return None;
+            }
+        };
+        if !meta.file_type().is_file()
+            || src
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+            || !crate::paths::is_below(src, &self.home)
+        {
+            tracing::warn!(
+                "ignoring reported file {}: not a plain file below {}",
+                src.display(),
+                self.home.display()
+            );
+            return None;
+        }
+        let rel = src.strip_prefix(&self.home).ok()?;
+        let wanted = self.dest.join(rel);
+        if let Some(parent) = wanted.parent()
+            && let Err(e) = std::fs::create_dir_all(parent)
+        {
+            tracing::warn!("cannot create {}: {e}", parent.display());
+            self.fail(&wanted, e.to_string());
+            return None;
+        }
+        let target = match self.choose_target(src, &wanted) {
+            Ok(t) => t,
+            Err((p, e)) => {
+                tracing::warn!("cannot use {}: {e}", p.display());
+                self.fail(&p, e.to_string());
+                return None;
+            }
+        };
+        if let Err(e) = self.move_file(src, &target) {
+            tracing::warn!("cannot move {} to {}: {e}", src.display(), target.display());
+            self.fail(&target, e.to_string());
+            return None;
+        }
+        let parent_rel = rel.parent().unwrap_or_else(|| Path::new("")).to_path_buf();
+        let old_stem = src.file_stem().unwrap_or_default().to_os_string();
+        let new_stem = target.file_stem().unwrap_or_default().to_os_string();
+        self.delivered.push(Delivered {
+            parent: parent_rel.clone(),
+            old_stem: old_stem.clone(),
+            new_stem: new_stem.clone(),
+        });
+        let src_dir = src.parent().unwrap_or_else(|| Path::new(""));
+        let dest_dir = self.dest.join(&parent_rel);
+        self.move_extras(src_dir, &dest_dir, &old_stem, &new_stem);
+        Some(target)
+    }
+
+    /// Moves regular files beside a delivered file named `<old stem>.*` under the delivered stem.
+    /// A taken name is skipped.
+    fn move_extras(&mut self, src_dir: &Path, dest_dir: &Path, old_stem: &OsStr, new_stem: &OsStr) {
+        let Ok(entries) = std::fs::read_dir(src_dir) else {
+            return;
+        };
+        let mut names: Vec<OsString> = entries.flatten().map(|e| e.file_name()).collect();
+        names.sort();
+        for name in names {
+            let Some(suffix) = extra_suffix(old_stem, &name) else {
+                continue;
+            };
+            let src = src_dir.join(&name);
+            let Ok(meta) = std::fs::symlink_metadata(&src) else {
+                continue;
+            };
+            if !meta.file_type().is_file() {
+                continue;
+            }
+            let mut target_name = new_stem.to_os_string();
+            target_name.push(".");
+            target_name.push(&suffix);
+            let target = dest_dir.join(target_name);
+            if std::fs::symlink_metadata(&target).is_ok() {
+                tracing::debug!("keeping existing {}: extra file skipped", target.display());
+                continue;
+            }
+            if let Err(e) = self.move_file(&src, &target) {
+                tracing::warn!("cannot move {} to {}: {e}", src.display(), target.display());
+                self.fail(&target, e.to_string());
+                return;
+            }
+        }
+    }
+
+    /// Moves what is left in `home` after yt-dlp ended by itself. A taken name is skipped.
+    fn rest(&mut self) {
+        let mut entries: Vec<PathBuf> = WalkDir::new(&self.home)
+            .min_depth(1)
+            .into_iter()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_type().is_file())
+            .map(|e| e.into_path())
+            .collect();
+        entries.sort();
+        for src in entries {
+            let Ok(rel) = src.strip_prefix(&self.home) else {
+                continue;
+            };
+            let parent = rel.parent().unwrap_or_else(|| Path::new(""));
+            let name = rel.file_name().unwrap_or_default();
+            let mut target_name = name.to_os_string();
+            for d in &self.delivered {
+                if d.parent.as_path() != parent {
+                    continue;
+                }
+                if let Some(suffix) = extra_suffix(&d.old_stem, name) {
+                    target_name = d.new_stem.clone();
+                    target_name.push(".");
+                    target_name.push(&suffix);
+                    break;
+                }
+            }
+            let target = self.dest.join(parent).join(&target_name);
+            if std::fs::symlink_metadata(&target).is_ok() {
+                tracing::debug!("keeping existing {}: leftover skipped", target.display());
+                continue;
+            }
+            if let Some(p) = target.parent()
+                && let Err(e) = std::fs::create_dir_all(p)
+            {
+                tracing::warn!("cannot create {}: {e}", p.display());
+                self.fail(&target, e.to_string());
+                return;
+            }
+            if let Err(e) = self.move_file(&src, &target) {
+                tracing::warn!("cannot move {} to {}: {e}", src.display(), target.display());
+                self.fail(&target, e.to_string());
+                return;
+            }
+        }
+    }
+
+    /// Records a delivery error; an error while stopping is a stop, not a failure.
+    fn fail(&mut self, target: &Path, error: impl Into<String>) {
+        if self.cancel.is_set() {
+            return;
+        }
+        if self.failure.is_none() {
+            self.failure = Some(MoveFailure {
+                target: target.to_path_buf(),
+                error: error.into(),
+            });
+        }
+    }
+
+    fn take_failure(&mut self) -> Option<MoveFailure> {
+        self.failure.take()
+    }
+
+    fn move_file(&mut self, src: &Path, target: &Path) -> std::io::Result<()> {
+        if self.copy {
+            return self.copy_into(src, target);
+        }
+        match std::fs::rename(src, target) {
+            Err(e) if e.kind() == std::io::ErrorKind::CrossesDevices => self.copy_into(src, target),
+            other => other,
+        }
+    }
+
+    /// Copies `src` to `target` through `<target folder>/.khz-player-<pid>-<n>/file.part`.
+    /// The copy folder is the job's only after `create_dir` returned `Ok`.
+    fn copy_into(&mut self, src: &Path, target: &Path) -> std::io::Result<()> {
+        let parent = target.parent().unwrap_or_else(|| Path::new(""));
+        let folder = loop {
+            let n = self.next_copy;
+            let candidate = parent.join(format!(".khz-player-{}-{n}", std::process::id()));
+            self.next_copy = n + 1;
+            match std::fs::create_dir(&candidate) {
+                Ok(()) => break candidate,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e),
+            }
+        };
+        let part = folder.join("file.part");
+        let result = self.copy_part(src, target, &part);
+        if result.is_err() {
+            let _ = std::fs::remove_file(&part);
+        }
+        if let Err(e) = std::fs::remove_dir(&folder) {
+            tracing::warn!("cannot remove copy folder {}: {e}", folder.display());
+        }
+        result
+    }
+
+    fn copy_part(&mut self, src: &Path, target: &Path, part: &Path) -> std::io::Result<()> {
+        let mut input = std::fs::File::open(src)?;
+        let mut output = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(part)?;
+        let mut buf = vec![0u8; 1 << 20];
+        loop {
+            if self.cancel.is_set() {
+                return Err(std::io::Error::other("stopped"));
+            }
+            let n = input.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            output.write_all(&buf[..n])?;
+            if let Some(gate) = &mut self.copy_gate {
+                gate(part);
+            }
+        }
+        output.sync_all()?;
+        if self.cancel.is_set() {
+            return Err(std::io::Error::other("stopped"));
+        }
+        std::fs::rename(part, target)?;
+        std::fs::remove_file(src)?;
+        Ok(())
+    }
+
+    /// The existing target is replaced only for a regular file of the same source; otherwise the
+    /// new file gets the first free name.
+    fn choose_target(
+        &self,
+        src: &Path,
+        target: &Path,
+    ) -> Result<PathBuf, (PathBuf, std::io::Error)> {
+        match std::fs::symlink_metadata(target) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(target.to_path_buf()),
+            Err(e) => Err((target.to_path_buf(), e)),
+            Ok(meta) => {
+                if meta.file_type().is_file()
+                    && let (Some(old), Some(new)) =
+                        (tags::source_url(target), tags::source_url(src))
+                    && old == new
+                {
+                    return Ok(target.to_path_buf());
+                }
+                Ok(free_name(target))
+            }
+        }
+    }
+}
+
+/// The bytes after `<stem>.` in `name`, when `name` is an extra file of `stem`.
+fn extra_suffix(stem: &OsStr, name: &OsStr) -> Option<OsString> {
+    let rest = name.as_bytes().strip_prefix(stem.as_bytes())?;
+    let suffix = rest.strip_prefix(b".")?;
+    Some(OsStr::from_bytes(suffix).to_os_string())
+}
+
+/// Renames `home` to a new `kept-<pid>-<n>` under `temp_root`, so a failed file stays in the cache.
+fn keep_home(temp_root: &Path, home: &Path, failure: MoveFailure) -> DownloadEvent {
+    let mut n = 0u64;
+    loop {
+        let kept = temp_root.join(format!("kept-{}-{n}", std::process::id()));
+        match std::fs::symlink_metadata(&kept) {
+            Ok(_) => {
+                n += 1;
+                continue;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return DownloadEvent::Failed(format!(
+                    "cannot keep the file in {}: {e}: cannot move it to {}: {}",
+                    kept.display(),
+                    failure.target.display(),
+                    failure.error
+                ));
+            }
+        }
+        match std::fs::rename(home, &kept) {
+            Ok(()) => {
+                return DownloadEvent::Failed(format!(
+                    "the file is kept in {}: cannot move it to {}: {}",
+                    kept.display(),
+                    failure.target.display(),
+                    failure.error
+                ));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => n += 1,
+            Err(e) => {
+                return DownloadEvent::Failed(format!(
+                    "cannot move {} to {}: {e}: cannot move it to {}: {}",
+                    home.display(),
+                    kept.display(),
+                    failure.target.display(),
+                    failure.error
+                ));
+            }
+        }
+    }
+}
+
+/// First free name of `<stem> (2).<ext>`, `<stem> (3).<ext>`, ... in `target`'s folder.
+fn free_name(target: &Path) -> PathBuf {
+    let parent = target.parent().unwrap_or_else(|| Path::new(""));
+    let stem = target.file_stem().unwrap_or_default();
+    let ext = target.extension();
+    let mut n = 2u64;
+    loop {
+        let mut name = OsString::from(stem);
+        name.push(format!(" ({n})"));
+        if let Some(e) = ext {
+            name.push(".");
+            name.push(e);
+        }
+        let candidate = parent.join(name);
+        if std::fs::symlink_metadata(&candidate).is_err() {
+            return candidate;
+        }
+        n += 1;
+    }
+}
+
+fn handle_line(
+    from_stderr: bool,
+    raw: String,
+    sink: &Sink<DownloadEvent>,
+    delivery: &mut Delivery,
+    files: &mut Vec<PathBuf>,
+    last_error: &mut Option<String>,
+    last_stderr: &mut Option<String>,
+) -> bool {
+    let line = raw.trim_end_matches(['\r', '\n']);
+    let trimmed = line.trim();
+    if from_stderr && !trimmed.is_empty() && !trimmed.starts_with("KHZ|") {
+        *last_stderr = Some(trimmed.to_string());
+    }
+    if let Some(ev) = parse_line(line) {
+        match ev {
+            DownloadEvent::File { path: src, .. } => {
+                let Some(path) = delivery.file(&src) else {
+                    return false;
+                };
+                files.push(path.clone());
+                let track = Some(tags::read(&path));
+                sink.send(DownloadEvent::File { path, track });
+                true
+            }
+            other => {
+                sink.send(other);
+                false
+            }
+        }
+    } else if let Some(t) = retry_text(line) {
+        sink.send(DownloadEvent::Retrying(t));
+        false
+    } else if let Some(msg) = trimmed.strip_prefix("ERROR:") {
+        *last_error = Some(msg.trim().to_string());
+        false
+    } else {
+        tracing::debug!("yt-dlp: {line}");
+        false
+    }
+}
+
+/// Reads lines left in the channel after a stop, for at most `STOP_DRAIN`.
+fn drain_stop(
+    rx: &crossbeam_channel::Receiver<(bool, String)>,
+    sink: &Sink<DownloadEvent>,
+    delivery: &mut Delivery,
+    files: &mut Vec<PathBuf>,
+    last_error: &mut Option<String>,
+    last_stderr: &mut Option<String>,
+) {
+    let deadline = Instant::now() + STOP_DRAIN;
+    while Instant::now() < deadline {
+        match rx.recv_deadline(deadline) {
+            Ok((from_stderr, raw)) => {
+                handle_line(
+                    from_stderr,
+                    raw,
+                    sink,
+                    delivery,
+                    files,
+                    last_error,
+                    last_stderr,
+                );
+            }
+            Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => break,
+        }
+    }
+}
+
 /// The job body; returns the terminal event. The caller removes `job_dir`.
 fn run(
     req: &Request,
     tools: &Tools,
+    temp_root: &Path,
     job_dir: &Path,
     sink: &Sink<DownloadEvent>,
     cancel: &Cancel,
     mut opts: RunOpts,
 ) -> DownloadEvent {
+    let home = job_dir.join("home");
     if let Err(e) = std::fs::create_dir_all(job_dir) {
         return DownloadEvent::Failed(format!("cannot create {}: {e}", job_dir.display()));
+    }
+    if let Err(e) = std::fs::create_dir_all(&home) {
+        return DownloadEvent::Failed(format!("cannot create {}: {e}", home.display()));
     }
     if let Err(e) = std::fs::create_dir_all(&req.dest) {
         return DownloadEvent::Failed(format!("cannot create {}: {e}", req.dest.display()));
@@ -971,35 +1401,33 @@ fn run(
     }
     drop(tx);
 
+    let mut delivery = Delivery {
+        dest: req.dest.clone(),
+        home: home.clone(),
+        cancel,
+        copy: opts.copy,
+        copy_gate: opts.copy_gate.take(),
+        next_copy: 0,
+        failure: None,
+        delivered: Vec::new(),
+    };
     let mut files: Vec<PathBuf> = Vec::new();
     let mut last_error: Option<String> = None;
     let mut last_stderr: Option<String> = None;
     let mut clock = StallClock::new(Instant::now());
     let mut open = true;
     let mut exited: Option<Instant> = None;
-    let mut handle = |from_stderr: bool, raw: String| {
-        let line = raw.trim_end_matches(['\r', '\n']);
-        let trimmed = line.trim();
-        if from_stderr && !trimmed.is_empty() && !trimmed.starts_with("KHZ|") {
-            last_stderr = Some(trimmed.to_string());
-        }
-        if let Some(mut ev) = parse_line(line) {
-            if let DownloadEvent::File { path, track } = &mut ev {
-                files.push(path.clone());
-                *track = Some(tags::read(path));
-            }
-            sink.send(ev);
-        } else if let Some(t) = retry_text(line) {
-            sink.send(DownloadEvent::Retrying(t));
-        } else if let Some(msg) = trimmed.strip_prefix("ERROR:") {
-            last_error = Some(msg.trim().to_string());
-        } else {
-            tracing::debug!("yt-dlp: {line}");
-        }
-    };
     loop {
         if cancel.is_set() {
             stop_group(&mut child, pid);
+            drain_stop(
+                &rx,
+                sink,
+                &mut delivery,
+                &mut files,
+                &mut last_error,
+                &mut last_stderr,
+            );
             return DownloadEvent::Cancelled;
         }
         if exited.is_none() {
@@ -1008,6 +1436,17 @@ fn run(
                 Ok(false) => {}
                 Err(e) => {
                     stop_group(&mut child, pid);
+                    drain_stop(
+                        &rx,
+                        sink,
+                        &mut delivery,
+                        &mut files,
+                        &mut last_error,
+                        &mut last_stderr,
+                    );
+                    if let Some(failure) = delivery.take_failure() {
+                        return keep_home(temp_root, &home, failure);
+                    }
                     return DownloadEvent::Failed(format!("cannot wait for yt-dlp: {e}"));
                 }
             }
@@ -1022,11 +1461,21 @@ fn run(
         } else {
             let now = Instant::now();
             if now.duration_since(clock.scanned) >= opts.stall / 10 {
-                let dest = clock.moving.then_some(req.dest.as_path());
-                clock.disk(bytes_on_disk(job_dir, dest), now);
+                clock.disk(bytes_on_disk(job_dir, &home), now);
             }
             if clock.stalled(opts.stall, now) {
                 stop_group(&mut child, pid);
+                drain_stop(
+                    &rx,
+                    sink,
+                    &mut delivery,
+                    &mut files,
+                    &mut last_error,
+                    &mut last_stderr,
+                );
+                if let Some(failure) = delivery.take_failure() {
+                    return keep_home(temp_root, &home, failure);
+                }
                 let mut text = format!("no progress from yt-dlp for {:?}", opts.stall);
                 if let Some(reason) = &clock.reason {
                     text = format!("{text}: {reason}");
@@ -1038,7 +1487,22 @@ fn run(
             match rx.recv_timeout(TICK) {
                 Ok((from_stderr, raw)) => {
                     clock.line(&raw, Instant::now());
-                    handle(from_stderr, raw);
+                    let delivered = handle_line(
+                        from_stderr,
+                        raw,
+                        sink,
+                        &mut delivery,
+                        &mut files,
+                        &mut last_error,
+                        &mut last_stderr,
+                    );
+                    if delivered {
+                        clock.moved(Instant::now());
+                    }
+                    if let Some(failure) = delivery.take_failure() {
+                        stop_group(&mut child, pid);
+                        return keep_home(temp_root, &home, failure);
+                    }
                 }
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => open = false,
@@ -1056,7 +1520,17 @@ fn run(
     kill_group(pid, libc::SIGKILL);
     for _ in 0..pending {
         match rx.try_recv() {
-            Ok((from_stderr, raw)) => handle(from_stderr, raw),
+            Ok((from_stderr, raw)) => {
+                handle_line(
+                    from_stderr,
+                    raw,
+                    sink,
+                    &mut delivery,
+                    &mut files,
+                    &mut last_error,
+                    &mut last_stderr,
+                );
+            }
             Err(_) => break,
         }
     }
@@ -1064,6 +1538,13 @@ fn run(
         Ok(st) => st,
         Err(e) => return DownloadEvent::Failed(format!("cannot wait for yt-dlp: {e}")),
     };
+    if let Some(failure) = delivery.take_failure() {
+        return keep_home(temp_root, &home, failure);
+    }
+    delivery.rest();
+    if let Some(failure) = delivery.take_failure() {
+        return keep_home(temp_root, &home, failure);
+    }
     if st.success() {
         DownloadEvent::Done { files }
     } else {
@@ -1381,7 +1862,7 @@ mod tests {
         assert_eq!(since(&[(1, &p(90)), (2, &p(10))]).0, 1);
         assert_eq!(since(&[(1, &p(90)), (2, &p(10)), (3, &p(20))]).0, 3);
 
-        // Stage, finished stage, title and file restart; `MoveFiles` is remembered.
+        // Stage, finished stage, title and file restart.
         for l in [
             "KHZ|S|Merger|started",
             "KHZ|S|Merger|finished",
@@ -1389,11 +1870,8 @@ mod tests {
             "KHZ|F|/d/a.opus",
         ] {
             let (s, c) = since(&[(1, retry), (2, l)]);
-            assert_eq!((s, c.retrying, c.reason, c.moving), (2, false, None, false));
+            assert_eq!((s, c.retrying, c.reason), (2, false, None));
         }
-        let moving = (1, "KHZ|S|MoveFiles|started");
-        assert!(since(&[moving]).1.moving);
-        assert!(!since(&[moving, (2, "KHZ|S|Metadata|started")]).1.moving);
 
         // Retry and error lines do not restart, and give the reason.
         let (s, c) = since(&[(1, retry)]);
@@ -1469,7 +1947,7 @@ mod tests {
         let a = strs(&build_args(&r, Path::new("/t/job-1")));
         assert_eq!(&a[a.len() - 2..], ["--", "https://example.com/v"]);
         assert!(a.windows(2).any(|w| w == ["-P", "temp:/t/job-1"]));
-        assert!(a.windows(2).any(|w| w == ["-P", "home:/d/out"]));
+        assert!(a.windows(2).any(|w| w == ["-P", "home:/t/job-1/home"]));
         assert!(a.windows(3).any(|w| w == ["-f", "bestaudio/best", "-x"]));
         assert!(
             a.windows(2)
@@ -1965,7 +2443,7 @@ exit 0"#,
         );
         let mut evs = Vec::new();
         let t0 = Instant::now();
-        while evs.is_empty() {
+        while !evs.iter().any(|e| *e == DownloadEvent::Title("x".into())) {
             assert!(t0.elapsed() < Duration::from_secs(10));
             for p in job.poll() {
                 if let Poll::Event(e) = p {
@@ -1974,7 +2452,6 @@ exit 0"#,
             }
             std::thread::sleep(Duration::from_millis(5));
         }
-        assert_eq!(evs[0], DownloadEvent::Title("x".into()));
         (job, evs, base, root)
     }
 
@@ -1984,6 +2461,327 @@ exit 0"#,
         job.cancel();
         evs.extend(drain(&mut job));
         (evs, t.elapsed(), base, root)
+    }
+
+    #[test]
+    fn a_stop_in_the_move_leaves_no_partial_file() {
+        let prefix = format!("{FIND}\necho 'KHZ|S|MoveFiles|started'\nprintf part > \"$H/a.opus\"");
+        let (evs, _took, base, _root) = cancel_run("stop-move", &prefix);
+        assert_eq!(evs.last(), Some(&DownloadEvent::Cancelled));
+        let dest = base.join("dest");
+        assert_eq!(
+            std::fs::read_dir(&dest)
+                .map(|d| d.flatten().count())
+                .unwrap_or(0),
+            0,
+            "{evs:?}"
+        );
+    }
+
+    #[test]
+    fn a_file_finished_at_the_stop_is_reported() {
+        let prefix = format!(
+            "{FIND}\ntrap 'echo whole > \"$H/a.opus\"; echo \"KHZ|F|$H/a.opus\"; exit 0' TERM"
+        );
+        let (evs, _took, base, _root) = cancel_run("stop-file", &prefix);
+        let p = base.join("dest").join("a.opus");
+        assert!(has_file(&evs, &p), "{evs:?}");
+        assert_eq!(evs.last(), Some(&DownloadEvent::Cancelled));
+        assert_eq!(std::fs::read(&p).unwrap(), b"whole\n");
+    }
+
+    fn opus_fixture(name: &str, url: &str, secs: &str) -> Option<PathBuf> {
+        let input = format!("sine=frequency=440:sample_rate=48000:duration={secs}");
+        let purl = format!("purl={url}");
+        let comment = format!("comment={url}");
+        let args = [
+            "-f",
+            "lavfi",
+            "-i",
+            &input,
+            "-c:a",
+            "libopus",
+            "-metadata",
+            &purl,
+            "-metadata",
+            &comment,
+        ];
+        crate::audio::decoder::fixtures::ffmpeg_fixture(&args, name)
+    }
+
+    #[test]
+    fn a_file_of_another_source_is_kept() {
+        let Some(first) = opus_fixture("dl-src1.opus", "https://e/1", "0.5") else {
+            return;
+        };
+        let Some(second) = opus_fixture("dl-src2.opus", "https://e/2", "0.5") else {
+            return;
+        };
+        let Some(same) = opus_fixture("dl-src3.opus", "https://e/1", "0.8") else {
+            return;
+        };
+        let first_bytes = std::fs::read(&first).unwrap();
+        let second_bytes = std::fs::read(&second).unwrap();
+        let same_bytes = std::fs::read(&same).unwrap();
+        let run =
+            |name: &str, old: Option<(&Path, &str)>, new: &Path| -> (Vec<DownloadEvent>, PathBuf) {
+                let base = tdir(name);
+                let dest = base.join("dest");
+                std::fs::create_dir_all(&dest).unwrap();
+                if let Some((old, old_name)) = old {
+                    std::fs::copy(old, dest.join(old_name)).unwrap();
+                }
+                let body = format!(
+                    "{FIND}\ncp '{}' \"$H/a.opus\"\necho \"KHZ|F|$H/a.opus\"\nexit 0",
+                    new.display()
+                );
+                let script = fake(&base, "yt-dlp", &body);
+                let mut job = start(
+                    req(&dest),
+                    tools(script),
+                    base.join("root"),
+                    egui::Context::default(),
+                );
+                (drain(&mut job), dest)
+            };
+
+        let (evs, dest) = run("src-other", Some((&first, "a.opus")), &second);
+        assert_eq!(
+            std::fs::read(dest.join("a.opus")).unwrap(),
+            first_bytes,
+            "{evs:?}"
+        );
+        assert_eq!(
+            std::fs::read(dest.join("a (2).opus")).unwrap(),
+            second_bytes,
+            "{evs:?}"
+        );
+        assert!(has_file(&evs, &dest.join("a (2).opus")), "{evs:?}");
+
+        let (evs, dest) = run("src-same", Some((&first, "a.opus")), &same);
+        assert_eq!(
+            std::fs::read(dest.join("a.opus")).unwrap(),
+            same_bytes,
+            "{evs:?}"
+        );
+        assert!(!dest.join("a (2).opus").exists(), "{evs:?}");
+        assert!(has_file(&evs, &dest.join("a.opus")), "{evs:?}");
+
+        let base = tdir("src-text");
+        let dest = base.join("dest");
+        std::fs::create_dir_all(&dest).unwrap();
+        std::fs::write(dest.join("a.opus"), b"mine").unwrap();
+        let body = format!(
+            "{FIND}\ncp '{}' \"$H/a.opus\"\necho \"KHZ|F|$H/a.opus\"\nexit 0",
+            second.display()
+        );
+        let script = fake(&base, "yt-dlp", &body);
+        let mut job = start(
+            req(&dest),
+            tools(script),
+            base.join("root"),
+            egui::Context::default(),
+        );
+        let evs = drain(&mut job);
+        assert_eq!(
+            std::fs::read(dest.join("a.opus")).unwrap(),
+            b"mine",
+            "{evs:?}"
+        );
+        assert_eq!(
+            std::fs::read(dest.join("a (2).opus")).unwrap(),
+            second_bytes,
+            "{evs:?}"
+        );
+        assert!(has_file(&evs, &dest.join("a (2).opus")), "{evs:?}");
+    }
+
+    #[test]
+    fn a_stop_in_the_copy_keeps_the_older_file() {
+        let base = tdir("copy-stop");
+        let dest = base.join("dest");
+        std::fs::create_dir_all(&dest).unwrap();
+        std::fs::write(dest.join("a.opus"), b"older bytes").unwrap();
+        let script = fake(
+            &base,
+            "yt-dlp",
+            &format!(
+                "{FIND}\nhead -c 3145728 /dev/zero > \"$H/a.opus\"\necho \"KHZ|F|$H/a.opus\"\nexit 0"
+            ),
+        );
+        let (gate_tx, gate_rx) = crossbeam_channel::unbounded::<()>();
+        let (go_tx, go_rx) = crossbeam_channel::unbounded::<()>();
+        let gate: CopyGate = Box::new(move |_part: &Path| {
+            gate_tx.send(()).unwrap();
+            go_rx.recv().unwrap();
+        });
+        let mut job = start_with_timing(
+            req(&dest),
+            tools(script),
+            base.join("root"),
+            egui::Context::default(),
+            RunOpts {
+                stall: STALL_LIMIT,
+                exit_drain: EXIT_DRAIN,
+                cutoff_gate: None,
+                copy: true,
+                copy_gate: Some(gate),
+            },
+        );
+        gate_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the copy never started");
+        job.cancel();
+        go_tx.send(()).unwrap();
+        let evs = drain(&mut job);
+        assert_eq!(evs.last(), Some(&DownloadEvent::Cancelled), "{evs:?}");
+        assert_eq!(
+            std::fs::read(dest.join("a.opus")).unwrap(),
+            b"older bytes".as_slice()
+        );
+        assert_eq!(
+            std::fs::read_dir(&dest).unwrap().flatten().count(),
+            1,
+            "{evs:?}"
+        );
+    }
+
+    #[test]
+    fn a_slow_copy_is_no_stall() {
+        let base = tdir("copy-slow");
+        let dest = base.join("dest");
+        let script = fake(
+            &base,
+            "yt-dlp",
+            &format!(
+                "{FIND}\necho whole > \"$H/a.opus\"\necho \"KHZ|F|$H/a.opus\"\nsleep 0.15\nexit 0"
+            ),
+        );
+        let mut once = true;
+        let gate: CopyGate = Box::new(move |_part: &Path| {
+            if once {
+                once = false;
+                std::thread::sleep(Duration::from_millis(500));
+            }
+        });
+        let mut job = start_with_timing(
+            req(&dest),
+            tools(script),
+            base.join("root"),
+            egui::Context::default(),
+            RunOpts {
+                stall: Duration::from_millis(300),
+                exit_drain: EXIT_DRAIN,
+                cutoff_gate: None,
+                copy: true,
+                copy_gate: Some(gate),
+            },
+        );
+        let evs = drain(&mut job);
+        assert_eq!(
+            evs.last(),
+            Some(&DownloadEvent::Done {
+                files: vec![dest.join("a.opus")]
+            }),
+            "{evs:?}"
+        );
+        assert_eq!(std::fs::read(dest.join("a.opus")).unwrap(), b"whole\n");
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_moved_is_kept() {
+        let base = tdir("kept");
+        let dest = base.join("dest");
+        let root = base.join("root");
+        std::fs::create_dir_all(&dest).unwrap();
+        let body = format!(
+            "{FIND}\necho whole > \"$H/a.opus\"\nchmod 555 {d}\necho \"KHZ|F|$H/a.opus\"\nexit 0",
+            d = dest.display()
+        );
+        let script = fake(&base, "yt-dlp", &body);
+        let mut job = start(
+            req(&dest),
+            tools(script),
+            root.clone(),
+            egui::Context::default(),
+        );
+        let evs = drain(&mut job);
+        std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let msg = match evs.last() {
+            Some(DownloadEvent::Failed(m)) => m.clone(),
+            other => panic!("expected Failed, got {other:?}"),
+        };
+        let kept_line = msg
+            .strip_prefix("the file is kept in ")
+            .unwrap_or_else(|| panic!("no kept path in {msg}"));
+        let (kept_path, rest) = kept_line
+            .split_once(": ")
+            .unwrap_or_else(|| panic!("no message after kept path in {msg}"));
+        assert!(
+            rest.starts_with(&format!(
+                "cannot move it to {}: ",
+                dest.join("a.opus").display()
+            )),
+            "{msg}"
+        );
+        let kept = PathBuf::from(kept_path);
+        assert!(kept.starts_with(&root), "{msg}");
+        assert_eq!(std::fs::read(kept.join("a.opus")).unwrap(), b"whole\n");
+        sweep_stale_jobs(&root);
+        assert_eq!(std::fs::read(kept.join("a.opus")).unwrap(), b"whole\n");
+    }
+
+    #[test]
+    fn extra_files_arrive_with_the_download() {
+        let base = tdir("extras");
+        let dest = base.join("dest");
+        std::fs::create_dir_all(&dest).unwrap();
+        std::fs::write(dest.join("a.info.json"), b"mine").unwrap();
+        let body = format!(
+            "{FIND}\n: > \"$H/a.opus\"\necho '{{}}' > \"$H/a.info.json\"\necho '{{\"list\":1}}' > \"$H/List.info.json\"\nmkdir -p \"$H/sub\"\n: > \"$H/sub/a.srt\"\necho \"KHZ|F|$H/a.opus\"\nexit 0"
+        );
+        let script = fake(&base, "yt-dlp", &body);
+        let mut job = start(
+            req(&dest),
+            tools(script),
+            base.join("root"),
+            egui::Context::default(),
+        );
+        let evs = drain(&mut job);
+        assert_eq!(
+            evs.last(),
+            Some(&DownloadEvent::Done {
+                files: vec![dest.join("a.opus")]
+            }),
+            "{evs:?}"
+        );
+        assert_eq!(std::fs::read(dest.join("a.info.json")).unwrap(), b"mine");
+        assert!(dest.join("List.info.json").is_file());
+        assert!(dest.join("sub/a.srt").is_file());
+        assert!(!dest.join("a (2).info.json").exists());
+    }
+
+    #[test]
+    fn a_reported_path_outside_the_job_is_ignored() {
+        let base = tdir("outside");
+        let mine = base.join("mine.opus");
+        std::fs::write(&mine, b"mine").unwrap();
+        let body = format!("{FIND}\necho \"KHZ|F|{}\"\nexit 0", mine.display());
+        let script = fake(&base, "yt-dlp", &body);
+        let mut job = start(
+            req(&base.join("dest")),
+            tools(script),
+            base.join("root"),
+            egui::Context::default(),
+        );
+        let evs = drain(&mut job);
+        assert_eq!(
+            evs.last(),
+            Some(&DownloadEvent::Done { files: vec![] }),
+            "{evs:?}"
+        );
+        assert!(!evs.iter().any(|e| matches!(e, DownloadEvent::File { .. })));
+        assert_eq!(std::fs::read(&mine).unwrap(), b"mine");
     }
 
     #[test]
@@ -2037,7 +2835,7 @@ exit 0"#,
     fn done_on_child_exit_with_descendant_holding_stderr() {
         let base = tdir("descendant");
         let body = format!(
-            "{FIND}\nsleep 30 >&2 &\necho $! > {b}/pid\necho \"KHZ|F|$H/a.opus\"\nexit 0",
+            "{FIND}\nsleep 30 >&2 &\necho $! > {b}/pid\n: > \"$H/a.opus\"\necho \"KHZ|F|$H/a.opus\"\nexit 0",
             b = base.display()
         );
         let t0 = Instant::now();
@@ -2057,6 +2855,23 @@ exit 0"#,
             .unwrap();
         assert!(gone(pid), "sleep {pid} still alive");
         assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn a_file_finished_at_the_stall_is_reported() {
+        let base = tdir("stall-file");
+        let body = format!(
+            "{FIND}\ntrap 'echo whole > \"$H/a.opus\"; echo \"KHZ|F|$H/a.opus\"; exit 0' TERM\nsleep 60 &\nwait"
+        );
+        let mut job = stall_job(&base, &body, Duration::from_millis(300));
+        let evs = drain(&mut job);
+        let p = base.join("dest").join("a.opus");
+        assert!(has_file(&evs, &p), "{evs:?}");
+        match evs.last() {
+            Some(DownloadEvent::Failed(m)) => assert!(m.contains("no progress"), "{m}"),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(std::fs::read(&p).unwrap(), b"whole\n");
     }
 
     #[test]
@@ -2100,7 +2915,7 @@ exit 0"#,
 echo "KHZ|F|$H/a.opus"
 : > "$H/b.opus"
 echo "KHZ|F|$H/b.opus"
-(sleep 0.1; echo "KHZ|F|$H/c.opus") &
+(sleep 0.1; : > "$H/c.opus"; echo "KHZ|F|$H/c.opus") &
 exit 0"#
         );
         let (evs, base, root) = run_fake("keycheck-files", &body);
@@ -2132,6 +2947,7 @@ echo "KHZ|P|$((50+i))|100|NA|3|1000" >&2
 sleep 0.1
 i=$((i+1))
 done
+: > "$H/a.opus"
 echo "KHZ|F|$H/a.opus"
 exit 0"#
         );
@@ -2258,6 +3074,7 @@ echo '[download] Got error: Read timed out. Retrying (1/10)...'
 sleep 0.1
 i=$((i+1))
 done
+: > "$H/a.opus"
 echo "KHZ|F|$H/a.opus"
 exit 0"#
         );
@@ -2357,6 +3174,7 @@ exit 7"#,
 ( while [ ! -e "{go}" ]; do sleep 0.01; done
 i=0
 while [ $i -lt {n} ]; do
+  : > "$H/f$i.opus"
   echo "KHZ|F|$H/f$i.opus"
   i=$((i+1))
 done ) &
@@ -2385,9 +3203,13 @@ exit 0"#,
             tools(script),
             root.clone(),
             egui::Context::default(),
-            STALL_LIMIT,
-            Duration::from_millis(20),
-            Some(gate),
+            RunOpts {
+                stall: STALL_LIMIT,
+                exit_drain: Duration::from_millis(20),
+                cutoff_gate: Some(gate),
+                copy: false,
+                copy_gate: None,
+            },
         );
         let evs = drain(&mut job);
         let files: Vec<PathBuf> = (0..n).map(|i| dest.join(format!("f{i}.opus"))).collect();
@@ -2443,6 +3265,7 @@ exit 0"#,
             r#"{FIND}
 ( while :; do echo "noise"; done ) &
 echo $! > {b}/pid
+: > "$H/a.opus"
 echo "KHZ|F|$H/a.opus"
 exit 0"#,
             b = base.display()

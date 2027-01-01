@@ -23,6 +23,8 @@
   folder and is found in the library.
 - A relative `library_roots` entry or `[download] folder` in the config counts from your home
   folder, wherever the player was started; a library folder that is a single file keeps its track.
+- Stopping a download no longer leaves a cut file or removes an older one. A file with the same
+  name from another address is kept; the new one is saved as `name (2)`.
 
 ## 0.9.1 — 2026-12-31
 
