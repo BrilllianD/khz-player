@@ -362,7 +362,8 @@ pub fn parse_line(line: &str) -> Option<DownloadEvent> {
         }),
         "S" => {
             let (name, status) = body.split_once('|')?;
-            (status == "started").then(|| DownloadEvent::Stage(name.to_string()))
+            (status == "started" && name != "MetadataParser")
+                .then(|| DownloadEvent::Stage(name.to_string()))
         }
         "P" => {
             let f: Vec<&str> = body.split('|').collect();
@@ -717,6 +718,10 @@ pub fn build_args(req: &Request, job_dir: &Path) -> Vec<OsString> {
         "before_dl:KHZ|T|%(title)s",
         "--print",
         "after_move:KHZ|F|%(filepath)s",
+        "--replace-in-metadata",
+        "title",
+        "[\\r\\n]+",
+        " ",
         "-o",
         "%(title).180B [%(id)s].%(ext)s",
     ].map(OsString::from));
@@ -1403,6 +1408,12 @@ fn run(
     mut opts: RunOpts,
 ) -> DownloadEvent {
     let home = job_dir.join("home");
+    if job_dir.as_os_str().as_bytes().contains(&b'$') {
+        return DownloadEvent::Failed(format!(
+            "cannot use the cache folder {}: yt-dlp would read the $ in its name as a variable",
+            job_dir.display()
+        ));
+    }
     if let Err(e) = std::fs::create_dir_all(job_dir) {
         return DownloadEvent::Failed(format!("cannot create {}: {e}", job_dir.display()));
     }
@@ -1980,6 +1991,7 @@ mod tests {
             Some(DownloadEvent::Stage("ExtractAudio".into()))
         );
         assert_eq!(parse_line("KHZ|S|ExtractAudio|finished"), None);
+        assert_eq!(parse_line("KHZ|S|MetadataParser|started"), None);
         assert_eq!(parse_line("KHZ|X|1"), None);
         assert_eq!(parse_line("KHZ|S|nostatus"), None);
         assert_eq!(parse_line("WARNING: KHZ|T|x"), None);
@@ -2024,6 +2036,18 @@ mod tests {
         assert_eq!(a.iter().filter(|x| *x == "--progress-template").count(), 2);
         assert!(a.iter().any(|x| x
             == "download:KHZ|P|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress.eta)s|%(progress.speed)s"));
+    }
+
+    #[test]
+    fn build_args_title_is_one_line() {
+        let r = req(Path::new("/d/out"));
+        let a = strs(&build_args(&r, Path::new("/t/job-1")));
+        let dash = a.iter().position(|x| x == "--").unwrap();
+        let at = a
+            .windows(4)
+            .position(|w| w == ["--replace-in-metadata", "title", "[\\r\\n]+", " "])
+            .unwrap();
+        assert!(at + 4 <= dash, "{a:?}");
     }
 
     #[test]
@@ -2243,6 +2267,71 @@ exit 0"#,
             .collect();
         assert_eq!(&argv[argv.len() - 2..], ["--", "https://example.com/v"]);
         assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn a_folder_with_a_dollar_gets_the_file() {
+        let base = tdir("dollar-folder");
+        let dest = base.join("a $HOME mix");
+        let body = format!(
+            r#"{FIND}
+H=$(eval "printf %s \"$H\"")
+: > "$H/a.opus"
+echo "KHZ|F|$H/a.opus""#
+        );
+        let script = fake(&base, "yt-dlp", &body);
+        let root = base.join("root");
+        let mut job = start(
+            req(&dest),
+            tools(script),
+            root.clone(),
+            egui::Context::default(),
+        );
+        let evs = drain(&mut job);
+        let file = dest.join("a.opus");
+        assert!(has_file(&evs, &file), "{evs:?}");
+        assert_eq!(
+            evs.last(),
+            Some(&DownloadEvent::Done {
+                files: vec![file.clone()]
+            })
+        );
+        assert_eq!(std::fs::read(&file).unwrap(), b"");
+    }
+
+    #[test]
+    fn a_cache_folder_with_a_dollar_is_refused() {
+        let base = tdir("cache-dollar");
+        let marker = base.join("ran");
+        let script = fake(
+            &base,
+            "yt-dlp",
+            &format!("echo ran > '{}'", marker.display()),
+        );
+        let root = base.join("r$X");
+        let dest = base.join("dest");
+        let mut job = start(
+            req(&dest),
+            tools(script),
+            root.clone(),
+            egui::Context::default(),
+        );
+        let evs = drain(&mut job);
+        let Some(DownloadEvent::Failed(msg)) = evs.last() else {
+            panic!("{evs:?}");
+        };
+        let rest = msg
+            .strip_prefix("cannot use the cache folder ")
+            .unwrap_or_else(|| panic!("{msg}"));
+        let dir = rest
+            .strip_suffix(": yt-dlp would read the $ in its name as a variable")
+            .unwrap_or_else(|| panic!("{msg}"));
+        assert!(
+            dir.starts_with(&format!("{}/job-", root.display())),
+            "{dir}"
+        );
+        assert!(!marker.exists(), "the fake ran");
+        assert!(!root.exists(), "the cache folder was made");
     }
 
     #[test]

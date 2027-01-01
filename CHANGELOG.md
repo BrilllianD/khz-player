@@ -27,6 +27,8 @@
   name from another address is kept; the new one is saved as `name (2)`.
 - Retry no longer adds a file to the playlist a second time.
 - One broken site plugin no longer disables the others, and a failed download names it.
+- A line break in a page title no longer confuses a download, and a download folder with `$` in
+  its name is used as written.
 
 ## 0.9.1 — 2026-12-31
 
