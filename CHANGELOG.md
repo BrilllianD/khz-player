@@ -21,6 +21,8 @@
   they still seek.
 - A file or playlist opened by a relative path, or one with `..`, plays after a start from another
   folder and is found in the library.
+- A relative `library_roots` entry or `[download] folder` in the config counts from your home
+  folder, wherever the player was started; a library folder that is a single file keeps its track.
 
 ## 0.9.1 — 2026-12-31
 

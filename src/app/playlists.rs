@@ -836,7 +836,7 @@ impl App {
         self.request_scan(ScanRequest::Full { force: true }, false);
     }
 
-    /// The configured library roots, `~` expanded.
+    /// The configured library roots, counted from the home folder.
     pub(super) fn library_roots(&self) -> Vec<PathBuf> {
         expand_roots(&self.cfg.library_roots)
     }
@@ -876,7 +876,7 @@ impl App {
             self.full_scans += usize::from(matches!(request, ScanRequest::Full { .. }));
         }
         self.scan = Some(scanner::start(
-            roots,
+            self.cfg.library_roots.clone(),
             self.db_path.clone(),
             request,
             self.ctx.clone(),

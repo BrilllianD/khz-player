@@ -353,7 +353,8 @@ fractions.
 
 Useful keys in `config.toml`:
 
-- `library_roots`: folders to scan (defaults to your music folder).
+- `library_roots`: folders to scan (defaults to your music folder). `~` and a relative path
+  count from your home folder.
 - `watch_library`: `true` (default) watches those folders, so that new files appear by
   themselves; also in Settings > Library > Watch folders.
 - `font_path`: font file to use. khz-player looks for JetBrainsMono (or CaskaydiaMono)
@@ -376,7 +377,8 @@ Useful keys in `config.toml`:
 - `speed_mode`: `"varispeed"` (default) resamples, so the pitch follows the speed;
   `"tempo"` time-stretches and keeps the pitch. Also in Settings > Playback > Speed mode;
   applies to video played through mpv as well.
-- `[download]`: `folder` (default: `<first library folder>/Downloads`), `keep_video` (default
+- `[download]`: `folder` (default: `<first library folder>/Downloads`; `~` and a relative path
+  count from your home folder), `keep_video` (default
   `false`, the prompt checkbox default), `max_height` (default `1080`, 144 to 4320) and
   `playlist` (default `false`: a playlist URL downloads only the linked item). `max_height`
   limits the smaller side of the picture ("1080p"), so a portrait video may be 1080x1920; when

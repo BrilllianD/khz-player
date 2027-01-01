@@ -3,12 +3,13 @@
 use std::collections::{BTreeSet, HashMap};
 use std::io::ErrorKind;
 use std::ops::Bound;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 use walkdir::WalkDir;
 
 use super::{Meta, Track, db, tags};
 use crate::job::{self, Job, Terminal};
+use crate::paths::{config_folder, expand_roots, expand_tilde, is_below};
 
 const BATCH: usize = 200;
 
@@ -271,7 +272,10 @@ fn store(
         let work: Vec<Option<Track>> = batch
             .iter()
             .map(|path| {
-                if !force && tags::file_stamp(path).is_some_and(|s| known.get(path) == Some(&s)) {
+                if !force
+                    && tags::file_stamp(path)
+                        .is_some_and(|s| known.get(path.as_os_str()) == Some(&s))
+                {
                     None
                 } else {
                     Some(tags::read(path))
@@ -292,6 +296,25 @@ fn store(
     Ok((updated, removed))
 }
 
+/// The written roots whose spelling differs from the folder the config resolves them to.
+fn old_spellings(written: &[PathBuf]) -> Vec<PathBuf> {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
+
+    let mut out = Vec::new();
+    for root in written {
+        let mut bytes = expand_tilde(root).into_os_string().into_vec();
+        while bytes.len() > 1 && bytes.ends_with(b"/") {
+            bytes.pop();
+        }
+        let old = PathBuf::from(OsString::from_vec(bytes));
+        if old.as_os_str().as_bytes() != config_folder(root).as_os_str().as_bytes() {
+            out.push(old);
+        }
+    }
+    out
+}
+
 fn scan(
     roots: &[PathBuf],
     db_path: &std::path::Path,
@@ -299,13 +322,17 @@ fn scan(
     send: &dyn Fn(ScanEvent),
 ) -> anyhow::Result<ScanEvent> {
     let started = std::time::Instant::now();
+    let old = old_spellings(roots);
+    let roots = &expand_roots(roots);
     let mut conn = db::open(db_path)?;
     // Stays set when the scan does not reach its end.
     db::set_open_scan(&conn, Some(force))?;
     let mut found = find_roots(roots);
+    found.keep.extend(old.iter().cloned());
     let (updated, mut removed) = store(&mut conn, &mut found, force, send)?;
     if !found.prune.is_empty() {
-        removed += db::delete_outside_roots(&conn, roots)?;
+        let all: Vec<PathBuf> = roots.iter().chain(&old).cloned().collect();
+        removed += db::delete_outside_roots(&conn, &all)?;
     }
     let tracks = db::load_tracks(&conn)?;
     tracing::info!(
@@ -331,13 +358,17 @@ fn scan_paths(
     send: &dyn Fn(ScanEvent),
 ) -> anyhow::Result<ScanEvent> {
     let started = std::time::Instant::now();
+    let old = old_spellings(roots);
+    let roots = &expand_roots(roots);
     let mut conn = db::open(db_path)?;
     let mut found = find_paths(roots, changes);
+    found.keep.extend(old.iter().cloned());
+    let all: Vec<PathBuf> = roots.iter().chain(&old).cloned().collect();
     for folder in &found.beside {
         found.prune.extend(missing_in(&conn, roots, folder)?);
     }
     for path in &found.left {
-        found.dropped.extend(rows_left(&conn, roots, path)?);
+        found.dropped.extend(rows_left(&conn, &all, path)?);
     }
     let (updated, removed) = store(&mut conn, &mut found, false, send)?;
     let tracks = db::load_tracks(&conn)?;
@@ -402,15 +433,11 @@ pub(crate) fn missing(path: &Path) -> bool {
 pub(crate) fn under_root<'a>(roots: &'a [PathBuf], path: &Path) -> Option<(PathBuf, &'a Path)> {
     let root = roots
         .iter()
-        .filter(|root| path.starts_with(root))
+        .filter(|root| is_below(path, root))
         .max_by_key(|root| root.components().count())?;
+    let rest = path.strip_prefix(root).ok()?;
     let mut spelled = root.clone();
-    for part in path.strip_prefix(root).ok()?.components() {
-        match part {
-            Component::Normal(name) => spelled.push(name),
-            _ => return None,
-        }
-    }
+    spelled.extend(rest.components());
     Some((spelled, root))
 }
 
@@ -677,6 +704,194 @@ pub(crate) mod tests {
         assert!(!walk(vec![], vec![], vec![]).prunable());
         assert!(walk(f(), e(), vec!["x".into()]).prunable());
         assert!(!walk(f(), e(), vec![]).prunable());
+    }
+
+    #[test]
+    fn under_root_rule() {
+        let roots = [
+            PathBuf::from("/m"),
+            PathBuf::from("/m/a"),
+            PathBuf::from("/m/a/../b"),
+            PathBuf::new(),
+            PathBuf::from("M"),
+        ];
+        let check = |path: &str, want: Option<&str>| {
+            let got = under_root(&roots, Path::new(path));
+            assert_eq!(
+                got.as_ref().map(|(_, root)| *root),
+                want.map(Path::new),
+                "{path}"
+            );
+        };
+        check("/m/x", Some("/m"));
+        check("/m/a", Some("/m/a"));
+        check("/m/a/x", Some("/m/a"));
+        check("/m/ab/x", Some("/m"));
+        check("/m/a/../b/x", Some("/m/a/../b"));
+        check("M/x", Some("M"));
+        check("/m/a/../x", None);
+        check("/n/x", None);
+        check("x", None);
+    }
+
+    #[test]
+    fn a_folder_written_in_any_way_loses_no_row() {
+        use std::ffi::OsString;
+
+        let dir = crate::config::test_dir("scan-written-roots");
+        let music = dir.join("music");
+        let other = dir.join("other");
+        std::fs::create_dir_all(&music).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::create_dir_all(dir.join("far/away")).unwrap();
+        std::os::unix::fs::symlink(dir.join("far/away"), dir.join("link")).unwrap();
+        write_wav(&music.join("a.wav"), 800);
+        write_wav(&other.join("o.wav"), 800);
+        let d = dir.display();
+        let written = [
+            crate::paths::tests::relative(&music).display().to_string(),
+            format!("{d}/other/../music"),
+            format!("{d}/./music"),
+            format!("{d}//music"),
+            format!("{d}/gone"),
+            "khz-test-no-such-folder".to_string(),
+            format!("{d}/link/../away"),
+        ];
+        let base = tags::read(&music.join("a.wav"));
+        let other_o = other.join("o.wav");
+        let spelling = |p: &Path| p.as_os_str().to_os_string();
+        let scan_done = |roots: &[PathBuf], db: &Path| {
+            assert!(matches!(
+                scan(roots, db, false, &|_| {}).unwrap(),
+                ScanEvent::Done { .. }
+            ));
+        };
+        let rows = |db: &Path| -> BTreeSet<OsString> {
+            let conn = db::open(db).unwrap();
+            db::load_tracks(&conn)
+                .unwrap()
+                .into_iter()
+                .map(|t| spelling(&t.path))
+                .collect()
+        };
+        for (i, w) in written.iter().enumerate() {
+            let db = dir.join(format!("lib-{i}.db"));
+            let conn = db::open(&db).unwrap();
+            for p in [
+                PathBuf::from(format!("{w}/sub/old.wav")),
+                PathBuf::from(format!("{w}/a.wav")),
+                dir.join("removed/r.wav"),
+            ] {
+                let mut t = base.clone();
+                t.path = p;
+                db::upsert_one(&conn, &t).unwrap();
+            }
+            drop(conn);
+
+            scan_done(&[PathBuf::from(w), other.clone()], &db);
+            let mut want: BTreeSet<OsString> = BTreeSet::new();
+            want.insert(OsString::from(format!("{w}/sub/old.wav")));
+            want.insert(OsString::from(format!("{w}/a.wav")));
+            want.insert(spelling(&other_o));
+            if i < 4 {
+                want.insert(spelling(&music.join("a.wav")));
+            }
+            assert_eq!(rows(&db), want, "{w}");
+
+            if i < 4 {
+                scan_done(&[music.clone(), other.clone()], &db);
+                let want: BTreeSet<OsString> = [spelling(&music.join("a.wav")), spelling(&other_o)]
+                    .into_iter()
+                    .collect();
+                assert_eq!(rows(&db), want, "plain {w}");
+            }
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_change_below_a_folder_keeps_rows_of_its_old_spelling() {
+        use std::ffi::OsString;
+
+        let dir = crate::config::test_dir("scan-old-spelling-paths");
+        let music = dir.join("music");
+        std::fs::create_dir_all(music.join("a")).unwrap();
+        let db = dir.join("lib.db");
+        write_wav(&music.join("a.wav"), 800);
+        write_wav(&music.join("a/b.wav"), 800);
+        let root = PathBuf::from(format!("{}/a/../", music.display()));
+        let old_row = PathBuf::from(format!("{}/a/../a.wav", music.display()));
+        let mut track = tags::read(&music.join("a.wav"));
+        track.path = old_row.clone();
+        let conn = db::open(&db).unwrap();
+        db::upsert_one(&conn, &track).unwrap();
+        drop(conn);
+
+        let spelling = |p: &Path| p.as_os_str().to_os_string();
+        let rows = |db: &Path| -> BTreeSet<OsString> {
+            let conn = db::open(db).unwrap();
+            db::load_tracks(&conn)
+                .unwrap()
+                .into_iter()
+                .map(|t| spelling(&t.path))
+                .collect()
+        };
+        let roots = [root];
+        let (_, updated, removed) = run_changes(
+            &dir,
+            &roots,
+            &db,
+            &Changes {
+                paths: vec![music.join("a")],
+                ..Changes::default()
+            },
+        );
+        assert_eq!((updated, removed), (1, 0));
+        let want: BTreeSet<OsString> = [spelling(&old_row), spelling(&music.join("a/b.wav"))]
+            .into_iter()
+            .collect();
+        assert_eq!(rows(&db), want);
+
+        std::fs::remove_dir_all(music.join("a")).unwrap();
+        let (_, updated, removed) = run_changes(
+            &dir,
+            &roots,
+            &db,
+            &Changes {
+                left: vec![music.join("a")],
+                ..Changes::default()
+            },
+        );
+        assert_eq!((updated, removed), (0, 1));
+        assert_eq!(
+            rows(&db),
+            [spelling(&old_row)].into_iter().collect::<BTreeSet<_>>()
+        );
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_folder_that_is_a_file_keeps_its_row() {
+        let dir = crate::config::test_dir("scan-file-root");
+        let file = dir.join("a.wav");
+        write_wav(&file, 800);
+        let db = dir.join("lib.db");
+        assert_eq!(run(&file, &db), (1, 1, 0));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_slash_at_the_end_of_a_folder_still_prunes() {
+        let dir = crate::config::test_dir("scan-slash");
+        let db = dir.join("lib.db");
+        write_wav(&dir.join("a.wav"), 800);
+        write_wav(&dir.join("b.wav"), 800);
+        let root = dir.join("");
+        assert_eq!(run(&root, &db), (2, 2, 0));
+        std::fs::remove_file(dir.join("b.wav")).unwrap();
+        assert_eq!(run(&root, &db), (1, 0, 1));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

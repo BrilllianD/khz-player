@@ -49,9 +49,17 @@ pub(crate) fn config_folder(path: &Path) -> PathBuf {
     resolve(path, &home)
 }
 
-/// Every root through `expand_tilde`, order kept.
+/// Every root counted from the home folder, order kept.
 pub(crate) fn expand_roots(roots: &[PathBuf]) -> Vec<PathBuf> {
-    roots.iter().map(|r| expand_tilde(r)).collect()
+    roots.iter().map(|r| config_folder(r)).collect()
+}
+
+/// Whether `path` is `folder` or lies below it; both are already resolved.
+pub(crate) fn is_below(path: &Path, folder: &Path) -> bool {
+    !folder.as_os_str().is_empty()
+        && path
+            .strip_prefix(folder)
+            .is_ok_and(|rest| rest.components().all(|c| matches!(c, Component::Normal(_))))
 }
 
 #[cfg(test)]
@@ -97,5 +105,28 @@ pub(crate) mod tests {
         let bad = Path::new(OsStr::from_bytes(b"bad\xff"));
         let want = PathBuf::from(OsStr::from_bytes(b"/b/bad\xff"));
         check(bad, &want);
+    }
+
+    #[test]
+    fn is_below_rule() {
+        let check = |path: &str, folder: &str, want: bool| {
+            assert_eq!(
+                is_below(Path::new(path), Path::new(folder)),
+                want,
+                "{path} {folder}"
+            );
+        };
+        check("/m/a", "/m", true);
+        check("/m", "/m", true);
+        check("/a/b", "/", true);
+        check("/m//a", "/m", true);
+        check("/m/a/../b/x", "/m/a/../b", true);
+        check("/m/ab/x", "/m/a", false);
+        check("/m/../x", "/m", false);
+        check("/m/a/../x", "/m", false);
+        check("/m/x", "", false);
+        check("x", "", false);
+        check("x", "/m", false);
+        check("/", "/m", false);
     }
 }

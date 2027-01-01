@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 
 use crate::config::{LibraryView, TrackSort};
 use crate::library::{PlayStat, Track, group_key};
+use crate::paths::is_below;
 
 /// The most tracks that Recently added, Recently played and Most played hold.
 pub const RANKED_MAX: usize = 200;
@@ -310,7 +311,7 @@ fn folder_tree(lib: &[Track], keep: &[usize], roots: &[PathBuf]) -> ViewTree {
 fn best_root(path: &Path, roots: &[PathBuf]) -> Option<usize> {
     let mut best: Option<(usize, usize)> = None;
     for (ri, root) in roots.iter().enumerate() {
-        if root.as_os_str().is_empty() || !path.starts_with(root) {
+        if !is_below(path, root) {
             continue;
         }
         let depth = root.components().count();
@@ -839,6 +840,25 @@ mod tests {
         assert_eq!(parents, ["/elsewhere/d", "/mx"]);
         assert_eq!(other.children[0].tracks, [3]);
         assert_eq!(other.children[1].tracks, [6]);
+        assert!(view.loose.is_empty());
+    }
+
+    #[test]
+    fn a_path_that_leaves_its_folder_is_under_other() {
+        let lib = vec![
+            t("/m/x.mp3", None, None, None, None, None, None),
+            t("/m/a/../b/y.mp3", None, None, None, None, None, None),
+        ];
+        let roots = vec![PathBuf::from("/m")];
+        let view = build(LibraryView::FolderTree, &lib, &all(&lib), &roots);
+        assert_eq!(view.nodes.len(), 2);
+        assert_eq!(view.nodes[0].label, "/m");
+        assert_eq!(view.nodes[0].tracks, [0]);
+        let other = &view.nodes[1];
+        assert_eq!(other.label, "Other");
+        assert_eq!(other.children.len(), 1);
+        assert_eq!(other.children[0].label, "/m/a/../b");
+        assert_eq!(other.children[0].tracks, [1]);
         assert!(view.loose.is_empty());
     }
 

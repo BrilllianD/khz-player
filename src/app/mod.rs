@@ -45,7 +45,9 @@ mod tag_edit;
 mod transport;
 mod ui_state;
 
-pub(crate) use crate::paths::{expand_roots, expand_tilde};
+pub(crate) use crate::paths::expand_roots;
+#[cfg(test)]
+pub(crate) use crate::paths::expand_tilde;
 pub use downloads::{DownloadRow, DownloadState};
 pub(crate) use persist::TOO_SMALL;
 use persist::should_save;

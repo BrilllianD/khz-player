@@ -6,6 +6,7 @@ use super::playlists::{self, AddTarget};
 use super::*;
 use crate::download::{self, DownloadEvent, ProbeGroups, Request, Tool, ToolStatus, Tools};
 use crate::job::{self, Terminal};
+use crate::paths::{config_folder, is_below};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum DownloadState {
@@ -308,7 +309,7 @@ pub(super) fn destination(
 }
 
 pub(super) fn inside_root(path: &Path, roots: &[PathBuf]) -> bool {
-    roots.iter().any(|r| path.starts_with(r))
+    roots.iter().any(|r| is_below(path, r))
 }
 
 /// Answer of one tool probe.
@@ -426,7 +427,7 @@ impl App {
                 return;
             }
         };
-        let folder = self.cfg.download.folder.as_deref().map(expand_tilde);
+        let folder = self.cfg.download.folder.as_deref().map(config_folder);
         let roots = self.library_roots();
         let audio = directories::UserDirs::new().and_then(|u| u.audio_dir().map(Path::to_path_buf));
         let Some(dest) = destination(folder.as_deref(), &roots, audio) else {
@@ -1219,10 +1220,42 @@ mod tests {
     }
 
     #[test]
+    fn relative_config_folders_count_from_home() {
+        let home = directories::BaseDirs::new()
+            .unwrap()
+            .home_dir()
+            .to_path_buf();
+        let mut cfg = Config {
+            library_roots: vec![PathBuf::from("khz-test-none")],
+            ..Config::default()
+        };
+        cfg.download.folder = Some(PathBuf::from("khz-test-dl"));
+        let mut app = App::for_test(cfg, None).0;
+        app.start_download("https://example.com/a", false);
+        assert_eq!(app.dl.started[0].req.dest, home.join("khz-test-dl"));
+        assert_eq!(app.cfg.library_roots, [PathBuf::from("khz-test-none")]);
+
+        let cfg = Config {
+            library_roots: vec![PathBuf::from("khz-test-none")],
+            ..Config::default()
+        };
+        let mut app = App::for_test(cfg, None).0;
+        app.start_download("https://example.com/a", false);
+        assert_eq!(
+            app.dl.started[0].req.dest,
+            home.join("khz-test-none/Downloads")
+        );
+        assert_eq!(app.cfg.library_roots, [PathBuf::from("khz-test-none")]);
+    }
+
+    #[test]
     fn inside_root_rule() {
         let roots = vec![PathBuf::from("/m/a")];
         assert!(inside_root(Path::new("/m/a/x.opus"), &roots));
         assert!(!inside_root(Path::new("/m/ab/x.opus"), &roots));
+        assert!(!inside_root(Path::new("/m/a/../b/x.opus"), &roots));
+        assert!(inside_root(Path::new("/m/a"), &roots));
+        assert!(!inside_root(Path::new("/m/a/x.opus"), &[PathBuf::new()]));
     }
 
     #[test]

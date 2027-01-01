@@ -326,10 +326,12 @@ pub fn get_track(conn: &Connection, path: &Path) -> rusqlite::Result<Option<Trac
     .optional()
 }
 
-pub fn stamps(conn: &Connection) -> rusqlite::Result<HashMap<PathBuf, (i64, i64)>> {
+pub fn stamps(conn: &Connection) -> rusqlite::Result<HashMap<OsString, (i64, i64)>> {
     let mut stmt = conn.prepare("SELECT path, mtime, size FROM tracks")?;
-    stmt.query_map([], |r| Ok((get_path(r, 0)?, (r.get(1)?, r.get(2)?))))?
-        .collect()
+    stmt.query_map([], |r| {
+        Ok((get_path(r, 0)?.into_os_string(), (r.get(1)?, r.get(2)?)))
+    })?
+    .collect()
 }
 
 pub fn upsert_track(tx: &Transaction<'_>, t: &Track) -> rusqlite::Result<()> {
@@ -431,12 +433,14 @@ pub fn delete_outside_roots(conn: &Connection, roots: &[PathBuf]) -> rusqlite::R
             cond.push_str(" OR ");
         }
         cond.push_str(&format!(
-            "(path >= ?{} AND path < ?{})",
+            "(path >= ?{} AND path < ?{} OR path = ?{})",
             args.len() + 1,
-            args.len() + 2
+            args.len() + 2,
+            args.len() + 3
         ));
         args.push(lo);
         args.push(hi);
+        args.push(path_bytes(root).to_vec());
     }
     conn.execute(
         &format!("DELETE FROM tracks WHERE NOT ({cond})"),
@@ -1350,7 +1354,10 @@ mod tests {
             .collect();
         assert!(left.contains(&PathBuf::from("/m/a.mp3")));
         assert!(left.contains(&PathBuf::from("/other/c.mp3")));
-        assert_eq!(stamps(&conn).unwrap()[Path::new("/m/a.mp3")], (1, 2));
+        assert_eq!(
+            stamps(&conn).unwrap()[Path::new("/m/a.mp3").as_os_str()],
+            (1, 2)
+        );
     }
 
     #[test]
@@ -1506,7 +1513,10 @@ mod tests {
                 .as_deref(),
             Some("Pop")
         );
-        assert_eq!(stamps(&conn).unwrap()[Path::new("/m/a.mp3")], (-1, 2));
+        assert_eq!(
+            stamps(&conn).unwrap()[Path::new("/m/a.mp3").as_os_str()],
+            (-1, 2)
+        );
         assert!(crate::app::needs_rescan(
             &load_tracks(&conn).unwrap(),
             || vec![PathBuf::from("/m")]
@@ -1677,7 +1687,10 @@ mod tests {
                 .meta,
             Meta::Stale
         );
-        assert_eq!(stamps(&conn).unwrap()[Path::new("/m/a.mp3")], (-1, 2));
+        assert_eq!(
+            stamps(&conn).unwrap()[Path::new("/m/a.mp3").as_os_str()],
+            (-1, 2)
+        );
     }
 
     #[test]
@@ -1695,7 +1708,7 @@ mod tests {
         .unwrap();
         tx.commit().unwrap();
         assert!(get_track(&conn, &p).unwrap().is_some());
-        assert_eq!(stamps(&conn).unwrap()[&p], (1, 2));
+        assert_eq!(stamps(&conn).unwrap()[p.as_os_str()], (1, 2));
     }
 
     #[test]
