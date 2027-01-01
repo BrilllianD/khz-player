@@ -1,0 +1,16 @@
+# State with an owner: library work, current track, playlist identity
+
+Three separate refactors with one aim. Each is worth doing only together with a feature that touches the area.
+
+🟡 Work over the library has no owner. Scan, upsert, reload and tag run exclude each other by a condition written by hand at each start, and the conditions differ: `request_scan` does not ask about an upsert, the other starts do. The state is flat in `App` (`scan`, `scan_queued`, `scan_quiet`, `scan_roots`, `start_scan`, `watch_roots`), the starts are in playlists.rs, the results in events.rs and the owed reload in downloads.rs. The cost is locality: the next job over the library has to be added to every condition, and a miss shows only as a rare overlap. No wrong combination was found, and a scan may start during an upsert on purpose (`src/app/downloads.rs:715` handles the late result, and tests pin it). The same owner would absorb the 🔵 "The loaded library is replaced by hand in three places".
+
+🟡 The current track is spread over many fields with hand-written transitions. What is playing or shown is the combination of `now`, `now_track`, `cover`, `opening`, `deferred`, `video_cur`, `tokens`, `playing_list` and the list's `current`. Transitions clear different subsets: `on_load_failed` clears `now` and `now_track` but keeps `cover`, while Stop during an opening clears `now` and `cover` and sets `now_track` to the opened file. Readers must also remember the "an opening is shown" guard (src/app/events.rs:370, 424, 728, src/app/playlists.rs:374, src/app/mod.rs:1382). The cost is locality: each new state of a track needs a check of about nine assignments in three files and of every read.
+
+🟡 A playlist is named by its position and every holder is corrected by hand. `AddTarget::List(usize)`, `active`, `playing_list`, `Removal` and the confirm and rename dialogs hold a list number. Deleting a list, restoring it and testing the stand-in list each enumerate the same holders (`add_job`, `add_queue`, `dead_checks`, the download queue). The cost is locality: a new holder missed in one of the three places adds tracks to the wrong list or removes them from it. No holder is missed today. `Playlist.id` is empty until the first save, so it cannot serve as this identity as it is.
+
+- Strength: Worth exploring (Work over the library has no owner); Worth exploring (The current track is spread over many fields with hand-written transitions); Worth exploring (A playlist is named by its position and every holder is corrected by hand)
+- Where: src/app/playlists.rs:841, src/app/downloads.rs:642, src/app/tag_edit.rs:219, src/app/events.rs:597; src/app/events.rs:125, src/app/opening.rs:73, src/app/events.rs:429, src/app/events.rs:368; src/app/playlists.rs:471, src/app/playlists.rs:631, src/app/playlists.rs:661, src/app/playlists.rs:953
+- Done when:
+  - one type holds the running and waiting library work, and the three start sites ask it one question instead of reading `scan`, `upserting()` and `tags_busy()` themselves.
+  - `now`, `now_track` and `cover` are assigned only inside one module, through named transitions (started, failed, stopped, refreshed).
+  - background work holds a session id of the list that does not change, and `retarget` and `retarget_back` are gone.
