@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- File info opens at once for a file on a slow or dead disk, and "Edit" waits for the file without
+  stopping the window.
 - A click beside a text prompt no longer closes it and loses what was typed; Escape and "Cancel"
   close it.
 - Messages show above every dialog. A click on a message leaves the dialog open and presses

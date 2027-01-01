@@ -1118,6 +1118,7 @@ impl App {
     pub fn close_info(&mut self) {
         self.ui.modals.info = None;
         self.drop_info_edit();
+        self.ui.modals.info_file = None;
         self.ui.info_art = None;
         self.cover_gens.bump(events::CoverSlot::Info);
     }

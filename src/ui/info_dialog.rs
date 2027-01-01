@@ -1,11 +1,13 @@
 //! "File info" (Alt+3): modal with the tags, format, ReplayGain and cover of one track; "Edit"
 //! turns seven of the tags into fields.
 
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 
 use egui::{Button, Id, Key, RichText, TextEdit, TextStyle, TextWrapMode, WidgetText, vec2};
 
 use crate::app::{App, PATH_NOT_TEXT, TagReport, TagRunId, path_text};
+use crate::job::{self, Job, Poll, Terminal};
 use crate::library::tag_write::{self, Change, TagEdit};
 use crate::library::{Meta, Track, format_duration, tags};
 use crate::ui::{dialog_frame, widgets};
@@ -22,9 +24,76 @@ const FIELDS: [&str; 7] = [
 ];
 
 const CANNOT_FIND: &str = "The file cannot be found";
+const READ_FAILED: &str = "The file could not be read";
 
-/// The source address of the file, and why its tags cannot be written.
-pub(crate) type InfoFile = (Option<String>, Option<String>);
+/// What the file of the dialog tells. Belongs to one opening: dropped with it, its job too.
+#[derive(Default)]
+pub(crate) struct InfoFile {
+    /// The question that is not answered yet, and whether "Edit" asked it.
+    job: Option<(bool, Job<Answer>)>,
+    source: Option<String>,
+    /// Why "Edit" is off.
+    refusal: Option<String>,
+    /// Why the last "Edit" opened no fields.
+    failed: Option<&'static str>,
+}
+
+/// One per job, so each is terminal.
+enum Answer {
+    Opened {
+        source: Option<String>,
+        refusal: Option<String>,
+    },
+    Fields(Box<Track>),
+    /// The read panicked.
+    Broken,
+}
+
+impl Terminal for Answer {
+    fn is_terminal(&self) -> bool {
+        true
+    }
+}
+
+impl InfoFile {
+    /// Takes the answer of the pending question, if it came. Returns the fields to open.
+    fn poll(&mut self) -> Option<InfoEdit> {
+        let (asked_edit, job) = self.job.as_mut()?;
+        let asked_edit = *asked_edit;
+        let mut fields = None;
+        let mut ended = false;
+        for item in job.poll() {
+            match item {
+                Poll::Event(Answer::Opened { source, refusal }) => {
+                    self.source = source;
+                    self.refusal = refusal;
+                    ended = true;
+                }
+                Poll::Event(Answer::Fields(t)) => {
+                    if t.meta == Meta::Missing {
+                        self.failed = Some(CANNOT_FIND);
+                    } else {
+                        self.failed = None;
+                        fields = Some(InfoEdit::new(&t));
+                    }
+                    ended = true;
+                }
+                Poll::Event(Answer::Broken) | Poll::Lost => {
+                    if asked_edit {
+                        self.failed = Some(READ_FAILED);
+                    } else {
+                        self.refusal = Some(READ_FAILED.to_string());
+                    }
+                    ended = true;
+                }
+            }
+        }
+        if ended {
+            self.job = None;
+        }
+        fields
+    }
+}
 
 /// The fields of the dialog, while they are open.
 #[derive(Debug, Default)]
@@ -163,11 +232,39 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         return;
     };
     let path = t.path.clone();
-    let (source, refusal) = app.ui.modals.info_file.get_or_insert_with(|| {
-        let refusal = tag_write::supported(&path).err().map(|e| e.to_string());
-        (tags::source_url(&path), refusal)
-    });
-    let (source, refusal) = (source.clone(), refusal.clone());
+    if app.ui.modals.info_file.is_none() {
+        let p = path.clone();
+        let job = job::spawn("info-read", ctx.clone(), move |sink, _| {
+            let answer = catch_unwind(AssertUnwindSafe(|| {
+                let refusal = tag_write::supported(&p).err().map(|e| e.to_string());
+                Answer::Opened {
+                    source: tags::source_url(&p),
+                    refusal,
+                }
+            }))
+            .unwrap_or(Answer::Broken);
+            sink.send(answer);
+        });
+        // A thread that did not start sends no repaint of its own.
+        ctx.request_repaint();
+        app.ui.modals.info_file = Some(InfoFile {
+            job: Some((false, job)),
+            ..Default::default()
+        });
+    }
+    if let Some(edit) = app.ui.modals.info_file.as_mut().and_then(InfoFile::poll) {
+        app.ui.modals.info_edit = Some(edit);
+    }
+    let (source, refusal, failed, pending) = match &app.ui.modals.info_file {
+        Some(f) => (
+            f.source.clone(),
+            f.refusal.clone(),
+            f.failed,
+            f.job.is_some(),
+        ),
+        None => (None, None, None, false),
+    };
+    let ready = refusal.is_none() && !pending;
     let mut rows = rows(t, source.as_deref());
     app.ui.info_cover.sync(ctx, app.ui.info_art.as_deref());
     let theme = app.theme.clone();
@@ -177,9 +274,6 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     let copied_id = Id::new("info-copied");
     let copied = ctx.data(|d| d.get_temp::<PathBuf>(copied_id)).as_ref() == Some(&path);
 
-    // The path whose file was gone at "Edit".
-    let missing_id = Id::new("info-missing");
-    let missing = ctx.data(|d| d.get_temp::<PathBuf>(missing_id)).as_ref() == Some(&path);
     let mut edit = app.ui.modals.info_edit.take();
     if edit.is_some() {
         add_fields(&mut rows);
@@ -195,7 +289,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         let room = dialog_frame::room(ui.ctx());
         let message = |edit: &Option<InfoEdit>| match edit {
             Some(edit) => edit.message(),
-            None => missing.then(|| (CANNOT_FIND.to_string(), true)),
+            None => failed.map(|why| (why.to_string(), true)),
         };
         // The message takes its lines from the body, so that the buttons stay in the window.
         // A long one scrolls in a part of the room.
@@ -258,10 +352,13 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 cancel |= ui.button("Cancel").clicked();
                 return;
             }
-            let button = ui.add_enabled(refusal.is_none(), Button::new("Edit"));
-            start_edit = match &refusal {
-                Some(why) => button.on_disabled_hover_text(why).clicked(),
-                None => button.clicked(),
+            let button = ui.add_enabled(ready, Button::new("Edit"));
+            start_edit = if ready {
+                button.clicked()
+            } else {
+                button
+                    .on_disabled_hover_text(refusal.as_deref().unwrap_or("Reading the file…"))
+                    .clicked()
             };
             // "Copied" is shorter; its button keeps the width, so the others do not move.
             let name = WidgetText::from("Copy path").into_galley(
@@ -315,14 +412,19 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         }
     }
     if start_edit {
-        let file = tags::read(&path);
-        if file.meta == Meta::Missing {
-            ctx.data_mut(|d| d.insert_temp(missing_id, path.clone()));
-        } else {
-            edit = Some(InfoEdit::new(&file));
-            ctx.data_mut(|d| d.remove::<PathBuf>(missing_id));
-        }
+        let p = path.clone();
+        let job = job::spawn("info-read", ctx.clone(), move |sink, _| {
+            let answer = catch_unwind(AssertUnwindSafe(|| {
+                Answer::Fields(Box::new(tags::read(&p)))
+            }))
+            .unwrap_or(Answer::Broken);
+            sink.send(answer);
+        });
+        // A thread that did not start sends no repaint of its own.
         ctx.request_repaint();
+        if let Some(file) = app.ui.modals.info_file.as_mut() {
+            file.job = Some((true, job));
+        }
     }
     app.ui.modals.info_edit = edit;
     if copy && app.copy_path(ctx, &path) {
@@ -334,10 +436,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     }
     if close {
         app.close_info();
-        ctx.data_mut(|d| {
-            d.remove::<PathBuf>(copied_id);
-            d.remove::<PathBuf>(missing_id);
-        });
+        ctx.data_mut(|d| d.remove::<PathBuf>(copied_id));
         app.ui.info_cover.sync(ctx, None);
     }
 }
@@ -412,6 +511,9 @@ pub(crate) fn rows(t: &Track, source: Option<&str>) -> Vec<(&'static str, String
 mod tests {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     use std::path::Path;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc;
     use std::time::{Duration, Instant};
 
     use egui::{Event, Modifiers, PointerButton, Pos2, Rect, pos2};
@@ -701,6 +803,8 @@ mod tests {
         file: PathBuf,
         /// What the player's keys did.
         actions: Vec<Action>,
+        /// True while a read of the file is held on a pipe: `settle` does not wait for it.
+        held: bool,
     }
 
     impl Rig {
@@ -741,6 +845,7 @@ mod tests {
                 root,
                 file,
                 actions: Vec::new(),
+                held: false,
             };
             rig.settle();
             rig
@@ -775,6 +880,23 @@ mod tests {
         }
 
         fn settle(&mut self) -> Vec<(String, Rect)> {
+            let start = Instant::now();
+            while !self.held
+                && self
+                    .app
+                    .ui
+                    .modals
+                    .info_file
+                    .as_ref()
+                    .is_some_and(|f| f.job.is_some())
+            {
+                assert!(
+                    start.elapsed() < Duration::from_secs(10),
+                    "the read job goes on"
+                );
+                self.frame(Vec::new());
+                std::thread::sleep(Duration::from_millis(1));
+            }
             for _ in 0..3 {
                 self.frame(Vec::new());
             }
@@ -877,6 +999,76 @@ mod tests {
         let m = std::fs::metadata(path).unwrap();
         let bytes = std::fs::read(path).unwrap();
         (bytes, m.mtime(), m.mtime_nsec(), m.ino())
+    }
+
+    /// A pipe held blocked: a helper thread waits for the go, then opens the pipe for reading
+    /// and writing every 10 ms until the test is done. Dropping it always joins the helper.
+    struct PipeHold {
+        start: Option<mpsc::Sender<()>>,
+        stop: Arc<AtomicBool>,
+        released: Arc<AtomicBool>,
+        thread: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl PipeHold {
+        fn new(pipe: &Path) -> Self {
+            let (tx, rx) = mpsc::channel::<()>();
+            let stop = Arc::new(AtomicBool::new(false));
+            let released = Arc::new(AtomicBool::new(false));
+            let path = pipe.to_path_buf();
+            let stop_thread = Arc::clone(&stop);
+            let released_thread = Arc::clone(&released);
+            let thread = std::thread::spawn(move || {
+                let _ = rx.recv_timeout(Duration::from_secs(10));
+                released_thread.store(true, Ordering::SeqCst);
+                loop {
+                    drop(
+                        std::fs::OpenOptions::new()
+                            .read(true)
+                            .write(true)
+                            .open(&path),
+                    );
+                    if stop_thread.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            });
+            Self {
+                start: Some(tx),
+                stop,
+                released,
+                thread: Some(thread),
+            }
+        }
+
+        fn release(&mut self) {
+            if let Some(tx) = self.start.take() {
+                let _ = tx.send(());
+            }
+        }
+
+        fn released(&self) -> bool {
+            self.released.load(Ordering::SeqCst)
+        }
+    }
+
+    impl Drop for PipeHold {
+        fn drop(&mut self) {
+            self.release();
+            self.stop.store(true, Ordering::SeqCst);
+            if let Some(thread) = self.thread.take() {
+                let _ = thread.join();
+            }
+        }
+    }
+
+    /// Makes a pipe at `path`; false when `mkfifo` is not there.
+    fn mkfifo(path: &Path) -> bool {
+        std::process::Command::new("mkfifo")
+            .arg(path)
+            .status()
+            .is_ok_and(|s| s.success())
     }
 
     #[test]
@@ -1093,6 +1285,167 @@ mod tests {
         rig.click("Edit");
         assert!(rig.app.ui.modals.info_edit.is_none() && rig.open());
         assert!(rig.shows(CANNOT_FIND));
+    }
+
+    #[test]
+    fn the_dialog_opens_while_its_file_is_blocked() {
+        let mut rig = Rig::new("blocked-open");
+        let pipe = rig.root.join("pipe.wav");
+        if !mkfifo(&pipe) {
+            return;
+        }
+        let mut hold = PipeHold::new(&pipe);
+        rig.held = true;
+        rig.app.open_info(Track::from_path(pipe.clone()));
+        for _ in 0..4 {
+            rig.frame(Vec::new());
+        }
+        assert!(!hold.released(), "a frame waited for the file");
+        let found = rig.settle();
+        for text in ["File info", "Edit", "Copy path", "Close"] {
+            assert!(found.iter().any(|(t, _)| t == text), "{text}");
+        }
+        rig.click("Edit");
+        assert!(rig.app.ui.modals.info_edit.is_none(), "fields opened");
+        assert!(rig.open());
+
+        rig.click("Close");
+        assert!(!rig.open());
+        rig.app.open_info(Track::from_path(pipe.clone()));
+        rig.settle();
+        rig.click_at(pos2(5.0, 5.0));
+        assert!(!rig.open());
+        rig.app.open_info(Track::from_path(pipe.clone()));
+        rig.settle();
+        rig.key(Key::Escape, Modifiers::NONE);
+        assert!(!rig.open());
+
+        rig.app.open_info(Track::from_path(pipe.clone()));
+        rig.settle();
+        hold.release();
+        rig.held = false;
+        rig.settle();
+        let info = rig.app.ui.modals.info_file.as_ref().expect("the file");
+        let refusal = info.refusal.clone().expect("a refusal");
+        assert!(rig.app.ui.modals.info_edit.is_none());
+        let at = rig
+            .settle()
+            .into_iter()
+            .find(|(t, _)| t == "Edit")
+            .expect("Edit")
+            .1
+            .center();
+        rig.frame(vec![Event::PointerMoved(at + vec2(1.0, 0.0))]);
+        let start = Instant::now();
+        while !rig.shows(&refusal) {
+            assert!(start.elapsed() < Duration::from_secs(5), "no hover text");
+        }
+        drop(hold);
+    }
+
+    #[test]
+    fn edit_does_not_wait_for_a_blocked_file() {
+        let mut rig = Rig::new("blocked-edit");
+        assert!(rig.shows("Edit"), "Edit is on once the file is read");
+        std::fs::remove_file(&rig.file).unwrap();
+        if !mkfifo(&rig.file) {
+            return;
+        }
+        let hold = PipeHold::new(&rig.file);
+        rig.held = true;
+        rig.click("Edit");
+        assert!(!hold.released(), "a frame waited for the file");
+        assert!(rig.app.ui.modals.info_edit.is_none(), "fields opened");
+        assert!(rig.open());
+        // "Edit" is off while the read is pending.
+        let at = rig
+            .settle()
+            .into_iter()
+            .find(|(t, _)| t == "Edit")
+            .expect("Edit")
+            .1
+            .center();
+        rig.frame(vec![Event::PointerMoved(at + vec2(1.0, 0.0))]);
+        let start = Instant::now();
+        while !rig.shows("Reading the file…") {
+            assert!(start.elapsed() < Duration::from_secs(5), "no hover text");
+        }
+        // A second click on the off button asks nothing.
+        rig.click("Edit");
+        assert!(rig.app.ui.modals.info_edit.is_none() && rig.open());
+        rig.key(Key::Escape, Modifiers::NONE);
+        assert!(!rig.open(), "Escape closes the dialog");
+        drop(hold);
+    }
+
+    /// A fake job pending as the given question: false for the first, true for "Edit".
+    fn fake_question(rig: &mut Rig, asked_edit: bool) -> crossbeam_channel::Sender<Answer> {
+        let (tx, job) = job::fake::<Answer>();
+        rig.app.ui.modals.info_file = Some(InfoFile {
+            job: Some((asked_edit, job)),
+            ..Default::default()
+        });
+        tx
+    }
+
+    #[test]
+    fn a_read_that_breaks_off_says_so() {
+        for asked_edit in [false, true] {
+            for lost in [false, true] {
+                let mut rig = Rig::new("breaks-off");
+                let tx = fake_question(&mut rig, asked_edit);
+                if lost {
+                    drop(tx);
+                } else {
+                    tx.send(Answer::Broken).unwrap();
+                }
+                rig.settle();
+                if !asked_edit {
+                    let info = rig.app.ui.modals.info_file.as_ref().expect("the file");
+                    assert_eq!(info.refusal.as_deref(), Some(READ_FAILED));
+                    assert!(rig.app.ui.modals.info_edit.is_none());
+                    // "Edit" is off, with the reason on hover.
+                    let at = rig
+                        .settle()
+                        .into_iter()
+                        .find(|(t, _)| t == "Edit")
+                        .expect("Edit")
+                        .1
+                        .center();
+                    rig.frame(vec![Event::PointerMoved(at + vec2(1.0, 0.0))]);
+                    let start = Instant::now();
+                    while !rig.shows(READ_FAILED) {
+                        assert!(start.elapsed() < Duration::from_secs(5), "no hover text");
+                    }
+                } else {
+                    assert!(rig.shows(READ_FAILED), "the reason above the buttons");
+                    assert!(rig.app.ui.modals.info_edit.is_none());
+                    // "Edit" is on again.
+                    rig.click("Edit");
+                    assert_eq!(rig.edit().text[0], "Title one");
+                    rig.click("Cancel");
+                    assert!(rig.app.ui.modals.info_edit.is_none() && rig.open());
+                }
+                rig.click("Close");
+                assert!(!rig.open(), "Close works");
+            }
+        }
+    }
+
+    #[test]
+    fn the_fields_hold_the_file_as_it_is_at_edit() {
+        let mut rig = Rig::new("fields-at-edit");
+        rig.settle();
+        tag_write::write(
+            &rig.file,
+            &TagEdit {
+                title: Change::Set("New title".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        rig.click("Edit");
+        assert_eq!(rig.edit().text[0], "New title");
     }
 
     #[test]
