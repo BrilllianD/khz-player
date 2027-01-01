@@ -30,3 +30,11 @@ why: Already in Cargo.lock; a blocked mask would be inherited by yt-dlp
 evidence: inferred: eframe runs App::logic for hidden windows, read in its source, not run
 result: open
 
+## 2027-01-01T18:22:11Z — Bronnikov Aleksandr
+
+phase: outline
+decision: MKA is scanned into the library; MKV only accepted when picked (320)
+why: Music folders with films would fill the library
+evidence: guess: no folder was measured
+result: open
+
