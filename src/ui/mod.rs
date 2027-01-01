@@ -3024,6 +3024,157 @@ mod tests {
         ]
     }
 
+    /// Opens Settings at `section`.
+    fn settings_section(section: crate::ui::settings::Section) -> impl Fn(&mut App) + 'static {
+        move |app: &mut App| app.open_settings_at(section)
+    }
+
+    /// One dialog of `key_check_every_dialog_in_the_smallest_window`.
+    struct SmallDialog {
+        name: String,
+        title: &'static str,
+        /// The label of the last control: a button, or the hint under the buttons of "Jump to
+        /// file".
+        last: &'static str,
+        scrolls: bool,
+        open: Box<dyn Fn(&mut App)>,
+    }
+
+    fn small_dialogs() -> Vec<SmallDialog> {
+        use crate::app::{Confirm, PromptKind};
+        use crate::ui::settings::Section;
+
+        let mut dialogs = Vec::new();
+        for (title, open) in scroll_dialogs() {
+            if title == "Settings" {
+                continue;
+            }
+            let last = if title == "Jump to file" {
+                JUMP_HINT
+            } else {
+                "Close"
+            };
+            dialogs.push(SmallDialog {
+                name: title.to_string(),
+                title,
+                last,
+                scrolls: true,
+                open: Box::new(open),
+            });
+        }
+        for (label, section) in [
+            ("Library", Section::Library),
+            ("Playback", Section::Playback),
+            ("Audio", Section::Audio),
+            ("Appearance", Section::Appearance),
+            ("Downloads", Section::Downloads),
+        ] {
+            dialogs.push(SmallDialog {
+                name: format!("Settings, {label}"),
+                title: "Settings",
+                last: "Close",
+                scrolls: true,
+                open: Box::new(settings_section(section)),
+            });
+        }
+        for (title, kind) in [
+            ("New playlist name", PromptKind::NewPlaylist),
+            ("Download URL (yt-dlp)", PromptKind::Download),
+            ("Save EQ preset as", PromptKind::SavePreset),
+        ] {
+            dialogs.push(SmallDialog {
+                name: title.to_string(),
+                title,
+                last: "Cancel",
+                scrolls: false,
+                open: Box::new(move |app: &mut App| app.open_prompt(kind.clone(), "")),
+            });
+        }
+        for (kind, title) in [
+            (Confirm::DeletePlaylist(0), "Delete playlist"),
+            (Confirm::ClearPlaylist(0), "Clear playlist"),
+        ] {
+            for (name, scrolls) in [("Rock!".to_string(), false), ("word ".repeat(600), true)] {
+                let len = name.chars().count();
+                let played = name.clone();
+                dialogs.push(SmallDialog {
+                    name: format!("{title}, name of {len} characters"),
+                    title,
+                    last: title,
+                    scrolls,
+                    open: Box::new(move |app: &mut App| {
+                        app.playlists[0].name = played.clone();
+                        app.playlists[0].add(some_tracks(3));
+                        app.request_confirm(kind);
+                    }),
+                });
+            }
+        }
+        dialogs
+    }
+
+    #[test]
+    fn key_check_every_dialog_in_the_smallest_window() {
+        let size = vec2(MAIN_W, MAIN_H);
+        let window = Rect::from_min_size(Pos2::ZERO, size);
+        for case in small_dialogs() {
+            for zoom in [0.75, 1.0, 2.0] {
+                let state = format!("{}, zoom {zoom}", case.name);
+                let (mut app, _ports) = strip_app(false, false, "window-key-check-dl");
+                app.update_cfg(|c| c.playlist_text_size = 24.0);
+                let ctx = themed(&mut app, size, zoom);
+                (case.open)(&mut app);
+                let found = settle(&mut app, &ctx, size, vec![Event::PointerGone], SETTLED);
+
+                let title = found
+                    .iter()
+                    .find(|(t, _)| t == case.title)
+                    .unwrap_or_else(|| panic!("{state}: no title {:?}: {found:?}", case.title))
+                    .1;
+                assert!(window.contains_rect(title), "{state}: title at {title:?}");
+                let pad = ctx.global_style().spacing.button_padding;
+                let last = found
+                    .iter()
+                    .rfind(|(t, _)| t == case.last)
+                    .unwrap_or_else(|| panic!("{state}: no {:?}: {found:?}", case.last))
+                    .1;
+                let button = last.expand2(pad);
+                assert!(
+                    window.contains_rect(button),
+                    "{state}: {:?} at {button:?} is cut by {size:?}",
+                    case.last
+                );
+
+                let last_bar = |app: &mut App| {
+                    with_output(app, &ctx, size, |out| {
+                        bars(&leaf_shapes(out), 1)
+                            .pop()
+                            .map(|(track, handle)| (track.rect, handle.rect))
+                    })
+                };
+                let before = last_bar(&mut app);
+                wheel_down(&mut app, &ctx, size);
+                let after = last_bar(&mut app);
+                if case.scrolls {
+                    let (track, handle) =
+                        after.unwrap_or_else(|| panic!("{state}: no bar after the wheel"));
+                    assert!(
+                        (handle.bottom() - track.bottom()).abs() <= 1.0,
+                        "{state}: the handle stopped short: {handle:?}, {track:?}"
+                    );
+                    let (_, was) =
+                        before.unwrap_or_else(|| panic!("{state}: no bar before the wheel"));
+                    assert!(
+                        (handle.min - was.min).length() > 0.5,
+                        "{state}: the handle did not move: {was:?} then {handle:?}"
+                    );
+                } else {
+                    assert_eq!(before, after, "{state}: the bar changed without scrolling");
+                }
+            }
+        }
+    }
+
     #[test]
     fn dialog_scroll_bars_are_visible() {
         let size = vec2(MAIN_W, MAIN_H);

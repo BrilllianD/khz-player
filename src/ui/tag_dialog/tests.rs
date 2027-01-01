@@ -946,3 +946,147 @@ fn an_unticked_empty_field_shows_the_common_value_again() {
     rig.click("Change year");
     assert_eq!(texts_of(rig.dialog())[YEAR], "1");
 }
+
+/// Every stage of the window in the smallest window, at each scale: its title and its last
+/// button are inside, the confirmation and the report scroll to their end, and the run has no
+/// body.
+#[test]
+fn key_check_every_stage_in_the_smallest_window() {
+    let size = vec2(560.0, 206.0);
+    let window = Rect::from_min_size(Pos2::ZERO, size);
+    for zoom in [0.75, 1.0, 2.0] {
+        let state = format!("zoom {zoom}");
+        let mut rig = Rig::new(&format!("stages-{zoom}"));
+        rig.size = size;
+        rig.ctx.set_zoom_factor(zoom);
+        rig.open();
+        rig.read();
+
+        let texts = |rig: &mut Rig| rig.settle();
+        let pad = rig.ctx.global_style().spacing.button_padding;
+        let inside = |found: &[(String, Rect)], name: &str, what: &str| {
+            let rect = found
+                .iter()
+                .rfind(|(t, _)| t == name)
+                .unwrap_or_else(|| panic!("{state}: no {what} {name:?}: {found:?}"))
+                .1;
+            let button = rect.expand2(pad);
+            assert!(
+                window.contains_rect(button),
+                "{state}: {what} {name:?} at {button:?} is cut by {size:?}"
+            );
+        };
+
+        // The fields.
+        let found = texts(&mut rig);
+        inside(&found, "Edit tags", "title");
+        inside(&found, "Close", "button");
+
+        // The confirmation of a long genre.
+        let genre = &mut rig.dialog().fields[4];
+        genre.change = true;
+        genre.text = "a long genre ".repeat(40);
+        rig.click("Continue");
+        assert!(matches!(rig.dialog().stage, Stage::Confirm(..)), "{state}");
+        let found = texts(&mut rig);
+        inside(&found, "Change 1 field in 3 files?", "title");
+        inside(&found, "Write tags", "button");
+
+        let over = (size / 2.0).to_pos2();
+        rig.frame(vec![Event::PointerMoved(over)]);
+        let wheel = || Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: vec2(0.0, -5000.0),
+            phase: egui::TouchPhase::Move,
+            modifiers: Modifiers::NONE,
+        };
+        let mut found = rig.frame(vec![wheel()]);
+        for _ in 1..40 {
+            found = rig.frame(Vec::new());
+        }
+        let last_line = found
+            .iter()
+            .find(|(t, _)| t.starts_with("Genre: "))
+            .unwrap_or_else(|| panic!("{state}: no genre line: {found:?}"))
+            .1;
+        let write = found
+            .iter()
+            .rfind(|(t, _)| t == "Write tags")
+            .expect("Write tags")
+            .1;
+        assert!(
+            last_line.bottom() <= write.top(),
+            "{state}: the last line {last_line:?} is not above Write tags at {write:?}"
+        );
+
+        // The run, held by a scan whose events are not taken yet.
+        rig.app
+            .request_scan(ScanRequest::Full { force: false }, true);
+        rig.click("Write tags");
+        assert!(
+            matches!(rig.dialog().stage, Stage::Running { .. }),
+            "{state}"
+        );
+        let found = texts(&mut rig);
+        inside(&found, "Writing tags", "title");
+        inside(&found, "Stop", "button");
+        assert!(
+            found.iter().any(|(t, _)| t == "0 of 3 files"),
+            "{state}: no progress line: {found:?}"
+        );
+        assert!(
+            found.iter().any(|(t, _)| t == "Waiting for the library…"),
+            "{state}: no waiting line: {found:?}"
+        );
+        let rows: Vec<f32> = found
+            .iter()
+            .filter(|(t, _)| t != "Writing tags")
+            .map(|(_, r)| r.center().y)
+            .collect();
+        let mut lines = rows.clone();
+        lines.sort_by(f32::total_cmp);
+        lines.dedup_by(|a, b| (*a - *b).abs() <= 0.5);
+        assert!(lines.len() <= 3, "{state}: {} rows: {found:?}", lines.len());
+        let stop = found.iter().find(|(t, _)| t == "Stop").unwrap().1;
+        rig.frame(vec![Event::PointerMoved(over)]);
+        let mut found = rig.frame(vec![wheel()]);
+        for _ in 1..40 {
+            found = rig.frame(Vec::new());
+        }
+        let moved = found.iter().find(|(t, _)| t == "Stop").unwrap().1;
+        assert!(
+            (moved.center() - stop.center()).length() <= 0.5,
+            "{state}: the run body scrolled: {stop:?} then {moved:?}"
+        );
+        rig.click("Stop");
+        rig.report();
+
+        // The report with 100 failed files.
+        let failed = (0..100)
+            .map(|i| (rig.root.join(format!("file-{i:03}.wav")), "why ".repeat(40)))
+            .collect();
+        rig.dialog().stage = Stage::Report(TagReport {
+            written: 0,
+            failed,
+            not_tried: 0,
+        });
+        let found = texts(&mut rig);
+        inside(&found, "Tag report", "title");
+        inside(&found, "Close", "button");
+        rig.frame(vec![Event::PointerMoved(over)]);
+        let mut found = rig.frame(vec![wheel()]);
+        for _ in 1..40 {
+            found = rig.frame(Vec::new());
+        }
+        let last = found
+            .iter()
+            .find(|(t, _)| t.starts_with("file-099.wav: "))
+            .unwrap_or_else(|| panic!("{state}: no line of the last file: {found:?}"))
+            .1;
+        let close = found.iter().rfind(|(t, _)| t == "Close").expect("Close").1;
+        assert!(
+            window.contains_rect(last) && last.bottom() <= close.top(),
+            "{state}: the last file at {last:?}, Close at {close:?}"
+        );
+    }
+}

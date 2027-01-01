@@ -1116,21 +1116,27 @@ mod tests {
 
     #[test]
     fn a_long_error_keeps_the_buttons_in_the_smallest_window() {
-        let mut rig = Rig::new("long-error");
-        rig.click("Edit");
-        rig.size = vec2(crate::ui::MAIN_W, crate::ui::MAIN_H);
-        let edit = rig.app.ui.modals.info_edit.as_mut().unwrap();
-        edit.error = Some("the check of the copy failed: ".repeat(40));
-        rig.settle();
-        let found = rig.settle();
-        let window = Rect::from_min_size(Pos2::ZERO, rig.size);
-        for button in ["File info", "Save", "Cancel"] {
-            let rect = found.iter().find(|(t, _)| t == button);
-            let rect = rect.unwrap_or_else(|| panic!("no {button}: {found:?}")).1;
-            assert!(window.contains_rect(rect), "{button}: {rect:?}");
+        for zoom in [0.75, 1.0, 2.0] {
+            let mut rig = Rig::new("long-error");
+            rig.ctx.set_zoom_factor(zoom);
+            rig.click("Edit");
+            rig.size = vec2(crate::ui::MAIN_W, crate::ui::MAIN_H);
+            let edit = rig.app.ui.modals.info_edit.as_mut().unwrap();
+            edit.error = Some("the check of the copy failed: ".repeat(40));
+            rig.settle();
+            let found = rig.settle();
+            let window = Rect::from_min_size(Pos2::ZERO, rig.size);
+            for button in ["File info", "Save", "Cancel"] {
+                let rect = found.iter().find(|(t, _)| t == button);
+                let rect = rect.unwrap_or_else(|| panic!("no {button}: {found:?}")).1;
+                assert!(
+                    window.contains_rect(rect),
+                    "zoom {zoom}: {button}: {rect:?}"
+                );
+            }
+            rig.click("Cancel");
+            assert!(rig.app.ui.modals.info_edit.is_none() && rig.open());
         }
-        rig.click("Cancel");
-        assert!(rig.app.ui.modals.info_edit.is_none() && rig.open());
     }
 
     #[test]
