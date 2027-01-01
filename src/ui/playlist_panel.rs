@@ -26,6 +26,8 @@ const FRAME: std::time::Duration = std::time::Duration::from_millis(16);
 const LENS_SCALE: f32 = 1.25;
 /// Seconds the row stays that large after the last move.
 const LENS_HOLD: f64 = 0.4;
+/// Points per second a list scrolls while a dragged row is held at its edge.
+const EDGE_SPEED: f32 = 170.0;
 
 /// Sizes of a playlist row at one text size, all in points.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -718,10 +720,12 @@ fn rows(app: &mut App, ui: &mut Ui) {
         .unwrap_or(false);
     // The release can happen where this panel never sees it (outside the
     // window, another tab, panel hidden); a flag with no button held, or with
-    // a new press, is left over from such a drag.
+    // a new press, is left over from such a drag. Escape cancels the drag.
     if dragging
         && ui.input(|i| {
-            i.pointer.any_pressed() || !(i.pointer.any_down() || i.pointer.any_released())
+            i.pointer.any_pressed()
+                || !(i.pointer.primary_down() || i.pointer.primary_released())
+                || i.key_pressed(egui::Key::Escape)
         })
     {
         ui.ctx().data_mut(|d| d.remove::<bool>(drag_id));
@@ -816,7 +820,7 @@ fn rows(app: &mut App, ui: &mut Ui) {
             if resp.hovered() {
                 hovered = Some(i);
             }
-            if resp.drag_started() {
+            if resp.drag_started_by(egui::PointerButton::Primary) {
                 drag_start = Some(i);
             }
             if dragging
@@ -981,10 +985,17 @@ fn rows(app: &mut App, ui: &mut Ui) {
         if dragging && let Some(pos) = pointer {
             let clip = ui.clip_rect();
             let edge = m.height.min(clip.height() / 2.0);
+            let step = EDGE_SPEED * ui.input(|i| i.unstable_dt).min(0.1);
             if pos.y < clip.top() + edge {
-                ui.scroll_with_delta(vec2(0.0, 6.0));
+                ui.scroll_with_delta_animation(
+                    vec2(0.0, step),
+                    egui::style::ScrollAnimation::none(),
+                );
             } else if pos.y > clip.bottom() - edge {
-                ui.scroll_with_delta(vec2(0.0, -6.0));
+                ui.scroll_with_delta_animation(
+                    vec2(0.0, -step),
+                    egui::style::ScrollAnimation::none(),
+                );
             }
         }
     });
@@ -1013,7 +1024,7 @@ fn rows(app: &mut App, ui: &mut Ui) {
         ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
         // Keeps edge scrolling going while the pointer holds still.
         ui.ctx().request_repaint_after(FRAME);
-        if ui.input(|i| i.pointer.any_released()) {
+        if ui.input(|i| i.pointer.primary_released()) {
             ui.ctx().data_mut(|d| d.remove::<bool>(drag_id));
             if let Some(gap) = drop_gap
                 && app.playlists[active].move_selected(gap)
@@ -2005,6 +2016,10 @@ mod tests {
         commands: Vec<egui::ViewportCommand>,
         /// When the last frame asked to be painted again.
         delay: std::time::Duration,
+        /// Seconds from one frame to the next.
+        step: f64,
+        /// The pointer button pressed by `drag_from` and released by `release`.
+        held: egui::PointerButton,
     }
 
     impl Rig {
@@ -2027,13 +2042,15 @@ mod tests {
                 shapes: Vec::new(),
                 commands: Vec::new(),
                 delay: std::time::Duration::MAX,
+                step: 1.0 / 60.0,
+                held: egui::PointerButton::Primary,
             };
             rig.settle();
             rig
         }
 
         fn frame(&mut self, events: Vec<egui::Event>) -> Vec<(String, Rect)> {
-            self.time += 1.0 / 60.0;
+            self.time += self.step;
             let input = egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(
                     egui::Pos2::ZERO,
@@ -2221,14 +2238,19 @@ mod tests {
             let start = pos2(200.0, y);
             self.time += 1.0;
             self.frame(vec![egui::Event::PointerMoved(start)]);
-            self.frame(vec![button(start, true)]);
+            self.frame(vec![pointer(self.held, start, true, egui::Modifiers::NONE)]);
             self.frame(vec![egui::Event::PointerMoved(start + vec2(12.0, 0.0))]);
             self.frame(vec![egui::Event::PointerMoved(pos2(212.0, to))]);
             self.frame(Vec::new());
         }
 
         fn release(&mut self, y: f32) {
-            self.frame(vec![button(pos2(212.0, y), false)]);
+            self.frame(vec![pointer(
+                self.held,
+                pos2(212.0, y),
+                false,
+                egui::Modifiers::NONE,
+            )]);
             self.settle();
         }
 
@@ -3264,6 +3286,134 @@ mod tests {
                 rig.release(y);
                 rig.app.playlists[0].tracks = numbered(200);
                 rig.app.playlists[0].select_none();
+            }
+        }
+    }
+
+    #[test]
+    fn only_the_left_button_drags_rows() {
+        let ordered: Vec<usize> = (0..20).collect();
+        let target = |rig: &mut Rig| {
+            let (top, bottom) = rig.inside(5);
+            (top + bottom) / 2.0
+        };
+        for held in [egui::PointerButton::Secondary, egui::PointerButton::Middle] {
+            let mut rig = Rig::new(20, 12.0, 1.0);
+            rig.held = held;
+            let y = target(&mut rig);
+            rig.drag(1, y);
+            rig.release(y);
+            assert_eq!(rig.order(), ordered, "{held:?}: reordered");
+            assert!(
+                rig.app.playlists[0].selected.is_empty(),
+                "{held:?}: selected"
+            );
+        }
+        // The primary button still reorders.
+        let mut rig = Rig::new(20, 12.0, 1.0);
+        let y = target(&mut rig);
+        rig.drag(1, y);
+        rig.release(y);
+        assert_ne!(rig.order(), ordered, "the primary drag did not reorder");
+        // Another button pressed during a primary drag cancels it.
+        let mut rig = Rig::new(20, 12.0, 1.0);
+        let y = target(&mut rig);
+        rig.drag(1, y);
+        let at = pos2(212.0, y);
+        rig.frame(vec![pointer(
+            egui::PointerButton::Secondary,
+            at,
+            true,
+            egui::Modifiers::NONE,
+        )]);
+        rig.frame(vec![pointer(
+            egui::PointerButton::Secondary,
+            at,
+            false,
+            egui::Modifiers::NONE,
+        )]);
+        rig.release(y);
+        assert_eq!(rig.order(), ordered, "reordered after a second button");
+    }
+
+    #[test]
+    fn escape_cancels_a_row_drag() {
+        let ordered: Vec<usize> = (0..20).collect();
+        let escape = || egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let target = |rig: &mut Rig| {
+            let (top, bottom) = rig.inside(5);
+            (top + bottom) / 2.0
+        };
+        // Escape in its own frame, then the release.
+        let mut rig = Rig::new(20, 12.0, 1.0);
+        let y = target(&mut rig);
+        rig.drag(1, y);
+        rig.frame(vec![escape()]);
+        rig.release(y);
+        assert_eq!(rig.order(), ordered, "escaped drag reordered");
+
+        // Escape and the release in one frame.
+        let mut rig = Rig::new(20, 12.0, 1.0);
+        let y = target(&mut rig);
+        rig.drag(1, y);
+        rig.frame(vec![
+            escape(),
+            pointer(
+                egui::PointerButton::Primary,
+                pos2(212.0, y),
+                false,
+                egui::Modifiers::NONE,
+            ),
+        ]);
+        rig.settle();
+        assert_eq!(rig.order(), ordered, "escaped drag in one frame reordered");
+
+        // A new drag after Escape still reorders.
+        rig.drag(1, y);
+        rig.release(y);
+        assert_ne!(rig.order(), ordered, "a drag after Escape did not reorder");
+
+        // Escape without a drag changes nothing.
+        let mut rig = Rig::new(20, 12.0, 1.0);
+        rig.app.playlists[0].select_none();
+        rig.frame(vec![escape()]);
+        rig.settle();
+        assert_eq!(rig.order(), ordered, "Escape alone reordered");
+        assert!(
+            rig.app.playlists[0].selected.is_empty(),
+            "Escape alone selected"
+        );
+    }
+
+    #[test]
+    fn edge_scroll_speed_does_not_follow_the_frame_rate() {
+        for step in [1.0 / 60.0, 1.0 / 144.0] {
+            for down in [true, false] {
+                let mut rig = Rig::new(200, 12.0, 1.0);
+                rig.step = step;
+                rig.scroll(100, ScrollMode::Third);
+                let (top, bottom) = rig.list();
+                let middle = (top + bottom) / 2.0;
+                let y = if down { bottom - 4.0 } else { top + 4.0 };
+                rig.drag_from(middle, y);
+                let before = rig.offset();
+                let frames = (0.5 / step).round() as usize;
+                for _ in 0..frames {
+                    rig.frame(Vec::new());
+                }
+                let want = if down { 85.0 } else { -85.0 };
+                let moved = rig.offset() - before;
+                assert!(
+                    (moved - want).abs() <= 6.0,
+                    "step {step}, down {down}: moved {moved}, expected {want}"
+                );
+                rig.release(y);
             }
         }
     }

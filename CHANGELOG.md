@@ -4,6 +4,8 @@
 
 - Two fast clicks with Ctrl or Shift on a library track no longer replace the playlist, and on
   a playlist row they no longer start it.
+- Only the left mouse button drags playlist rows, Escape cancels the drag, and a list held at
+  its edge scrolls at the same speed on every screen.
 
 ## 0.9.1 — 2026-12-31
 
