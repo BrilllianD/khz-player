@@ -1,0 +1,13 @@
+# Ogg and mp4 timing: start offset, cut chain, long tail behind an edit
+
+🟡 Ogg files whose time does not start at 0 get a wrong length, and Vorbis cannot seek. A recording of a running web radio starts with a high granule position. `Timing::new` adds the start to `origin` only for Opus, so a Vorbis seek asks for a tick before `start_ts`, and symphonia-format-ogg 0.6.1 (`demuxer.rs:502`) refuses it as out of range when the position lies before the start offset; a later position is accepted but lands earlier in the audio by the offset. The length is taken from the last granule without subtracting the start (also for Opus), and `build_links` does the same for a chain, which moves the start of every later link. The result is a length that is hours too long or seeks that fail over nearly the whole bar. It is not 🔴 because such files are uncommon and plain playback works.
+
+🟡 A chained Ogg that is cut in its last page is not treated as a chain. `scan_chain` gives up when the file does not end exactly at a page end, which is the normal state of a recording that was stopped or a download that broke off. The decoder still plays through all links, but length and seeks then know the first link only, so the later links cannot be reached with the bar. The complete pages before the cut are enough to build the links.
+
+🟡 Audio after the end of an mp4 edit is decoded to the end of the file inside one call. Once a packet lies behind `edit.end`, `next_frames` drops it and reads on until the file ends, without returning. The ring holds about 300 ms, so a cropped file with a long tail has a silent gap before the next track, and if a very long tail takes longer to decode than `OPEN_DEADLINE` (engine.rs:661) the engine reports the file as not answering and stops instead of playing the next one. An edit that starts far into the media is decoded from 0 in the same way before the first frame. The only test with an edit that crops much uses a 6 s file. The decode speed was not measured.
+
+- Where: src/audio/decoder.rs:806, src/audio/decoder.rs:193, src/audio/decoder.rs:402-409; src/audio/decoder.rs:136, src/audio/decoder.rs:144; src/audio/decoder.rs:534-551
+- Done when:
+  - a Vorbis file made with `-output_ts_offset 100` passes `check_seeks`, and a test asserts that `info.duration` of that file, of the Opus file of `key_check_seek_opus_offset`, and of a chain whose first link has an offset equals the decoded length.
+  - a test cuts some bytes off a two-link fixture, and `scan_chain` still returns two links and a seek into the second one works.
+  - a test with a source that counts reads shows that `next_frames` returns `Ok(false)` at the first packet behind the edit end, without reading the rest.
