@@ -4,6 +4,8 @@
 
 - The sleep timer still pauses when a track ends in its fade, and the next track plays at the
   faded volume instead of starting loud.
+- A logout, a shutdown, a closed terminal or `kill` ends the player like Quit: the place in the
+  track is saved, a running download is ended, and the sound stops at once on exit.
 - A track picked after several files failed to open is no longer given up too early.
 - The place in the last track is kept when its file cannot be opened at the start.
 - Two fast clicks with Ctrl or Shift on a library track no longer replace the playlist, and on

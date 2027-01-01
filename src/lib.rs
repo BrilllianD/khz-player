@@ -16,6 +16,7 @@ mod mpris;
 mod playlist;
 mod proxy;
 mod shortcuts;
+mod signals;
 mod theme;
 mod theme_watch;
 mod ui;
@@ -32,6 +33,7 @@ pub use config::{Config, migrate_legacy_dirs, project_dirs};
 pub use download::{sweep_stale_jobs, temp_root};
 pub use library::Track;
 pub use mpris::{Forward, OWNER_WAIT, forward_to_running};
+pub use signals::Signals;
 pub use theme::Theme;
 
 /// Library tree items the benches drive.

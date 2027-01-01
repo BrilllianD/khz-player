@@ -2,6 +2,8 @@ use std::collections::{HashMap, HashSet};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::Receiver;
@@ -270,6 +272,8 @@ pub struct App {
     tags: tag_edit::TagRuns,
 
     mpris: Mpris,
+    /// Set by the `signals` thread; `handle_quit` closes the window once when it sees it.
+    quit_asked: Arc<AtomicBool>,
     last_mpris_pos: Instant,
     mpris_caps: Option<Caps>,
     /// The program that opens a link or a folder; tests give their own.
@@ -520,6 +524,7 @@ impl App {
             dl: Default::default(),
             tags: Default::default(),
             mpris,
+            quit_asked: Arc::new(AtomicBool::new(false)),
             last_mpris_pos: Instant::now(),
             mpris_caps: None,
             link_opener,
@@ -1386,6 +1391,20 @@ pub(crate) mod opener_probe {
     }
 }
 
+impl App {
+    /// Sets the flag the `signals` thread raises when SIGTERM, SIGINT or SIGHUP arrives.
+    pub fn quit_on(&mut self, asked: Arc<AtomicBool>) {
+        self.quit_asked = asked;
+    }
+
+    /// Closes the window once when a signal asked to quit, like MPRIS Quit.
+    fn handle_quit(&mut self, ctx: &egui::Context) {
+        if self.quit_asked.swap(false, Ordering::AcqRel) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+    }
+}
+
 impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         let now = Instant::now();
@@ -1418,6 +1437,7 @@ impl eframe::App for App {
         self.handle_opener();
         self.handle_dialog();
         self.handle_library_watch(now);
+        self.handle_quit(ctx);
         self.handle_mpris(ctx);
         self.handle_theme(ctx);
         self.handle_drops(ctx);
@@ -1472,10 +1492,11 @@ impl eframe::App for App {
         self.cancel_loudness();
         self.quit_tag_runs();
         self.save_now();
+        // After the save, which reads the position the stop would reset.
+        self.t_stop();
         self.kill_running_probes();
         self.wait_running_download(crate::download::QUIT_WAIT);
         self.wait_tag_run(TAG_QUIT_WAIT);
-        self.t_stop();
     }
 
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
@@ -1749,6 +1770,90 @@ mod tests {
             Ok(MprisUpdate::Volume(v)) => assert_eq!(v, 0.5),
             other => panic!("expected MprisUpdate::Volume(0.5), got {other:?}"),
         }
+    }
+
+    /// Runs one pass and counts the Close commands the App asked for.
+    fn close_commands(app: &App) -> usize {
+        let mut out = app.ctx.run_ui(Default::default(), |_| {});
+        out.textures_delta.clear();
+        out.viewport_output[&egui::ViewportId::ROOT]
+            .commands
+            .iter()
+            .filter(|c| matches!(c, egui::ViewportCommand::Close))
+            .count()
+    }
+
+    #[test]
+    fn a_signal_closes_the_window_once() {
+        let (mut app, _ports) = App::for_test(Config::default(), None);
+        let asked = Arc::new(AtomicBool::new(false));
+        app.quit_on(asked.clone());
+        let ctx = app.ctx.clone();
+        app.handle_quit(&ctx);
+        assert_eq!(close_commands(&app), 0);
+        asked.store(true, Ordering::SeqCst);
+        app.handle_quit(&ctx);
+        assert_eq!(close_commands(&app), 1);
+        app.handle_quit(&ctx);
+        assert_eq!(close_commands(&app), 0);
+    }
+
+    #[test]
+    fn the_sound_stops_before_a_download_is_waited_for() {
+        let dir = crate::config::test_dir("exit-order");
+        let mut cfg = Config::default();
+        cfg.video.enabled = false;
+        cfg.download.folder = Some(dir);
+        let (mut app, ports) = App::for_test(cfg, Some(db::open_memory().unwrap()));
+        let mut pl = Playlist::new("A");
+        pl.add([Track::from_path(PathBuf::from("/m/0.mp3"))]);
+        pl.set_current(0);
+        app.playlists = vec![pl];
+        app.on_track_started(
+            TrackInfo {
+                path: PathBuf::from("/m/0.mp3"),
+                sample_rate: 48_000,
+                channels: 2,
+                duration: None,
+                kbps: None,
+                codec: String::new(),
+            },
+            false,
+        );
+        app.set_state(PlayerState::Playing);
+        // A pick of the playing row: it opens again while `now` still names it.
+        app.play_index(0, 0);
+        app.start_download("https://e/1", false);
+        let tx = app.dl.started[0].tx.clone();
+        let commands = ports.commands;
+        let saw_stop = Arc::new(AtomicBool::new(false));
+        let flag = saw_stop.clone();
+        let reader = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while let Some(left) = deadline.checked_duration_since(Instant::now()) {
+                match commands.recv_timeout(left) {
+                    Ok(crate::audio::Command::Stop) => {
+                        flag.store(true, Ordering::SeqCst);
+                        let _ = tx.send(crate::download::DownloadEvent::Cancelled);
+                        return;
+                    }
+                    Ok(_) => {}
+                    Err(_) => return,
+                }
+            }
+        });
+        let start = Instant::now();
+        eframe::App::on_exit(&mut app, None);
+        assert!(
+            start.elapsed() < crate::download::QUIT_WAIT,
+            "on_exit waited for the download before stopping the sound"
+        );
+        assert!(
+            saw_stop.load(Ordering::SeqCst),
+            "the sound was not stopped before the wait"
+        );
+        reader.join().unwrap();
+        assert_eq!(app.cfg.last_position_ms, Some(0));
     }
 
     #[test]

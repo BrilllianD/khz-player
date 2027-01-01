@@ -81,6 +81,7 @@ src/
   m3u.rs             parse/write M3U/M3U8 (#EXTM3U/#EXTINF, relative paths)
   mpris.rs           thread: mpris-server Player, zbus::block_on, `MprisAction` sender + async_channel updates, desktop notification on track change (org.freedesktop.Notifications)
   shortcuts.rs       key map -> Action
+  signals.rs         SIGTERM, SIGINT, SIGHUP close the window like Quit
   ui/mod.rs          layout root: main / eq / playlist stack, library panel at the right or in the playlist's place
   ui/main_panel.rs   title strip, digits, marquee, spectrum, kbps/kHz, seek, vol/bal, transport, toggles
   ui/widgets.rs      custom painters: lcd, digits (seven-segment LCD), marquee, spectrum, scope, led_toggle, button, bar, small_label
@@ -104,6 +105,7 @@ src/
 | Thread | Role | Communication |
 |---|---|---|
 | UI (eframe) | drains engine `Event`, `VideoEvent`, job `Poll`s (`ScanEvent`, `AddEvent`, `DownloadEvent`, `LoudnessEvent`, `TagEvent`, `Upserted`, `Probed`, `DeadPaths`), `MprisAction`, the theme-watch signal, dialog `Picked`, cover results, the default sink name; sends `Command`, `MprisUpdate` | crossbeam-channel, `async_channel` for mpris |
+| `signals` | waits for the first signal | flag + repaint to `App::logic` |
 | `audio-engine` | `recv_timeout(2-5ms)` loop, has the file's thread decode, resample, push to `rtrb::Producer<f32>` | sends `Event` + `ctx.request_repaint()` |
 | `track-open` | one per picked file (`Load`, `Resume`, Play after Stop): opens the decoder, then stays with its file: it decodes, seeks and closes it. A pick with no answer after 10 s is reported; with 8 opens waiting, a folder that has one of them gets no other | returns it with the id of the pick |
 | `prefetch` | one per `PrefetchNext`: opens the decoder, under the same limit of 8, then stays with its file like `track-open` | returns it with its generation |

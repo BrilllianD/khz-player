@@ -1909,6 +1909,7 @@ dependencies = [
  "rubato",
  "rusqlite",
  "serde",
+ "signal-hook-registry",
  "signalsmith-stretch",
  "symphonia",
  "symphonia-adapter-libopus",

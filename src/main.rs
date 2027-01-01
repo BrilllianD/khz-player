@@ -7,8 +7,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use khz_player::{
-    App, Config, Forward, OWNER_WAIT, forward_to_running, initial_viewport, migrate_legacy_dirs,
-    project_dirs, sweep_stale_jobs, temp_root,
+    App, Config, Forward, OWNER_WAIT, Signals, forward_to_running, initial_viewport,
+    migrate_legacy_dirs, project_dirs, sweep_stale_jobs, temp_root,
 };
 use tracing_subscriber::prelude::*;
 use tracing_subscriber::{EnvFilter, fmt};
@@ -155,6 +155,7 @@ fn main() -> eframe::Result {
             tracing::warn!("cannot trim {}: {e}", log.display());
         }
     }
+    let signals = Signals::install();
     migrate_legacy_dirs();
     let (cfg, cfg_error) = Config::load();
     let (size, min) = initial_viewport(&cfg);
@@ -184,7 +185,14 @@ fn main() -> eframe::Result {
     eframe::run_native(
         "khz-player",
         options,
-        Box::new(move |cc| Ok(Box::new(App::new(cc, cfg, paths, cfg_error)))),
+        Box::new(move |cc| {
+            let mut app = App::new(cc, cfg, paths, cfg_error);
+            match signals.and_then(|s| s.watch(cc.egui_ctx.clone())) {
+                Ok(asked) => app.quit_on(asked),
+                Err(e) => tracing::warn!("cannot watch for signals: {e}"),
+            }
+            Ok(Box::new(app))
+        }),
     )
 }
 
