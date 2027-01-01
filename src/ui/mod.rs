@@ -5044,7 +5044,7 @@ mod tests {
                 click(&mut app, &ctx, size, click_at);
                 assert_eq!(
                     dialog_open(&app, id),
-                    id == "tags",
+                    matches!(id, "prompt" | "tags"),
                     "{at}: click beside the dialog, after the message has gone"
                 );
             }

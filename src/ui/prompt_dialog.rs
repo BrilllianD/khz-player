@@ -64,7 +64,8 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
             }
         });
     });
-    if resp.should_close() {
+    // Escape only: a click beside the prompt would lose the typed text.
+    if resp.should_close() && !resp.backdrop_response.clicked() {
         cancel = true;
     }
     if submit {
@@ -80,11 +81,69 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
 
 #[cfg(test)]
 mod tests {
-    use egui::{Rect, pos2, vec2};
+    use egui::{Event, Modifiers, PointerButton, Rect, pos2, vec2};
 
     use super::*;
 
     const WINDOW: egui::Vec2 = vec2(560.0, 300.0);
+
+    /// One frame with `events`, on a window of `WINDOW`.
+    fn frame(ctx: &egui::Context, app: &mut App, events: Vec<Event>) -> egui::FullOutput {
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), WINDOW)),
+            events,
+            ..Default::default()
+        };
+        ctx.run_ui(input, |ui| show(app, ui.ctx()))
+    }
+
+    /// The painted texts and their line boxes.
+    fn painted(out: &egui::FullOutput) -> Vec<(String, Rect)> {
+        out.shapes
+            .iter()
+            .filter_map(|c| match &c.shape {
+                egui::Shape::Text(t) => Some((
+                    t.galley.text().to_owned(),
+                    t.galley.rect.translate(t.pos.to_vec2()),
+                )),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// `frames` frames with no events; the texts of the last one.
+    fn settle(ctx: &egui::Context, app: &mut App, frames: usize) -> Vec<(String, Rect)> {
+        let mut texts = Vec::new();
+        for _ in 0..frames {
+            let out = frame(ctx, app, Vec::new());
+            texts = painted(&out);
+            out.drop_without_applying_deltas();
+        }
+        texts
+    }
+
+    /// Moves the pointer to `at`, presses and releases, each in its own frame.
+    fn click(ctx: &egui::Context, app: &mut App, at: egui::Pos2) {
+        let button = |pressed| Event::PointerButton {
+            pos: at,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        frame(ctx, app, vec![Event::PointerMoved(at)]).drop_without_applying_deltas();
+        frame(ctx, app, vec![button(true)]).drop_without_applying_deltas();
+        frame(ctx, app, vec![button(false)]).drop_without_applying_deltas();
+    }
+
+    fn escape() -> Event {
+        Event::Key {
+            key: egui::Key::Escape,
+            physical_key: Some(egui::Key::Escape),
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        }
+    }
 
     /// Line boxes of the texts and the width of the input of a `kind` prompt at a text size.
     fn shown(kind: PromptKind, size: f32) -> (Vec<(String, Rect)>, Rect) {
@@ -94,27 +153,10 @@ mod tests {
         app.theme.apply(&ctx);
         app.open_prompt(kind, "x");
         let before = ctx.global_style();
-        let frame = |app: &mut App| {
-            let input = egui::RawInput {
-                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), WINDOW)),
-                ..Default::default()
-            };
-            ctx.run_ui(input, |ui| show(app, ui.ctx()))
-        };
-        frame(&mut app).drop_without_applying_deltas();
-        frame(&mut app).drop_without_applying_deltas();
-        let out = frame(&mut app);
-        let texts = out
-            .shapes
-            .iter()
-            .filter_map(|c| match &c.shape {
-                egui::Shape::Text(t) => Some((
-                    t.galley.text().to_owned(),
-                    t.galley.rect.translate(t.pos.to_vec2()),
-                )),
-                _ => None,
-            })
-            .collect();
+        frame(&ctx, &mut app, Vec::new()).drop_without_applying_deltas();
+        frame(&ctx, &mut app, Vec::new()).drop_without_applying_deltas();
+        let out = frame(&ctx, &mut app, Vec::new());
+        let texts = painted(&out);
         out.drop_without_applying_deltas();
         assert!(ctx.global_style() == before, "the window's style changed");
         let input = ctx
@@ -122,6 +164,74 @@ mod tests {
             .expect("the input")
             .rect;
         (texts, input)
+    }
+
+    #[test]
+    fn a_click_beside_keeps_the_text() {
+        let beside = pos2(5.0, 5.0);
+        let kinds = [
+            PromptKind::AddPath,
+            PromptKind::ImportM3u,
+            PromptKind::ExportM3u,
+            PromptKind::NewPlaylist,
+            PromptKind::RenamePlaylist(0),
+            PromptKind::SavePreset,
+            PromptKind::Download,
+        ];
+        for kind in kinds {
+            let (mut app, _ports) = App::for_test(crate::config::Config::default(), None);
+            let ctx = egui::Context::default();
+            app.theme.apply(&ctx);
+            app.open_prompt(kind.clone(), "");
+            settle(&ctx, &mut app, 3);
+            frame(&ctx, &mut app, vec![Event::Text("typed".into())]).drop_without_applying_deltas();
+            assert_eq!(
+                app.ui.modals.prompt.as_ref().map(|p| p.text.as_str()),
+                Some("typed"),
+                "{kind:?}: the typed text is not in the field"
+            );
+            click(&ctx, &mut app, beside);
+            let prompt = app
+                .ui
+                .modals
+                .prompt
+                .as_ref()
+                .unwrap_or_else(|| panic!("{kind:?}: a click beside closed the prompt"));
+            assert_eq!(prompt.text, "typed", "{kind:?}: the text changed");
+            // A second click beside leaves it open; Escape then closes it.
+            click(&ctx, &mut app, beside);
+            let prompt =
+                app.ui.modals.prompt.as_ref().unwrap_or_else(|| {
+                    panic!("{kind:?}: the second click beside closed the prompt")
+                });
+            assert_eq!(prompt.text, "typed", "{kind:?}: the text changed");
+            frame(&ctx, &mut app, vec![escape()]).drop_without_applying_deltas();
+            assert!(
+                app.ui.modals.prompt.is_none(),
+                "{kind:?}: Escape did not close the prompt"
+            );
+
+            // Opened with no text: a click beside leaves it open, Cancel closes it.
+            app.open_prompt(kind.clone(), "");
+            settle(&ctx, &mut app, 3);
+            click(&ctx, &mut app, beside);
+            assert!(
+                app.ui.modals.prompt.is_some(),
+                "{kind:?}: a click beside closed an empty prompt"
+            );
+            let found = settle(&ctx, &mut app, 1);
+            let cancel = found
+                .iter()
+                .find(|(text, _)| text == "Cancel")
+                .unwrap_or_else(|| panic!("{kind:?}: no Cancel in {found:?}"))
+                .1
+                .center();
+            click(&ctx, &mut app, cancel);
+            assert!(
+                app.ui.modals.prompt.is_none(),
+                "{kind:?}: Cancel did not close the prompt"
+            );
+        }
     }
 
     #[test]

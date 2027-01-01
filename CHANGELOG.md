@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- A click beside a text prompt no longer closes it and loses what was typed; Escape and "Cancel"
+  close it.
 - Messages show above every dialog. A click on a message leaves the dialog open and presses
   nothing under it, and "Details" of a failed download opens Downloads above the open dialog.
 - The buttons of "Delete playlist" and "Clear playlist" stay in a small window when the playlist
