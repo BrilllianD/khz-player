@@ -1340,7 +1340,8 @@ fn keep_home(
                 continue;
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(_) => {
+            Err(e) => {
+                tracing::warn!("cannot keep {} in {}: {e}", home.display(), kept.display());
                 *keep_job_dir = true;
                 return DownloadEvent::Failed(format!(
                     "the file is in '{}' until the next start of the player: cannot move it to '{}': {}",
@@ -1360,7 +1361,8 @@ fn keep_home(
                 ));
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => n += 1,
-            Err(_) => {
+            Err(e) => {
+                tracing::warn!("cannot keep {} in {}: {e}", home.display(), kept.display());
                 *keep_job_dir = true;
                 return DownloadEvent::Failed(format!(
                     "the file is in '{}' until the next start of the player: cannot move it to '{}': {}",
