@@ -1,5 +1,5 @@
 ## In progress
-0.9.2 (epic 319, 29 steps; the audit epic 325 is done with it). Approved by the user on 2027-01-01. Plan: /home/bronnikov/.claude/plans/khz-0.9.2-plan.md, 14 slices. Run directory: /home/bronnikov/.local/state/khz-runs/0.9.2/ (request, map, outline, slice plans, reports). Resume by the newest slice-*.md there and the git log.
+0.9.2 (epic 319, 29 steps, plus the visible minor items of 350-358 listed in the plan; the audit epic 325 stays open for the rest of 347-361). Approved by the user on 2027-01-01. Plan: /home/bronnikov/.claude/plans/khz-0.9.2-plan.md, 14 slices. Run directory: /home/bronnikov/.local/state/khz-runs/0.9.2/ (request, map, outline, slice plans, reports). Resume by the newest slice-*.md there and the git log.
 Now: outline.
 
 Released before: 0.9.1 (epic 318), 2026-12-31, tag v0.9.1 on 0b6faf6.
