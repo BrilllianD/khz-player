@@ -1097,3 +1097,46 @@ fn key_check_every_stage_in_the_smallest_window() {
         );
     }
 }
+
+#[test]
+fn key_check_a_late_value_reaches_no_other_window() {
+    let mut rig = Rig::new("key-check-late-window");
+    let originals = rig.files.clone();
+    let before = rig.states_at(originals.iter());
+    let (d, e) = (rig.root.join("d.wav"), rig.root.join("e.wav"));
+    song(&d, ["Other", "D", "", "2001", ""]);
+    song(&e, ["Other", "E", "", "2001", ""]);
+
+    rig.open();
+    let old = rig.fake_read();
+    // The window closes while its read is held; its sender outlives it.
+    rig.app.ui.modals.tags = None;
+
+    rig.files = vec![d.clone(), e.clone()];
+    rig.open();
+    let late = ["Late"; 5];
+    // The late values and the end of the old read: nothing of them may show.
+    let _ = old.send(ReadEvent::File(values(late)));
+    let _ = old.send(ReadEvent::File(values(late)));
+    let _ = old.send(ReadEvent::Done);
+    rig.read();
+    assert_eq!(texts_of(rig.dialog()), ["Other", "", "", "2001", ""]);
+    assert!(!rig.texts().iter().any(|t| t == "Late"));
+
+    rig.click("Change genre");
+    rig.type_into(4, "Jazz");
+    rig.click("Continue");
+    assert!(rig.shows("Change 1 field in 2 files?"));
+    rig.click("Write tags");
+    rig.report();
+    let Stage::Report(report) = &rig.dialog().stage else {
+        unreachable!()
+    };
+    assert_eq!(
+        (report.written, report.failed.len(), report.not_tried),
+        (2, 0, 0)
+    );
+    assert_eq!(tags::read(&d).genre.as_deref(), Some("Jazz"));
+    assert_eq!(tags::read(&e).genre.as_deref(), Some("Jazz"));
+    assert!(rig.states_at(originals.iter()) == before);
+}

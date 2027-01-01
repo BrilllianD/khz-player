@@ -868,6 +868,8 @@ mod tests {
         }
 
         fn settle(&mut self) -> Vec<(String, Rect)> {
+            // One frame first: a new opening sets its job in `show`, and the loop must see it.
+            self.frame(Vec::new());
             let start = Instant::now();
             while !self.held
                 && self
@@ -1625,6 +1627,181 @@ mod tests {
                     let kept = is.iter().find(|i| i.starts_with(key));
                     assert!(kept.is_some_and(|t| t.contains(total)), "{what}: {is:?}");
                 }
+            }
+        }
+    }
+
+    /// A second file beside the rig's, with a title and an artist of its own.
+    fn second_file(rig: &Rig) -> PathBuf {
+        let path = rig.file.with_file_name("b.wav");
+        write_wav(&path, 4410);
+        let edit = TagEdit {
+            title: Change::Set("Title B".into()),
+            artist: Change::Set("Artist B".into()),
+            ..Default::default()
+        };
+        tag_write::write(&path, &edit).unwrap();
+        path
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    enum Move {
+        OpenOther,
+        OpenSame,
+        CloseThenOpenOther,
+    }
+
+    #[test]
+    fn key_check_a_late_answer_reaches_no_other_file() {
+        for asked_edit in [false, true] {
+            for how in [Move::OpenOther, Move::OpenSame, Move::CloseThenOpenOther] {
+                for late_first in [true, false] {
+                    let case = format!("edit {asked_edit} {how:?} late first {late_first}");
+                    let name = format!("late-{asked_edit}-{how:?}-{late_first}");
+                    let mut rig = Rig::new(&name.to_lowercase());
+                    let a = rig.file.clone();
+                    let b = second_file(&rig);
+                    let (a_before, b_before) = (state(&a), state(&b));
+                    let tx = fake_question(&mut rig, asked_edit);
+                    let next = match how {
+                        Move::OpenSame => a.clone(),
+                        _ => b.clone(),
+                    };
+                    if let Move::CloseThenOpenOther = how {
+                        rig.app.close_info();
+                    }
+                    rig.app.open_info(Track::from_path(next));
+                    let send = |tx: &crossbeam_channel::Sender<Answer>| {
+                        // The job of the old opening is gone: a dropped receiver is the expected case.
+                        let _ = if asked_edit {
+                            tx.send(Answer::Fields(Box::new(Track {
+                                title: Some("Late".into()),
+                                ..Track::from_path(a.clone())
+                            })))
+                        } else {
+                            tx.send(Answer::Opened {
+                                source: Some("https://late/".into()),
+                                refusal: None,
+                            })
+                        };
+                    };
+                    if late_first {
+                        send(&tx);
+                        rig.settle();
+                    } else {
+                        rig.settle();
+                        send(&tx);
+                        rig.settle();
+                    }
+
+                    assert!(
+                        rig.app.ui.modals.info_edit.is_none(),
+                        "{case}: fields opened"
+                    );
+                    let found = rig.settle();
+                    assert!(
+                        !found
+                            .iter()
+                            .any(|(t, _)| t == "Late" || t == "https://late/"),
+                        "{case}: {found:?}"
+                    );
+                    assert!(rig.open(), "{case}");
+                    let open = rig.app.ui.modals.info.as_ref().unwrap().path.clone();
+                    let (title, artist, other, other_before) = if open == b {
+                        ("Title B", "Artist B", &a, &a_before)
+                    } else {
+                        ("Title one", "Artist one", &b, &b_before)
+                    };
+                    rig.click("Edit");
+                    assert!(rig.app.ui.modals.info_edit.is_some(), "{case}: Edit is off");
+                    assert_eq!(rig.edit().text[0], title, "{case}");
+                    assert_eq!(rig.edit().text[1], artist, "{case}");
+                    rig.type_into(1, "New artist");
+                    rig.click("Save");
+                    rig.wait();
+
+                    let read = tags::read(&open);
+                    assert_eq!(read.artist.as_deref(), Some("New artist"), "{case}");
+                    assert_eq!(read.title.as_deref(), Some(title), "{case}");
+                    assert!(
+                        state(other) == *other_before,
+                        "{case}: the other file changed"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn key_check_a_save_writes_its_own_file() {
+        let mut rig = Rig::new("key-check-own-file");
+        let a = rig.file.clone();
+        let b = second_file(&rig);
+        let b_before = state(&b);
+        rig.click("Edit");
+        rig.type_into(0, "Typed A");
+        // Its events are never taken, so the write of A waits for the scan.
+        rig.app
+            .request_scan(ScanRequest::Full { force: false }, true);
+        rig.click("Save");
+        assert!(rig.edit().saving.is_some(), "a run");
+
+        rig.app.open_info(Track::from_path(b.clone()));
+        rig.click("Edit");
+        rig.type_into(0, "Typed B");
+        assert!(rig.edit().saving.is_none());
+
+        let start = Instant::now();
+        while tags::read(&a).title.as_deref() != Some("Typed A") {
+            assert!(
+                start.elapsed() < Duration::from_secs(10),
+                "A is not written"
+            );
+            rig.frame(Vec::new());
+            rig.app.handle_scan_events();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        rig.settle();
+        let edit = rig.edit();
+        assert_eq!(edit.text[0], "Typed B");
+        assert!(edit.saving.is_none() && edit.error.is_none());
+        assert!(!rig.shows("Saving…"));
+        assert!(state(&b) == b_before, "B changed before its save");
+
+        rig.click("Save");
+        rig.wait();
+        assert_eq!(tags::read(&b).title.as_deref(), Some("Typed B"));
+        assert_eq!(tags::read(&a).title.as_deref(), Some("Typed A"));
+        assert_eq!(tags::read(&a).artist.as_deref(), Some("Artist one"));
+    }
+
+    #[test]
+    fn key_check_a_file_that_left_gets_no_text() {
+        for renamed in [true, false] {
+            let mut rig = Rig::new(&format!("key-check-left-{renamed}"));
+            let before = state(&rig.file);
+            let moved = rig.root.join("moved.wav");
+            rig.click("Edit");
+            rig.type_into(0, "Typed");
+            if renamed {
+                std::fs::rename(&rig.file, &moved).unwrap();
+            } else {
+                std::fs::remove_file(&rig.file).unwrap();
+            }
+            rig.click("Save");
+            rig.wait();
+
+            assert_eq!(rig.edit().text[0], "Typed", "renamed {renamed}");
+            let found = rig.settle();
+            assert!(
+                found
+                    .iter()
+                    .any(|(t, _)| t.starts_with("opening the file failed")),
+                "renamed {renamed}: {found:?}"
+            );
+            assert!(!rig.file.exists(), "renamed {renamed}: the old name exists");
+            if renamed {
+                assert!(state(&moved) == before, "the renamed file changed");
             }
         }
     }
