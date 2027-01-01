@@ -1,6 +1,6 @@
 ## In progress
 0.9.2 (epic 319, 29 steps, plus the visible minor items of 350-358 listed in the plan; the audit epic 325 stays open for the rest of 347-361). Approved by the user on 2027-01-01. Plan: /home/bronnikov/.claude/plans/khz-0.9.2-plan.md, 17 slices by outline.md. Run directory: /home/bronnikov/.local/state/khz-runs/0.9.2/ (request, map, outline, slice plans, reports). Resume by the newest slice-*.md there and the git log.
-Now: slice 1 (panels) is done and reviewed, 1275ef0; slice 2 (playback and exit), implementers. Plans of slices 3 and 4 are ready. Slices 1 to 3 are first and can be released alone.
+Now: slices 1 (panels, 1275ef0) and 2 (playback and exit, 5cefba5) are done and reviewed; slice 3 (paths), implementers. Plans of slices 3 and 4 are ready. Slices 1 to 3 are first and can be released alone.
 
 Released before: 0.9.1 (epic 318), 2026-12-31, tag v0.9.1 on 0b6faf6.
 
@@ -37,7 +37,7 @@ Limits and defaults of the five releases, for the user:
 - 0.9.1 codex findings not taken: slice 5 run 1 S1, S3, run 2 S1 to S9; slice 2 F2 and S3, slice 3 S1, slice 4 S1 (see the findings files). Of the review of the manual-test fixes: S4 (the number of failed files is not shown).
 - 0.9.1 slice 5: the lead of a seek is 0.4 s for Opus and 2.5 s for MP3 below 32 kHz, set by the agent, not the user.
 - 0.9.1 manual test (P = ~/.claude/plans/khz-0.9.1, P/manual/report.md), not checked: the Omarchy panel, Mail.ru and Bilibili live in the player, the GNOME proxy, Hyprland (sway was used), portal dialogs, drag from a file manager, tray, notifications, scale 2 for seeking and downloads. It ran on 4de18d9; the later fixes have tests and real downloads, no second manual test.
-- 0.9.2 slice 1: findings not taken stand in the rulings at the end of slice-1.md in the run directory.
+- 0.9.2 slices 1 and 2: findings not taken stand in the rulings at the end of slice-1.md and slice-2.md in the run directory. Not tried by hand: closing the terminal of a running player.
 - 0.9.2 defaults told to the user on 2027-01-01, no answer yet: slice 2 (start at 0:00 after a failed start; shuffle on or a pick after a finished round starts a new one), slice 3 (`link/../x`; hand-written `..` roots show tracks twice), slice 4 (Retry downloads again; `kept-*` folders stay; `$HOME` in the download folder is not expanded).
 
 ## Blocked / open questions
