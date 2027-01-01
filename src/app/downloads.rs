@@ -1634,6 +1634,47 @@ mod tests {
             .map(|t| t.path.clone())
             .collect();
         assert_eq!(listed, [b]);
+
+        // "Clear" drops the memory of a delivered file.
+        let root = crate::config::test_dir("dl-retry-once-clear");
+        let dest = root.join("Downloads");
+        let a = dest.join("a.opus");
+        let mut app = app_with_root(&root, &dest);
+        app.start_download("https://e/x", false);
+        send(&mut app, 0, file_event(&a));
+        send(&mut app, 0, done());
+        app.clear_downloads();
+        assert!(app.downloads().is_empty());
+        assert!(app.dl.queue.delivered.is_empty());
+
+        // A target playlist deleted before the retry adds no second row anywhere.
+        let root = crate::config::test_dir("dl-retry-once-target-gone");
+        let dest = root.join("Downloads");
+        let a = dest.join("a.opus");
+        let b = dest.join("b.opus");
+        let mut cfg = Config {
+            library_roots: vec![root.clone()],
+            ..Config::default()
+        };
+        cfg.download.folder = Some(dest.clone());
+        let (mut app, _ports) = App::for_test(cfg, Some(db::open_memory().unwrap()));
+        app.playlists = vec![Playlist::new("A"), Playlist::new("B")];
+        app.active = 0;
+        app.start_download("https://e/x", false);
+        send(&mut app, 0, file_event(&a));
+        send(&mut app, 0, DownloadEvent::Failed("boom".into()));
+        app.delete_playlist(0);
+        app.retry_download(1);
+        send(&mut app, 1, file_event(&a));
+        send(&mut app, 1, file_event(&b));
+        send(&mut app, 1, done());
+        assert_eq!(paths_in(&app, "B"), [b]);
+        assert!(
+            !app.playlists
+                .iter()
+                .any(|p| p.tracks.iter().any(|t| t.path == a))
+        );
+        assert_eq!(gone_notices(&app), 1);
     }
 
     #[test]
