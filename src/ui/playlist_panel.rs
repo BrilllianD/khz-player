@@ -298,11 +298,11 @@ fn tabs(app: &mut App, ui: &mut Ui) {
     let size = app.cfg.playlist_text_size;
     let k = size / PLAYLIST_TEXT_DEFAULT;
     let size_id = egui::Id::new("pl-tabs-size");
-    let resized = ui
-        .ctx()
-        .data(|d| d.get_temp::<f32>(size_id))
-        .is_some_and(|old| old != size);
-    ui.ctx().data_mut(|d| d.insert_temp(size_id, size));
+    // The size and the list the tabs last scrolled to: a new size or another list
+    // brings the active tab into view.
+    let follow_to = (size, list_id(&app.playlists[app.active]));
+    let follow = ui.ctx().data(|d| d.get_temp::<(f32, egui::Id)>(size_id)) != Some(follow_to);
+    ui.ctx().data_mut(|d| d.insert_temp(size_id, follow_to));
     // The button is laid out first, so the tabs scroll in what is left of it.
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 4.0 * k;
@@ -329,7 +329,7 @@ fn tabs(app: &mut App, ui: &mut Ui) {
                                     i == app.active,
                                     text.monospace(),
                                 );
-                                if resized && i == app.active {
+                                if follow && i == app.active {
                                     resp.scroll_to_me(None);
                                 }
                                 if resp.clicked() {
@@ -383,12 +383,9 @@ fn tabs(app: &mut App, ui: &mut Ui) {
     }
 }
 
-/// egui id root of one playlist's list state: the DB id once saved, else the index.
-fn list_id(db_id: Option<i64>, index: usize) -> egui::Id {
-    match db_id {
-        Some(id) => egui::Id::new(("pl-db", id)),
-        None => egui::Id::new(("pl-new", index)),
-    }
+/// egui id root of one playlist's list state, from the key that names that list on screen.
+fn list_id(pl: &Playlist) -> egui::Id {
+    egui::Id::new(("pl-view", pl.view_key))
 }
 
 /// Id of row `row` of the list `list`.
@@ -563,7 +560,7 @@ fn rows(app: &mut App, ui: &mut Ui) {
     let active = app.active;
     let is_playing_list = active == app.playing_list && app.now.is_some();
     let n = app.playlists[active].len();
-    let list = list_id(app.playlists[active].id, active);
+    let list = list_id(&app.playlists[active]);
     // The row whose menu the keyboard asked for. It is found here and not at the key press,
     // so every key of the frame has moved the cursor.
     let keyed = if app.ui.playlist_focus && app.ui.key_menu.take_ask() {
@@ -670,6 +667,9 @@ fn rows(app: &mut App, ui: &mut Ui) {
     let removed = app.last_removed(active).map_or(0, |r| r.rows.len());
     let ghost_num_w = m.num_width(n + removed);
     if n == 0 {
+        // An empty list: when it is filled again it opens at its top.
+        ui.ctx()
+            .data_mut(|d| d.insert_temp(list.with("emptied"), true));
         let area = ui.max_rect();
         if let Some(motion) = fade.as_ref().zip(left) {
             paint_ghosts(
@@ -771,6 +771,15 @@ fn rows(app: &mut App, ui: &mut Ui) {
             view = Some((y, height));
             offset = Some(y);
         }
+    }
+    let emptied = ui
+        .ctx()
+        .data_mut(|d| d.remove_temp::<bool>(list.with("emptied")))
+        .unwrap_or(false);
+    if emptied && shown.is_some_and(|(top, ..)| top > 0.0) {
+        view = Some((0.0, ui.available_height()));
+        offset = Some(0.0);
+        keep = None;
     }
     if let Some((row, mode)) = scroll {
         let view = view.unwrap_or((f32::NAN, ui.available_height()));
@@ -1303,8 +1312,9 @@ fn footer(app: &mut App, ui: &mut Ui, rows: usize) {
                     remove_sel = true;
                     ui.close();
                 }
+                let crop = !app.playlists[app.active].selected.is_empty();
                 if ui
-                    .add(menu_button(ui, "Crop (keep selected)", None))
+                    .add_enabled(crop, menu_button(ui, "Crop (keep selected)", None))
                     .clicked()
                 {
                     app.remove_rows(app.active, Playlist::crop_selected);
@@ -1557,11 +1567,29 @@ mod tests {
 
     #[test]
     fn row_ids_follow_list_and_row_not_screen_position() {
-        let l = list_id(Some(7), 0);
+        let mut pl = Playlist::new("A");
+        let l = list_id(&pl);
         assert_eq!(row_id(l, 5), row_id(l, 5));
         assert_ne!(row_id(l, 5), row_id(l, 6));
-        assert_eq!(list_id(Some(7), 0), list_id(Some(7), 3));
-        assert_ne!(list_id(Some(7), 0), list_id(Some(8), 0));
+        pl.id = Some(7);
+        assert_eq!(list_id(&pl), l);
+        assert_ne!(list_id(&Playlist::new("A")), l);
+        assert_ne!(list_id(&Playlist::new("A")), list_id(&Playlist::new("A")));
+    }
+
+    #[test]
+    fn the_first_save_keeps_the_scroll() {
+        let mut rig = Rig::new(200, 12.0, 1.0);
+        rig.scroll(150, ScrollMode::Third);
+        let was = rig.offset();
+        assert!(was > 0.0);
+        rig.app.playlists[0].id = Some(1);
+        rig.frame(Vec::new());
+        assert_eq!(rig.offset(), was);
+        rig.app.playlists[0] = Playlist::new("Default");
+        rig.app.playlists[0].tracks = numbered(200);
+        rig.frame(Vec::new());
+        assert_eq!(rig.offset(), 0.0);
     }
 
     #[test]
@@ -1813,6 +1841,36 @@ mod tests {
     }
 
     #[test]
+    fn the_active_tab_is_in_view_after_a_switch() {
+        let mut rig = Rig::new(0, 12.0, 1.0);
+        rig.app.playlists = (0..12)
+            .map(|i| Playlist::new(format!("list {i:02}")))
+            .collect();
+        rig.app.active = 11;
+        let check = |rig: &mut Rig| {
+            rig.settle();
+            let name = format!("list {:02}", rig.app.active);
+            let (line, clip, _) = lines_of(rig, &name)
+                .next()
+                .unwrap_or_else(|| panic!("{name}: the active tab is not painted"));
+            assert!(
+                clip.expand(0.5).contains_rect(line),
+                "{name}: {line:?} outside {clip:?}"
+            );
+        };
+        check(&mut rig);
+        let ctx = rig.ctx.clone();
+        for _ in 0..12 {
+            rig.app.dispatch(&ctx, Action::NextPlaylist);
+            check(&mut rig);
+        }
+        for _ in 0..12 {
+            rig.app.dispatch(&ctx, Action::PrevPlaylist);
+            check(&mut rig);
+        }
+    }
+
+    #[test]
     fn empty_hint_fits() {
         let (mut app, _ports) = App::for_test(crate::config::Config::default(), None);
         app.playlists = vec![Playlist::new("Default")];
@@ -1879,7 +1937,7 @@ mod tests {
             let out = frames(&mut app, &ctx, vec2(560.0, height), 3);
             let texts = crate::ui::painted_texts(&out);
             out.drop_without_applying_deltas();
-            let view_id = list_id(app.playlists[0].id, 0).with("view");
+            let view_id = list_id(&app.playlists[0]).with("view");
             let (_, list_h, row_h) = ctx
                 .data(|d| d.get_temp::<(f32, f32, f32)>(view_id))
                 .expect("the list was shown");
@@ -2087,7 +2145,7 @@ mod tests {
         /// Stored `(offset, height, row height)` of the active list.
         fn view(&self) -> (f32, f32, f32) {
             let i = self.app.active;
-            let id = list_id(self.app.playlists[i].id, i).with("view");
+            let id = list_id(&self.app.playlists[i]).with("view");
             self.ctx
                 .data(|d| d.get_temp(id))
                 .expect("the list was shown")
@@ -3033,6 +3091,40 @@ mod tests {
     }
 
     #[test]
+    fn a_refilled_list_opens_at_its_top() {
+        let refilled = || {
+            let mut rig = Rig::new(200, 12.0, 1.0);
+            rig.scroll(150, ScrollMode::Third);
+            assert!(rig.offset() > 0.0);
+            rig.app.clear_playlist(0);
+            rig
+        };
+        // The removal effect has run to its end.
+        let mut rig = refilled();
+        rig.settle();
+        rig.app.playlists[0].tracks = numbered(200);
+        rig.frame(Vec::new());
+        assert_eq!(rig.offset(), 0.0);
+        rig.inside(0);
+
+        // Still running: the empty list is only the ghosts of the old rows.
+        let mut rig = refilled();
+        rig.frame(Vec::new());
+        rig.app.playlists[0].tracks = numbered(200);
+        rig.frame(Vec::new());
+        assert_eq!(rig.offset(), 0.0);
+        rig.inside(0);
+
+        // A scroll request set with the tracks wins.
+        let mut rig = refilled();
+        rig.settle();
+        rig.app.playlists[0].tracks = numbered(200);
+        rig.app.ui.scroll_to = Some((150, ScrollMode::Nearest));
+        rig.frame(Vec::new());
+        rig.inside(150);
+    }
+
+    #[test]
     fn drops_land_in_the_gap_under_the_pointer() {
         for (size, zoom) in SIZES.into_iter().flat_map(|s| ZOOMS.map(|z| (s, z))) {
             let h = band(size);
@@ -3533,7 +3625,7 @@ mod tests {
     /// Stored list height of one panel of `size` points, settled.
     fn list_height(app: &mut App, ctx: &egui::Context, size: egui::Vec2) -> f32 {
         frames(app, ctx, size, 3).drop_without_applying_deltas();
-        let id = list_id(app.playlists[app.active].id, app.active).with("view");
+        let id = list_id(&app.playlists[app.active]).with("view");
         ctx.data(|d| d.get_temp::<(f32, f32, f32)>(id))
             .expect("the list was shown")
             .1
@@ -4104,6 +4196,10 @@ mod tests {
                     rig.app
                         .update_cfg(|c| c.download.folder = Some(folder.clone()));
                     rig.app.start_download("https://e/x", false);
+                    // "Crop (keep selected)" is enabled only with a selection.
+                    if name == "REM" {
+                        rig.app.playlists[0].selected.insert(0);
+                    }
                     rig.panel = height;
                     let texts = open_menu(&mut rig, name);
                     let menu = menu_area(&rig, &texts, first);
@@ -4143,6 +4239,35 @@ mod tests {
                 assert_eq!(rig.app.playlists[0].selected.len(), 3, "{at}");
             }
         }
+    }
+
+    #[test]
+    fn crop_needs_a_selection() {
+        let mut rig = Rig::new(3, 12.0, 1.0);
+        let texts = open_menu(&mut rig, "REM");
+        click_button(
+            &mut rig,
+            rect_of(&texts, "Crop (keep selected)").center(),
+            egui::PointerButton::Primary,
+        );
+        assert_eq!(rig.app.playlists[0].tracks.len(), 3);
+
+        // Close the menu and select row 1.
+        rig.frame(vec![egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+        rig.app.playlists[0].selected.insert(1);
+        let texts = open_menu(&mut rig, "REM");
+        click_button(
+            &mut rig,
+            rect_of(&texts, "Crop (keep selected)").center(),
+            egui::PointerButton::Primary,
+        );
+        assert_eq!(rig.order(), [1]);
     }
 
     /// The key that belongs at the right of the entry `name` of the row and footer menus.
@@ -5483,7 +5608,7 @@ mod tests {
 
     /// A lens is still kept, so nothing but its place keeps it from being painted.
     fn lens_held(rig: &Rig) -> bool {
-        let id = list_id(rig.app.playlists[0].id, 0).with("lens");
+        let id = list_id(&rig.app.playlists[0]).with("lens");
         rig.ctx
             .data(|d| d.get_temp::<(usize, usize, f64, u64)>(id))
             .is_some()

@@ -1,5 +1,6 @@
 use std::collections::{BTreeSet, HashSet, VecDeque};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use rand::seq::SliceRandom;
 use serde::{Deserialize, Serialize};
@@ -110,8 +111,22 @@ impl Removed {
     }
 }
 
+/// Names one live playlist's state on screen; every new list gets its own key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ViewKey(u64);
+
+impl Default for ViewKey {
+    fn default() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        Self(NEXT.fetch_add(1, Ordering::Relaxed))
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Playlist {
+    /// Names this list's state on screen, so a new list does not take over the scroll,
+    /// the lens or the drag of the one it replaced; never saved.
+    pub view_key: ViewKey,
     /// Database row id; `None` until first saved.
     pub id: Option<i64>,
     pub name: String,

@@ -6,6 +6,9 @@
   a playlist row they no longer start it.
 - Only the left mouse button drags playlist rows, Escape cancels the drag, and a list held at
   its edge scrolls at the same speed on every screen.
+- A playlist that was cleared and filled again opens at its top; the tab of the active playlist
+  scrolls into view after a switch; a new playlist keeps its place when it is first saved; Crop is
+  off while nothing is selected, where it removed every track.
 
 ## 0.9.1 — 2026-12-31
 
