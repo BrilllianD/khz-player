@@ -6,3 +6,7 @@ User, 2027-01-01: of the minor tasks, 0.9.2 takes only items in code it changes 
 
 Item 1 (composed letters in the search) is dropped from 0.9.2: it needs a normalization crate that is not in Cargo.lock.
 
+## 2027-01-01T19:27:09Z — claude
+
+Items 4 and 5 are done in a3ceb29 (0.9.2, slice 1). Item 1 left the release: it needs a crate that is not in Cargo.lock.
+
