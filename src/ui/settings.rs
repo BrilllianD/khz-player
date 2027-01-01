@@ -3,9 +3,9 @@
 
 use std::path::{Path, PathBuf};
 
-use egui::{Id, Modal, RichText};
+use egui::{Id, RichText};
 
-use super::widgets;
+use super::{dialog_frame, widgets};
 use crate::app::{App, TOO_SMALL, zoom};
 use crate::audio::{SPEED_MAX, SPEED_MIN, SPEED_STEP, SpeedMode};
 use crate::config::{
@@ -125,29 +125,11 @@ const BODY_ROWS: f32 = 13.0;
 /// Minimum width of the label column of a settings grid.
 const LABEL_WIDTH: f32 = 156.0;
 
-/// Rows of the window around the body: title, two separators, Close and the modal margins.
-const CHROME_ROWS: f32 = 5.0;
-
 /// Height of the settings body, the same for every section: `BODY_ROWS`, fewer in a low window,
 /// at least three.
 fn body_height(ui: &egui::Ui) -> f32 {
     let row = ui.spacing().interact_size.y + ui.spacing().item_spacing.y;
-    (BODY_ROWS * row).min(body_room(ui))
-}
-
-/// The space the window has for a dialog this frame: the width inside 16-point margins, and the
-/// height left for the body under a title, two separators and Close, at least three rows.
-pub(super) fn room(ctx: &egui::Context) -> egui::Vec2 {
-    let s = ctx.global_style();
-    let row = s.spacing.interact_size.y + s.spacing.item_spacing.y;
-    let window = ctx.content_rect().size();
-    let height = window.y - (CHROME_ROWS * row + 32.0);
-    egui::vec2(window.x - 32.0, height.max(3.0 * row))
-}
-
-/// `room(..).y` for a dialog that is being laid out.
-pub(super) fn body_room(ui: &egui::Ui) -> f32 {
-    room(ui.ctx()).y
+    (BODY_ROWS * row).min(dialog_frame::body_room(ui))
 }
 
 /// A two-column grid: labels left, controls in one column.
@@ -275,9 +257,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     let mut close = false;
     let theme = app.theme.clone();
 
-    let resp = Modal::new(Id::new("settings")).show(ctx, |ui| {
-        ui.set_width(560f32.min(ui.ctx().content_rect().width() - 32.0));
-        super::widgets::title(ui, "Settings");
+    let resp = dialog_frame::modal(ctx, "settings", 560.0, "Settings", |ui| {
         ui.separator();
 
         section_split(ui, &theme, &mut section, |ui, s| match s {
@@ -846,14 +826,14 @@ fn downloads(app: &mut App, ui: &mut egui::Ui) {
     super::widgets::title(ui, "Tools");
     let tools = super::jobs_dialog::tool_lines(app.tool_status());
     let theme = app.theme.clone();
-    super::jobs_dialog::tools_ui(ui, &tools[..2], &theme);
+    dialog_frame::tools_ui(ui, &tools[..2], &theme);
     ui.label(RichText::new("Your yt-dlp config file applies.").color(dim));
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use egui::{Event, PointerButton, Pos2, Rect};
+    use egui::{Event, Modal, PointerButton, Pos2, Rect};
 
     const SCREEN: egui::Vec2 = egui::vec2(798.0, 1048.0);
 

@@ -1,6 +1,7 @@
 pub mod about_dialog;
 pub mod confirm_dialog;
 pub mod cover;
+pub mod dialog_frame;
 pub mod eq_panel;
 pub mod info_dialog;
 pub mod jobs_dialog;
@@ -2573,6 +2574,45 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_long_playlist_name_keeps_the_buttons() {
+        use crate::app::Confirm;
+
+        let size = vec2(560.0, 206.0);
+        for (kind, title) in [
+            (Confirm::DeletePlaylist(0), "Delete playlist"),
+            (Confirm::ClearPlaylist(0), "Clear playlist"),
+        ] {
+            for zoom in [0.75, 1.0, 2.0] {
+                let (mut app, _ports) = strip_app(false, false, "long-playlist-name-dl");
+                app.playlists[0].name = "word ".repeat(600);
+                app.playlists[0].add(some_tracks(3));
+                app.request_confirm(kind);
+                let ctx = themed(&mut app, size, zoom);
+                let found = settle(&mut app, &ctx, size, Vec::new(), SETTLED);
+                let window = Rect::from_min_size(Pos2::ZERO, size);
+                for (text, least) in [(title, 2), ("Cancel", 1)] {
+                    let rects: Vec<Rect> = found
+                        .iter()
+                        .filter(|(t, _)| t == text)
+                        .map(|(_, r)| *r)
+                        .collect();
+                    assert!(
+                        rects.len() >= least,
+                        "{title}, zoom {zoom}: {text:?} painted {} times: {rects:?}",
+                        rects.len()
+                    );
+                    for r in rects {
+                        assert!(
+                            window.contains_rect(r),
+                            "{title}, zoom {zoom}: {text:?} at {r:?} is outside {window:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     fn wheel_down(app: &mut App, ctx: &egui::Context, size: Vec2) -> Vec<(String, Rect)> {
         let over = (size / 2.0).to_pos2();
         texts(app, ctx, size, vec![Event::PointerMoved(over)]);
@@ -3848,7 +3888,7 @@ mod tests {
                 }
 
                 // The dialog is as high as with a small hint: the list gave up the rest.
-                let room = super::settings::room(&ctx);
+                let room = super::dialog_frame::room(&ctx);
                 let small = egui::TextStyle::Small.resolve(&ctx.global_style());
                 let small_h = ctx.fonts_mut(|f| {
                     let wide = 480f32.min(room.x);

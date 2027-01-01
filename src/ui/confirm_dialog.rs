@@ -1,8 +1,7 @@
 //! Confirm modal for deleting a playlist and clearing a non-empty one; Ctrl+Z reverts
 //! both.
 
-use egui::{Id, Modal};
-
+use super::dialog_frame;
 use crate::app::{App, Confirm};
 use crate::theme::Theme;
 
@@ -48,13 +47,14 @@ fn question(c: Confirm, name: &str, n: usize) -> (&'static str, String, &'static
 fn answer(ctx: &egui::Context, theme: &Theme, title: &str, line: &str, verb: &str) -> Option<bool> {
     let mut yes = false;
     let mut no = false;
-    let resp = Modal::new(Id::new("confirm")).show(ctx, |ui| {
-        ui.set_width(380f32.min(super::settings::room(ui.ctx()).x));
-        super::widgets::title(ui, title);
-        ui.label(line);
+    let resp = dialog_frame::modal(ctx, "confirm", 380.0, title, |ui| {
+        let area = dialog_frame::body(dialog_frame::body_room(ui));
+        super::widgets::scroll_body(ui, theme, area, |ui| {
+            ui.label(line);
+        });
         ui.horizontal(|ui| {
             no = ui.button("Cancel").clicked();
-            yes = warn_button(ui, theme, verb).clicked();
+            yes = dialog_frame::warn_button(ui, theme, verb).clicked();
         });
     });
     if yes {
@@ -64,24 +64,6 @@ fn answer(ctx: &egui::Context, theme: &Theme, title: &str, line: &str, verb: &st
     } else {
         None
     }
-}
-
-/// A button in the warning colour. A focused one looks like every other button, so the focus
-/// shows.
-pub(super) fn warn_button(ui: &mut egui::Ui, theme: &Theme, text: &str) -> egui::Response {
-    let ground = theme.bg_dark;
-    let fill = Theme::readable(ground.blend(theme.warn), ground, Theme::MARK_CONTRAST);
-    let ink = Theme::readable(theme.bg_darker, fill, Theme::TEXT_CONTRAST);
-    ui.scope(|ui| {
-        let widgets = &mut ui.visuals_mut().widgets;
-        for w in [&mut widgets.inactive, &mut widgets.hovered] {
-            w.bg_fill = fill;
-            w.weak_bg_fill = fill;
-            w.fg_stroke.color = ink;
-        }
-        ui.button(text)
-    })
-    .inner
 }
 
 #[cfg(test)]

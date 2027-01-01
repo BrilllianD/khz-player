@@ -1,11 +1,11 @@
 //! "Jump to file" (J): filter the visible playlist and play the chosen track.
 
-use egui::{Event, Id, InputState, Key, Modal, Modifiers, RichText, TextStyle, TextWrapMode, vec2};
+use egui::{Event, InputState, Key, Modifiers, RichText, TextStyle, TextWrapMode, vec2};
 
 use crate::app::{App, JumpState, ScrollMode};
 use crate::library::Track;
 use crate::playlist::Move;
-use crate::ui::{search, settings, widgets};
+use crate::ui::{dialog_frame, search, widgets};
 
 const MAX_SHOWN: usize = 200;
 const LIST_H: f32 = 360.0;
@@ -91,7 +91,7 @@ fn list_heights(ctx: &egui::Context, width: f32) -> (f32, f32) {
         .y
         .max(mono_h + 2.0 * s.spacing.button_padding.y);
     // `room` allows for a small hint, so the list gives up what the normal size adds.
-    let list_h = LIST_H.min(settings::room(ctx).y) - (body_h - small_h);
+    let list_h = LIST_H.min(dialog_frame::room(ctx).y) - (body_h - small_h);
     (list_h.max(row_h), row_h + s.spacing.item_spacing.y)
 }
 
@@ -105,7 +105,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     let hits = jump.hits.clone();
     let total = jump.total;
 
-    let width = 480f32.min(settings::room(ctx).x);
+    let width = 480f32.min(dialog_frame::room(ctx).x);
     let (list_h, pitch) = list_heights(ctx, width);
     // No gap is needed below the last row in view.
     let gap = ctx.global_style().spacing.item_spacing.y;
@@ -144,9 +144,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     let highlighted = row_at_cursor(&hits, jump.cursor);
     let mut queued = if ctrl_enter { highlighted } else { None };
     let mut chosen = if enter { highlighted } else { None };
-    let resp = Modal::new(Id::new("jump")).show(ctx, |ui| {
-        ui.set_width(width);
-        super::widgets::title(ui, "Jump to file");
+    let resp = dialog_frame::modal(ctx, "jump", 480.0, "Jump to file", |ui| {
         let te = ui.add(
             egui::TextEdit::singleline(&mut jump.query)
                 .hint_text("type to filter…")
@@ -160,10 +158,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         if typed {
             jump.cursor = 0;
         }
-        let area = egui::ScrollArea::vertical()
-            .max_height(list_h)
-            .min_scrolled_height(list_h)
-            .auto_shrink([false, false]);
+        let area = dialog_frame::body(list_h).auto_shrink([false, false]);
         widgets::scroll_body(ui, &theme, area, |ui| {
             ui.style_mut().wrap_mode = Some(TextWrapMode::Truncate);
             for (n, &i) in hits.iter().enumerate() {

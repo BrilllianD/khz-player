@@ -1,9 +1,9 @@
 //! "About" modal (F1, or a click on the version in the title strip): version, licence, project
 //! link, tool versions and the main keys.
 
-use egui::{Id, Modal, RichText};
+use egui::RichText;
 
-use super::{jobs_dialog, settings, widgets};
+use super::{dialog_frame, jobs_dialog, widgets};
 use crate::app::App;
 use crate::shortcuts::{self, Action};
 
@@ -18,22 +18,16 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
 
     let mut close = false;
     let mut link = false;
-    let resp = Modal::new(Id::new("about")).show(ctx, |ui| {
-        ui.set_width(460f32.min(ui.ctx().content_rect().width() - 32.0));
-        widgets::title(ui, "About kHz player");
+    let resp = dialog_frame::modal(ctx, "about", 460.0, "About kHz player", |ui| {
         ui.separator();
-        let room = settings::body_room(ui);
-        let area = egui::ScrollArea::vertical()
-            .auto_shrink([false, true])
-            .max_height(room)
-            // Without it the body gets the height of the last frame and grows line by line.
-            .min_scrolled_height(room);
+        let room = dialog_frame::body_room(ui);
+        let area = dialog_frame::body(room);
         widgets::scroll_body(ui, &theme, area, |ui| {
             let grid = egui::Grid::new("about-grid")
                 .num_columns(2)
                 .spacing([8.0, 4.0])
                 // The least width of the tool grid below, so the values share one column.
-                .min_col_width(jobs_dialog::NAME_W);
+                .min_col_width(dialog_frame::NAME_W);
             grid.show(ui, |ui| {
                 ui.label(name("Version"));
                 ui.label(env!("CARGO_PKG_VERSION"));
@@ -49,7 +43,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 ui.end_row();
             });
             widgets::title(ui, "Tools");
-            jobs_dialog::tools_ui(ui, &tools, &theme);
+            dialog_frame::tools_ui(ui, &tools, &theme);
             widgets::title(ui, "Keys");
             let keys = egui::Grid::new("about-keys")
                 .num_columns(2)

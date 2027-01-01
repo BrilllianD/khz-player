@@ -1,8 +1,8 @@
 //! The text prompt modal: one dialog for every `PromptKind`.
 
-use egui::{Id, Modal};
+use egui::Id;
 
-use super::playlist_panel::scale_style;
+use super::dialog_frame;
 use crate::app::{App, Prompt, PromptKind};
 use crate::config::PLAYLIST_TEXT_DEFAULT;
 
@@ -36,10 +36,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     let keep_label = format!("Keep video (mp4, up to {}p)", app.cfg.download.max_height);
     let mut submit = false;
     let mut cancel = false;
-    let resp = Modal::new(Id::new("prompt")).show(ctx, |ui| {
-        scale_style(ui, k);
-        ui.set_width((420.0 * k).min(super::settings::room(ui.ctx()).x));
-        super::widgets::title(ui, title);
+    let resp = dialog_frame::scaled_modal(ctx, "prompt", 420.0, k, title, |ui| {
         let te = ui.add(
             egui::TextEdit::singleline(&mut prompt.text)
                 .desired_width(f32::INFINITY)

@@ -7,8 +7,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 
 use egui::{
-    Button, Id, Label, Modal, PointerButton, ProgressBar, Response, RichText, ScrollArea, TextEdit,
-    TextStyle, Ui,
+    Button, Id, Label, PointerButton, ProgressBar, Response, RichText, TextEdit, TextStyle, Ui,
 };
 
 use crate::app::{App, TagReport, TagRunId};
@@ -16,7 +15,7 @@ use crate::job::{self, Job, Poll, Terminal};
 use crate::library::tag_write::{self, Change, TagEdit};
 use crate::library::{Meta, tags};
 use crate::theme::Theme;
-use crate::ui::{confirm_dialog, settings, widgets};
+use crate::ui::{dialog_frame, widgets};
 
 /// The fields, in the order of `TagDialog::fields`.
 const NAMES: [&str; 5] = ["artist", "album", "album artist", "year", "genre"];
@@ -368,28 +367,19 @@ impl TagDialog {
         run: (Option<(usize, usize)>, bool),
     ) -> Act {
         let mut act = Act::Stay;
-        let resp = Modal::new(Id::new("tags")).show(ctx, |ui| {
-            let room = settings::room(ui.ctx());
-            ui.set_width(420f32.min(room.x));
-            let title = match &self.stage {
-                Stage::Fields => "Edit tags".to_string(),
-                Stage::Confirm(edit, _) => {
-                    let n = lines(edit).len();
-                    let fields = if n == 1 { "field" } else { "fields" };
-                    format!("Change {n} {fields} in {}?", files(self.paths.len()))
-                }
-                Stage::Running { .. } => "Writing tags".to_string(),
-                Stage::Report(_) => "Tag report".to_string(),
-            };
-            widgets::title(ui, title);
-            let area = |salt: &str, height: f32| {
-                ScrollArea::vertical()
-                    .id_salt(salt)
-                    .auto_shrink([false, true])
-                    .max_height(height)
-                    // Without it the body gets the height of the last frame and grows line by line.
-                    .min_scrolled_height(height)
-            };
+        let title = match &self.stage {
+            Stage::Fields => "Edit tags".to_string(),
+            Stage::Confirm(edit, _) => {
+                let n = lines(edit).len();
+                let fields = if n == 1 { "field" } else { "fields" };
+                format!("Change {n} {fields} in {}?", files(self.paths.len()))
+            }
+            Stage::Running { .. } => "Writing tags".to_string(),
+            Stage::Report(_) => "Tag report".to_string(),
+        };
+        let resp = dialog_frame::modal(ctx, "tags", 420.0, title, |ui| {
+            let room = dialog_frame::room(ui.ctx());
+            let area = |salt: &str, height: f32| dialog_frame::body(height).id_salt(salt);
             match &self.stage {
                 Stage::Fields => {
                     widgets::scroll_body(ui, theme, area("tag-fields", room.y), |ui| {
@@ -420,7 +410,7 @@ impl TagDialog {
                         if ui.button("Back").clicked() {
                             act = Act::Back;
                         }
-                        let write = confirm_dialog::warn_button(ui, theme, "Write tags");
+                        let write = dialog_frame::warn_button(ui, theme, "Write tags");
                         if write.clicked() && !stray_click(ui, &write, *opened) {
                             act = Act::Write;
                         }

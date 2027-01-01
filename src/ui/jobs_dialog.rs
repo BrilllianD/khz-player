@@ -4,12 +4,12 @@
 
 use std::time::Duration;
 
-use egui::{Id, Modal, RichText};
+use egui::RichText;
 
 use crate::app::{App, DownloadRow, DownloadState};
 use crate::download::ToolStatus;
 use crate::library::format_duration;
-use crate::ui::{settings, widgets};
+use crate::ui::{dialog_frame, widgets};
 
 const TITLE_W: f32 = 280.0;
 const STATE_W: f32 = 130.0;
@@ -32,23 +32,15 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     let ended = rows.len() > app.downloads_active();
     let mut scrolled = true;
     let mut action: Option<(u64, RowButton)> = None;
-    let resp = Modal::new(Id::new("jobs")).show(ctx, |ui| {
-        let room = settings::room(ui.ctx());
-        ui.set_width(520f32.min(room.x));
-        widgets::title(ui, "Downloads");
-        let body_h = BODY_H.min(room.y);
-        let area = egui::ScrollArea::vertical()
-            // A new id after a new download, which is on top: the list starts there.
-            .id_salt(app.ui.modals.jobs_newest)
-            .auto_shrink([false, true])
-            .max_height(body_h)
-            // Without it the body gets the height of the last frame and grows line by line.
-            .min_scrolled_height(body_h);
+    let resp = dialog_frame::modal(ctx, "jobs", 520.0, "Downloads", |ui| {
+        let body_h = BODY_H.min(dialog_frame::body_room(ui));
+        // A new id after a new download, which is on top: the list starts there.
+        let area = dialog_frame::body(body_h).id_salt(app.ui.modals.jobs_newest);
         let width = ui.available_width();
         let mut row_y = None;
         let out = widgets::scroll_body(ui, &theme, area, |ui| {
             let top = ui.cursor().top();
-            tools_ui(ui, &tools[..2], &theme);
+            dialog_frame::tools_ui(ui, &tools[..2], &theme);
             ui.separator();
             if rows.is_empty() {
                 ui.label(RichText::new("No downloads.").color(theme.text_dim));
@@ -104,29 +96,6 @@ fn capped(ui: &mut egui::Ui, w: f32, widget: impl egui::Widget) -> egui::Respons
         ui.add(widget)
     })
     .inner
-}
-
-/// Least width of the label column of the tool grid and of About's first grid.
-pub(super) const NAME_W: f32 = 55.0;
-
-/// Tool lines as a grid: name and version, or why there is none.
-pub(crate) fn tools_ui(
-    ui: &mut egui::Ui,
-    lines: &[(&'static str, String, bool)],
-    theme: &crate::theme::Theme,
-) {
-    let grid = egui::Grid::new("tool-grid")
-        .num_columns(2)
-        .spacing([8.0, 4.0])
-        .min_col_width(NAME_W);
-    grid.show(ui, |ui| {
-        for (name, text, ok) in lines {
-            ui.label(*name);
-            let color = if *ok { theme.text_dim } else { theme.warn };
-            ui.add(egui::Label::new(RichText::new(text).color(color)).wrap());
-            ui.end_row();
-        }
-    });
 }
 
 pub(crate) fn state_text(s: &DownloadState) -> String {

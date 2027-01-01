@@ -8,6 +8,7 @@ use egui::{
     TextWrapMode, Ui, Vec2, WidgetText, pos2, vec2,
 };
 
+use super::dialog_frame::scale_style;
 use super::row_motion::{self, Fade, View};
 use super::widgets;
 use crate::app::{App, Confirm, PromptKind, ScrollMode};
@@ -86,21 +87,6 @@ fn play_mark(p: &egui::Painter, rect: Rect, state: PlayerState, color: Color32) 
             p.rect_filled(rect, 0.0, color);
         }
     }
-}
-
-/// Text, spacing and widget heights of `ui`, times `k`.
-pub(crate) fn scale_style(ui: &mut Ui, k: f32) {
-    let style = ui.style_mut();
-    for font in style.text_styles.values_mut() {
-        font.size *= k;
-    }
-    let s = &mut style.spacing;
-    s.item_spacing *= k;
-    s.button_padding *= k;
-    s.interact_size.y *= k;
-    s.icon_width *= k;
-    s.icon_width_inner *= k;
-    s.icon_spacing *= k;
 }
 
 /// Content of a menu opened from the playlist: scaled, and scrolling when higher than the window.

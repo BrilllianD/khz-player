@@ -3,12 +3,12 @@
 
 use std::path::PathBuf;
 
-use egui::{Button, Id, Key, Modal, RichText, TextEdit, TextStyle, TextWrapMode, WidgetText, vec2};
+use egui::{Button, Id, Key, RichText, TextEdit, TextStyle, TextWrapMode, WidgetText, vec2};
 
 use crate::app::{App, PATH_NOT_TEXT, TagReport, TagRunId, path_text};
 use crate::library::tag_write::{self, Change, TagEdit};
 use crate::library::{Meta, Track, format_duration, tags};
-use crate::ui::{settings, widgets};
+use crate::ui::{dialog_frame, widgets};
 
 /// The labels of the rows that "Edit" turns into fields, in the order of `InfoEdit`.
 const FIELDS: [&str; 7] = [
@@ -173,7 +173,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     let theme = app.theme.clone();
     let tex = app.ui.info_cover.texture().map(|h| (h.id(), h.size_vec2()));
 
-    // The path last copied, while the dialog is open: messages lie under it.
+    // The path last copied, while the dialog is open.
     let copied_id = Id::new("info-copied");
     let copied = ctx.data(|d| d.get_temp::<PathBuf>(copied_id)).as_ref() == Some(&path);
 
@@ -191,10 +191,8 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     let mut start_edit = false;
     let mut save = false;
     let mut cancel = false;
-    let resp = Modal::new(Id::new("info")).show(ctx, |ui| {
-        let room = settings::room(ui.ctx());
-        ui.set_width(460f32.min(room.x));
-        widgets::title(ui, "File info");
+    let resp = dialog_frame::modal(ctx, "info", 460.0, "File info", |ui| {
+        let room = dialog_frame::room(ui.ctx());
         let message = |edit: &Option<InfoEdit>| match edit {
             Some(edit) => edit.message(),
             None => missing.then(|| (CANNOT_FIND.to_string(), true)),
@@ -212,11 +210,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
             galley.size().y.min(limit) + ui.spacing().item_spacing.y
         });
         let height = room.y - taken;
-        let area = egui::ScrollArea::vertical()
-            .auto_shrink([false, true])
-            .max_height(height)
-            // Without it the body gets the height of the last frame and grows line by line.
-            .min_scrolled_height(height);
+        let area = dialog_frame::body(height);
         widgets::scroll_body(ui, &theme, area, |ui| {
             if let Some((id, s)) = tex {
                 let k = (160.0 / s.x).min(160.0 / s.y);
@@ -251,11 +245,8 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         });
         if let Some((text, failure)) = message(&edit) {
             let color = if failure { theme.warn } else { theme.text_dim };
-            egui::ScrollArea::vertical()
+            dialog_frame::body(limit)
                 .id_salt("info-message")
-                .auto_shrink([false, true])
-                .max_height(limit)
-                .min_scrolled_height(limit)
                 .show(ui, |ui| {
                     ui.add(egui::Label::new(RichText::new(text).color(color)).wrap());
                 });

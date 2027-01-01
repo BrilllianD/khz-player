@@ -90,6 +90,7 @@ src/
   ui/widgets.rs      custom painters: lcd, digits (seven-segment LCD), marquee, spectrum, scope, led_toggle, button, bar, small_label
   ui/eq_panel.rs     ON/AUTO, preamp + 10 vertical sliders, presets ComboBox, save/delete preset
   ui/playlist_panel.rs tabs, list, ADD/REM/SEL/MISC/LIST menus, drag-drop, dbl-click
+  ui/dialog_frame.rs the frame every dialog uses: modal with width and title, scrolled body, shared controls
   ui/confirm_dialog.rs confirm modal for deleting a playlist and clearing a non-empty one
   ui/tag_dialog.rs   "Edit tags…" for several files (selection or group menu of the library): the paths fixed at the opening, ticked fields, the `tag-read` job, confirmation, progress with Stop, report
   ui/info_dialog.rs  File info modal (Alt+3, row menus, Source row, Edit with Save through `write_tags`, Copy path and Open folder) over a cloned Track; second CoverTexture
