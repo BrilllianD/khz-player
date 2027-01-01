@@ -1,10 +1,13 @@
 ## In progress
-Nothing. 0.9.1 (epic 318) was released on 2026-12-31: tag v0.9.1 on 0b6faf6, GitHub release, ~/pkgs/khz-player-0.9.1-1-x86_64.pkg.tar.zst. The approved roadmap (/home/bronnikov/.claude/plans/khz-roadmap-0.9.1-to-0.11.0.md) now stops for the user. Plans, rulings and the manual test report: ~/.claude/plans/khz-0.9.1/.
+0.9.2 (epic 319, 29 steps; the audit epic 325 is done with it). Approved by the user on 2027-01-01. Plan: /home/bronnikov/.claude/plans/khz-0.9.2-plan.md, 14 slices. Run directory: /home/bronnikov/.local/state/khz-runs/0.9.2/ (request, map, outline, slice plans, reports). Resume by the newest slice-*.md there and the git log.
+Now: outline.
+
+Released before: 0.9.1 (epic 318), 2026-12-31, tag v0.9.1 on 0b6faf6.
 
 ## Next steps
-1. When the user says "начинаем ручные проверки": 44 open hand checks (267, 287, 292, 298, 301, 305, 324) by /mem/projects/khz-player/runs/khz-0.9.0-hand-checks-walkthrough.md, already updated for 0.9.1. Two of them (0.8.0: 3 and 8) need days. Skip what is marked.
-2. Design session of 218 with the user, from /mem/projects/khz-player/notes/ab-loop-spike.md.
-3. 0.9.2 (epic 319): bugs from the hand checks and 293, 294, 296, 299, 302, 304, 320, 321, 322, 323.
+1. 0.9.2, slices in outline order, then the release.
+2. When the user says "начинаем ручные проверки": 44 open hand checks (267, 287, 292, 298, 301, 305, 324) by /mem/projects/khz-player/runs/khz-0.9.0-hand-checks-walkthrough.md, updated for 0.9.1. Two of them (0.8.0: 3 and 8) need days. Skip what is marked.
+3. Design session of 218 with the user, from /mem/projects/khz-player/notes/ab-loop-spike.md, together with 341.
 
 Box tool for headless checks: ~/.claude/plans/khz-0.7.3/uibox/box.sh. The stand /tmp/khz-ui/hc is lost at a reboot.
 The `manual-tester` role takes only web stacks; for the player give the brief to a general-purpose agent.
@@ -36,4 +39,4 @@ Limits and defaults of the five releases, for the user:
 - 0.9.1 manual test (P = ~/.claude/plans/khz-0.9.1, P/manual/report.md), not checked: the Omarchy panel, Mail.ru and Bilibili live in the player, the GNOME proxy, Hyprland (sway was used), portal dialogs, drag from a file manager, tray, notifications, scale 2 for seeking and downloads. It ran on 4de18d9; the later fixes have tests and real downloads, no second manual test.
 
 ## Blocked / open questions
-Waiting for the user, not blocking: the hand checks; magnifier 230; video sound 239; whether YouTube downloads still stall since the proxy fix (189); 304 and 296 (defaults: leave as is); about 20 tracks with known tempo for 252; deleting the merged local branch `262-lent`; `yman init` for the merge driver path that `yman status` warns about.
+Waiting for the user, not blocking: the hand checks; magnifier 230; video sound 239; whether YouTube downloads still stall since the proxy fix (189); 304 (left as is for now, user 2027-01-01); about 20 tracks with known tempo for 252; deleting the merged local branch `262-lent`; `yman init` for the merge driver path that `yman status` warns about.
