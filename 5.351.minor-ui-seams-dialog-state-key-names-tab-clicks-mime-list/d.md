@@ -2,3 +2,7 @@
 
 User, 2027-01-01: of the minor tasks, 0.9.2 takes only items in code it changes anyway and with a visible effect. From this task: 5, 6, 8. The rest waits until after 0.9.2; do not close the task with the release.
 
+## 2027-01-01T23:18:52Z — claude
+
+Item 5 done in 0.9.2 (cf26e24, 017690e): messages show above every dialog, a click on one leaves the dialog open and presses nothing under it, also over an open list in Settings. Items 6 and 8 follow in later slices; the rest waits until after 0.9.2.
+
