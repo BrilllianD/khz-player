@@ -14,3 +14,11 @@ why: Stored rows, plays and presets keep their spelling; the same rule as m3u::n
 evidence: inferred: read in src/m3u.rs and src/app/mod.rs
 result: open
 
+## 2027-01-01T18:22:11Z — Bronnikov Aleksandr
+
+phase: outline
+decision: Relative library_roots and download folder in the config count from the home folder and are never ignored (350.12)
+why: The current folder differs by start; an ignored root could make its rows count as leaving
+evidence: inferred: deletion rule read in src/library/scanner.rs
+result: open
+
