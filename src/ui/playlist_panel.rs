@@ -225,21 +225,25 @@ pub(super) fn row_click(resp: &Response) -> Option<RowClick> {
     if !resp.clicked() {
         return None;
     }
-    let (mods, time, released_modified) = resp.ctx.input(|i| {
-        let released_modified = i.events.iter().any(|e| {
-            matches!(
-                e,
-                egui::Event::PointerButton {
-                    button: egui::PointerButton::Primary,
-                    pressed: false,
-                    modifiers,
-                    ..
-                } if modifiers.ctrl || modifiers.shift
-            )
-        });
-        (i.modifiers, i.time, released_modified)
+    let (end_mods, time, released_modified, released_mods) = resp.ctx.input(|i| {
+        let mut released_modified = false;
+        let mut released_mods = None;
+        for e in &i.events {
+            if let egui::Event::PointerButton {
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers,
+                ..
+            } = e
+            {
+                released_modified |= modifiers.ctrl || modifiers.shift;
+                released_mods = Some(*modifiers);
+            }
+        }
+        (i.modifiers, i.time, released_modified, released_mods)
     });
-    let modified = mods.ctrl || mods.shift || released_modified;
+    let modified = end_mods.ctrl || end_mods.shift || released_modified;
+    let mods = released_mods.unwrap_or(end_mods);
     let id = egui::Id::new("row-modified-click");
     if modified {
         resp.ctx.data_mut(|d| d.insert_temp(id, time));
@@ -4625,6 +4629,54 @@ mod tests {
     }
 
     #[test]
+    fn a_modifier_released_in_the_frame_of_the_click_counts() {
+        use egui::{Event, Modifiers, PointerButton};
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Default::default()
+        };
+        let plain = Modifiers::default();
+        let mut rig = Rig::new(5, 12.0, 1.0);
+        rig.app.playlists[0].selected = [0, 1].into_iter().collect();
+        let (top, bottom) = rig.inside(3);
+        let pos = pos2(200.0, (top + bottom) / 2.0);
+        rig.time += 1.0;
+        rig.frame(vec![
+            Event::ModifiersChanged(ctrl),
+            Event::PointerMoved(pos),
+            pointer(PointerButton::Primary, pos, true, ctrl),
+        ]);
+        rig.frame(vec![
+            pointer(PointerButton::Primary, pos, false, ctrl),
+            Event::ModifiersChanged(plain),
+        ]);
+        assert_eq!(
+            rig.app.playlists[0].selected,
+            [0, 1, 3].into_iter().collect(),
+            "ctrl released in the frame of the click"
+        );
+
+        // Ctrl and plain in one frame still play nothing.
+        let mut rig = Rig::new(5, 12.0, 1.0);
+        let (top, bottom) = rig.inside(2);
+        let pos = pos2(200.0, (top + bottom) / 2.0);
+        rig.time += 1.0;
+        rig.frame(vec![
+            Event::PointerMoved(pos),
+            Event::ModifiersChanged(ctrl),
+            pointer(PointerButton::Primary, pos, true, ctrl),
+            pointer(PointerButton::Primary, pos, false, ctrl),
+            Event::ModifiersChanged(plain),
+            pointer(PointerButton::Primary, pos, true, plain),
+            pointer(PointerButton::Primary, pos, false, plain),
+        ]);
+        assert_eq!(
+            rig.app.playlists[0].current, None,
+            "ctrl then plain in one frame"
+        );
+    }
+
+    #[test]
     fn fast_modified_clicks_play_nothing() {
         use egui::Modifiers;
         let ctrl = Modifiers {
@@ -4654,6 +4706,28 @@ mod tests {
                 assert!(rig.app.playlists[0].selected.is_empty(), "{name}");
             }
         }
+
+        // Ctrl and then plain in one frame: the last modifiers are plain, the releases
+        // carry Ctrl and plain.
+        let mut rig = Rig::new(5, 12.0, 1.0);
+        let (top, bottom) = rig.inside(2);
+        let pos = pos2(200.0, (top + bottom) / 2.0);
+        let press =
+            |pressed, modifiers| pointer(egui::PointerButton::Primary, pos, pressed, modifiers);
+        rig.time += 1.0;
+        rig.frame(vec![
+            egui::Event::PointerMoved(pos),
+            egui::Event::ModifiersChanged(ctrl),
+            press(true, ctrl),
+            press(false, ctrl),
+            egui::Event::ModifiersChanged(plain),
+            press(true, plain),
+            press(false, plain),
+        ]);
+        assert_eq!(
+            rig.app.playlists[0].current, None,
+            "ctrl then plain in one frame"
+        );
     }
 
     #[test]
@@ -4757,10 +4831,10 @@ mod tests {
             Some(2),
             "no selection, none + none, three clicks: second"
         );
+        rig.app.playlists[0].current = None;
         rig.click_mods(y, Modifiers::NONE);
         assert_eq!(
-            rig.app.playlists[0].current,
-            Some(2),
+            rig.app.playlists[0].current, None,
             "no selection, none + none, three clicks: third"
         );
 

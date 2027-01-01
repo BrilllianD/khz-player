@@ -453,7 +453,7 @@ impl App {
             return;
         }
         let mut p = self.playlists.remove(idx);
-        // An unsaved list is known by its place, so the next one would take over the effect.
+        // `row_motion.due` names no list, so an effect not yet painted would run on the list shown next.
         self.ui.row_motion = Motion::default();
         let failed = match (&self.db, p.id) {
             (Some(db), Some(id)) => db::delete_playlist(db, id).err(),
