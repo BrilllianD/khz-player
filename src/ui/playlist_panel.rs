@@ -4656,6 +4656,138 @@ mod tests {
         }
     }
 
+    #[test]
+    fn every_click_pair_in_the_playlist() {
+        use egui::{Event, Modifiers, PointerButton};
+
+        let mods = [
+            (
+                "Ctrl",
+                Modifiers {
+                    ctrl: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                "Shift",
+                Modifiers {
+                    shift: true,
+                    ..Default::default()
+                },
+            ),
+            ("none", Modifiers::NONE),
+            (
+                "Ctrl+Shift",
+                Modifiers {
+                    ctrl: true,
+                    shift: true,
+                    ..Default::default()
+                },
+            ),
+        ];
+        let starts = [
+            "another row selected",
+            "two selected, the clicked one among them",
+        ];
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Default::default()
+        };
+        let row_y = |rig: &mut Rig, row: usize| -> f32 {
+            let (top, bottom) = rig.inside(row);
+            (top + bottom) / 2.0
+        };
+        let state = |rig: &Rig| {
+            let pl = &rig.app.playlists[0];
+            (pl.selected.clone(), pl.cursor, pl.anchor)
+        };
+        let fresh = |start: &str| -> (Rig, f32) {
+            let mut rig = Rig::new(5, 12.0, 1.0);
+            let y = row_y(&mut rig, 2);
+            let other = row_y(&mut rig, 1);
+            rig.click_mods(other, Modifiers::NONE);
+            if start == "two selected, the clicked one among them" {
+                rig.click_mods(y, ctrl);
+            }
+            rig.time += 1.0;
+            (rig, y)
+        };
+
+        for start in starts {
+            for &(first_name, first) in &mods {
+                for &(second_name, second) in &mods {
+                    let case = format!("{start}, {first_name} + {second_name}");
+                    let (mut fast, y) = fresh(start);
+                    let (mut slow, slow_y) = fresh(start);
+                    fast.click_mods(y, first);
+                    let fast_first = fast.app.playlists[0].current;
+                    fast.click_mods(y, second);
+                    let fast_second = fast.app.playlists[0].current;
+                    slow.click_mods(slow_y, first);
+                    slow.time += 1.0;
+                    slow.click_mods(slow_y, second);
+                    let slow_current = slow.app.playlists[0].current;
+
+                    let plain = first_name == "none" && second_name == "none";
+                    if plain {
+                        assert_eq!(fast_first, None, "{case}: fast first click");
+                        assert_eq!(fast_second, Some(2), "{case}: fast second click");
+                        assert_eq!(slow_current, None, "{case}: slow pair");
+                    } else {
+                        assert_eq!(fast_second, None, "{case}: fast pair");
+                        assert_eq!(slow_current, None, "{case}: slow pair");
+                        assert_eq!(state(&fast), state(&slow), "{case}: state");
+                    }
+                }
+            }
+        }
+
+        // Three fast plain clicks: only the second one plays.
+        let mut rig = Rig::new(5, 12.0, 1.0);
+        let y = row_y(&mut rig, 2);
+        rig.time += 1.0;
+        rig.click_mods(y, Modifiers::NONE);
+        assert_eq!(
+            rig.app.playlists[0].current, None,
+            "no selection, none + none, three clicks: first"
+        );
+        rig.click_mods(y, Modifiers::NONE);
+        assert_eq!(
+            rig.app.playlists[0].current,
+            Some(2),
+            "no selection, none + none, three clicks: second"
+        );
+        rig.click_mods(y, Modifiers::NONE);
+        assert_eq!(
+            rig.app.playlists[0].current,
+            Some(2),
+            "no selection, none + none, three clicks: third"
+        );
+
+        // Two plain clicks in one frame are one double click.
+        let mut rig = Rig::new(5, 12.0, 1.0);
+        let y = row_y(&mut rig, 2);
+        let pos = pos2(200.0, y);
+        let click = |pressed| pointer(PointerButton::Primary, pos, pressed, Modifiers::NONE);
+        rig.time += 1.0;
+        rig.frame(vec![
+            Event::ModifiersChanged(Modifiers::NONE),
+            Event::PointerMoved(pos),
+        ]);
+        rig.frame(vec![
+            Event::ModifiersChanged(Modifiers::NONE),
+            click(true),
+            click(false),
+            click(true),
+            click(false),
+        ]);
+        assert_eq!(
+            rig.app.playlists[0].current,
+            Some(2),
+            "no selection, none + none, two clicks in one frame"
+        );
+    }
+
     /// Frames without events for 0.3 s, twice the length of an effect, then asks for sleep.
     #[track_caller]
     fn assert_sleeps(rig: &mut Rig, case: &str) {

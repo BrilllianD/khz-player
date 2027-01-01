@@ -2723,6 +2723,199 @@ mod tests {
     }
 
     #[test]
+    fn every_click_pair_in_the_tree() {
+        use egui::{Event, Modifiers, PointerButton};
+
+        struct Kind {
+            name: &'static str,
+            view: LibraryView,
+            clicked: &'static str,
+            other: &'static str,
+            track: Option<usize>,
+        }
+        let lib = vec![
+            track("a", "A1", 1, "one"),
+            track("b", "B1", 1, "two"),
+            track("c", "C1", 1, "three"),
+        ];
+        let kinds = [
+            Kind {
+                name: "track line",
+                view: LibraryView::TrackList,
+                clicked: "b - two",
+                other: "a - one",
+                track: Some(1),
+            },
+            Kind {
+                name: "group line",
+                view: LibraryView::ArtistAlbum,
+                clicked: "a  (1)",
+                other: "01. two",
+                track: None,
+            },
+        ];
+        let mods = [
+            (
+                "Ctrl",
+                Modifiers {
+                    ctrl: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                "Shift",
+                Modifiers {
+                    shift: true,
+                    ..Default::default()
+                },
+            ),
+            ("none", Modifiers::NONE),
+            (
+                "Ctrl+Shift",
+                Modifiers {
+                    ctrl: true,
+                    shift: true,
+                    ..Default::default()
+                },
+            ),
+        ];
+        let starts = [
+            "another line selected",
+            "two selected, the clicked one among them",
+        ];
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Default::default()
+        };
+        let selected = |rig: &mut TreeRig| -> Vec<Key> {
+            let keys = rig.cache.line_keys(false);
+            keys.into_iter()
+                .filter(|k| rig.cache.sel.contains(k))
+                .collect()
+        };
+        let state = |rig: &mut TreeRig| -> (Vec<Key>, Option<Key>, HashSet<String>) {
+            (
+                selected(rig),
+                rig.cache.sel.cursor().cloned(),
+                rig.cache.open.clone(),
+            )
+        };
+        let setup = |rig: &mut TreeRig, kind: &Kind, start: &str, case: &str| {
+            assert_eq!(
+                rig.click_mods(kind.other, Modifiers::NONE),
+                None,
+                "{case}: setup click"
+            );
+            if start == "two selected, the clicked one among them" {
+                assert_eq!(
+                    rig.click_mods(kind.clicked, ctrl),
+                    None,
+                    "{case}: setup ctrl click"
+                );
+            }
+        };
+
+        for kind in &kinds {
+            for start in starts {
+                for &(first_name, first) in &mods {
+                    for &(second_name, second) in &mods {
+                        let case = format!("{}, {start}, {first_name} + {second_name}", kind.name);
+                        let mut fast = TreeRig::new(kind.view, lib.clone());
+                        let mut slow = TreeRig::new(kind.view, lib.clone());
+                        setup(&mut fast, kind, start, &case);
+                        setup(&mut slow, kind, start, &case);
+                        let before = selected(&mut fast);
+                        assert_eq!(before, selected(&mut slow), "{case}: setup differs");
+                        fast.time += 1.0;
+                        slow.time += 1.0;
+                        let fast_first = fast.click_mods(kind.clicked, first);
+                        let fast_second = fast.click_mods(kind.clicked, second);
+                        let slow_first = slow.click_mods(kind.clicked, first);
+                        slow.time += 1.0;
+                        let slow_second = slow.click_mods(kind.clicked, second);
+                        assert_eq!(slow_first, None, "{case}: slow first click");
+                        assert_eq!(slow_second, None, "{case}: slow second click");
+                        assert_eq!(fast_first, None, "{case}: fast first click");
+
+                        let plain = first_name == "none" && second_name == "none";
+                        if !plain {
+                            assert_eq!(fast_second, None, "{case}: fast second click");
+                            assert_eq!(state(&mut fast), state(&mut slow), "{case}: state");
+                        } else if start == "two selected, the clicked one among them" {
+                            assert_eq!(
+                                fast_second,
+                                Some(Act::Add(vec![0, 1])),
+                                "{case}: second click"
+                            );
+                            assert_eq!(selected(&mut fast), before, "{case}: selection");
+                        } else {
+                            match kind.track {
+                                Some(i) => assert_eq!(
+                                    fast_second,
+                                    Some(Act::Replace(vec![i])),
+                                    "{case}: second click"
+                                ),
+                                None => assert_eq!(fast_second, None, "{case}: second click"),
+                            }
+                            assert_eq!(
+                                selected(&mut fast),
+                                selected(&mut slow),
+                                "{case}: selection"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        // Three fast plain clicks on a track: only the second one is a double click.
+        let mut rig = TreeRig::new(LibraryView::TrackList, lib.clone());
+        rig.time += 1.0;
+        assert_eq!(
+            rig.click_mods("b - two", Modifiers::NONE),
+            None,
+            "track line, no selection, none + none, three clicks: first"
+        );
+        assert_eq!(
+            rig.click_mods("b - two", Modifiers::NONE),
+            Some(Act::Replace(vec![1])),
+            "track line, no selection, none + none, three clicks: second"
+        );
+        assert_eq!(
+            rig.click_mods("b - two", Modifiers::NONE),
+            None,
+            "track line, no selection, none + none, three clicks: third"
+        );
+
+        // Two plain clicks in one frame are one double click.
+        let mut rig = TreeRig::new(LibraryView::TrackList, lib);
+        let at = pos2(40.0, rig.line("b - two").1.center().y);
+        let button = |pressed| Event::PointerButton {
+            pos: at,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        rig.time += 1.0;
+        rig.frame(vec![
+            Event::ModifiersChanged(Modifiers::NONE),
+            Event::PointerMoved(at),
+        ]);
+        rig.frame(vec![
+            Event::ModifiersChanged(Modifiers::NONE),
+            button(true),
+            button(false),
+            button(true),
+            button(false),
+        ]);
+        assert_eq!(
+            rig.act,
+            Some(Act::Replace(vec![1])),
+            "track line, no selection, none + none, two clicks in one frame"
+        );
+    }
+
+    #[test]
     fn keys_move_select_and_add() {
         let lib = vec![
             track("beta", "B1", 2, "Two"),
