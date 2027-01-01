@@ -1119,6 +1119,120 @@ mod tests {
     }
 
     #[test]
+    fn key_check_the_user_acts_during_the_fade() {
+        let t0 = Instant::now();
+        let full = (Sleep::Off, 1.0);
+        let gain_is = |got: f32, want: f32| (got - want).abs() <= 0.001;
+        let info = |row: usize| TrackInfo {
+            path: PathBuf::from(format!("/m/{row}.mp3")),
+            sample_rate: 48_000,
+            channels: 2,
+            duration: None,
+            kbps: None,
+            codec: String::new(),
+        };
+
+        for gapless in [false, true] {
+            for block in ["track ends", "pause and resume", "next", "stop after"] {
+                let (mut app, ports) = fading_app(t0);
+                let stop_after = block == "stop after";
+                app.cfg.gapless = gapless;
+                app.stop_after = stop_after;
+                app.refresh_prefetch();
+                let commands = sent(&ports);
+                if gapless && !stop_after {
+                    assert!(
+                        matches!(commands[..], [Command::PrefetchNext(Some(_))]),
+                        "{gapless} {block}: {commands:?}"
+                    );
+                } else {
+                    assert!(
+                        matches!(commands[..], [Command::PrefetchNext(None)]),
+                        "{gapless} {block}: {commands:?}"
+                    );
+                }
+
+                match block {
+                    "track ends" => {
+                        if gapless {
+                            app.on_track_started(info(1), true);
+                        } else {
+                            app.set_state(PlayerState::Stopped);
+                            app.on_track_end();
+                            let commands = sent_but_prefetch(&ports);
+                            assert!(
+                                matches!(&commands[..], [Command::Load { path, play: true, .. }]
+                                    if path == &PathBuf::from("/m/1.mp3")),
+                                "{commands:?}"
+                            );
+                            app.handle_sleep(t0 + Duration::from_millis(5_500));
+                            start(&mut app, 1);
+                        }
+                        assert_eq!(app.playlists[0].current, Some(1));
+                        app.handle_sleep(t0 + secs(6));
+                        assert!(gain_is(app.sleep_gain, 0.16), "{}", app.sleep_gain);
+                        app.handle_sleep(t0 + secs(10));
+                        let commands = sent_but_prefetch(&ports);
+                        assert!(matches!(commands[..], [Command::Pause]), "{commands:?}");
+                        app.set_state(PlayerState::Paused);
+                        app.handle_sleep(t0 + Duration::from_millis(10_100));
+                        assert_eq!(app.sleep_gain, 0.0);
+                        app.t_play();
+                        app.set_state(PlayerState::Playing);
+                        app.handle_sleep(t0 + Duration::from_millis(10_150));
+                        assert_eq!((app.sleep, app.sleep_gain), full);
+                    }
+                    "pause and resume" => {
+                        app.t_pause();
+                        app.set_state(PlayerState::Paused);
+                        app.handle_sleep(t0 + secs(6));
+                        app.handle_sleep(t0 + Duration::from_millis(6_200));
+                        assert_eq!((app.sleep, app.sleep_gain), full);
+                        app.t_play();
+                        app.set_state(PlayerState::Playing);
+                        app.handle_sleep(t0 + secs(20));
+                        assert_eq!((app.sleep, app.sleep_gain), full);
+                        let commands = sent_but_prefetch(&ports);
+                        assert!(
+                            matches!(commands[..], [Command::Pause, Command::Play]),
+                            "{commands:?}"
+                        );
+                    }
+                    "next" => {
+                        app.next();
+                        app.handle_sleep(t0 + secs(6));
+                        start(&mut app, 1);
+                        app.handle_sleep(t0 + secs(7));
+                        assert!(gain_is(app.sleep_gain, 0.09), "{}", app.sleep_gain);
+                        app.handle_sleep(t0 + secs(10));
+                        let commands = sent_but_prefetch(&ports);
+                        assert!(
+                            matches!(
+                                &commands[..],
+                                [Command::Load { path, play: true, .. }, Command::Pause]
+                                    if path == &PathBuf::from("/m/1.mp3")
+                            ),
+                            "{commands:?}"
+                        );
+                    }
+                    "stop after" => {
+                        app.set_state(PlayerState::Stopped);
+                        app.on_track_end();
+                        app.handle_sleep(t0 + secs(6));
+                        app.handle_sleep(t0 + Duration::from_millis(6_200));
+                        assert_eq!((app.sleep, app.sleep_gain), full);
+                        assert!(!app.stop_after);
+                        assert_eq!(app.playlists[0].current, Some(0));
+                        let commands = sent_but_prefetch(&ports);
+                        assert!(commands.is_empty(), "{commands:?}");
+                    }
+                    _ => unreachable!(),
+                }
+            }
+        }
+    }
+
+    #[test]
     fn speed_is_what_the_engine_published() {
         let (mut app, ports) = engine_app();
         assert_eq!(app.speed(), 1.0);
