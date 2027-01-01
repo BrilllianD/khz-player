@@ -14,6 +14,7 @@ use mpris_server::{LoopStatus, Metadata, PlaybackStatus, Player, Time, TrackId};
 use mpris_server::zbus;
 
 use crate::audio::PlayerState;
+use crate::paths::current_folder;
 use crate::playlist::Repeat;
 
 /// Well-known bus name of the running player. The single-instance lock is a file lock in
@@ -436,12 +437,7 @@ pub fn forward_to_running(args: &[PathBuf], wait: Duration) -> Forward {
         let cwd = if args.is_empty() {
             PathBuf::new()
         } else {
-            match std::env::current_dir() {
-                Ok(d) => d,
-                Err(e) => {
-                    return Forward::Failed(format!("cannot read the current directory: {e}"));
-                }
-            }
+            current_folder()
         };
         let urls: Vec<String> = args.iter().map(|a| forward_url(a, &cwd)).collect();
         let r: mpris_server::zbus::Result<()> = match route {

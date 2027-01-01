@@ -296,19 +296,23 @@ fn store(
     Ok((updated, removed))
 }
 
-/// The written roots whose spelling differs from the folder the config resolves them to.
+/// The written roots whose spelling differs from the folder the config resolves them to. Only one
+/// `/` is cut at the end for the comparison, because rows stored by 0.9.1 below such a folder
+/// carry its slashes.
 fn old_spellings(written: &[PathBuf]) -> Vec<PathBuf> {
     use std::ffi::OsString;
     use std::os::unix::ffi::{OsStrExt, OsStringExt};
 
     let mut out = Vec::new();
     for root in written {
-        let mut bytes = expand_tilde(root).into_os_string().into_vec();
-        while bytes.len() > 1 && bytes.ends_with(b"/") {
-            bytes.pop();
+        let bytes = expand_tilde(root).into_os_string().into_vec();
+        let mut cut = bytes.clone();
+        if cut.len() > 1 && cut.ends_with(b"/") {
+            cut.pop();
         }
         let old = PathBuf::from(OsString::from_vec(bytes));
-        if old.as_os_str().as_bytes() != config_folder(root).as_os_str().as_bytes() {
+        let cut = PathBuf::from(OsString::from_vec(cut));
+        if cut.as_os_str().as_bytes() != config_folder(root).as_os_str().as_bytes() {
             out.push(old);
         }
     }
@@ -756,6 +760,8 @@ pub(crate) mod tests {
             format!("{d}/gone"),
             "khz-test-no-such-folder".to_string(),
             format!("{d}/link/../away"),
+            format!("{d}/music//"),
+            format!("{d}/music///"),
         ];
         let base = tags::read(&music.join("a.wav"));
         let other_o = other.join("o.wav");
@@ -793,12 +799,14 @@ pub(crate) mod tests {
             want.insert(OsString::from(format!("{w}/sub/old.wav")));
             want.insert(OsString::from(format!("{w}/a.wav")));
             want.insert(spelling(&other_o));
-            if i < 4 {
+            // The first four ways and the last two are the folder `music`.
+            let music_folder = config_folder(Path::new(w.as_str())) == music;
+            if music_folder {
                 want.insert(spelling(&music.join("a.wav")));
             }
             assert_eq!(rows(&db), want, "{w}");
 
-            if i < 4 {
+            if music_folder {
                 scan_done(&[music.clone(), other.clone()], &db);
                 let want: BTreeSet<OsString> = [spelling(&music.join("a.wav")), spelling(&other_o)]
                     .into_iter()
@@ -878,6 +886,34 @@ pub(crate) mod tests {
         write_wav(&file, 800);
         let db = dir.join("lib.db");
         assert_eq!(run(&file, &db), (1, 1, 0));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_missing_plain_row_below_a_slashed_folder_is_pruned() {
+        let dir = crate::config::test_dir("scan-slash-prune");
+        let music = dir.join("music");
+        std::fs::create_dir_all(&music).unwrap();
+        let db = dir.join("lib.db");
+        write_wav(&music.join("a.wav"), 800);
+        let mut track = tags::read(&music.join("a.wav"));
+        track.path = music.join("gone.wav");
+        let conn = db::open(&db).unwrap();
+        db::upsert_one(&conn, &track).unwrap();
+        drop(conn);
+        let root = PathBuf::from(format!("{}/music//", dir.display()));
+        match scan(&[root], &db, false, &|_| {}).unwrap() {
+            ScanEvent::Done {
+                tracks,
+                updated,
+                removed,
+                ..
+            } => {
+                assert_eq!((tracks.len(), updated, removed), (1, 1, 1));
+                assert_eq!(tracks[0].path, music.join("a.wav"));
+            }
+            other => panic!("{other:?}"),
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
 

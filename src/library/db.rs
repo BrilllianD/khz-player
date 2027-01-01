@@ -398,10 +398,11 @@ pub fn mark_seen_stale(tx: &Transaction<'_>, path: &Path) -> rusqlite::Result<()
 }
 
 /// Key range `[root + "/", root + "0")`: '0' is '/' + 1, so it covers exactly the subtree
-/// and uses the primary key index.
+/// and uses the primary key index. Only one `/` is cut at the end, because rows stored by 0.9.1
+/// below a folder written with slashes carry its slashes.
 fn subtree_range(root: &Path) -> (Vec<u8>, Vec<u8>) {
     let mut lo = path_bytes(root).to_vec();
-    while lo.len() > 1 && lo.ends_with(b"/") {
+    if lo.len() > 1 && lo.ends_with(b"/") {
         lo.pop();
     }
     if lo != b"/" {

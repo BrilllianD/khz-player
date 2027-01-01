@@ -869,7 +869,7 @@ impl App {
         let request = ask.capped().request;
         self.scan_quiet = quiet;
         self.scan_progress = (!quiet).then_some((0, 0));
-        self.scan_roots = roots.clone();
+        self.scan_roots = roots;
         #[cfg(test)]
         {
             self.scans_started += 1;
