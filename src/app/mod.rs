@@ -1190,6 +1190,22 @@ impl App {
 
     /// One key action: to the library tree when it has focus and takes the key, else dispatched.
     pub(crate) fn route_key(&mut self, ctx: &egui::Context, a: Action) {
+        if self.ui.library_focus
+            && let Action::SeekRel(ms) = a
+            && self.ui.library_cache.open_fresh(
+                &self.library,
+                self.library_gen,
+                &self.ui.library_search,
+                &ui::library_panel::Spec::from_cfg(
+                    &self.cfg,
+                    &self.play_stats,
+                    self.play_stats_gen,
+                ),
+                ms > 0,
+            )
+        {
+            return;
+        }
         match tree_key(a, self.ui.library_focus) {
             Some(k) => {
                 if let Some(act) = self.ui.library_cache.key_fresh(

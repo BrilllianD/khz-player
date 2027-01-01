@@ -168,12 +168,20 @@ pub fn refresh(cache: &mut Cache, library: &[Track], generation: u64, query: &st
             .remap(|i| new.get(cache.paths.get(i)?.as_path()).copied());
         cache.paths = library.iter().map(|t| t.path.clone()).collect();
     }
+    let terms = search::terms(query);
     // A new view opens at its top, not on a new play. For an old view this drops the request
     // of an empty new one, which was never drawn.
     if cache.built.as_ref().is_some_and(|b| b.view != spec.view) {
         cache.scroll_to = spec.view.is_ranked().then_some(0);
     }
-    let terms = search::terms(query);
+    // New search words open at the first line; a space added or removed is no word.
+    if cache
+        .built
+        .as_ref()
+        .is_some_and(|b| search::terms(&b.query) != terms)
+    {
+        cache.scroll_to = Some(0);
+    }
     if !terms.is_empty() && cache.hay.is_empty() {
         cache.hay = library.iter().map(haystack).collect();
     }
@@ -245,6 +253,33 @@ impl Cache {
     ) -> Option<Act> {
         refresh(self, library, generation, query, spec);
         key(self, !query.trim().is_empty(), k)
+    }
+
+    /// Opens or closes the group under the cursor; false when the cursor is on no visible
+    /// group line.
+    pub fn open_fresh(
+        &mut self,
+        library: &[Track],
+        generation: u64,
+        query: &str,
+        spec: &Spec,
+        open: bool,
+    ) -> bool {
+        refresh(self, library, generation, query, spec);
+        let searching = !query.trim().is_empty();
+        let keys = self.line_keys(searching);
+        let Some(pos) = self.sel.cursor_pos(&keys) else {
+            return false;
+        };
+        let Row::Group(i) = self.lines(searching)[pos].row else {
+            return false;
+        };
+        let is_open = self.is_open(&self.groups[i], searching);
+        if is_open != open {
+            self.toggle(Row::Group(i), searching);
+        }
+        self.scroll_to = Some(pos);
+        true
     }
 }
 
@@ -3639,6 +3674,180 @@ mod tests {
         assert_eq!(added, [&app.library[1].path]);
     }
 
+    #[test]
+    fn a_new_search_starts_at_the_top() {
+        let mut app = super::key_check::four_songs(LibraryView::TrackList);
+        app.library = dated(100);
+        app.library_gen += 1;
+        let ctx = egui::Context::default();
+        app.theme.apply(&ctx);
+        let draw = |app: &mut App| {
+            for _ in 0..3 {
+                hint_frame(&ctx, vec2(400.0, 300.0), Vec::new(), |ui| show(app, ui));
+            }
+        };
+        let offset = |app: &App| app.ui.library_cache.view.expect("drawn").0;
+
+        // The scroll request takes, so the place below is not the default.
+        app.ui.library_cache.scroll_to = Some(60);
+        draw(&mut app);
+        assert!(offset(&app) > 0.0, "scrolled down first");
+        app.ui.library_search = "song".into();
+        draw(&mut app);
+        assert_eq!(offset(&app), 0.0, "new search words");
+
+        // A space changes no word: the place stays.
+        app.ui.library_cache.scroll_to = Some(60);
+        draw(&mut app);
+        assert!(offset(&app) > 0.0, "scrolled down first");
+        app.ui.library_search = "song ".into();
+        draw(&mut app);
+        assert!(offset(&app) > 0.0, "a space keeps the place");
+
+        app.ui.library_cache.scroll_to = Some(60);
+        draw(&mut app);
+        assert!(offset(&app) > 0.0, "scrolled down first");
+        app.ui.library_search.clear();
+        draw(&mut app);
+        assert_eq!(offset(&app), 0.0, "the search was cleared");
+
+        // Hits after no hits open at the top.
+        app.ui.library_cache.scroll_to = Some(60);
+        draw(&mut app);
+        assert!(offset(&app) > 0.0, "scrolled down first");
+        app.ui.library_search = "zzz".into();
+        draw(&mut app);
+        app.ui.library_search = "song".into();
+        draw(&mut app);
+        assert_eq!(offset(&app), 0.0, "hits after no hits");
+
+        // A cursor key in the same frame as the new words wins.
+        app.ui.library_cache.scroll_to = Some(60);
+        draw(&mut app);
+        assert!(offset(&app) > 0.0, "scrolled down first");
+        app.ui.library_search = "song0".into();
+        let spec = Spec::from_cfg(&app.cfg, &app.play_stats, app.play_stats_gen);
+        app.ui.library_cache.key_fresh(
+            &app.library,
+            app.library_gen,
+            &app.ui.library_search,
+            &spec,
+            TreeKey::Cursor(Move::Last, false),
+        );
+        draw(&mut app);
+        assert!(offset(&app) > 0.0, "the cursor key wins");
+    }
+
+    #[test]
+    fn left_and_right_close_and_open_the_group() {
+        let cfg = Config {
+            library_view: LibraryView::ArtistAlbum,
+            library_roots: Vec::new(),
+            ..Config::default()
+        };
+        let (mut app, _ports) = App::for_test(cfg, None);
+        app.library = vec![track("a", "A1", 1, "one"), track("b", "B1", 1, "two")];
+        app.library_gen += 1;
+        app.ui.library_focus = true;
+        let ctx = egui::Context::default();
+        let group_labels = |app: &mut App| {
+            let searching = !app.ui.library_search.trim().is_empty();
+            labels(&mut app.ui.library_cache, searching)
+        };
+        let visible = |app: &mut App| {
+            let searching = !app.ui.library_search.trim().is_empty();
+            app.ui.library_cache.lines(searching).len()
+        };
+
+        app.route_key(&ctx, Action::Cursor(Move::First, false));
+        assert_eq!(group_labels(&mut app).len(), 2, "both artists closed");
+        app.route_key(&ctx, Action::SeekRel(5000));
+        assert_eq!(group_labels(&mut app).len(), 3, "Right opens the artist");
+        app.route_key(&ctx, Action::SeekRel(5000));
+        assert_eq!(
+            group_labels(&mut app).len(),
+            3,
+            "Right on an open group does nothing"
+        );
+        assert_eq!(app.ui.seek_key_at, None);
+        app.route_key(&ctx, Action::SeekRel(-5000));
+        assert_eq!(group_labels(&mut app).len(), 2, "Left closes the artist");
+        app.route_key(&ctx, Action::SeekRel(-5000));
+        assert_eq!(
+            group_labels(&mut app).len(),
+            2,
+            "Left on a closed group does nothing"
+        );
+        assert_eq!(app.ui.seek_key_at, None);
+
+        // Right, Down, Right, Down onto a track: there Right seeks.
+        for a in [
+            Action::SeekRel(5000),
+            Action::Cursor(Move::By(1), false),
+            Action::SeekRel(5000),
+            Action::Cursor(Move::By(1), false),
+        ] {
+            app.route_key(&ctx, a);
+        }
+        assert_eq!(visible(&mut app), 4, "artist and album opened");
+        app.ui.seek_key_at = None;
+        app.route_key(&ctx, Action::SeekRel(5000));
+        assert!(app.ui.seek_key_at.is_some(), "on a track Right seeks");
+
+        // Without the focus the keys seek and the groups stay as they are.
+        app.route_key(&ctx, Action::Cursor(Move::First, false));
+        let before = group_labels(&mut app);
+        app.ui.library_focus = false;
+        app.ui.seek_key_at = None;
+        app.route_key(&ctx, Action::SeekRel(5000));
+        assert!(app.ui.seek_key_at.is_some(), "no focus: Right seeks");
+        assert_eq!(
+            group_labels(&mut app),
+            before,
+            "no focus: the group is unchanged"
+        );
+
+        // A small search holds the group open, so Left does nothing there.
+        app.ui.library_focus = true;
+        app.ui.library_search = "one".into();
+        app.route_key(&ctx, Action::Cursor(Move::First, false));
+        let before = group_labels(&mut app);
+        assert!(before.len() > 1, "the search holds the group open");
+        app.ui.seek_key_at = None;
+        app.route_key(&ctx, Action::SeekRel(-5000));
+        assert_eq!(
+            group_labels(&mut app),
+            before,
+            "the held-open group stays open"
+        );
+        assert_eq!(app.ui.seek_key_at, None, "no seek");
+
+        // The search hides the cursor's group: Left seeks.
+        app.ui.library_search = "two".into();
+        app.ui.seek_key_at = None;
+        app.route_key(&ctx, Action::SeekRel(-5000));
+        assert!(app.ui.seek_key_at.is_some(), "hidden cursor: Left seeks");
+
+        // A library replaced in the same frame is refreshed before the key: the cursor's
+        // group `b` is gone, so Right seeks instead of toggling a stale row.
+        app.ui.library_search.clear();
+        app.route_key(&ctx, Action::Cursor(Move::First, false));
+        app.route_key(&ctx, Action::Cursor(Move::By(1), false));
+        app.library = vec![track("c", "C1", 1, "three")];
+        app.library_gen += 1;
+        app.ui.seek_key_at = None;
+        app.route_key(&ctx, Action::SeekRel(5000));
+        assert_eq!(
+            group_labels(&mut app),
+            ["c  (1)"],
+            "the new library is shown"
+        );
+        assert!(
+            app.ui.seek_key_at.is_some(),
+            "the cursor's group left: Right seeks"
+        );
+    }
+
     fn selected_paths(c: &Cache, lib: &[Track]) -> Vec<PathBuf> {
         let tracks = c.sel.tracks(c);
         tracks.into_iter().map(|i| lib[i].path.clone()).collect()
@@ -4109,7 +4318,7 @@ mod key_check {
     }
 
     /// `view` over four tracks, `song-a` to `song-d`.
-    fn four_songs(view: LibraryView) -> App {
+    pub(super) fn four_songs(view: LibraryView) -> App {
         let cfg = Config {
             library_view: view,
             library_roots: vec!["/nonexistent/khz-music".into()],

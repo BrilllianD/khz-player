@@ -9,6 +9,9 @@
 - A playlist that was cleared and filled again opens at its top; the tab of the active playlist
   scrolls into view after a switch; a new playlist keeps its place when it is first saved; Crop is
   off while nothing is selected, where it removed every track.
+- A new library search starts at its first hit.
+- With the library tree focused, Right opens and Left closes the group under the cursor; on a track
+  they still seek.
 
 ## 0.9.1 — 2026-12-31
 
