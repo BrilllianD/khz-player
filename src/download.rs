@@ -2681,6 +2681,13 @@ exit 1"#
         crate::audio::decoder::fixtures::ffmpeg_fixture(&args, name)
     }
 
+    /// An opus file with no URL tag, so `tags::source_url` gives `None`.
+    fn opus_fixture_without_url(name: &str, secs: &str) -> Option<PathBuf> {
+        let input = format!("sine=frequency=440:sample_rate=48000:duration={secs}");
+        let args: [&str; 6] = ["-f", "lavfi", "-i", input.as_str(), "-c:a", "libopus"];
+        crate::audio::decoder::fixtures::ffmpeg_fixture(&args, name)
+    }
+
     #[test]
     fn a_file_of_another_source_is_kept() {
         let Some(first) = opus_fixture("dl-src1.opus", "https://e/1", "0.5") else {
@@ -3293,6 +3300,330 @@ exit 0"#
             }),
             "{evs:?}"
         );
+    }
+
+    #[test]
+    fn key_check_no_good_file_is_deleted() {
+        use std::collections::BTreeMap;
+        use std::os::unix::fs::MetadataExt;
+
+        fn tree(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+            let mut out = BTreeMap::new();
+            for e in WalkDir::new(dir)
+                .min_depth(1)
+                .into_iter()
+                .filter_map(Result::ok)
+                .filter(|e| e.file_type().is_file())
+            {
+                let rel = e.path().strip_prefix(dir).unwrap().to_path_buf();
+                out.insert(rel, std::fs::read(e.path()).unwrap());
+            }
+            out
+        }
+
+        fn assert_tree(dest: &Path, want: &BTreeMap<PathBuf, Vec<u8>>, row: &str, when: &str) {
+            let got = tree(dest);
+            let mut wrong: Vec<String> = Vec::new();
+            for (p, b) in want {
+                match got.get(p) {
+                    None => wrong.push(format!("{} missing", p.display())),
+                    Some(g) if g != b => wrong.push(format!(
+                        "{} has {} bytes, not {}",
+                        p.display(),
+                        g.len(),
+                        b.len()
+                    )),
+                    Some(_) => {}
+                }
+            }
+            for (p, g) in &got {
+                if !want.contains_key(p) {
+                    wrong.push(format!("{} unexpected ({} bytes)", p.display(), g.len()));
+                }
+            }
+            assert!(wrong.is_empty(), "row {row} {when}: {}", wrong.join("; "));
+        }
+
+        #[derive(Clone, Copy, PartialEq)]
+        enum Stop {
+            Download,
+            Move,
+            Moved,
+            FLine,
+            Copy,
+        }
+        impl Stop {
+            fn slug(self) -> &'static str {
+                match self {
+                    Stop::Download => "in-download",
+                    Stop::Move => "in-move",
+                    Stop::Moved => "moved-no-f",
+                    Stop::FLine => "f-line-at-stop",
+                    Stop::Copy => "in-copy",
+                }
+            }
+        }
+        #[derive(Clone, Copy)]
+        enum Old {
+            None,
+            Same,
+            Other,
+            NoSource,
+        }
+        impl Old {
+            fn slug(self) -> &'static str {
+                match self {
+                    Old::None => "none",
+                    Old::Same => "same-source",
+                    Old::Other => "other-source",
+                    Old::NoSource => "no-source",
+                }
+            }
+        }
+
+        let Some(old_same) = opus_fixture("dl-key-same.opus", "https://e/1", "0.3") else {
+            return;
+        };
+        let Some(old_other) = opus_fixture("dl-key-other.opus", "https://e/2", "0.3") else {
+            return;
+        };
+        let Some(old_none) = opus_fixture_without_url("dl-key-none.opus", "0.3") else {
+            return;
+        };
+        let Some(new) = opus_fixture("dl-key-new.opus", "https://e/1", "0.8") else {
+            return;
+        };
+        let old_same_bytes = std::fs::read(&old_same).unwrap();
+        let old_other_bytes = std::fs::read(&old_other).unwrap();
+        let old_none_bytes = std::fs::read(&old_none).unwrap();
+        let new_bytes = std::fs::read(&new).unwrap();
+        let old_bytes = |old: Old| -> Option<&[u8]> {
+            match old {
+                Old::None => None,
+                Old::Same => Some(&old_same_bytes),
+                Old::Other => Some(&old_other_bytes),
+                Old::NoSource => Some(&old_none_bytes),
+            }
+        };
+
+        let disk = std::env::var_os("KHZ_TEST_DISK").map(PathBuf::from);
+        let disk_root = disk.as_ref().map(|d| {
+            let root = d.join(format!("khz-keycheck-{}", std::process::id()));
+            std::fs::create_dir_all(&root).unwrap();
+            root
+        });
+        let variants: &[bool] = if disk_root.is_some() {
+            &[false]
+        } else {
+            &[false, true]
+        };
+        let base = tdir("keycheck-delete");
+        let stops = [
+            Stop::Download,
+            Stop::Move,
+            Stop::Moved,
+            Stop::FLine,
+            Stop::Copy,
+        ];
+        let olds = [Old::None, Old::Same, Old::Other, Old::NoSource];
+
+        for &copy in variants {
+            for stop in stops {
+                if stop == Stop::Copy && !copy && disk_root.is_none() {
+                    continue;
+                }
+                for old in olds {
+                    let variant = if copy {
+                        "copy"
+                    } else if disk_root.is_some() {
+                        "disk"
+                    } else {
+                        "move"
+                    };
+                    let row_name = format!("{} / {} / {variant}", stop.slug(), old.slug());
+                    let row_dir = base.join(format!("{}-{}-{variant}", stop.slug(), old.slug()));
+                    let dest = row_dir.join("dest");
+                    let root = disk_root.clone().unwrap_or_else(|| row_dir.join("root"));
+                    std::fs::create_dir_all(&dest).unwrap();
+                    if let Some(r) = &disk_root {
+                        assert_ne!(
+                            std::fs::metadata(r).unwrap().dev(),
+                            std::fs::metadata(&dest).unwrap().dev(),
+                            "row {row_name}: root and dest are on one disk"
+                        );
+                    }
+                    let mut initial: BTreeMap<PathBuf, Vec<u8>> = BTreeMap::new();
+                    if let Some(b) = old_bytes(old) {
+                        initial.insert(PathBuf::from("a.opus"), b.to_vec());
+                    }
+                    initial.insert(PathBuf::from("b.opus"), b"b.opus bytes".to_vec());
+                    initial.insert(PathBuf::from("a.opus.part"), b"a.part decoy".to_vec());
+                    initial.insert(
+                        PathBuf::from(".khz-player-1-0/file.part"),
+                        b"copy decoy".to_vec(),
+                    );
+                    for (rel, bytes) in &initial {
+                        let p = dest.join(rel);
+                        if let Some(parent) = p.parent() {
+                            std::fs::create_dir_all(parent).unwrap();
+                        }
+                        std::fs::write(&p, bytes).unwrap();
+                    }
+
+                    let renames = !copy && disk_root.is_none();
+                    let delivered = stop == Stop::FLine && renames;
+                    let evs = if stop == Stop::Copy {
+                        let body = format!(
+                            "{FIND}\ncp '{}' \"$H/a.opus\"\necho \"KHZ|F|$H/a.opus\"\nexit 0",
+                            new.display()
+                        );
+                        let script = fake(&row_dir, "yt-dlp", &body);
+                        let (gate_tx, gate_rx) = crossbeam_channel::unbounded::<()>();
+                        let (go_tx, go_rx) = crossbeam_channel::unbounded::<()>();
+                        let gate: CopyGate = Box::new(move |_part: &Path| {
+                            gate_tx.send(()).unwrap();
+                            go_rx.recv().unwrap();
+                        });
+                        let mut job = start_with_timing(
+                            req(&dest),
+                            tools(script),
+                            root.clone(),
+                            egui::Context::default(),
+                            RunOpts {
+                                stall: STALL_LIMIT,
+                                exit_drain: EXIT_DRAIN,
+                                cutoff_gate: None,
+                                copy,
+                                copy_gate: Some(gate),
+                            },
+                        );
+                        gate_rx
+                            .recv_timeout(Duration::from_secs(5))
+                            .unwrap_or_else(|_| panic!("row {row_name}: the copy never started"));
+                        job.cancel();
+                        go_tx.send(()).unwrap();
+                        drain(&mut job)
+                    } else {
+                        let action = match stop {
+                            Stop::Download => "printf part > \"$T/a.opus.part\"".to_string(),
+                            Stop::Move => "printf part > \"$H/a.opus\"".to_string(),
+                            Stop::Moved => format!("cp '{}' \"$H/a.opus\"", new.display()),
+                            Stop::FLine => format!(
+                                "trap 'cp \"{}\" \"$H/a.opus\"; echo \"KHZ|F|$H/a.opus\"; exit 0' TERM",
+                                new.display()
+                            ),
+                            Stop::Copy => unreachable!(),
+                        };
+                        let marker = row_dir.join("ready");
+                        let body = format!(
+                            "{FIND}\n{action}\n: > '{}'\nsleep 60 &\nwait",
+                            marker.display()
+                        );
+                        let script = fake(&row_dir, "yt-dlp", &body);
+                        let mut job = start_with_timing(
+                            req(&dest),
+                            tools(script),
+                            root.clone(),
+                            egui::Context::default(),
+                            RunOpts {
+                                stall: STALL_LIMIT,
+                                exit_drain: EXIT_DRAIN,
+                                cutoff_gate: None,
+                                copy,
+                                copy_gate: None,
+                            },
+                        );
+                        let t0 = Instant::now();
+                        while !marker.exists() {
+                            assert!(
+                                t0.elapsed() < Duration::from_secs(5),
+                                "row {row_name}: the fake did not reach the stop point"
+                            );
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        job.cancel();
+                        drain(&mut job)
+                    };
+                    assert_eq!(
+                        evs.last(),
+                        Some(&DownloadEvent::Cancelled),
+                        "row {row_name}: {evs:?}"
+                    );
+                    let delivered_rel = match old {
+                        Old::None | Old::Same => "a.opus",
+                        Old::Other | Old::NoSource => "a (2).opus",
+                    };
+                    if delivered {
+                        let p = dest.join(delivered_rel);
+                        assert!(
+                            has_file(&evs, &p),
+                            "row {row_name}: expected a File of {p:?} in {evs:?}"
+                        );
+                        assert_eq!(
+                            evs.iter()
+                                .filter(|e| matches!(e, DownloadEvent::File { .. }))
+                                .count(),
+                            1,
+                            "row {row_name}: {evs:?}"
+                        );
+                    } else {
+                        assert!(
+                            !evs.iter().any(|e| matches!(e, DownloadEvent::File { .. })),
+                            "row {row_name}: unexpected File in {evs:?}"
+                        );
+                    }
+                    let mut expected_stop = initial.clone();
+                    if delivered {
+                        expected_stop.insert(PathBuf::from(delivered_rel), new_bytes.clone());
+                    }
+                    assert_tree(&dest, &expected_stop, &row_name, "after the stop");
+
+                    let expected_rel = match old {
+                        Old::None | Old::Same => "a.opus",
+                        Old::Other | Old::NoSource if delivered => "a (3).opus",
+                        Old::Other | Old::NoSource => "a (2).opus",
+                    };
+                    let expected_file = dest.join(expected_rel);
+                    let repeat_body = format!(
+                        "{FIND}\ncp '{}' \"$H/a.opus\"\necho \"KHZ|F|$H/a.opus\"\nexit 0",
+                        new.display()
+                    );
+                    let repeat_script = fake(&row_dir, "yt-dlp-repeat", &repeat_body);
+                    let mut job = start_with_timing(
+                        req(&dest),
+                        tools(repeat_script),
+                        root.clone(),
+                        egui::Context::default(),
+                        RunOpts {
+                            stall: STALL_LIMIT,
+                            exit_drain: EXIT_DRAIN,
+                            cutoff_gate: None,
+                            copy,
+                            copy_gate: None,
+                        },
+                    );
+                    let evs = drain(&mut job);
+                    assert_eq!(
+                        evs.last(),
+                        Some(&DownloadEvent::Done {
+                            files: vec![expected_file]
+                        }),
+                        "row {row_name}: repeat to the end"
+                    );
+                    let mut expected_final = expected_stop;
+                    expected_final.insert(PathBuf::from(expected_rel), new_bytes.clone());
+                    assert_tree(
+                        &dest,
+                        &expected_final,
+                        &row_name,
+                        "after the repeat to the end",
+                    );
+                }
+            }
+        }
+        if let Some(root) = &disk_root {
+            std::fs::remove_dir_all(root).unwrap();
+        }
     }
 
     #[test]
