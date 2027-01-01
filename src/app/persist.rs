@@ -32,15 +32,23 @@ impl App {
             self.playing_list,
             self.active,
         );
+        if self.now.is_some() {
+            self.unrestored = None;
+        }
         if let Some(s) = session_keys(
             self.db.is_some() && self.playlists_writable,
             self.playlists.get(list),
             self.now.as_ref().map(|n| n.path.as_path()),
             playing.then(|| self.position().as_millis() as u64),
         ) {
+            let kept = self.unrestored.as_ref().and_then(|(path, ms)| {
+                let pl = self.playlists.get(list)?;
+                let i = pl.current?;
+                (pl.tracks.get(i)?.path == *path).then_some(*ms)
+            });
             self.cfg.last_playlist = s.playlist;
             self.cfg.last_track_index = s.track_index;
-            self.cfg.last_position_ms = s.position_ms;
+            self.cfg.last_position_ms = s.position_ms.or(kept);
         }
         let r = self
             .cfg
@@ -2070,6 +2078,34 @@ mod tests {
     fn session_untouched_without_db() {
         let p = list("a", 2);
         assert_eq!(session_keys(false, Some(&p), None, None), None);
+    }
+
+    #[test]
+    fn a_position_outlives_a_file_that_does_not_open() {
+        let mut cfg = Config::default();
+        cfg.video.enabled = false;
+        cfg.last_position_ms = Some(90_000);
+        let (mut app, _ports) = App::for_test(cfg, Some(db::open_memory().unwrap()));
+        app.playlists = vec![list("a", 2)];
+        app.playlists[0].set_current(1);
+        app.restore_last_track();
+        app.save_now();
+        assert_eq!(app.cfg.last_position_ms, Some(90_000), "opening");
+        app.on_load_failed(Path::new("/m/1.mp3"), "gone".into(), false);
+        app.save_now();
+        app.save_now();
+        assert_eq!(app.cfg.last_position_ms, Some(90_000), "after failure");
+        app.playlists[0].set_current(0);
+        app.save_now();
+        assert_eq!(app.cfg.last_position_ms, None, "another row");
+        app.play_index(0, 1);
+        app.on_track_started(app.video_track_info(Path::new("/m/1.mp3")), false);
+        app.set_state(PlayerState::Playing);
+        app.save_now();
+        assert_eq!(app.cfg.last_position_ms, Some(0), "playing");
+        app.set_state(PlayerState::Stopped);
+        app.save_now();
+        assert_eq!(app.cfg.last_position_ms, None, "stopped");
     }
 
     #[test]

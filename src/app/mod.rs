@@ -182,6 +182,9 @@ pub struct App {
     prefetch_wait: Option<PathBuf>,
     /// The file being opened, until it starts, fails or is given up.
     opening: Option<opening::Opening>,
+    /// The start position restored at startup, until a track loads; `save_now` stores it
+    /// while its row is the current one.
+    unrestored: Option<(PathBuf, u64)>,
     /// Polls the pulse default sink while "System default" is selected.
     sink_watch: SinkWatch,
     /// The follow decision: the last default sink name a reopen acted on.
@@ -464,6 +467,7 @@ impl App {
             deferred: None,
             prefetch_wait: None,
             opening: None,
+            unrestored: None,
             sink_watch,
             sink_follow: Follow::default(),
             engine_stop_reported: false,
@@ -716,7 +720,10 @@ impl App {
         let path = t.path.clone();
         let gain = t.gain();
         match self.cfg.last_position_ms {
-            Some(ms) => self.t_resume(path, Duration::from_millis(ms), gain),
+            Some(ms) => {
+                self.unrestored = Some((path.clone(), ms));
+                self.t_resume(path, Duration::from_millis(ms), gain);
+            }
             None => self.t_load(path, false, gain),
         }
     }
