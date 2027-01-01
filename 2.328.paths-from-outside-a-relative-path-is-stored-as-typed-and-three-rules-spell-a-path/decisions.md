@@ -14,3 +14,11 @@ why: such a path may leave the folder; scanner already rejected it
 evidence: measured: unit tests of the prototype
 result: open
 
+## 2027-01-01T19:13:27Z — Bronnikov Aleksandr
+
+phase: -
+decision: In an M3U a leading ~ stays a folder name: base.join first, then resolve
+why: keeps today's meaning of a local name in a list
+evidence: measured: test in the prototype
+result: open
+
