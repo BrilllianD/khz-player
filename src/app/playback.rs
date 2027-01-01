@@ -431,6 +431,11 @@ impl App {
     }
 
     pub fn set_shuffle(&mut self, on: bool) {
+        if on && !self.cfg.shuffle {
+            for pl in &mut self.playlists {
+                pl.invalidate_shuffle();
+            }
+        }
         self.cfg.shuffle = on;
         self.mpris.send(MprisUpdate::Shuffle(on));
         self.mark_cfg();
@@ -1159,6 +1164,50 @@ mod tests {
             );
             assert_eq!(current, Some(0), "{state:?} {secs}s");
         }
+    }
+
+    #[test]
+    fn shuffle_on_starts_a_round() {
+        fn round(app: &mut App) -> usize {
+            let (repeat, shuffle) = (app.cfg.repeat, app.cfg.shuffle);
+            let mut rows = 0;
+            while app.playlists[0].next(repeat, shuffle, false).is_some() {
+                rows += 1;
+            }
+            rows
+        }
+
+        let (mut app, _ports) = engine_app();
+        app.playlists = vec![list_of(5)];
+        app.play_index(0, 0);
+        app.set_shuffle(true);
+        assert_eq!(round(&mut app), 4);
+        app.set_shuffle(false);
+        app.play_index(0, 2);
+        app.set_shuffle(true);
+        assert_eq!(round(&mut app), 4);
+
+        // Turning shuffle on again does not start another round.
+        let (mut app, _ports) = engine_app();
+        app.playlists = vec![list_of(5)];
+        app.play_index(0, 0);
+        app.set_shuffle(true);
+        let (repeat, shuffle) = (app.cfg.repeat, app.cfg.shuffle);
+        assert!(app.playlists[0].next(repeat, shuffle, false).is_some());
+        app.set_shuffle(true);
+        assert_eq!(round(&mut app), 3);
+
+        // Turning shuffle on in the middle of a round starts a new one.
+        let (mut app, _ports) = engine_app();
+        app.playlists = vec![list_of(5)];
+        app.play_index(0, 0);
+        app.set_shuffle(true);
+        let (repeat, shuffle) = (app.cfg.repeat, app.cfg.shuffle);
+        assert!(app.playlists[0].next(repeat, shuffle, false).is_some());
+        app.set_shuffle(false);
+        app.play_index(0, 2);
+        app.set_shuffle(true);
+        assert_eq!(round(&mut app), 4);
     }
 
     #[test]

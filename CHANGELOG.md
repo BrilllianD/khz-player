@@ -8,6 +8,7 @@
   track is saved, a running download is ended, and the sound stops at once on exit.
 - A track picked after several files failed to open is no longer given up too early.
 - The place in the last track is kept when its file cannot be opened at the start.
+- With shuffle on, a queued or picked track no longer makes the player skip unplayed ones.
 - Two fast clicks with Ctrl or Shift on a library track no longer replace the playlist, and on
   a playlist row they no longer start it.
 - Only the left mouse button drags playlist rows, Escape cancels the drag, and a list held at

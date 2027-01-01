@@ -626,7 +626,7 @@ impl Playlist {
             .collect();
     }
 
-    fn invalidate_shuffle(&mut self) {
+    pub(crate) fn invalidate_shuffle(&mut self) {
         self.shuffle_order.clear();
         self.shuffle_pos = 0;
     }
@@ -651,13 +651,34 @@ impl Playlist {
         self.shuffle_pos = 0;
     }
 
-    /// Syncs the shuffle cursor with `current` after an explicit jump.
+    /// Syncs the shuffle cursor with `current` after an explicit jump: the
+    /// row is moved to the cursor, so the rows before it were played.
     fn sync_shuffle_pos(&mut self) {
         if let Some(c) = self.current
             && let Some(p) = self.shuffle_order.iter().position(|&i| i == c)
         {
-            self.shuffle_pos = p;
+            let pos = self.shuffle_pos;
+            if p > pos {
+                self.shuffle_order[pos + 1..=p].rotate_right(1);
+                self.shuffle_pos = pos + 1;
+            } else {
+                self.shuffle_order[p..=pos].rotate_left(1);
+            }
         }
+    }
+
+    /// Makes `row` current after an explicit pick or a queued step, keeping the
+    /// shuffle round on the rows not played yet.
+    fn jump(&mut self, row: usize) {
+        if self.current.is_some() {
+            self.ensure_shuffle();
+        } else {
+            // Its slot 0 was never played.
+            self.invalidate_shuffle();
+        }
+        self.current = Some(row);
+        self.resume_at = None;
+        self.sync_shuffle_pos();
     }
 
     /// Predicts the row `next` with the same arguments would return. Never
@@ -712,9 +733,7 @@ impl Playlist {
             return None;
         }
         if let Some(q) = self.queue.pop_front() {
-            self.current = Some(q);
-            self.resume_at = None;
-            self.sync_shuffle_pos();
+            self.jump(q);
             return self.current;
         }
         if auto && repeat == Repeat::One {
@@ -784,10 +803,13 @@ impl Playlist {
     /// track is saved through the config, not the playlist table.
     pub fn set_current(&mut self, index: usize) {
         if index < self.tracks.len() {
-            self.current = Some(index);
-            self.resume_at = None;
+            let over = self.shuffle_pos + 1 == self.shuffle_order.len();
+            let same = self.current == Some(index);
+            self.jump(index);
             self.queue.retain(|&q| q != index);
-            self.sync_shuffle_pos();
+            if over && !same {
+                self.reshuffle();
+            }
         }
     }
 }
@@ -983,6 +1005,73 @@ mod tests {
             let peek = p.peek_next(Repeat::Off, true, true);
             assert_eq!(p.next(Repeat::Off, true, true), peek);
         }
+    }
+
+    fn rest(p: &mut Playlist) -> Vec<usize> {
+        let mut rows = Vec::new();
+        while let Some(i) = p.next(Repeat::Off, true, true) {
+            rows.push(i);
+        }
+        rows.sort();
+        rows
+    }
+
+    #[test]
+    fn a_queued_or_picked_row_keeps_the_round() {
+        for queued in [true, false] {
+            for _ in 0..20 {
+                let mut p = pl(8);
+                p.set_current(0);
+                let first = p.next(Repeat::Off, true, true).unwrap();
+                let last = *p.shuffle_order.last().unwrap();
+                if queued {
+                    p.enqueue(last);
+                    assert_eq!(p.next(Repeat::Off, true, true), Some(last));
+                } else {
+                    p.set_current(last);
+                }
+                let want: Vec<usize> = (1..8).filter(|&r| r != first && r != last).collect();
+                assert_eq!(rest(&mut p), want, "queued={queued}");
+            }
+        }
+    }
+
+    #[test]
+    fn queue_before_any_shuffled_step() {
+        let mut p = pl(6);
+        p.set_current(0);
+        p.enqueue(4);
+        assert_eq!(p.next(Repeat::Off, true, true), Some(4));
+        assert_eq!(rest(&mut p), [1, 2, 3, 5]);
+    }
+
+    #[test]
+    fn a_first_pick_leaves_no_row_out() {
+        let mut p = pl(6);
+        p.peek_next(Repeat::Off, true, true);
+        p.set_current(3);
+        assert_eq!(rest(&mut p), [0, 1, 2, 4, 5]);
+    }
+
+    #[test]
+    fn a_played_row_again_keeps_the_unplayed() {
+        let mut p = pl(6);
+        p.set_current(0);
+        let a = p.next(Repeat::Off, true, true).unwrap();
+        let b = p.next(Repeat::Off, true, true).unwrap();
+        p.set_current(a);
+        let want: Vec<usize> = (1..6).filter(|&r| r != a && r != b).collect();
+        assert_eq!(rest(&mut p), want);
+    }
+
+    #[test]
+    fn a_pick_after_the_round_starts_another() {
+        let mut p = pl(5);
+        p.set_current(0);
+        assert_eq!(rest(&mut p).len(), 4);
+        let pick = p.shuffle_order[1];
+        p.set_current(pick);
+        assert_eq!(rest(&mut p).len(), 4);
     }
 
     #[test]
@@ -1384,6 +1473,7 @@ mod tests {
         let mut p = pl(4);
         p.ensure_shuffle();
         p.current = p.shuffle_order.last().copied();
+        p.shuffle_pos = p.shuffle_order.len() - 1;
         assert_eq!(p.peek_next(Repeat::All, true, false), None);
         assert_eq!(p.peek_next(Repeat::All, true, true), None);
     }
@@ -1432,6 +1522,7 @@ mod tests {
                 let mut p = pl(5);
                 p.ensure_shuffle();
                 p.current = p.shuffle_order.last().copied();
+                p.shuffle_pos = p.shuffle_order.len() - 1;
                 let peek = p.peek_next(repeat, true, false);
                 let got = p.next(repeat, true, false);
                 assert_eq!(
