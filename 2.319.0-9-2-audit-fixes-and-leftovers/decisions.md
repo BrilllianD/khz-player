@@ -22,3 +22,11 @@ why: The current folder differs by start; an ignored root could make its rows co
 evidence: inferred: deletion rule read in src/library/scanner.rs
 result: open
 
+## 2027-01-01T18:22:11Z — Bronnikov Aleksandr
+
+phase: outline
+decision: Signals use signal-hook-registry, a pipe and the same Close as Quit; no signal is blocked (329)
+why: Already in Cargo.lock; a blocked mask would be inherited by yt-dlp
+evidence: inferred: eframe runs App::logic for hidden windows, read in its source, not run
+result: open
+
