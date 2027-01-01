@@ -783,9 +783,15 @@ pub(crate) mod tests {
         for (i, w) in written.iter().enumerate() {
             let db = dir.join(format!("lib-{i}.db"));
             let conn = db::open(&db).unwrap();
+            // As 0.9.1 stored them: no further `/` after one at the end.
+            let below = if w.ends_with('/') {
+                w.clone()
+            } else {
+                format!("{w}/")
+            };
             for p in [
-                PathBuf::from(format!("{w}/sub/old.wav")),
-                PathBuf::from(format!("{w}/a.wav")),
+                PathBuf::from(format!("{below}sub/old.wav")),
+                PathBuf::from(format!("{below}a.wav")),
                 dir.join("removed/r.wav"),
             ] {
                 let mut t = base.clone();
@@ -796,8 +802,8 @@ pub(crate) mod tests {
 
             scan_done(&[PathBuf::from(w), other.clone()], &db);
             let mut want: BTreeSet<OsString> = BTreeSet::new();
-            want.insert(OsString::from(format!("{w}/sub/old.wav")));
-            want.insert(OsString::from(format!("{w}/a.wav")));
+            want.insert(OsString::from(format!("{below}sub/old.wav")));
+            want.insert(OsString::from(format!("{below}a.wav")));
             want.insert(spelling(&other_o));
             // The first four ways and the last two are the folder `music`.
             let music_folder = config_folder(Path::new(w.as_str())) == music;
