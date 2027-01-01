@@ -8,7 +8,7 @@ use egui::{Button, Id, Key, RichText, TextEdit, TextStyle, TextWrapMode, WidgetT
 
 use crate::app::{App, PATH_NOT_TEXT, TagReport, TagRunId, path_text};
 use crate::job::{self, Job, Poll, Terminal};
-use crate::library::tag_write::{self, Change, TagEdit};
+use crate::library::tag_write::{self, TagEdit, TagText};
 use crate::library::{Meta, Track, format_duration, tags};
 use crate::ui::{dialog_frame, widgets};
 
@@ -147,34 +147,21 @@ impl InfoEdit {
 /// What the typed texts ask for: only a field whose text differs from the one at the start is
 /// changed, spaces around it aside; an emptied one is cleared.
 fn edit_of(start: &[String; 7], text: &[String; 7]) -> Result<TagEdit, &'static str> {
+    // Only a changed field is sent: that rule belongs to File info.
     let changed = |i: usize| {
         let new = text[i].trim();
         (new != start[i].trim()).then_some(new)
     };
-    let string = |i| match changed(i) {
-        None => Change::Keep,
-        Some("") => Change::Clear,
-        Some(new) => Change::Set(new.to_string()),
-    };
-    let number = |i, max, why| match changed(i) {
-        None => Ok(Change::Keep),
-        Some("") => Ok(Change::Clear),
-        Some(new) => new
-            .parse()
-            .ok()
-            .filter(|n| (1..=max).contains(n))
-            .map(Change::Set)
-            .ok_or(why),
-    };
-    Ok(TagEdit {
-        title: string(0),
-        artist: string(1),
-        album: string(2),
-        album_artist: string(3),
-        track_no: number(4, 65535, "Track must be a number from 1 to 65535")?,
-        year: number(5, 9999, "Year must be a number from 1 to 9999")?,
-        genre: string(6),
-    })
+    TagText {
+        title: changed(0),
+        artist: changed(1),
+        album: changed(2),
+        album_artist: changed(3),
+        track_no: changed(4),
+        year: changed(5),
+        genre: changed(6),
+    }
+    .edit()
 }
 
 /// Why a run of one file did not write it; `None` if it did.
@@ -522,6 +509,7 @@ mod tests {
     use crate::config::{Config, test_dir};
     use crate::library::ReplayGain;
     use crate::library::scanner::{ScanRequest, tests::write_wav};
+    use crate::library::tag_write::Change;
     use crate::shortcuts::Action;
 
     fn get<'a>(r: &'a [(&'static str, String)], k: &str) -> Option<&'a str> {

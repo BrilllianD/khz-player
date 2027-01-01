@@ -12,7 +12,7 @@ use egui::{
 
 use crate::app::{App, TagReport, TagRunId};
 use crate::job::{self, Job, Poll, Terminal};
-use crate::library::tag_write::{self, Change, TagEdit};
+use crate::library::tag_write::{self, Change, TagEdit, TagText};
 use crate::library::{Meta, tags};
 use crate::theme::Theme;
 use crate::ui::{dialog_frame, widgets};
@@ -118,30 +118,17 @@ fn read_values(path: &Path) -> Option<[String; 5]> {
 
 /// The edit the ticked fields ask for: an emptied one is cleared.
 fn edit_of(fields: &[FieldEdit; 5]) -> Result<TagEdit, &'static str> {
-    let asked = |i: usize| fields[i].change.then(|| fields[i].text.trim());
-    let string = |i| match asked(i) {
-        None => Change::Keep,
-        Some("") => Change::Clear,
-        Some(new) => Change::Set(new.to_string()),
-    };
-    let year = match asked(YEAR) {
-        None => Change::Keep,
-        Some("") => Change::Clear,
-        Some(new) => new
-            .parse()
-            .ok()
-            .filter(|n| (1..=9999).contains(n))
-            .map(Change::Set)
-            .ok_or("Year must be a number from 1 to 9999")?,
-    };
-    Ok(TagEdit {
-        artist: string(0),
-        album: string(1),
-        album_artist: string(2),
-        year,
-        genre: string(4),
+    // A ticked field is always sent: that rule belongs to Edit tags.
+    let asked = |i: usize| fields[i].change.then(|| fields[i].text.as_str());
+    TagText {
+        artist: asked(0),
+        album: asked(1),
+        album_artist: asked(2),
+        year: asked(YEAR),
+        genre: asked(4),
         ..Default::default()
-    })
+    }
+    .edit()
 }
 
 /// A line for each field the edit changes, with its new value or its removal.

@@ -359,6 +359,13 @@ fn only_ticked_fields_are_in_the_edit() {
             "{bad}"
         );
     }
+    // An unticked year is not parsed: the text `20x3` in it gives the empty edit.
+    let unticked: [FieldEdit; 5] = std::array::from_fn(|i| FieldEdit {
+        change: false,
+        text: if i == YEAR { "20x3" } else { "12" }.to_string(),
+        now: Now::Several,
+    });
+    assert_eq!(edit_of(&unticked), Ok(TagEdit::default()));
 }
 
 #[test]

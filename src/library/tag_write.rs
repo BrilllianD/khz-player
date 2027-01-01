@@ -527,6 +527,60 @@ impl TagEdit {
     }
 }
 
+/// The texts typed for the fields of an edit; `None` for a field that is to stay as it is.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct TagText<'a> {
+    pub title: Option<&'a str>,
+    pub artist: Option<&'a str>,
+    pub album: Option<&'a str>,
+    pub album_artist: Option<&'a str>,
+    pub genre: Option<&'a str>,
+    pub year: Option<&'a str>,
+    pub track_no: Option<&'a str>,
+}
+
+impl TagText<'_> {
+    /// Spaces around a text are dropped and an empty one clears its field. The error is a
+    /// sentence for the user.
+    pub fn edit(self) -> Result<TagEdit, &'static str> {
+        let string = |v: Option<&str>| match v.map(str::trim) {
+            None => Change::Keep,
+            Some("") => Change::Clear,
+            Some(v) => Change::Set(v.to_string()),
+        };
+        let number = |v: Option<&str>, max: u32, why: &'static str| match v.map(str::trim) {
+            None => Ok(Change::Keep),
+            Some("") => Ok(Change::Clear),
+            Some(v) => v
+                .parse()
+                .ok()
+                .filter(|n| (1..=max).contains(n))
+                .map(Change::Set)
+                .ok_or(why),
+        };
+        let TagText {
+            title,
+            artist,
+            album,
+            album_artist,
+            genre,
+            year,
+            track_no,
+        } = self;
+        let track_no = number(track_no, 65535, "Track must be a number from 1 to 65535")?;
+        let year = number(year, 9999, "Year must be a number from 1 to 9999")?;
+        Ok(TagEdit {
+            title: string(title),
+            artist: string(artist),
+            album: string(album),
+            album_artist: string(album_artist),
+            genre: string(genre),
+            year,
+            track_no,
+        })
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Field {
     Title,

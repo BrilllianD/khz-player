@@ -835,3 +835,195 @@ fn support_goes_by_extension_and_content() {
     }
     assert!(supported(&dir.join("gone.wav")).is_err());
 }
+
+/// The messages of the numbers stand in `tag_write.rs` alone, outside its tests.
+#[test]
+fn the_rule_for_numbers_stands_in_one_place() {
+    fn collect(dir: &Path, out: &mut Vec<PathBuf>) {
+        for entry in fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            let name = path.file_name().unwrap().to_string_lossy();
+            if path.is_dir() {
+                if name != "tests" {
+                    collect(&path, out);
+                }
+            } else if path.extension().is_some_and(|e| e == "rs") && name != "tests.rs" {
+                out.push(path);
+            }
+        }
+    }
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files = Vec::new();
+    collect(&root, &mut files);
+    assert!(!files.is_empty());
+    let rules = ["Year must be a number", "Track must be a number"];
+    let mut places: Vec<(&str, String)> = Vec::new();
+    for path in &files {
+        let text = fs::read_to_string(path).unwrap();
+        let kept: String = text
+            .lines()
+            .take_while(|line| !line.contains("mod tests"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let name = path.strip_prefix(&root).unwrap().display().to_string();
+        for rule in rules {
+            for _ in 0..kept.matches(rule).count() {
+                places.push((rule, name.clone()));
+            }
+        }
+    }
+    for rule in rules {
+        let found: Vec<&str> = places
+            .iter()
+            .filter(|(r, _)| *r == rule)
+            .map(|(_, p)| p.as_str())
+            .collect();
+        assert_eq!(found, ["library/tag_write.rs"], "{rule}");
+    }
+}
+
+#[test]
+fn texts_become_an_edit() {
+    let keep = TagEdit::default;
+    let set = |v: &str| Change::Set(v.to_string());
+    let one_text = |field: usize, v: Option<&'static str>| {
+        let mut t = TagText::default();
+        match field {
+            0 => t.title = v,
+            1 => t.artist = v,
+            2 => t.album = v,
+            3 => t.album_artist = v,
+            _ => t.genre = v,
+        }
+        t
+    };
+    let text_edit = |field: usize, change: Change<String>| {
+        let mut e = keep();
+        match field {
+            0 => e.title = change,
+            1 => e.artist = change,
+            2 => e.album = change,
+            3 => e.album_artist = change,
+            _ => e.genre = change,
+        }
+        e
+    };
+    for field in 0..5 {
+        let cases: [(Option<&str>, Result<TagEdit, &'static str>); 4] = [
+            (None, Ok(keep())),
+            (Some(""), Ok(text_edit(field, Change::Clear))),
+            (Some("   "), Ok(text_edit(field, Change::Clear))),
+            (Some("  New  "), Ok(text_edit(field, set("New")))),
+        ];
+        for (typed, want) in cases {
+            assert_eq!(one_text(field, typed).edit(), want, "{field} {typed:?}");
+        }
+    }
+    let year = |v: Option<&'static str>| TagText {
+        year: v,
+        ..Default::default()
+    };
+    let track = |v: Option<&'static str>| TagText {
+        track_no: v,
+        ..Default::default()
+    };
+    let year_err = || Err("Year must be a number from 1 to 9999");
+    let track_err = || Err("Track must be a number from 1 to 65535");
+    let year_cases: [(Option<&str>, Result<TagEdit, &'static str>); 10] = [
+        (None, Ok(keep())),
+        (
+            Some(""),
+            Ok(TagEdit {
+                year: Change::Clear,
+                ..keep()
+            }),
+        ),
+        (
+            Some("   "),
+            Ok(TagEdit {
+                year: Change::Clear,
+                ..keep()
+            }),
+        ),
+        (
+            Some(" 1999 "),
+            Ok(TagEdit {
+                year: Change::Set(1999),
+                ..keep()
+            }),
+        ),
+        (
+            Some("1"),
+            Ok(TagEdit {
+                year: Change::Set(1),
+                ..keep()
+            }),
+        ),
+        (
+            Some("9999"),
+            Ok(TagEdit {
+                year: Change::Set(9999),
+                ..keep()
+            }),
+        ),
+        (Some("0"), year_err()),
+        (Some("10000"), year_err()),
+        (Some("-1"), year_err()),
+        (Some("20x3"), year_err()),
+    ];
+    for (typed, want) in year_cases {
+        assert_eq!(year(typed).edit(), want, "year {typed:?}");
+    }
+    let track_cases: [(Option<&str>, Result<TagEdit, &'static str>); 8] = [
+        (None, Ok(keep())),
+        (
+            Some(""),
+            Ok(TagEdit {
+                track_no: Change::Clear,
+                ..keep()
+            }),
+        ),
+        (
+            Some("   "),
+            Ok(TagEdit {
+                track_no: Change::Clear,
+                ..keep()
+            }),
+        ),
+        (
+            Some(" 7 "),
+            Ok(TagEdit {
+                track_no: Change::Set(7),
+                ..keep()
+            }),
+        ),
+        (
+            Some("1"),
+            Ok(TagEdit {
+                track_no: Change::Set(1),
+                ..keep()
+            }),
+        ),
+        (
+            Some("65535"),
+            Ok(TagEdit {
+                track_no: Change::Set(65535),
+                ..keep()
+            }),
+        ),
+        (Some("0"), track_err()),
+        (Some("65536"), track_err()),
+    ];
+    for (typed, want) in track_cases {
+        assert_eq!(track(typed).edit(), want, "track {typed:?}");
+    }
+    // Both numbers wrong: the message of the track, as File info gives it.
+    for (y, t) in [("0", "0"), ("20x3", "65536")] {
+        let both = TagText {
+            year: Some(y),
+            track_no: Some(t),
+            ..Default::default()
+        };
+        assert_eq!(both.edit(), track_err(), "{y} {t}");
+    }
+}
