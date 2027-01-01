@@ -1577,6 +1577,79 @@ mod tests {
     }
 
     #[test]
+    fn key_check_rows_plays_and_presets_of_0_9_1_are_found() {
+        use crate::library::scanner::tests::{run_roots, write_wav};
+        use crate::library::tags;
+        use crate::paths::tests::relative;
+        use std::os::unix::ffi::OsStringExt;
+
+        let dir = crate::config::test_dir("key-check-0-9-1");
+        let far_music = dir.join("far/music");
+        let plain = dir.join("plain");
+        let lists = dir.join("lists");
+        let link = dir.join("link");
+        for d in [&far_music, &plain, &lists] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::os::unix::fs::symlink(&far_music, &link).unwrap();
+
+        let files = [
+            plain.join("a.wav"),
+            link.join("l.wav"),
+            plain.join(std::ffi::OsString::from_vec(b"b\xff.wav".to_vec())),
+        ];
+        for f in &files {
+            write_wav(f, 800);
+        }
+
+        let db_file = dir.join("lib.db");
+        let conn = db::open(&db_file).unwrap();
+        for f in &files {
+            let mut row = tags::read(f);
+            row.title = Some("as in 0.9.1".into());
+            db::upsert_one(&conn, &row).unwrap();
+            db::count_play(&conn, f, 7).unwrap();
+            db::eq_auto_set(&conn, f, Some("Rock")).unwrap();
+        }
+
+        let roots = [plain.clone(), link.clone()];
+        assert_eq!(run_roots(&roots, &db_file), (3, 0, 0, 0));
+
+        let cfg = Config {
+            library_roots: roots.to_vec(),
+            eq: crate::config::EqConfig {
+                auto: true,
+                ..Default::default()
+            },
+            ..Config::default()
+        };
+        let (mut app, _ports) = App::for_test(cfg, Some(conn));
+        app.db_path = db_file;
+        app.play_stats = db::load_play_stats(app.db.as_ref().unwrap()).unwrap();
+
+        for f in &files {
+            let folder = f.parent().unwrap();
+            let spelled = folder
+                .join("../lists/..")
+                .join(folder.file_name().unwrap())
+                .join(f.file_name().unwrap());
+            for p in [f.clone(), relative(f), spelled] {
+                let before = app.playlists[app.active].len();
+                app.add_paths(vec![p], true);
+                finish_adds(&mut app);
+                assert_eq!(app.playlists[app.active].len(), before + 1);
+                let t = app.playlists[app.active].tracks.last().unwrap().clone();
+                assert_eq!(t.path.as_os_str(), f.as_os_str());
+                assert_eq!(t.title.as_deref(), Some("as in 0.9.1"));
+                assert_eq!(app.play_stats[&t.path].plays, 1);
+                app.cfg.eq.preset = "Flat".into();
+                app.auto_eq_for(&t.path);
+                assert_eq!(app.cfg.eq.preset, "Rock");
+            }
+        }
+    }
+
+    #[test]
     fn remove_missing_files_runs_off_thread() {
         let dir = crate::config::test_dir("app-remove-dead");
         let live = dir.join("live.mp3");
