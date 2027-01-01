@@ -297,7 +297,9 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
 }
 
 /// The messages, newest lowest, at the bottom right, over the panels and every dialog.
-/// Only the "Details" of a failed download takes the pointer; the row id of the clicked one.
+/// Clicks pass through a message only while no dialog is open; with a dialog, the areas of
+/// `dialog_frame::scaled_modal` (fed by `set_messages`) and the covers over an open list take
+/// them. "Details" returns the row id of the clicked download.
 fn toasts(app: &App, ctx: &egui::Context) -> Option<u64> {
     if app.ui.toasts.is_empty() {
         dialog_frame::set_messages(ctx, Vec::new());
@@ -318,14 +320,35 @@ fn toasts(app: &App, ctx: &egui::Context) -> Option<u64> {
     } else {
         Order::Middle
     };
-    // A non-interactable area lets clicks through. A button therefore has an area of its own,
-    // exactly its size, kept above this one.
+    // A non-interactable area lets clicks through while no dialog is open. With a dialog they
+    // are taken by the areas of `scaled_modal` and, over an open list, by the covers below.
     let messages = egui::Area::new(Id::new("toasts"))
         .fixed_pos(room.min)
         .order(order)
         .interactable(false)
         .show(ctx, |ui| paint_toasts(app, ui, room));
     let (buttons, frames) = messages.inner;
+    if app.ui.modals.any_open() && egui::Popup::is_any_open(ctx) {
+        // Over the open list (Foreground) and under the message and its button (Tooltip): a click
+        // on a covered message presses no list row.
+        for (i, frame) in frames.iter().enumerate() {
+            let id = Id::new(("toast-cover", i));
+            let layer = egui::LayerId::new(Order::Foreground, id);
+            let appearing = !ctx.memory(|m| m.areas().visible_last_frame(&layer));
+            let cover = egui::Area::new(id)
+                .fixed_pos(frame.min)
+                .order(Order::Foreground)
+                .sense(Sense::hover())
+                .movable(false)
+                .show(ctx, |ui| {
+                    ui.allocate_rect(*frame, Sense::CLICK | Sense::DRAG);
+                });
+            ctx.move_to_top(cover.response.layer_id);
+            if appearing {
+                ctx.request_repaint();
+            }
+        }
+    }
     dialog_frame::set_messages(ctx, frames);
     let mut clicked = None;
     for (at, pos, id) in buttons {
@@ -3037,6 +3060,10 @@ mod tests {
         /// file".
         last: &'static str,
         scrolls: bool,
+        /// The id of the dialog's area.
+        modal: &'static str,
+        /// Whether the padding around the last control follows the playlist text size.
+        scaled_padding: bool,
         open: Box<dyn Fn(&mut App)>,
     }
 
@@ -3054,11 +3081,21 @@ mod tests {
             } else {
                 "Close"
             };
+            let modal = match title {
+                "About kHz player" => "about",
+                "File info" => "info",
+                "Downloads" => "jobs",
+                "Jump to file" => "jump",
+                "Edit tags" => "tags",
+                other => panic!("unknown dialog {other}"),
+            };
             dialogs.push(SmallDialog {
                 name: title.to_string(),
                 title,
                 last,
                 scrolls: true,
+                modal,
+                scaled_padding: false,
                 open: Box::new(open),
             });
         }
@@ -3074,19 +3111,23 @@ mod tests {
                 title: "Settings",
                 last: "Close",
                 scrolls: true,
+                modal: "settings",
+                scaled_padding: false,
                 open: Box::new(settings_section(section)),
             });
         }
-        for (title, kind) in [
-            ("New playlist name", PromptKind::NewPlaylist),
-            ("Download URL (yt-dlp)", PromptKind::Download),
-            ("Save EQ preset as", PromptKind::SavePreset),
+        for (title, kind, scaled_padding) in [
+            ("New playlist name", PromptKind::NewPlaylist, true),
+            ("Download URL (yt-dlp)", PromptKind::Download, true),
+            ("Save EQ preset as", PromptKind::SavePreset, false),
         ] {
             dialogs.push(SmallDialog {
                 name: title.to_string(),
                 title,
                 last: "Cancel",
                 scrolls: false,
+                modal: "prompt",
+                scaled_padding,
                 open: Box::new(move |app: &mut App| app.open_prompt(kind.clone(), "")),
             });
         }
@@ -3102,6 +3143,8 @@ mod tests {
                     title,
                     last: title,
                     scrolls,
+                    modal: "confirm",
+                    scaled_padding: false,
                     open: Box::new(move |app: &mut App| {
                         app.playlists[0].name = played.clone();
                         app.playlists[0].add(some_tracks(3));
@@ -3126,13 +3169,29 @@ mod tests {
                 (case.open)(&mut app);
                 let found = settle(&mut app, &ctx, size, vec![Event::PointerGone], SETTLED);
 
-                let title = found
+                let titles: Vec<Rect> = found
                     .iter()
-                    .find(|(t, _)| t == case.title)
-                    .unwrap_or_else(|| panic!("{state}: no title {:?}: {found:?}", case.title))
-                    .1;
+                    .filter(|(t, _)| t == case.title)
+                    .map(|(_, r)| *r)
+                    .collect();
+                if case.title == case.last {
+                    assert!(
+                        titles.len() >= 2,
+                        "{state}: {:?} is painted {} time(s), not as title and button: {found:?}",
+                        case.title,
+                        titles.len()
+                    );
+                }
+                let title = *titles
+                    .first()
+                    .unwrap_or_else(|| panic!("{state}: no title {:?}: {found:?}", case.title));
                 assert!(window.contains_rect(title), "{state}: title at {title:?}");
-                let pad = ctx.global_style().spacing.button_padding;
+                let pad = ctx.global_style().spacing.button_padding
+                    * if case.scaled_padding {
+                        app.cfg.playlist_text_size / crate::config::PLAYLIST_TEXT_DEFAULT
+                    } else {
+                        1.0
+                    };
                 let last = found
                     .iter()
                     .rfind(|(t, _)| t == case.last)
@@ -3145,16 +3204,18 @@ mod tests {
                     case.last
                 );
 
-                let last_bar = |app: &mut App| {
+                let frame_bars = |app: &mut App| {
                     with_output(app, &ctx, size, |out| {
                         bars(&leaf_shapes(out), 1)
-                            .pop()
+                            .into_iter()
                             .map(|(track, handle)| (track.rect, handle.rect))
+                            .collect::<Vec<_>>()
                     })
                 };
-                let before = last_bar(&mut app);
+                let before_bars = frame_bars(&mut app);
+                let before = before_bars.last().copied();
                 wheel_down(&mut app, &ctx, size);
-                let after = last_bar(&mut app);
+                let after = frame_bars(&mut app).last().copied();
                 if case.scrolls {
                     let (track, handle) =
                         after.unwrap_or_else(|| panic!("{state}: no bar after the wheel"));
@@ -3168,8 +3229,21 @@ mod tests {
                         (handle.min - was.min).length() > 0.5,
                         "{state}: the handle did not move: {was:?} then {handle:?}"
                     );
-                } else {
-                    assert_eq!(before, after, "{state}: the bar changed without scrolling");
+                } else if !before_bars.is_empty() {
+                    // A bar of a panel under the dialog shows; none lies inside the dialog.
+                    let area = ctx
+                        .memory(|m| m.area_rect(Id::new(case.modal)))
+                        .unwrap_or_else(|| panic!("{state}: no dialog area"));
+                    let inside = before_bars
+                        .iter()
+                        .filter(|(track, handle)| {
+                            area.intersects(*track) || area.intersects(*handle)
+                        })
+                        .count();
+                    assert_eq!(
+                        inside, 0,
+                        "{state}: a bar lies inside the dialog {area:?}: {before_bars:?}"
+                    );
                 }
             }
         }
@@ -5074,6 +5148,84 @@ mod tests {
                     _ => assert!(!dialog_open(&app, id), "{at}: the button did nothing"),
                 }
             }
+        }
+    }
+
+    #[test]
+    fn a_message_over_an_open_list_takes_the_click() {
+        use crate::audio::SpeedMode;
+        let size = vec2(MAIN_W, MAIN_H);
+        for zoom in [0.75, 1.0, 2.0] {
+            let at = format!("zoom {zoom}");
+            let (mut app, _ports) = strip_app(false, false, "ui-message-over-list");
+            let ctx = themed(&mut app, size, zoom);
+            app.open_settings_at(settings::Section::Playback);
+            let found = settle(&mut app, &ctx, size, Vec::new(), SETTLED);
+            let boxed = rect_of(&found, "Varispeed (pitch follows)").center();
+            let found = click(&mut app, &ctx, size, boxed);
+            assert!(
+                egui::Popup::is_any_open(&ctx),
+                "{at}: the list did not open"
+            );
+            let row = rect_of(&found, "Tempo (keeps pitch)").center();
+            let msg = "word ".repeat(300);
+            app.notice(msg.clone());
+            let found = settle(&mut app, &ctx, size, Vec::new(), 3);
+            let out = output(&mut app, &ctx, size);
+            let (frame, _) = frame_of(&out, &msg).expect("the message is painted");
+            out.drop_without_applying_deltas();
+            assert!(
+                frame.contains(row),
+                "{at}: row at {row:?} is not under the message {frame:?}: {found:?}"
+            );
+            click(&mut app, &ctx, size, row);
+            assert_eq!(
+                app.cfg.speed_mode,
+                SpeedMode::Varispeed,
+                "{at}: the covered row changed the setting"
+            );
+            assert!(
+                app.ui.modals.settings_open,
+                "{at}: the click on the message closed Settings"
+            );
+
+            // The same row changes the setting once the message has gone.
+            app.ui.toasts.clear();
+            let found = settle(&mut app, &ctx, size, Vec::new(), 2);
+            let found = if egui::Popup::is_any_open(&ctx) {
+                found
+            } else {
+                let boxed = rect_of(&found, "Varispeed (pitch follows)").center();
+                click(&mut app, &ctx, size, boxed)
+            };
+            let row = rect_of(&found, "Tempo (keeps pitch)").center();
+            click(&mut app, &ctx, size, row);
+            assert_eq!(
+                app.cfg.speed_mode,
+                SpeedMode::Tempo,
+                "{at}: the uncovered row did not change the setting"
+            );
+
+            // "Details" of a failed download opens Downloads over the open list.
+            let (mut app, _ports) = strip_app(false, false, "ui-message-over-list");
+            let ctx = themed(&mut app, size, zoom);
+            app.open_settings_at(settings::Section::Playback);
+            let found = settle(&mut app, &ctx, size, Vec::new(), SETTLED);
+            let boxed = rect_of(&found, "Varispeed (pitch follows)").center();
+            click(&mut app, &ctx, size, boxed);
+            assert!(
+                egui::Popup::is_any_open(&ctx),
+                "{at}: the list did not open"
+            );
+            app.start_download("https://e/0", false);
+            app.fail_download("HTTP Error 502");
+            settle(&mut app, &ctx, size, Vec::new(), 3);
+            let details = newest_details(&app, &ctx).center();
+            click(&mut app, &ctx, size, details);
+            assert!(
+                app.ui.modals.jobs_open,
+                "{at}: Details under an open list did not open Downloads"
+            );
         }
     }
 
