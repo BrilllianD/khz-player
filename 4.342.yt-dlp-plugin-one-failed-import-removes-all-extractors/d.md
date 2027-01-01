@@ -2,3 +2,7 @@
 
 Slice 4 of 0.9.2
 
+## 2027-01-01T21:48:13Z — claude
+
+afe792c: the plugin is three modules in src/ytdlp/. One that fails to import leaves the others working; the log and a failed download name it. The audio link search no longer slows down on long runs of word characters. The project CLAUDE.md still names src/ytdlp_plugin.py: the user was asked. The slice review is next, then this closes.
+
