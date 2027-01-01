@@ -22,6 +22,7 @@ use crate::library::{Meta, PlayStat, Track, db, tags};
 use crate::library_watch::{self, LibraryWatcher, Limit, WatchEvent};
 use crate::loudness::LoudnessEvent;
 use crate::mpris::{self, Caps, Mpris, MprisAction, MprisUpdate};
+use crate::paths::{current_folder, resolve};
 use crate::playlist::{Playlist, Removed};
 use crate::shortcuts::{self, Action};
 use crate::theme::Theme;
@@ -44,6 +45,7 @@ mod tag_edit;
 mod transport;
 mod ui_state;
 
+pub(crate) use crate::paths::{expand_roots, expand_tilde};
 pub use downloads::{DownloadRow, DownloadState};
 pub(crate) use persist::TOO_SMALL;
 use persist::should_save;
@@ -1264,10 +1266,10 @@ impl Target {
     }
 }
 
-/// `path` from the root, so the opener cannot read it as an option; unchanged when that
-/// cannot be told.
+/// `path` from outside, resolved from the current folder and without `.` or `..`, so the
+/// opener cannot read it as an option.
 fn absolute(path: &Path) -> PathBuf {
-    std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
+    resolve(path, &current_folder())
 }
 
 /// The absolute form of `path` as the clipboard can hold it; `None` when it is not valid
@@ -1608,20 +1610,6 @@ fn tick_spectrum(
 /// Whether to repaint at the animation rate: engine playback or bars still moving.
 fn animates(playing: bool, video: bool, idle: bool) -> bool {
     (playing && !video) || !idle
-}
-
-pub(crate) fn expand_tilde(p: &Path) -> PathBuf {
-    if let Ok(rest) = p.strip_prefix("~")
-        && let Some(b) = directories::BaseDirs::new()
-    {
-        return b.home_dir().join(rest);
-    }
-    p.to_path_buf()
-}
-
-/// Every root through `expand_tilde`, order kept.
-pub(crate) fn expand_roots(roots: &[PathBuf]) -> Vec<PathBuf> {
-    roots.iter().map(|r| expand_tilde(r)).collect()
 }
 
 #[cfg(test)]
@@ -2325,6 +2313,7 @@ mod tests {
         let cwd = std::env::current_dir().unwrap();
         let cases = [
             (PathBuf::from("/m/a.flac"), "/m/a.flac".to_string()),
+            (PathBuf::from("/m/a/../b.mp3"), "/m/b.mp3".to_string()),
             (
                 PathBuf::from("/m/a b/'q' \"r\" %20 #1.mp3"),
                 "/m/a b/'q' \"r\" %20 #1.mp3".to_string(),

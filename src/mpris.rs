@@ -304,13 +304,9 @@ pub fn path_from_file_url(url: &str) -> Option<PathBuf> {
     Some(PathBuf::from(OsString::from_vec(out)))
 }
 
-/// `arg` as a `file://` URL, relative paths resolved against `cwd`.
-fn forward_url(arg: &Path, cwd: &Path) -> String {
-    file_url(
-        &cwd.join(crate::app::expand_tilde(arg))
-            .components()
-            .collect::<PathBuf>(),
-    )
+/// `arg` as a `file://` URL, resolved against `cwd` in full.
+pub(crate) fn forward_url(arg: &Path, cwd: &Path) -> String {
+    file_url(&crate::paths::resolve(arg, cwd))
 }
 
 /// Outcome of handing the command line to an already running instance.

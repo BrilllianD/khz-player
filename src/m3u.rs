@@ -2,7 +2,7 @@
 
 use std::ffi::{OsStr, OsString};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 use crate::library::Track;
 
@@ -84,11 +84,7 @@ pub fn parse_bytes(bytes: &[u8], base_dir: &Path) -> Vec<Entry> {
         } else {
             PathBuf::from(OsString::from_vec(raw))
         };
-        let path = if p.is_absolute() {
-            normalize(&p)
-        } else {
-            normalize(&base_dir.join(p))
-        };
+        let path = crate::paths::resolve(&base_dir.join(p), base_dir);
         let (duration_secs, title) = pending.take().unwrap_or((None, None));
         out.push(Entry {
             path,
@@ -144,20 +140,6 @@ fn has_drive(b: &[u8]) -> bool {
     b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b[2] == b'\\' || b[2] == b'/')
 }
 
-fn normalize(p: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for c in p.components() {
-        match c {
-            Component::ParentDir => {
-                out.pop();
-            }
-            Component::CurDir => {}
-            c => out.push(c),
-        }
-    }
-    out
-}
-
 fn percent_decode(b: &[u8], enabled: bool) -> Vec<u8> {
     if !enabled || !b.contains(&b'%') {
         return b.to_vec();
@@ -183,6 +165,25 @@ fn percent_decode(b: &[u8], enabled: bool) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn entries_keep_tilde_and_lose_dots() {
+        let base = Path::new("/music");
+        let cases = [
+            ("../a/./x.mp3", "/a/x.mp3"),
+            ("/m/b/../x.mp3", "/m/x.mp3"),
+            ("~/x.mp3", "/music/~/x.mp3"),
+            ("~x.mp3", "/music/~x.mp3"),
+        ];
+        for (line, want) in cases {
+            let got = parse(&format!("{line}\n"), base);
+            assert_eq!(
+                got[0].path.as_os_str(),
+                Path::new(want).as_os_str(),
+                "{line}"
+            );
+        }
+    }
 
     #[test]
     fn parse_extended() {

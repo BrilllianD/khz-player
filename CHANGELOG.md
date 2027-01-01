@@ -19,6 +19,8 @@
 - A new library search starts at its first hit.
 - With the library tree focused, Right opens and Left closes the group under the cursor; on a track
   they still seek.
+- A file or playlist opened by a relative path, or one with `..`, plays after a start from another
+  folder and is found in the library.
 
 ## 0.9.1 — 2026-12-31
 

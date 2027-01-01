@@ -1,5 +1,7 @@
 use super::*;
+use crate::config::is_blank;
 use crate::job::{self, Terminal};
+use crate::paths::{current_folder, resolve};
 use crate::shortcuts::key_of;
 use crate::ui::row_motion::Motion;
 use crate::ui::tag_dialog::TagDialog;
@@ -159,7 +161,16 @@ impl App {
     /// Adds files, directories (recursively) and playlist files to the active playlist
     /// off the UI thread. With `play`, starts the first row added.
     pub fn add_paths(&mut self, paths: Vec<PathBuf>, play: bool) {
-        let paths = paths.iter().map(|p| expand_tilde(p)).collect();
+        let paths = paths
+            .into_iter()
+            .map(|p| {
+                if is_blank(&p) {
+                    p
+                } else {
+                    resolve(&p, &current_folder())
+                }
+            })
+            .collect();
         self.add_queue.push_back(AddRequest {
             paths,
             target: AddTarget::List(self.active),
@@ -386,7 +397,7 @@ impl App {
     }
 
     pub fn import_m3u_as_new(&mut self, path: &Path) {
-        let path = expand_tilde(path);
+        let path = resolve(path, &current_folder());
         if let Some(problem) = import_problem(&path) {
             self.toast(problem);
             return;
@@ -405,7 +416,7 @@ impl App {
     }
 
     pub fn export_m3u(&mut self, path: &Path) {
-        let path = expand_tilde(path);
+        let path = resolve(path, &current_folder());
         let pl = &self.playlists[self.active];
         match m3u::write(&path, &pl.tracks) {
             Ok(()) => self.notice(format!("Saved {}", path.display())),
@@ -1472,6 +1483,97 @@ mod tests {
             );
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
+    }
+
+    fn finish_adds(app: &mut App) {
+        let start = std::time::Instant::now();
+        loop {
+            app.handle_add_events();
+            if app.add_job.is_none() && app.add_queue.is_empty() {
+                return;
+            }
+            assert!(
+                start.elapsed() < std::time::Duration::from_secs(10),
+                "add did not finish"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn every_spelling_reaches_the_library_row() {
+        use crate::library::tags;
+        use crate::mpris::{forward_url, path_from_file_url};
+        use crate::paths::current_folder;
+        use crate::paths::tests::relative;
+
+        let dir = crate::config::test_dir("one-path");
+        let a = dir.join("a");
+        let b = dir.join("b");
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        let file = b.join("x.wav");
+        crate::library::scanner::tests::write_wav(&file, 800);
+        let list = a.join("l.m3u");
+        std::fs::write(&list, "../b/x.wav\n").unwrap();
+
+        let db_file = dir.join("lib.db");
+        let conn = db::open(&db_file).unwrap();
+        let mut row = tags::read(&file);
+        row.title = Some("from the library".into());
+        db::upsert_one(&conn, &row).unwrap();
+        let (mut app, _ports) = App::for_test(Config::default(), Some(conn));
+        app.db_path = db_file;
+
+        let forwarded = |p: &Path| {
+            let url = forward_url(&relative(p), &current_folder());
+            path_from_file_url(&url).expect("a file URL")
+        };
+        let forwarded_file = forwarded(&file);
+        let forwarded_list = forwarded(&list);
+        let paths = [
+            relative(&file),
+            dir.join("a/../b/x.wav"),
+            relative(&list),
+            forwarded_file.clone(),
+            forwarded_list.clone(),
+        ];
+        for p in paths {
+            app.add_paths(vec![p], true);
+            finish_adds(&mut app);
+        }
+
+        let add_text = relative(&file).to_str().unwrap().to_string();
+        assert!(app.submit_prompt(PromptKind::AddPath, &add_text, false));
+        finish_adds(&mut app);
+        let import_text = relative(&list).to_str().unwrap().to_string();
+        assert!(app.submit_prompt(PromptKind::ImportM3u, &import_text, false));
+        finish_adds(&mut app);
+
+        assert!(app.ui.toasts.is_empty(), "{:?}", app.ui.toasts);
+
+        app.save_now();
+        let stored = db::load_playlists(app.db.as_ref().unwrap()).unwrap();
+        let tracks: Vec<_> = stored.iter().flat_map(|p| p.tracks.iter()).collect();
+        assert_eq!(tracks.len(), 7);
+        for t in &tracks {
+            assert_eq!(t.path.as_os_str(), file.as_os_str());
+            assert_eq!(t.title.as_deref(), Some("from the library"));
+        }
+        assert_eq!(forwarded_file.as_os_str(), file.as_os_str());
+        assert_eq!(forwarded_list.as_os_str(), list.as_os_str());
+
+        let out = relative(&dir.join("out.m3u"));
+        let out_text = out.to_str().unwrap();
+        assert!(app.submit_prompt(PromptKind::ExportM3u, out_text, false));
+        let text = std::fs::read_to_string(dir.join("out.m3u")).unwrap();
+        assert!(text.ends_with("\nb/x.wav\n"), "{text:?}");
+
+        let before: usize = app.playlists.iter().map(|p| p.tracks.len()).sum();
+        app.add_paths(vec![PathBuf::new()], false);
+        finish_adds(&mut app);
+        let after: usize = app.playlists.iter().map(|p| p.tracks.len()).sum();
+        assert_eq!(after, before);
     }
 
     #[test]

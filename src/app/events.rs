@@ -4,6 +4,7 @@ use crate::audio::OutputNotice;
 use crate::config::is_blank;
 use crate::library::art;
 use crate::loudness::LoudnessReport;
+use crate::paths::{config_folder, current_folder, resolve};
 use crate::playlist::Repeat;
 use transport::Backend;
 
@@ -970,9 +971,10 @@ fn video_event_applies(ev: &VideoEvent, cur: Option<&Path>) -> bool {
 
 /// Adds picked folders to the roots; returns whether any was added and the
 /// refused ones. TOML cannot store a non-UTF-8 path, so saving would fail
-/// forever with one in the config. A folder listed with `~` is the folder it stands
-/// for, and keeps its spelling. An empty path, or one of white space, is no folder:
-/// it is neither added nor refused.
+/// forever with one in the config. A listed root keeps its spelling and a pick
+/// is stored resolved, so `~`, `.` and `..` are compared by what they stand for.
+/// An empty path, or one of white space, is no folder: it is neither added nor
+/// refused.
 fn add_library_roots(roots: &mut Vec<PathBuf>, picked: Vec<PathBuf>) -> (bool, Vec<PathBuf>) {
     let (mut added, mut refused) = (false, Vec::new());
     for p in picked {
@@ -980,9 +982,12 @@ fn add_library_roots(roots: &mut Vec<PathBuf>, picked: Vec<PathBuf>) -> (bool, V
             tracing::info!("empty path from the folder dialog ignored");
         } else if p.to_str().is_none() {
             refused.push(p);
-        } else if !roots.iter().any(|r| expand_tilde(r) == p) {
-            roots.push(p);
-            added = true;
+        } else {
+            let p = resolve(&p, &current_folder());
+            if !roots.iter().any(|r| config_folder(r) == p) {
+                roots.push(p);
+                added = true;
+            }
         }
     }
     (added, refused)
@@ -2291,6 +2296,16 @@ mod tests {
             request: ScanRequest::Full { force },
             quiet: false,
         })
+    }
+
+    #[test]
+    fn a_pick_in_another_spelling_is_not_added_twice() {
+        let mut roots = vec![PathBuf::from("~/m"), PathBuf::from("/x/a/../b")];
+        let keep = roots.clone();
+        let picks = vec![expand_tilde(Path::new("~/m")), PathBuf::from("/x/b")];
+        let (added, refused) = add_library_roots(&mut roots, picks);
+        assert_eq!((added, refused), (false, Vec::new()));
+        assert_eq!(roots, keep);
     }
 
     #[test]

@@ -13,6 +13,7 @@ mod library_watch;
 mod loudness;
 mod m3u;
 mod mpris;
+mod paths;
 mod playlist;
 mod proxy;
 mod shortcuts;
