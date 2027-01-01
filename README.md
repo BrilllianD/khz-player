@@ -298,7 +298,9 @@ AIFF become FLAC, which can hold the cover and the tags).
   `~/Music/Downloads`. A file inside a library folder goes into the library; every file is
   appended to the playlist that was open when the download was requested, never started (to the
   current playlist if that one was deleted meanwhile, also after the deletion was undone). A file outside every library folder goes
-  to the playlist only. The file info dialog shows the "Source" URL.
+  to the playlist only. The file info dialog shows the "Source" URL. A file with the same name
+  from another address is kept: the new one is saved as `name (2)`. Retry downloads everything
+  again.
 - Your yt-dlp config (`/etc/yt-dlp.conf`, `~/.config/yt-dlp/config`) applies. khz-player always
   passes the options it reads progress from, so a config cannot break it, but options that
   write extra files (`-k`/`--keep-video`, `--write-info-json`, `--write-thumbnail`,

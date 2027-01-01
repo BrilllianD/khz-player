@@ -25,6 +25,7 @@
   folder, wherever the player was started; a library folder that is a single file keeps its track.
 - Stopping a download no longer leaves a cut file or removes an older one. A file with the same
   name from another address is kept; the new one is saved as `name (2)`.
+- Retry no longer adds a file to the playlist a second time.
 
 ## 0.9.1 — 2026-12-31
 

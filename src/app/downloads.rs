@@ -74,6 +74,8 @@ pub(super) struct DownloadQueue {
     requests: HashMap<u64, Request>,
     /// The playlist each row's files go to, by row id; kept for retries.
     targets: HashMap<u64, AddTarget>,
+    /// The paths each row's download already delivered, by row id; kept for retries.
+    delivered: HashMap<u64, HashSet<PathBuf>>,
 }
 
 impl DownloadQueue {
@@ -209,6 +211,14 @@ impl DownloadQueue {
         }
     }
 
+    /// Whether `path` is new for row `id`'s download; records it in any case.
+    pub(super) fn first_delivery(&mut self, id: u64, path: &Path) -> bool {
+        self.delivered
+            .entry(id)
+            .or_default()
+            .insert(path.to_path_buf())
+    }
+
     /// Requeues the identical request on a failed or cancelled row; `false` changes nothing.
     pub(super) fn retry(&mut self, id: u64) -> bool {
         let Some(row) = self.rows.iter_mut().find(|r| r.id == id) else {
@@ -240,6 +250,7 @@ impl DownloadQueue {
         let kept: HashSet<u64> = self.rows.iter().map(|r| r.id).collect();
         self.requests.retain(|id, _| kept.contains(id));
         self.targets.retain(|id, _| kept.contains(id));
+        self.delivered.retain(|id, _| kept.contains(id));
     }
 
     pub(super) fn lost(&mut self, id: u64) {
@@ -618,9 +629,11 @@ impl App {
 
     fn download_file(&mut self, id: u64, path: PathBuf, track: Option<Track>) {
         let t = track.unwrap_or_else(|| Track::from_path(path.clone()));
-        let list = self.download_list(id);
-        self.playlists[list].add([t.clone()]);
-        self.after_playlist_edit();
+        if self.dl.queue.first_delivery(id, &path) {
+            let list = self.download_list(id);
+            self.playlists[list].add([t.clone()]);
+            self.after_playlist_edit();
+        }
         let roots = self.library_roots();
         if inside_root(&path, &roots) {
             if self.db.is_some() {
@@ -1559,6 +1572,68 @@ mod tests {
         assert_eq!(paths_in(&app, "C"), [file]);
         assert!(paths_in(&app, "B").is_empty());
         assert_eq!(gone_notices(&app), 1);
+    }
+
+    #[test]
+    fn a_retry_adds_a_delivered_file_once() {
+        for end in ["failed", "cancelled"] {
+            let root = crate::config::test_dir(&format!("dl-retry-once-{end}"));
+            let dest = root.join("Downloads");
+            let files = [dest.join("a.opus"), dest.join("b.opus")];
+            let mut app = app_with_root(&root, &dest);
+            app.start_download("https://e/x", false);
+            send(&mut app, 0, file_event(&files[0]));
+            send(
+                &mut app,
+                0,
+                if end == "failed" {
+                    DownloadEvent::Failed("boom".into())
+                } else {
+                    DownloadEvent::Cancelled
+                },
+            );
+            app.retry_download(1);
+            send(&mut app, 1, file_event(&files[0]));
+            send(&mut app, 1, file_event(&files[1]));
+            send(&mut app, 1, done());
+            let listed: Vec<PathBuf> = app.playlists[0]
+                .tracks
+                .iter()
+                .map(|t| t.path.clone())
+                .collect();
+            assert_eq!(listed, files, "{end}");
+            assert_eq!(app.downloads()[0].files, files, "{end}");
+            // The library still gets the file from the retry.
+            finish_upserts(&mut app);
+            let retried: Vec<PathBuf> = app
+                .dl
+                .upserts_started
+                .iter()
+                .flat_map(|u| u.tracks.iter().map(|t| t.path.clone()))
+                .collect();
+            assert!(retried.contains(&files[0]), "{end}: {retried:?}");
+        }
+
+        // The row of `a` removed before the retry does not come back.
+        let root = crate::config::test_dir("dl-retry-once-removed");
+        let dest = root.join("Downloads");
+        let a = dest.join("a.opus");
+        let b = dest.join("b.opus");
+        let mut app = app_with_root(&root, &dest);
+        app.start_download("https://e/x", false);
+        send(&mut app, 0, file_event(&a));
+        send(&mut app, 0, DownloadEvent::Failed("boom".into()));
+        app.playlists[0].tracks.retain(|t| t.path != a);
+        app.retry_download(1);
+        send(&mut app, 1, file_event(&a));
+        send(&mut app, 1, file_event(&b));
+        send(&mut app, 1, done());
+        let listed: Vec<PathBuf> = app.playlists[0]
+            .tracks
+            .iter()
+            .map(|t| t.path.clone())
+            .collect();
+        assert_eq!(listed, [b]);
     }
 
     #[test]
