@@ -12,6 +12,22 @@ static ASKED: AtomicBool = AtomicBool::new(false);
 /// The read end of the pipe the handlers write to.
 pub struct Signals(std::io::PipeReader);
 
+/// Puts the handled signals back to the default action, leaving one ignored at the start.
+fn restore_default_handlers() {
+    for sig in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+        let mut old: libc::sigaction = unsafe { std::mem::zeroed() };
+        if unsafe { libc::sigaction(sig, std::ptr::null(), &mut old) } != 0 {
+            continue;
+        }
+        if old.sa_sigaction == libc::SIG_IGN {
+            continue;
+        }
+        unsafe {
+            libc::signal(sig, libc::SIG_DFL);
+        }
+    }
+}
+
 impl Signals {
     /// Installs the handlers for SIGTERM, SIGINT and SIGHUP; a signal ignored at the start stays
     /// ignored. The write end of the pipe stays open for the life of the process.
@@ -40,7 +56,10 @@ impl Signals {
                     }
                 }
             };
-            unsafe { signal_hook_registry::register(sig, handler) }?;
+            if let Err(e) = unsafe { signal_hook_registry::register(sig, handler) } {
+                restore_default_handlers();
+                return Err(e);
+            }
         }
         Ok(Self(reader))
     }
@@ -50,7 +69,7 @@ impl Signals {
     pub fn watch(mut self, ctx: egui::Context) -> io::Result<Arc<AtomicBool>> {
         let asked = Arc::new(AtomicBool::new(false));
         let flag = asked.clone();
-        std::thread::Builder::new()
+        let spawned = std::thread::Builder::new()
             .name("signals".into())
             .spawn(move || {
                 let mut byte = [0u8; 1];
@@ -59,7 +78,11 @@ impl Signals {
                 }
                 flag.store(true, Ordering::SeqCst);
                 ctx.request_repaint();
-            })?;
+            });
+        if let Err(e) = spawned {
+            restore_default_handlers();
+            return Err(e);
+        }
         Ok(asked)
     }
 }
@@ -74,6 +97,10 @@ mod tests {
     use super::*;
 
     fn spawn(ignored: &[libc::c_int]) -> Child {
+        spawn_mode(ignored, "1")
+    }
+
+    fn spawn_mode(ignored: &[libc::c_int], mode: &str) -> Child {
         let ignored = ignored.to_vec();
         let mut cmd = Command::new(std::env::current_exe().unwrap());
         cmd.args([
@@ -82,7 +109,7 @@ mod tests {
             "--ignored",
             "--nocapture",
         ])
-        .env("KHZ_TEST_SIGNALS_CHILD", "1")
+        .env("KHZ_TEST_SIGNALS_CHILD", mode)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped());
         unsafe {
@@ -204,20 +231,52 @@ mod tests {
         assert_eq!(status.signal(), Some(libc::SIGTERM));
     }
 
+    #[test]
+    fn restored_handlers_end_the_process_by_the_signal() {
+        for sig in [libc::SIGTERM, libc::SIGHUP] {
+            let mut c = spawn_mode(&[], "reset");
+            c.expect("ready");
+            c.signal(sig);
+            let status = c.finish();
+            assert_eq!(status.signal(), Some(sig), "signal {sig}");
+        }
+
+        // SIGHUP ignored at the start stays ignored.
+        let mut c = spawn_mode(&[libc::SIGHUP], "reset");
+        c.expect("ready");
+        c.signal(libc::SIGHUP);
+        c.line("");
+        c.expect("alive");
+        c.signal(libc::SIGTERM);
+        let status = c.finish();
+        assert_eq!(status.signal(), Some(libc::SIGTERM));
+    }
+
     /// The child process of the tests above: uses no config, library, sound or window.
     #[test]
     #[ignore]
     fn child() {
-        if std::env::var_os("KHZ_TEST_SIGNALS_CHILD").is_none() {
+        let Ok(mode) = std::env::var("KHZ_TEST_SIGNALS_CHILD") else {
             return;
-        }
-        let signals = Signals::install().unwrap();
+        };
         let mut out = io::stdout().lock();
         let mut stdin = io::stdin().lock();
         let mut read = || {
             let mut s = String::new();
             stdin.read_line(&mut s).unwrap();
         };
+        if mode == "reset" {
+            let _signals = Signals::install().unwrap();
+            restore_default_handlers();
+            writeln!(out, "ready").unwrap();
+            out.flush().unwrap();
+            read();
+            writeln!(out, "alive").unwrap();
+            out.flush().unwrap();
+            read();
+            return;
+        }
+        let signals = Signals::install().unwrap();
         writeln!(out, "ready").unwrap();
         out.flush().unwrap();
         read();

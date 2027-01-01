@@ -4,8 +4,8 @@ use crate::config::ReplayGainMode;
 use crate::playlist::Repeat;
 
 /// Next row after the current track ended on its own, honouring stop-after-current.
-/// None while the sleep timer is pausing: an auto-advance `Load` with `play` queued
-/// behind the sleep Pause would read as the user resuming.
+/// None once the sleep timer's pause was seen: an auto-advance `Load` with `play`
+/// queued behind it would read as the user resuming.
 pub(super) fn advance_after_end(
     stop_after: &mut bool,
     pl: &mut Playlist,
@@ -13,7 +13,14 @@ pub(super) fn advance_after_end(
     shuffle: bool,
     sleep: Sleep,
 ) -> Option<usize> {
-    if matches!(sleep, Sleep::Pausing { .. }) || std::mem::take(stop_after) {
+    if matches!(
+        sleep,
+        Sleep::Pausing {
+            paused_seen: true,
+            ..
+        }
+    ) || std::mem::take(stop_after)
+    {
         None
     } else {
         pl.next(repeat, shuffle, true)
@@ -156,7 +163,16 @@ fn armed_label(stop_after: bool, sleep: Sleep, now: Instant) -> Option<String> {
 }
 
 impl App {
+    /// A start the user asked for: during the sleep pause window, a later `playing`
+    /// is the user resuming, not a missed Pause.
+    pub(super) fn sleep_user_start(&mut self) {
+        if let Sleep::Pausing { paused_seen, .. } = &mut self.sleep {
+            *paused_seen = true;
+        }
+    }
+
     pub fn play_index(&mut self, list: usize, index: usize) {
+        self.sleep_user_start();
         // A pick begins a new session, unless the caller says otherwise afterwards.
         self.listening.continues = false;
         self.load_failures = 0;
@@ -209,6 +225,7 @@ impl App {
     }
 
     pub fn play(&mut self) {
+        self.sleep_user_start();
         if self.opening.is_some() {
             self.t_play();
         } else if self.state == PlayerState::Stopped && self.now.is_none() {
@@ -727,10 +744,10 @@ mod tests {
             Some(2)
         );
 
-        // The sleep timer is pausing: no auto-advance, stop-after kept.
+        // The sleep timer's pause was seen: no auto-advance, stop-after kept.
         let pausing = Sleep::Pausing {
             since: Instant::now(),
-            paused_seen: false,
+            paused_seen: true,
         };
         let mut stop = true;
         let mut p = pl3(0);
@@ -740,6 +757,18 @@ mod tests {
         );
         assert!(stop);
         assert_eq!(p.current, Some(0));
+
+        // The pause was missed: the next row opens and the timer pauses it again.
+        let missed = Sleep::Pausing {
+            since: Instant::now(),
+            paused_seen: false,
+        };
+        let mut stop = false;
+        let mut p = pl3(0);
+        assert_eq!(
+            advance_after_end(&mut stop, &mut p, Repeat::Off, false, missed),
+            Some(1)
+        );
     }
 
     #[test]
@@ -1094,6 +1123,77 @@ mod tests {
         app.handle_sleep(t0 + Duration::from_secs(11));
         assert_eq!(app.sleep_gain, 0.0);
         assert_eq!(ports.shared.sleep_gain.load(), 0.0);
+    }
+
+    #[test]
+    fn a_start_by_the_user_ends_the_sleep_pause() {
+        let t0 = Instant::now();
+        let full = (Sleep::Off, 1.0);
+        // The track ends in the fade: row 1 is opening when 10 s sends `Pause`.
+        let preamble = || {
+            let (mut app, ports) = fading_app(t0);
+            app.set_state(PlayerState::Stopped);
+            app.on_track_end();
+            let _ = sent_but_prefetch(&ports);
+            app.handle_sleep(t0 + Duration::from_secs(10));
+            let commands = sent_but_prefetch(&ports);
+            assert!(matches!(commands[..], [Command::Pause]), "{commands:?}");
+            (app, ports)
+        };
+
+        // a. A start by the user during the pause window restores the timer.
+        for action in ["play", "next", "play_index"] {
+            let (mut app, ports) = preamble();
+            match action {
+                "play" => app.play(),
+                "next" => app.next(),
+                _ => app.play_index(0, 2),
+            }
+            app.handle_sleep(t0 + Duration::from_millis(11_050));
+            assert_eq!((app.sleep, app.sleep_gain), full, "{action}");
+            let _ = sent_but_prefetch(&ports);
+            app.handle_sleep(t0 + Duration::from_millis(12_500));
+            app.handle_sleep(t0 + Duration::from_secs(14));
+            let commands = sent_but_prefetch(&ports);
+            assert!(
+                !commands.iter().any(|c| matches!(c, Command::Pause)),
+                "{action}: {commands:?}"
+            );
+        }
+
+        // b. A failed file the player skips by itself is not a start by the user:
+        // the replacement opens at gain 0.0 and the timer pauses it again.
+        let (mut app, ports) = preamble();
+        app.on_load_failed(Path::new("/m/1.mp3"), "bad".into(), true);
+        let commands = sent_but_prefetch(&ports);
+        assert!(
+            matches!(&commands[..], [Command::Load { path, play: true, .. }]
+                if path == &PathBuf::from("/m/2.mp3")),
+            "{commands:?}"
+        );
+        assert_eq!(app.sleep_gain, 0.0);
+        assert_eq!(ports.shared.sleep_gain.load(), 0.0);
+        app.handle_sleep(t0 + Duration::from_millis(12_500));
+        let commands = sent_but_prefetch(&ports);
+        assert!(matches!(&commands[..], [Command::Pause]), "{commands:?}");
+
+        // c. A track that ends after a missed Pause is the same: the player moves on
+        // by itself, the gain stays 0.0 and the timer pauses the next file.
+        let (mut app, ports) = preamble();
+        start(&mut app, 1);
+        let _ = sent_but_prefetch(&ports);
+        app.on_track_end();
+        let commands = sent_but_prefetch(&ports);
+        assert!(
+            matches!(&commands[..], [Command::Load { path, play: true, .. }]
+                if path == &PathBuf::from("/m/2.mp3")),
+            "{commands:?}"
+        );
+        assert_eq!(app.sleep_gain, 0.0);
+        assert_eq!(ports.shared.sleep_gain.load(), 0.0);
+        app.handle_sleep(t0 + Duration::from_millis(12_500));
+        let commands = sent_but_prefetch(&ports);
+        assert!(matches!(&commands[..], [Command::Pause]), "{commands:?}");
     }
 
     #[test]

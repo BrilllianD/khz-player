@@ -106,9 +106,11 @@ impl App {
             shuffle,
             self.sleep,
         );
+        let sleep = self.sleep;
         if let Some(i) = next {
             self.play_index(self.playing_list, i);
         }
+        self.sleep = sleep;
         // A start the player makes itself: the same file goes on with its session.
         self.listening.continues = next.is_some();
     }
@@ -307,9 +309,11 @@ impl App {
             // The player skips by itself: what `next` says of a pick does not hold.
             let continues = self.listening.continues;
             let failures = self.load_failures;
+            let sleep = self.sleep;
             self.next();
             self.listening.continues = continues;
             self.load_failures = failures;
+            self.sleep = sleep;
         }
     }
 

@@ -941,7 +941,10 @@ impl App {
             Action::Play => self.play(),
             Action::PauseToggle => match self.state {
                 PlayerState::Playing => self.t_pause(),
-                PlayerState::Paused => self.t_play(),
+                PlayerState::Paused => {
+                    self.sleep_user_start();
+                    self.t_play();
+                }
                 PlayerState::Stopped => {}
             },
             Action::Stop => self.t_stop(),
