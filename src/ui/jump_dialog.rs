@@ -111,6 +111,9 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     let gap = ctx.global_style().spacing.item_spacing.y;
     let page = (((list_h + gap) / pitch) as usize).max(1);
     let (up, down, page_up, page_down, first, last, ctrl_enter, enter) = ctx.input_mut(|i| {
+        if app.ui.modals.jobs_open {
+            return Default::default();
+        }
         (
             i.consume_key(egui::Modifiers::NONE, Key::ArrowUp),
             i.consume_key(egui::Modifiers::NONE, Key::ArrowDown),

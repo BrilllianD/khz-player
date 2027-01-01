@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Messages show above every dialog. A click on a message leaves the dialog open and presses
+  nothing under it, and "Details" of a failed download opens Downloads above the open dialog.
 - The buttons of "Delete playlist" and "Clear playlist" stay in a small window when the playlist
   has a very long name.
 - The sleep timer still pauses when a track ends in its fade, and the next track plays at the

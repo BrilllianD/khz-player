@@ -296,10 +296,11 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     resize_grip(&ctx, &app.theme);
 }
 
-/// The messages, newest lowest, at the bottom right, over the panels and the Downloads dialog.
+/// The messages, newest lowest, at the bottom right, over the panels and every dialog.
 /// Only the "Details" of a failed download takes the pointer; the row id of the clicked one.
 fn toasts(app: &App, ctx: &egui::Context) -> Option<u64> {
     if app.ui.toasts.is_empty() {
+        dialog_frame::set_messages(ctx, Vec::new());
         return None;
     }
     let screen = ctx.content_rect();
@@ -308,10 +309,11 @@ fn toasts(app: &App, ctx: &egui::Context) -> Option<u64> {
         screen.max - vec2(12.0, 8.0),
     );
     if !room.is_positive() {
+        dialog_frame::set_messages(ctx, Vec::new());
         return None;
     }
-    // Over the modal, whose backdrop would take the click and close it. Not over other dialogs.
-    let order = if app.ui.modals.jobs_open {
+    // Over the modal, whose backdrop would take the click and close it.
+    let order = if app.ui.modals.any_open() {
         Order::Tooltip
     } else {
         Order::Middle
@@ -323,8 +325,10 @@ fn toasts(app: &App, ctx: &egui::Context) -> Option<u64> {
         .order(order)
         .interactable(false)
         .show(ctx, |ui| paint_toasts(app, ui, room));
+    let (buttons, frames) = messages.inner;
+    dialog_frame::set_messages(ctx, frames);
     let mut clicked = None;
-    for (at, pos, id) in messages.inner {
+    for (at, pos, id) in buttons {
         let button = egui::Area::new(Id::new(("toast-details", at)))
             .fixed_pos(pos)
             .order(order)
@@ -346,8 +350,12 @@ fn details_button() -> Button<'static> {
 }
 
 /// Paints the newest messages that fit `room`; returns where the buttons go, each with the time
-/// of its message and the row id of its download.
-fn paint_toasts(app: &App, ui: &mut egui::Ui, room: Rect) -> Vec<(Instant, Pos2, u64)> {
+/// of its message and the row id of its download, and the frame of each painted message.
+fn paint_toasts(
+    app: &App,
+    ui: &mut egui::Ui,
+    room: Rect,
+) -> (Vec<(Instant, Pos2, u64)>, Vec<Rect>) {
     // Between the text and the edge of its frame, the stroke included.
     const PAD: egui::Vec2 = vec2(7.0, 2.0);
     const GAP: f32 = 6.0;
@@ -359,6 +367,7 @@ fn paint_toasts(app: &App, ui: &mut egui::Ui, room: Rect) -> Vec<(Instant, Pos2,
         .rect
         .size();
     let mut buttons = Vec::new();
+    let mut frames = Vec::new();
     let mut bottom = room.bottom();
     for (i, (msg, at, severity)) in app.ui.toasts.iter().rev().take(4).enumerate() {
         let (border, beside) = match severity {
@@ -402,9 +411,10 @@ fn paint_toasts(app: &App, ui: &mut egui::Ui, room: Rect) -> Vec<(Instant, Pos2,
             buttons.push((*at, pos2(x, text.top() + (line - button.y) / 2.0), id));
         }
         ui.put(text, egui::Label::new(galley));
+        frames.push(frame);
         bottom = frame.top() - 1.0;
     }
-    buttons
+    (buttons, frames)
 }
 
 /// Bottom-right corner handle for resizing the undecorated window.
@@ -2460,6 +2470,43 @@ mod tests {
                 })
             },
         ]
+    }
+
+    /// The eight dialogs: the openers of `dialog_cases` and `scroll_dialogs`.
+    fn eight_dialogs() -> Vec<Opened> {
+        let mut dialogs = Vec::new();
+        for c in dialog_cases() {
+            if dialogs.iter().all(|(id, _)| *id != c.id) {
+                dialogs.push((c.id, c.open));
+            }
+        }
+        for (title, open) in scroll_dialogs() {
+            if let Some(id) = match title {
+                "About kHz player" => Some("about"),
+                "Settings" => Some("settings"),
+                _ => None,
+            } {
+                dialogs.push((id, open));
+            }
+        }
+        assert_eq!(dialogs.len(), 8);
+        dialogs
+    }
+
+    /// True while the dialog `id` is open.
+    fn dialog_open(app: &App, id: &str) -> bool {
+        let m = &app.ui.modals;
+        match id {
+            "prompt" => m.prompt.is_some(),
+            "confirm" => m.confirm.is_some(),
+            "jump" => m.jump.is_some(),
+            "info" => m.info.is_some(),
+            "tags" => m.tags.is_some(),
+            "jobs" => m.jobs_open,
+            "about" => m.about_open,
+            "settings" => m.settings_open,
+            other => panic!("unknown dialog {other}"),
+        }
     }
 
     /// The open dialog of `case`: its title and controls are inside the window, and no text passes
@@ -4725,7 +4772,162 @@ mod tests {
     }
 
     #[test]
-    fn messages_over_downloads_let_clicks_through() {
+    fn messages_show_above_every_dialog() {
+        let size = vec2(1000.0, 900.0);
+        for zoom in [0.75, 1.0, 2.0] {
+            for (id, open) in eight_dialogs() {
+                let at = format!("{id}, zoom {zoom}");
+                let (mut app, _ports) = strip_app(false, false, "ui-messages-above-dialog");
+                let ctx = themed(&mut app, size, zoom);
+                open(&mut app);
+                let found = settle(&mut app, &ctx, size, Vec::new(), 3);
+                let dialog_last = found.last().expect("the dialog paints a text").0.clone();
+                app.notice("Saved list");
+                app.start_download("https://e/0", false);
+                app.fail_download("HTTP Error 502");
+                let messages: Vec<String> = app.ui.toasts.iter().map(|t| t.0.clone()).collect();
+                let found = settle(&mut app, &ctx, size, Vec::new(), 3);
+                let order = ctx
+                    .layer_id_at(newest_details(&app, &ctx).center())
+                    .unwrap_or_else(|| panic!("{at}: no layer at Details"))
+                    .order;
+                assert_eq!(
+                    order,
+                    Order::Tooltip,
+                    "{at}: the message is under the dialog's backdrop"
+                );
+                let last = found
+                    .iter()
+                    .rposition(|(t, _)| *t == dialog_last)
+                    .unwrap_or_else(|| panic!("{at}: {dialog_last:?} is gone"));
+                for msg in &messages {
+                    let at_msg = found
+                        .iter()
+                        .rposition(|(t, _)| t == msg)
+                        .unwrap_or_else(|| panic!("{at}: {msg:?} is not painted"));
+                    assert!(at_msg > last, "{at}: {msg:?} is painted before the dialog");
+                }
+                let button = newest_details(&app, &ctx);
+                let click_at = pos2(button.left() - 20.0, button.center().y);
+                click(&mut app, &ctx, size, click_at);
+                assert!(
+                    dialog_open(&app, id),
+                    "{at}: click on the message closed {id}"
+                );
+                app.ui.toasts.clear();
+                settle(&mut app, &ctx, size, Vec::new(), 2);
+                click(&mut app, &ctx, size, click_at);
+                assert_eq!(
+                    dialog_open(&app, id),
+                    id == "tags",
+                    "{at}: click beside the dialog, after the message has gone"
+                );
+            }
+        }
+
+        // A new message asks for the frame that adds its click areas.
+        let (mut app, _ports) = strip_app(false, false, "ui-messages-above-dialog");
+        let ctx = themed(&mut app, size, 1.0);
+        app.open_prompt(crate::app::PromptKind::NewPlaylist, "");
+        settle(&mut app, &ctx, size, Vec::new(), 30);
+        let idle = {
+            let out = output(&mut app, &ctx, size);
+            let delay = out.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+            out.drop_without_applying_deltas();
+            delay
+        };
+        assert!(idle > std::time::Duration::ZERO, "{idle:?}");
+        app.notice("Saved list");
+        let out = output(&mut app, &ctx, size);
+        let delay = out.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+        out.drop_without_applying_deltas();
+        assert_eq!(
+            delay,
+            std::time::Duration::ZERO,
+            "the message asks for a frame"
+        );
+    }
+
+    #[test]
+    fn a_message_over_the_buttons_takes_the_click() {
+        let size = vec2(MAIN_W, MAIN_H);
+        for zoom in [0.75, 1.0, 2.0] {
+            for (id, open) in eight_dialogs() {
+                let at = format!("{id}, zoom {zoom}");
+                let (mut app, _ports) = strip_app(false, false, "ui-message-over-button");
+                app.playlists[app.active].add(some_tracks(3));
+                let ctx = themed(&mut app, size, zoom);
+                open(&mut app);
+                let found = settle(&mut app, &ctx, size, Vec::new(), SETTLED);
+                let title = match id {
+                    "prompt" => "New playlist name",
+                    "confirm" => "Clear playlist",
+                    "jump" => "Jump to file",
+                    "info" => "File info",
+                    "tags" => "Edit tags",
+                    "jobs" => "Downloads",
+                    "about" => "About kHz player",
+                    "settings" => "Settings",
+                    other => panic!("unknown dialog {other}"),
+                };
+                let label = match id {
+                    "prompt" => "Cancel",
+                    "confirm" => "Clear playlist",
+                    "jump" => "Enqueue",
+                    _ => "Close",
+                };
+                let inside = dialog_texts(found, title);
+                let button = inside
+                    .iter()
+                    .rev()
+                    .find(|(t, _)| t == label)
+                    .unwrap_or_else(|| panic!("{at}: no {label:?} in {inside:?}"))
+                    .1;
+                let button_at = button.center();
+                let tracks = app.playlists[app.active].len();
+
+                app.notice("word ".repeat(300));
+                settle(&mut app, &ctx, size, Vec::new(), 3);
+                click(&mut app, &ctx, size, button_at);
+                assert!(dialog_open(&app, id), "{at}: the click closed the dialog");
+                assert_eq!(
+                    app.playlists[app.active].len(),
+                    tracks,
+                    "{at}: the playlist changed under the message"
+                );
+                assert_eq!(
+                    app.playlists[app.active].queue_pos(0),
+                    None,
+                    "{at}: the button under the message acted"
+                );
+
+                app.ui.toasts.clear();
+                settle(&mut app, &ctx, size, Vec::new(), 2);
+                click(&mut app, &ctx, size, button_at);
+                match id {
+                    "jump" => {
+                        assert!(dialog_open(&app, id), "{at}: Enqueue closed the dialog");
+                        assert_eq!(
+                            app.playlists[app.active].queue_pos(0),
+                            Some(0),
+                            "{at}: Enqueue did nothing"
+                        );
+                    }
+                    "confirm" => {
+                        assert!(!dialog_open(&app, id), "{at}: Clear playlist did not close");
+                        assert!(
+                            app.playlists[app.active].is_empty(),
+                            "{at}: Clear playlist did nothing"
+                        );
+                    }
+                    _ => assert!(!dialog_open(&app, id), "{at}: the button did nothing"),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn messages_over_downloads_take_clicks() {
         let low = vec2(MAIN_W, MAIN_H);
         let (mut app, _ports) = strip_app(false, false, "window-details-through-dl");
         app.start_download("https://e/0", false);
@@ -4742,10 +4944,10 @@ mod tests {
         out.drop_without_applying_deltas();
         assert!(frame.contains(clear), "{clear:?} is not under {frame:?}");
         click(&mut app, &ctx, low, clear);
-        assert_eq!(app.downloads().len(), 1);
+        assert_eq!(app.downloads().len(), 2);
         assert!(app.ui.modals.jobs_open);
 
-        // Beside the button, over the backdrop: the click closes the dialog, as without messages.
+        // Beside the button, over the message: the click leaves the dialog open.
         let size = vec2(1000.0, 900.0);
         app.ui.toasts.clear();
         app.fail_download("HTTP Error 502");
@@ -4757,7 +4959,7 @@ mod tests {
         out.drop_without_applying_deltas();
         assert!(frame.contains(beside), "{beside:?} is not under {frame:?}");
         click(&mut app, &ctx, size, beside);
-        assert!(!app.ui.modals.jobs_open);
+        assert!(app.ui.modals.jobs_open);
     }
 
     #[test]
@@ -4879,6 +5081,145 @@ mod tests {
     }
 
     #[test]
+    fn details_keeps_the_dialog_under_it() {
+        let size = vec2(1000.0, 900.0);
+
+        let (mut app, _ports) = strip_app(false, false, "ui-details-keeps-prompt");
+        let ctx = themed(&mut app, size, 1.0);
+        push_messages(&mut app, &[four_failures().remove(0)]);
+        app.open_prompt(crate::app::PromptKind::NewPlaylist, "typed");
+        settle(&mut app, &ctx, size, Vec::new(), 20);
+        let boxes = details_boxes(&mut app, &ctx, size);
+        assert_eq!(boxes.len(), 1);
+        click(&mut app, &ctx, size, boxes[0].center());
+        settle(&mut app, &ctx, size, Vec::new(), 5);
+        assert!(app.ui.modals.jobs_open, "Details opens Downloads");
+        assert!(app.ui.modals.prompt.is_some(), "the prompt stays open");
+
+        let typed = vec![key(egui::Key::Enter, true, false), Event::Text("X".into())];
+        settle(&mut app, &ctx, size, typed, 3);
+        settle(
+            &mut app,
+            &ctx,
+            size,
+            vec![key(egui::Key::Enter, false, false)],
+            1,
+        );
+        assert!(app.ui.modals.jobs_open, "Downloads stays open");
+        let prompt = app
+            .ui
+            .modals
+            .prompt
+            .as_ref()
+            .expect("the prompt stays open");
+        assert_eq!(
+            prompt.text, "typed",
+            "typing reached the prompt under Downloads"
+        );
+        assert_eq!(
+            app.playlists.len(),
+            1,
+            "Enter submitted the prompt under Downloads"
+        );
+
+        settle(
+            &mut app,
+            &ctx,
+            size,
+            vec![key(egui::Key::Escape, true, false)],
+            2,
+        );
+        settle(
+            &mut app,
+            &ctx,
+            size,
+            vec![key(egui::Key::Escape, false, false)],
+            1,
+        );
+        assert!(!app.ui.modals.jobs_open, "Escape closes Downloads");
+        assert!(
+            app.ui.modals.prompt.is_some(),
+            "the prompt stays under Details"
+        );
+        settle(
+            &mut app,
+            &ctx,
+            size,
+            vec![key(egui::Key::Escape, true, false)],
+            2,
+        );
+        settle(
+            &mut app,
+            &ctx,
+            size,
+            vec![key(egui::Key::Escape, false, false)],
+            1,
+        );
+        assert!(
+            app.ui.modals.prompt.is_none(),
+            "the next Escape closes the prompt"
+        );
+
+        let (mut app, ports) = strip_app(false, false, "ui-details-keeps-jump");
+        app.playlists[app.active].add(some_tracks(10));
+        let ctx = themed(&mut app, size, 1.0);
+        push_messages(&mut app, &[four_failures().remove(0)]);
+        app.open_jump();
+        settle(&mut app, &ctx, size, Vec::new(), 20);
+        sent(&ports);
+        let boxes = details_boxes(&mut app, &ctx, size);
+        assert_eq!(boxes.len(), 1);
+        click(&mut app, &ctx, size, boxes[0].center());
+        settle(&mut app, &ctx, size, Vec::new(), 5);
+        assert!(app.ui.modals.jobs_open, "Details opens Downloads");
+        assert!(app.ui.modals.jump.is_some(), "the jump dialog stays open");
+
+        settle(
+            &mut app,
+            &ctx,
+            size,
+            vec![key(egui::Key::ArrowDown, true, false)],
+            2,
+        );
+        settle(
+            &mut app,
+            &ctx,
+            size,
+            vec![key(egui::Key::ArrowDown, false, false)],
+            1,
+        );
+        settle(
+            &mut app,
+            &ctx,
+            size,
+            vec![key(egui::Key::Enter, true, false)],
+            2,
+        );
+        settle(
+            &mut app,
+            &ctx,
+            size,
+            vec![key(egui::Key::Enter, false, false)],
+            1,
+        );
+        let jump = app
+            .ui
+            .modals
+            .jump
+            .as_ref()
+            .expect("the jump dialog stays open");
+        assert_eq!(
+            jump.cursor, 0,
+            "Down reached the jump dialog under Downloads"
+        );
+        assert_eq!(
+            sent(&ports),
+            Vec::<String>::new(),
+            "Enter reached the player"
+        );
+    }
+
+    #[test]
     fn key_check_details_under_a_dialog_or_menu() {
         // Wider than any dialog, so the button is outside it.
         let size = vec2(1000.0, 900.0);
@@ -4908,10 +5249,13 @@ mod tests {
             let at = button(&mut app, &ctx).center();
             click(&mut app, &ctx, size, at);
             settle(&mut app, &ctx, size, Vec::new(), 5);
-            // Downloads stays open, and there is no row 0 to move to.
-            assert_eq!(app.ui.modals.jobs_open, downloads, "downloads {downloads}");
+            // Downloads stays open, and there is no row 0 to move to. About stays under it.
+            assert!(app.ui.modals.jobs_open, "downloads {downloads}");
             assert_eq!(app.ui.modals.jobs_row, None, "downloads {downloads}");
-            assert!(!app.ui.modals.about_open, "downloads {downloads}");
+            assert_eq!(
+                app.ui.modals.about_open, !downloads,
+                "downloads {downloads}"
+            );
             assert_eq!(sent(&ports), Vec::<String>::new(), "downloads {downloads}");
         }
 

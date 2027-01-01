@@ -1,7 +1,7 @@
 //! The frame every dialog uses: the modal with its width and title, the scrolled body of a
 //! given height, and the controls several dialogs share.
 
-use egui::{Id, Modal, ModalResponse, ScrollArea, Ui, Vec2};
+use egui::{Id, Modal, ModalResponse, Rect, ScrollArea, Sense, Ui, Vec2};
 
 use super::widgets;
 use crate::theme::Theme;
@@ -48,7 +48,42 @@ pub(super) fn scaled_modal<R>(
         scale_style(ui, k);
         ui.set_width((width * k).min(room(ui.ctx()).x));
         widgets::title(ui, title);
-        add(ui)
+        let out = add(ui);
+        for (i, rect) in messages(ui.ctx()).into_iter().enumerate() {
+            ui.interact(
+                rect,
+                Id::new((id, "message", i)),
+                Sense::CLICK | Sense::DRAG,
+            );
+        }
+        out
+    })
+}
+
+/// The id under which `set_messages` keeps the rects of the painted messages.
+const MESSAGES_ID: &str = "dialog-frame-messages";
+
+/// Keeps the rects of the messages painted above the dialogs, and asks for the frame that adds
+/// their click areas when the rects change.
+pub(super) fn set_messages(ctx: &egui::Context, frames: Vec<Rect>) {
+    let id = Id::new(MESSAGES_ID);
+    let changed = ctx.data_mut(|d| {
+        if d.get_temp::<Vec<Rect>>(id).as_deref() == Some(frames.as_slice()) {
+            return false;
+        }
+        d.insert_temp(id, frames);
+        true
+    });
+    if changed {
+        ctx.request_repaint();
+    }
+}
+
+/// The rects of the messages last painted by `toasts`.
+fn messages(ctx: &egui::Context) -> Vec<Rect> {
+    ctx.data(|d| {
+        d.get_temp::<Vec<Rect>>(Id::new(MESSAGES_ID))
+            .unwrap_or_default()
     })
 }
 
