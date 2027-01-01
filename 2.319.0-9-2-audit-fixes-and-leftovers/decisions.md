@@ -38,3 +38,11 @@ why: Music folders with films would fill the library
 evidence: guess: no folder was measured
 result: open
 
+## 2027-01-01T18:22:11Z — Bronnikov Aleksandr
+
+phase: outline
+decision: 353.1, search with composed letters, is left out of 0.9.2
+why: Needs a normalization crate that is not in Cargo.lock
+evidence: measured: no normalization crate in Cargo.lock
+result: open
+
