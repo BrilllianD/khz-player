@@ -14,3 +14,11 @@ why: Different songs can get the same name and id (/disc1/song.mp3, /disc2/song.
 evidence: measured: yt-dlp 2026.12.12 did not download /disc2/song.mp3 beside /song.mp3 and put its URL into the older file
 result: open
 
+## 2027-01-01T19:31:26Z — Bronnikov Aleksandr
+
+phase: -
+decision: Retry and a repeated link download the file again; no archive of delivered ids.
+why: Smallest reversible choice; converted audio is downloaded again today already. A per-retry --download-archive works but overrides the user's own archive.
+evidence: measured: --download-archive with 'generic <id>' lines skips delivered entries in yt-dlp 2026.12.12
+result: open
+
