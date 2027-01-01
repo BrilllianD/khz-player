@@ -209,6 +209,54 @@ fn footer_rows(k: f32, need: f32, room: f32) -> usize {
     if k > 1.0 && need > room { 2 } else { 1 }
 }
 
+/// What a click on one row is, once modifiers and the time of the last Ctrl or Shift
+/// click are taken into account.
+pub(super) enum RowClick {
+    Single(ClickMods),
+    Double,
+}
+
+/// Decides single or double click for one row. A click with Ctrl or Shift is a single
+/// click, and its time is kept so that a fast plain click after it is plain too; egui
+/// counts a double click by time and distance alone.
+pub(super) fn row_click(resp: &Response) -> Option<RowClick> {
+    if !resp.clicked() {
+        return None;
+    }
+    let (mods, time, released_modified) = resp.ctx.input(|i| {
+        let released_modified = i.events.iter().any(|e| {
+            matches!(
+                e,
+                egui::Event::PointerButton {
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers,
+                    ..
+                } if modifiers.ctrl || modifiers.shift
+            )
+        });
+        (i.modifiers, i.time, released_modified)
+    });
+    let modified = mods.ctrl || mods.shift || released_modified;
+    let id = egui::Id::new("row-modified-click");
+    if modified {
+        resp.ctx.data_mut(|d| d.insert_temp(id, time));
+    }
+    let delay = resp.ctx.options(|o| o.input_options.max_double_click_delay);
+    let recent = resp
+        .ctx
+        .data(|d| d.get_temp::<f64>(id))
+        .is_some_and(|t| time - t < delay);
+    if resp.double_clicked() && !modified && !recent {
+        Some(RowClick::Double)
+    } else {
+        Some(RowClick::Single(ClickMods {
+            ctrl: mods.ctrl,
+            shift: mods.shift,
+        }))
+    }
+}
+
 pub fn show(app: &mut App, ui: &mut Ui) {
     let theme = app.theme.clone();
     let full = ui.max_rect().shrink2(vec2(8.0, 4.0));
@@ -655,7 +703,7 @@ fn rows(app: &mut App, ui: &mut Ui) {
         return;
     }
     let num_w = m.num_width(n);
-    let mut clicked: Option<(usize, egui::Modifiers)> = None;
+    let mut clicked: Option<(usize, ClickMods)> = None;
     let mut play: Option<usize> = None;
     let mut remove_ctx = false;
     let mut queue_ctx = false;
@@ -778,15 +826,15 @@ fn rows(app: &mut App, ui: &mut Ui) {
                 drop_line = Some(if gap == i { rect.top() } else { rect.bottom() });
                 drop_gap = Some(gap);
             }
-            if resp.double_clicked() {
-                play = Some(i);
-            } else if resp.clicked() {
-                clicked = Some((i, ui.input(|inp| inp.modifiers)));
+            match row_click(&resp) {
+                Some(RowClick::Double) => play = Some(i),
+                Some(RowClick::Single(m)) => clicked = Some((i, m)),
+                None => {}
             }
             // Shift+F10 on this row acts as a right click on it.
             let secondary = resp.secondary_clicked() || keyed == Some(i);
             if secondary && !selected {
-                clicked = Some((i, egui::Modifiers::NONE));
+                clicked = Some((i, ClickMods::default()));
             }
             if secondary {
                 let target = MenuTarget {
@@ -976,13 +1024,7 @@ fn rows(app: &mut App, ui: &mut Ui) {
     }
 
     if let Some((i, m)) = clicked {
-        app.playlists[active].click(
-            i,
-            ClickMods {
-                ctrl: m.ctrl,
-                shift: m.shift,
-            },
-        );
+        app.playlists[active].click(i, m);
     }
     if let Some(i) = play {
         app.play_index(active, i);
@@ -2113,6 +2155,25 @@ mod tests {
             self.frame(vec![button(pos, false)]);
         }
 
+        /// A click at `y` with modifiers `m`, with no extra time before it, so two calls
+        /// in a row are a fast pair.
+        fn click_mods(&mut self, y: f32, m: egui::Modifiers) {
+            let pos = pos2(200.0, y);
+            let primary = egui::PointerButton::Primary;
+            self.frame(vec![
+                egui::Event::ModifiersChanged(m),
+                egui::Event::PointerMoved(pos),
+            ]);
+            self.frame(vec![
+                egui::Event::ModifiersChanged(m),
+                pointer(primary, pos, true, m),
+            ]);
+            self.frame(vec![
+                egui::Event::ModifiersChanged(m),
+                pointer(primary, pos, false, m),
+            ]);
+        }
+
         #[track_caller]
         fn click_selects(&mut self, y: f32, row: usize) {
             self.app.playlists[self.app.active].cursor = None;
@@ -2857,13 +2918,27 @@ mod tests {
         }
     }
 
-    fn button(pos: egui::Pos2, pressed: bool) -> egui::Event {
+    fn pointer(
+        button: egui::PointerButton,
+        pos: egui::Pos2,
+        pressed: bool,
+        modifiers: egui::Modifiers,
+    ) -> egui::Event {
         egui::Event::PointerButton {
             pos,
-            button: egui::PointerButton::Primary,
+            button,
             pressed,
-            modifiers: egui::Modifiers::NONE,
+            modifiers,
         }
+    }
+
+    fn button(pos: egui::Pos2, pressed: bool) -> egui::Event {
+        pointer(
+            egui::PointerButton::Primary,
+            pos,
+            pressed,
+            egui::Modifiers::NONE,
+        )
     }
 
     fn near(a: f32, b: f32) -> bool {
@@ -4270,6 +4345,38 @@ mod tests {
                     _ => false,
                 };
                 assert_eq!(two_rows, expected, "{at}");
+            }
+        }
+    }
+
+    #[test]
+    fn fast_modified_clicks_play_nothing() {
+        use egui::Modifiers;
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Default::default()
+        };
+        let shift = Modifiers {
+            shift: true,
+            ..Default::default()
+        };
+        let plain = Modifiers::default();
+        for (name, first, second) in [
+            ("ctrl pair", ctrl, ctrl),
+            ("shift pair", shift, shift),
+            ("plain then ctrl", plain, ctrl),
+            ("ctrl then plain", ctrl, plain),
+            ("plain then shift", plain, shift),
+            ("shift then plain", shift, plain),
+        ] {
+            let mut rig = Rig::new(5, 12.0, 1.0);
+            let (top, bottom) = rig.inside(2);
+            let y = (top + bottom) / 2.0;
+            rig.click_mods(y, first);
+            rig.click_mods(y, second);
+            assert_eq!(rig.app.playlists[0].current, None, "{name}");
+            if name == "ctrl pair" {
+                assert!(rig.app.playlists[0].selected.is_empty(), "{name}");
             }
         }
     }

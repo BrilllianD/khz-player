@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Two fast clicks with Ctrl or Shift on a library track no longer replace the playlist, and on
+  a playlist row they no longer start it.
+
 ## 0.9.1 — 2026-12-31
 
 - Seeking back in the last seconds of an M4A that is the last track works; playback stopped with

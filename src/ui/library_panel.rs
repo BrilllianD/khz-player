@@ -16,6 +16,7 @@ use crate::shortcuts::Action;
 use crate::theme::{RowState, Theme};
 use crate::ui::key_menu::{KeyMenu, entry};
 use crate::ui::library_select::{Key, Selection};
+use crate::ui::playlist_panel::{RowClick, row_click};
 use crate::ui::search;
 
 /// One node of the flattened view tree.
@@ -932,7 +933,6 @@ pub fn tree(
         let out = area.show_rows(ui, ROW_H, count, |ui, range| {
             let start = range.start;
             let visible: Vec<Line> = cache.lines(searching)[range].to_vec();
-            let mods = ui.input(|i| i.modifiers);
             for (offset, line) in visible.into_iter().enumerate() {
                 let pos = start + offset;
                 let (_, rect) = ui.allocate_space(vec2(ui.available_width(), ROW_H));
@@ -965,16 +965,15 @@ pub fn tree(
                 let y = rect.center().y;
                 // A double click contains a click; handle it first so the
                 // click it would record cannot undo the selection restore.
-                if resp.double_clicked() {
-                    double = Some((pos, line.row));
-                } else if resp.clicked() {
-                    click = Some((
-                        pos,
-                        ClickMods {
-                            ctrl: mods.ctrl,
-                            shift: mods.shift,
-                        },
-                    ));
+                match row_click(&resp) {
+                    Some(RowClick::Double) => double = Some((pos, line.row)),
+                    Some(RowClick::Single(m)) => {
+                        if matches!(line.row, Row::Group(_)) && !m.ctrl && !m.shift {
+                            toggle = Some(line.row);
+                        }
+                        click = Some((pos, m));
+                    }
+                    None => {}
                 }
                 // Shift+F10 on this line acts as a right click on it.
                 let secondary = resp.secondary_clicked() || keyed == Some(pos);
@@ -1008,9 +1007,6 @@ pub fn tree(
                             header_font.clone(),
                             name(color),
                         );
-                        if resp.clicked() && !resp.double_clicked() && !mods.ctrl && !mods.shift {
-                            toggle = Some(line.row);
-                        }
                         key_menu.show(&resp, rect, keyed == Some(pos), |ui, ids| {
                             if close_on_new_search(ui, cache) {
                                 return;
@@ -2599,6 +2595,99 @@ mod tests {
     }
 
     #[test]
+    fn fast_modified_clicks_are_two_clicks() {
+        use egui::{Event, Modifiers, PointerButton};
+
+        let lib = vec![
+            track("a", "A1", 1, "one"),
+            track("b", "B1", 1, "two"),
+            track("c", "C1", 1, "three"),
+        ];
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Default::default()
+        };
+        let shift = Modifiers {
+            shift: true,
+            ..Default::default()
+        };
+        let plain = Modifiers::default();
+        let selected = |rig: &mut TreeRig| -> Vec<usize> {
+            let keys = rig.cache.line_keys(false);
+            keys.iter()
+                .enumerate()
+                .filter(|(_, k)| rig.cache.sel.contains(k))
+                .map(|(i, _)| i)
+                .collect()
+        };
+
+        for (name, first, second, want) in [
+            ("ctrl pair", ctrl, ctrl, vec![0]),
+            ("shift pair", shift, shift, vec![0, 1]),
+            ("plain then ctrl", plain, ctrl, vec![]),
+            ("ctrl then plain", ctrl, plain, vec![1]),
+        ] {
+            let mut rig = TreeRig::new(LibraryView::TrackList, lib.clone());
+            assert_eq!(rig.click_mods("a - one", plain), None, "{name}: plain");
+            rig.time += 1.0;
+            assert_eq!(
+                rig.click_mods("b - two", first),
+                None,
+                "{name}: first of the pair"
+            );
+            assert_eq!(
+                rig.click_mods("b - two", second),
+                None,
+                "{name}: second of the pair"
+            );
+            assert_eq!(selected(&mut rig), want, "{name}");
+        }
+
+        // Ctrl and then plain in one frame: the last modifiers are plain, the release
+        // carries Ctrl.
+        let mut rig = TreeRig::new(LibraryView::TrackList, lib.clone());
+        assert_eq!(rig.click_mods("a - one", plain), None);
+        rig.time += 1.0;
+        let at = pos2(40.0, rig.line("b - two").1.center().y);
+        let press = |pressed, modifiers| Event::PointerButton {
+            pos: at,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers,
+        };
+        rig.frame(vec![
+            Event::PointerMoved(at),
+            Event::ModifiersChanged(ctrl),
+            press(true, ctrl),
+            press(false, ctrl),
+            Event::ModifiersChanged(plain),
+            press(true, plain),
+            press(false, plain),
+        ]);
+        assert_eq!(rig.act, None, "ctrl then plain in one frame");
+
+        // Ctrl click, a second, then a plain double click on the next track.
+        let mut rig = TreeRig::new(LibraryView::TrackList, lib.clone());
+        assert_eq!(rig.click_mods("a - one", ctrl), None);
+        rig.time += 1.0;
+        assert_eq!(rig.click_mods("b - two", plain), None);
+        assert_eq!(
+            rig.click_mods("b - two", plain),
+            Some(Act::Replace(vec![1]))
+        );
+
+        // A Ctrl pair on a group of the artist view: it opens or closes nothing and
+        // leaves the selection as it was.
+        let mut rig = TreeRig::new(LibraryView::ArtistAlbum, lib.clone());
+        let open = rig.cache.open.clone();
+        assert_eq!(selected(&mut rig), Vec::<usize>::new());
+        assert_eq!(rig.click_mods("a  (1)", ctrl), None);
+        assert_eq!(rig.click_mods("a  (1)", ctrl), None);
+        assert_eq!(rig.cache.open, open, "the group opened or closed");
+        assert!(selected(&mut rig).is_empty(), "the selection changed");
+    }
+
+    #[test]
     fn keys_move_select_and_add() {
         let lib = vec![
             track("beta", "B1", 2, "Two"),
@@ -2725,6 +2814,8 @@ mod tests {
         generation: u64,
         time: f64,
         shapes: Vec<egui::epaint::ClippedShape>,
+        /// The action of the last frame's tree.
+        act: Option<Act>,
     }
 
     impl TreeRig {
@@ -2741,6 +2832,7 @@ mod tests {
                 generation: 0,
                 time: 0.0,
                 shapes: Vec::new(),
+                act: None,
             };
             rig.replace(lib);
             rig
@@ -2771,16 +2863,37 @@ mod tests {
                 events,
                 ..Default::default()
             };
+            let mut act = None;
             let out = self.ctx.run_ui(input, |ui| {
                 egui::CentralPanel::default()
                     .frame(egui::Frame::NONE)
                     .show(ui, |ui| {
                         let (cache, menu) = (&mut self.cache, &mut KeyMenu::default());
-                        tree(ui, cache, &self.lib, false, &self.theme, menu, false);
+                        act = tree(ui, cache, &self.lib, false, &self.theme, menu, false);
                     });
             });
+            self.act = act;
             self.shapes = out.shapes.clone();
             out.drop_without_applying_deltas();
+        }
+
+        /// A click on the line showing `text` with modifiers `m`, with no extra time
+        /// before it, so two calls in a row are a fast pair.
+        fn click_mods(&mut self, text: &str, m: egui::Modifiers) -> Option<Act> {
+            let at = pos2(40.0, self.line(text).1.center().y);
+            let button = |pressed| egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: m,
+            };
+            self.frame(vec![
+                egui::Event::ModifiersChanged(m),
+                egui::Event::PointerMoved(at),
+            ]);
+            self.frame(vec![egui::Event::ModifiersChanged(m), button(true)]);
+            self.frame(vec![egui::Event::ModifiersChanged(m), button(false)]);
+            self.act.take()
         }
 
         fn settle(&mut self) {
