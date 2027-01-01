@@ -106,11 +106,9 @@ impl App {
             shuffle,
             self.sleep,
         );
-        let sleep = self.sleep;
         if let Some(i) = next {
             self.play_index(self.playing_list, i);
         }
-        self.sleep = sleep;
         // A start the player makes itself: the same file goes on with its session.
         self.listening.continues = next.is_some();
     }

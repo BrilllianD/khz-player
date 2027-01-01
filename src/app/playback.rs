@@ -4,8 +4,8 @@ use crate::config::ReplayGainMode;
 use crate::playlist::Repeat;
 
 /// Next row after the current track ended on its own, honouring stop-after-current.
-/// None once the sleep timer's pause was seen: an auto-advance `Load` with `play`
-/// queued behind it would read as the user resuming.
+/// None while the sleep timer is pausing: an auto-advance `Load` with `play` queued
+/// behind the sleep Pause would read as the user resuming.
 pub(super) fn advance_after_end(
     stop_after: &mut bool,
     pl: &mut Playlist,
@@ -13,14 +13,7 @@ pub(super) fn advance_after_end(
     shuffle: bool,
     sleep: Sleep,
 ) -> Option<usize> {
-    if matches!(
-        sleep,
-        Sleep::Pausing {
-            paused_seen: true,
-            ..
-        }
-    ) || std::mem::take(stop_after)
-    {
+    if matches!(sleep, Sleep::Pausing { .. }) || std::mem::take(stop_after) {
         None
     } else {
         pl.next(repeat, shuffle, true)
@@ -744,10 +737,10 @@ mod tests {
             Some(2)
         );
 
-        // The sleep timer's pause was seen: no auto-advance, stop-after kept.
+        // The sleep timer is pausing: no auto-advance, stop-after kept.
         let pausing = Sleep::Pausing {
             since: Instant::now(),
-            paused_seen: true,
+            paused_seen: false,
         };
         let mut stop = true;
         let mut p = pl3(0);
@@ -757,18 +750,6 @@ mod tests {
         );
         assert!(stop);
         assert_eq!(p.current, Some(0));
-
-        // The pause was missed: the next row opens and the timer pauses it again.
-        let missed = Sleep::Pausing {
-            since: Instant::now(),
-            paused_seen: false,
-        };
-        let mut stop = false;
-        let mut p = pl3(0);
-        assert_eq!(
-            advance_after_end(&mut stop, &mut p, Repeat::Off, false, missed),
-            Some(1)
-        );
     }
 
     #[test]
@@ -1177,23 +1158,13 @@ mod tests {
         let commands = sent_but_prefetch(&ports);
         assert!(matches!(&commands[..], [Command::Pause]), "{commands:?}");
 
-        // c. A track that ends after a missed Pause is the same: the player moves on
-        // by itself, the gain stays 0.0 and the timer pauses the next file.
+        // c. A track that ends before the pause is seen: the next one does not start.
         let (mut app, ports) = preamble();
         start(&mut app, 1);
         let _ = sent_but_prefetch(&ports);
         app.on_track_end();
         let commands = sent_but_prefetch(&ports);
-        assert!(
-            matches!(&commands[..], [Command::Load { path, play: true, .. }]
-                if path == &PathBuf::from("/m/2.mp3")),
-            "{commands:?}"
-        );
-        assert_eq!(app.sleep_gain, 0.0);
-        assert_eq!(ports.shared.sleep_gain.load(), 0.0);
-        app.handle_sleep(t0 + Duration::from_millis(12_500));
-        let commands = sent_but_prefetch(&ports);
-        assert!(matches!(&commands[..], [Command::Pause]), "{commands:?}");
+        assert!(commands.is_empty(), "{commands:?}");
     }
 
     #[test]
