@@ -10,3 +10,7 @@ Seen in slice 6 of 0.9.2: audio::engine::tests::baseline::a_chained_ogg failed o
 
 0.9.2 slice 13
 
+## 2027-01-02T07:22:13Z — claude
+
+The callback half is done in 654037f: one helper, compared with the real callback. The time limits of the download and watcher tests are left (slice 14).
+
