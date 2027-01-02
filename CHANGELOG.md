@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- A deleted equalizer preset no longer stays shown when a built-in preset has its name; the
+  equalizer says "Presets" and no preset is active.
+- Equalizer presets without a name or with a repeated one are left out when the list is loaded,
+  named in a message, and the original file is copied to `.broken`.
+- "Reset" in the equalizer sets the zero curve without the name "Flat" when a user preset named
+  "Flat" holds another curve.
 - File info opens at once for a file on a slow or dead disk, and "Edit" waits for the file without
   stopping the window.
 - A click beside a text prompt no longer closes it and loses what was typed; Escape and "Cancel"

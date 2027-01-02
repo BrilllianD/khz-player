@@ -78,11 +78,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                     app.open_prompt(PromptKind::SavePreset, app.cfg.eq.preset.clone());
                 }
                 if ui.button("Reset").clicked() {
-                    app.apply_preset(&Preset {
-                        name: "Flat".into(),
-                        preamp: 0.0,
-                        bands: [0.0; BANDS],
-                    });
+                    app.reset_eq();
                 }
                 let mut chosen: Option<Preset> = None;
                 let label = if app.cfg.eq.preset.is_empty() {
@@ -288,6 +284,32 @@ mod tests {
         texts: Vec<(String, Rect)>,
         rails: Vec<Rect>,
         rects: Vec<Rect>,
+        looks: Vec<(String, TextLook)>,
+    }
+
+    /// How a label is painted: a disabled button is faded.
+    type TextLook = (egui::Color32, Option<egui::Color32>, f32);
+
+    fn text_looks(out: &egui::FullOutput) -> Vec<(String, TextLook)> {
+        fn collect(shape: &egui::Shape, clip: Rect, out: &mut Vec<(String, TextLook)>) {
+            match shape {
+                egui::Shape::Text(t) => {
+                    if clip.intersects(t.visual_bounding_rect()) {
+                        out.push((
+                            t.galley.text().to_owned(),
+                            (t.fallback_color, t.override_text_color, t.opacity_factor),
+                        ));
+                    }
+                }
+                egui::Shape::Vec(v) => v.iter().for_each(|s| collect(s, clip, out)),
+                _ => {}
+            }
+        }
+        let mut found = Vec::new();
+        for c in &out.shapes {
+            collect(&c.shape, c.clip_rect, &mut found);
+        }
+        found
     }
 
     impl Painted {
@@ -296,6 +318,14 @@ mod tests {
                 .iter()
                 .find(|(t, _)| t == text)
                 .unwrap_or_else(|| panic!("{text:?} is not painted: {:?}", self.texts))
+                .1
+        }
+
+        fn look(&self, text: &str) -> TextLook {
+            self.looks
+                .iter()
+                .find(|(t, _)| t == text)
+                .unwrap_or_else(|| panic!("{text:?} is not painted"))
                 .1
         }
     }
@@ -352,11 +382,13 @@ mod tests {
                     _ => None,
                 })
                 .collect();
+            let looks = text_looks(&out);
             out.drop_without_applying_deltas();
             Painted {
                 texts,
                 rails,
                 rects,
+                looks,
             }
         }
 
@@ -559,5 +591,80 @@ mod tests {
         assert_eq!(l.clone().map(|(t, _)| t), ["+12", "0", "-12"]);
         assert_eq!(l.map(|(_, d)| d), [12.0, 0.0, -12.0]);
         assert_eq!(scale_labels(7.5)[0].0, "+7.5");
+    }
+
+    #[test]
+    fn a_deleted_preset_is_no_longer_painted() {
+        let mut panel = Panel::new(560.0);
+        panel.app.user_presets.push(Preset {
+            name: "Rock".into(),
+            preamp: 1.0,
+            bands: [1.0; BANDS],
+        });
+        panel.app.update_cfg(|c| c.eq.preset = "Rock".into());
+        let painted = panel.frame(Vec::new());
+        assert_eq!(
+            painted.look("Delete"),
+            painted.look("Save…"),
+            "Delete is on for a user preset"
+        );
+        assert!(painted.text("Rock").top() < 28.0);
+        let at = painted.text("Delete").center();
+        panel.click(at);
+        let painted = panel.frame(Vec::new());
+        assert!(
+            painted
+                .texts
+                .iter()
+                .any(|(t, r)| t == "Presets" && r.top() < 28.0),
+            "{:?}",
+            painted.texts
+        );
+        assert!(
+            !painted.texts.iter().any(|(t, _)| t == "Rock"),
+            "{:?}",
+            painted.texts
+        );
+        assert_ne!(
+            painted.look("Delete"),
+            painted.look("Save…"),
+            "Delete is still on with no preset"
+        );
+
+        // Sliders moved after choosing a preset: the name is empty and Delete is off.
+        panel.app.user_presets.push(Preset {
+            name: "Mine".into(),
+            preamp: 1.0,
+            bands: [1.0; BANDS],
+        });
+        panel.app.update_cfg(|c| c.eq.preset = "Mine".into());
+        let painted = panel.frame(Vec::new());
+        assert_eq!(
+            painted.look("Delete"),
+            painted.look("Save…"),
+            "Delete is on for the chosen preset"
+        );
+        assert!(painted.text("Mine").top() < 28.0);
+        panel.app.set_eq_curve(1.0, [1.0; BANDS]);
+        let painted = panel.frame(Vec::new());
+        assert_eq!(panel.app.cfg.eq.preset, "");
+        assert!(
+            painted
+                .texts
+                .iter()
+                .any(|(t, r)| t == "Presets" && r.top() < 28.0),
+            "{:?}",
+            painted.texts
+        );
+        assert!(
+            !painted.texts.iter().any(|(t, _)| t == "Mine"),
+            "{:?}",
+            painted.texts
+        );
+        assert_ne!(
+            painted.look("Delete"),
+            painted.look("Save…"),
+            "Delete is still on after a slider move"
+        );
     }
 }

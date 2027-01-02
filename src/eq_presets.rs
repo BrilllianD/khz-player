@@ -115,6 +115,15 @@ pub fn parse_user(text: &str) -> anyhow::Result<(Vec<Preset>, Vec<String>)> {
     for (i, entry) in entries.iter().enumerate() {
         match entry.clone().try_into::<Preset>() {
             Ok(mut p) => {
+                p.name = p.name.trim().to_string();
+                if p.name.is_empty() {
+                    bad.push(format!("preset #{}", i + 1));
+                    continue;
+                }
+                if kept.iter().any(|k: &Preset| k.name == p.name) {
+                    bad.push(format!("{} (preset #{})", p.name, i + 1));
+                    continue;
+                }
                 p.preamp = in_range(p.preamp, -MAX_DB, MAX_DB, 0.0);
                 p.bands = p.bands.map(|b| in_range(b, -MAX_DB, MAX_DB, 0.0));
                 kept.push(p);
@@ -123,6 +132,8 @@ pub fn parse_user(text: &str) -> anyhow::Result<(Vec<Preset>, Vec<String>)> {
                 let name = entry
                     .get("name")
                     .and_then(toml::Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
                     .map_or_else(|| format!("preset #{}", i + 1), str::to_string);
                 bad.push(name);
             }
@@ -263,6 +274,45 @@ mod tests {
         names.sort();
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(names, ["eq_presets.toml", "eq_presets.toml.broken"]);
+    }
+
+    #[test]
+    fn names_are_unique_and_not_blank() {
+        let text = "[[preset]]\nname = \"\"\npreamp = 1\nbands = [0,0,0,0,0,0,0,0,0,0]\n\n\
+                    [[preset]]\nname = \"  \"\npreamp = 2\nbands = [0,0,0,0,0,0,0,0,0,0]\n\n\
+                    [[preset]]\nname = \"Rock\"\npreamp = 3\nbands = [0,0,0,0,0,0,0,0,0,0]\n\n\
+                    [[preset]]\nname = \" Rock \"\npreamp = 4\nbands = [0,0,0,0,0,0,0,0,0,0]\n\n\
+                    [[preset]]\nname = \"rock\"\npreamp = 5\nbands = [0,0,0,0,0,0,0,0,0,0]\n";
+        let (expected, bad) = parse_user(text).unwrap();
+        assert_eq!(
+            expected.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(),
+            ["Rock", "rock"]
+        );
+        assert_eq!(expected[0].preamp, 3.0);
+        assert_eq!(expected[1].preamp, 5.0);
+        assert_eq!(bad, ["preset #1", "preset #2", "Rock (preset #4)"]);
+
+        let (kept, bad) = parse_user("[[preset]]\nname = \"  \"\nbands = [0,0,0]\n").unwrap();
+        assert!(kept.is_empty());
+        assert_eq!(bad, ["preset #1"]);
+
+        let dir = crate::config::test_dir("presets-unique");
+        let path = dir.join("eq_presets.toml");
+        std::fs::write(&path, text).unwrap();
+        let (presets, err) = load_user_from(&path);
+        assert_eq!(presets, expected);
+        let err = err.expect("error");
+        for want in ["preset #1", "preset #2", "Rock (preset #4)"] {
+            assert!(err.contains(want), "{err}");
+        }
+        assert_eq!(
+            std::fs::read_to_string(dir.join("eq_presets.toml.broken")).unwrap(),
+            text
+        );
+        let (reloaded, err) = load_user_from(&path);
+        assert_eq!(reloaded, presets);
+        assert_eq!(err, None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
