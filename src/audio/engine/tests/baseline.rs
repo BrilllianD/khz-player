@@ -962,3 +962,86 @@ fn a_seek_back_over_a_link() {
         with_late_answers(case_chained_seek_back, &dir);
     }
 }
+
+/// The key check of the gain: with an unchanged gain a track is its input times that gain,
+/// at 1.0 the input itself, and a join has no frame too many or too few. Both files pass
+/// unchanged otherwise, so every sample is compared bit for bit.
+#[test]
+fn gain_and_joins_are_exact() {
+    use crate::audio::{RG_OFF, RG_TRACK};
+
+    /// Frames a changed gain takes to arrive: 10 ms.
+    const RAMP: usize = RATE as usize / 100;
+    /// Frames heard before the mode changes.
+    const CHANGE: usize = 20_000;
+
+    let dir = crate::config::test_dir("engine-baseline-gain");
+    let [a, b] = tracks(&dir, (RATE, RATE));
+    let want = [input(1, A), input(2, B)].concat();
+    // Mode at the start, mode from `CHANGE` on, gains of the two tracks in dB.
+    let rows = [
+        (RG_OFF, RG_OFF, [-6.0, -3.0]),
+        (RG_TRACK, RG_TRACK, [0.0, 0.0]),
+        (RG_TRACK, RG_TRACK, [0.0, -6.0]),
+        (RG_TRACK, RG_TRACK, [-6.0, 0.0]),
+        (RG_TRACK, RG_TRACK, [-6.0, -6.0]),
+        (RG_TRACK, RG_OFF, [-6.0, -3.0]),
+        (RG_OFF, RG_TRACK, [-6.0, -3.0]),
+    ];
+    for step in [1, 777, 2000] {
+        for (start, later, db) in rows {
+            let case = format!("modes {start} then {later}, {db:?} dB, {step} a callback");
+            let (mut e, events, mut ring) = test_engine();
+            // Every answer is waited for, so no callback finds the ring empty by chance.
+            e.call_wait = Duration::from_secs(10);
+            e.shared.rg_mode.store(start, Ordering::Relaxed);
+            e.load(a.clone(), true, gain_db(db[0]), 1);
+            callback(&e.shared, &mut ring, 0);
+            prefetch_now_gain(&mut e, b.clone(), gain_db(db[1]));
+            let mut heard = Vec::new();
+            // Frames made when the mode changed.
+            let mut changed = None;
+            let mut idle = 0;
+            loop {
+                e.fill();
+                e.check_progress();
+                if events
+                    .try_iter()
+                    .any(|ev| matches!(ev, Event::TrackEnded { .. }))
+                {
+                    break;
+                }
+                let got = callback(&e.shared, &mut ring, step);
+                idle = if got.is_empty() { idle + 1 } else { 0 };
+                assert!(idle < 3, "{case}: nothing to hear");
+                heard.extend(got);
+                if changed.is_none() && heard.len() / 2 >= CHANGE {
+                    changed = Some(e.pushed_total as usize + (e.buf.len() - e.buf_pos) / 2);
+                    e.shared.rg_mode.store(later, Ordering::Relaxed);
+                }
+            }
+            let changed = changed.expect("the track ended before the change");
+            assert!(changed + RAMP <= A, "{case}: the ramp reaches the join");
+            assert_eq!(heard.len() / 2, A + B, "{case}: frames");
+            for (i, (got, &input)) in heard.iter().zip(&want).enumerate() {
+                let frame = i / 2;
+                if start != later && (changed..changed + RAMP).contains(&frame) {
+                    continue;
+                }
+                let mode = if frame < changed { start } else { later };
+                let db: f32 = db[usize::from(frame >= A)];
+                let sample = if mode == RG_OFF {
+                    input
+                } else {
+                    input * 10f32.powf(db / 20.0)
+                };
+                assert!(
+                    got.to_bits() == sample.to_bits(),
+                    "{case}: frame {frame} channel {}: {got} instead of {sample}",
+                    i % 2
+                );
+            }
+        }
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
