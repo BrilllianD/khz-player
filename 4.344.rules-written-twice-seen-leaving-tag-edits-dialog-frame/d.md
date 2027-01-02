@@ -14,3 +14,7 @@ Dialog frame done (25cc429, 6e0c176): src/ui/dialog_frame.rs holds the layout of
 
 Tag edit rule done in dc29ebb: TagText::edit in src/library/tag_write.rs is used by File info and by the edit of several files. The dialog frame was done in slice 5. Left: "seen leaving" in scanner and watcher (slice 12).
 
+## 2027-01-02T06:36:04Z — claude
+
+All three parts are in 0.9.2: one rule for tag edits and one dialog frame (slice 5), one rule for what left the library (2091d3a), with a key check (9264c1b). A drive mounted inside a library folder: 364.
+
