@@ -83,6 +83,8 @@
 - An M4A file that plays only a part of a long recording starts at once, and the next track follows
   without a wait.
 - A damaged place in a file is silent and no longer shifts the position behind it.
+- Left and Right in the video window move exactly 5 s, where they jumped to the nearest
+  keyframe.
 
 ## 0.9.1 — 2026-12-31
 

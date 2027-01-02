@@ -1195,7 +1195,9 @@ mod routing_tests {
 
     #[test]
     fn video_window_keys_act_through_the_player() {
+        use crate::config::LibraryView;
         use crate::library::ReplayGain;
+        use crate::playlist::Move;
         use crate::video::MpvCall;
 
         let (mut app, ports) = App::for_test(Config::default(), None);
@@ -1259,14 +1261,48 @@ mod routing_tests {
             "{calls:?}"
         );
 
+        for ms in [-5000, 5000] {
+            assert_eq!(press(&mut app, Action::SeekRel(ms)), [MpvCall::SeekRel(ms)]);
+        }
+
+        // Paused, with the tree focused on a closed group, which Right would open: still a seek.
+        app.cfg.library_view = LibraryView::ArtistAlbum;
+        app.library = vec![Track {
+            path: "/m/a.mp3".into(),
+            artist: Some("A".into()),
+            ..Default::default()
+        }];
+        app.library_gen += 1;
+        app.ui.library_focus = true;
+        let ctx = app.ctx.clone();
+        app.route_key(&ctx, Action::Cursor(Move::First, false));
+        app.set_state(PlayerState::Paused);
+        ports.video.take_calls();
+        for ms in [-5000, 5000] {
+            assert_eq!(
+                press(&mut app, Action::SeekRel(ms)),
+                [MpvCall::SeekRel(ms)],
+                "paused, tree focused"
+            );
+        }
+        assert_eq!(app.state, PlayerState::Paused);
+
         let (speed, volume) = (app.cfg.speed, app.cfg.volume);
         let cur = app.video_cur.take();
-        for a in [Action::SpeedDelta(1), Action::VolumeDelta(0.02)] {
+        for a in [
+            Action::SpeedDelta(1),
+            Action::VolumeDelta(0.02),
+            Action::SeekRel(5000),
+        ] {
             assert_eq!(press(&mut app, a), [], "no loaded video");
         }
         app.video_cur = cur;
         app.backend = Backend::Engine;
-        for a in [Action::SpeedDelta(1), Action::VolumeDelta(0.02)] {
+        for a in [
+            Action::SpeedDelta(1),
+            Action::VolumeDelta(0.02),
+            Action::SeekRel(5000),
+        ] {
             assert_eq!(press(&mut app, a), [], "audio backend");
         }
         assert_eq!((app.cfg.speed, app.cfg.volume), (speed, volume));

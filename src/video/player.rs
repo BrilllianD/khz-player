@@ -16,6 +16,7 @@ use super::events::{
     mpv_sleep_volume,
 };
 use super::{Closer, MpvPort, hypr};
+use crate::shortcuts::Action;
 
 const WAIT_SECS: f64 = 0.5;
 
@@ -105,6 +106,10 @@ impl VideoPlayer {
         // mpv would change speed, volume and mute itself; these keys go to the app instead.
         for &(key, action) in WINDOW_KEYS {
             let command = match action {
+                // A seek through the client API draws no bar, so the binding shows it.
+                Some(Action::SeekRel(_)) => {
+                    format!("repeatable script-message {KEY_MSG} \"{key}\"; osd-bar show-progress")
+                }
                 Some(_) => format!("repeatable script-message {KEY_MSG} \"{key}\""),
                 None => "ignore".to_string(),
             };
@@ -549,7 +554,6 @@ fn error_text(e: &libmpv2::Error) -> String {
 mod tests {
     use super::*;
     use crate::audio::decoder::fixtures::ffmpeg_fixture;
-    use crate::shortcuts::Action;
     use crate::video::MpvPort;
     use std::ffi::{c_char, c_int, c_void};
     use std::time::Instant;
@@ -915,6 +919,31 @@ mod tests {
             });
         }
         press(&vp, "keyup", "]");
+    }
+
+    #[test]
+    fn arrows_seek_through_the_app() {
+        let vp = player();
+        let mut seen = Vec::new();
+        for (key, ms) in [("LEFT", -5000), ("RIGHT", 5000)] {
+            let seek = Action::SeekRel(ms);
+            press(&vp, "keydown", key);
+            for i in 1..=3 {
+                wait_for(&vp, &mut seen, &format!("{key} {i}"), |e| {
+                    (e == &VideoEvent::Key(seek)).then_some(())
+                });
+            }
+            press(&vp, "keyup", key);
+            // Messages arrive in order: a repeat of `key` still queued comes before that of `]`.
+            press(&vp, "keypress", "]");
+            wait_for_key(&vp, &mut seen, key, Action::SpeedDelta(1));
+            seen.clear();
+            // The shifted arrow stays mpv's own.
+            press(&vp, "keypress", &format!("Shift+{key}"));
+            press(&vp, "keypress", "]");
+            wait_for_key(&vp, &mut seen, key, Action::SpeedDelta(1));
+            assert!(keys(&seen).is_empty(), "Shift+{key}: {seen:?}");
+        }
     }
 
     /// The text of `field` in one object of mpv's JSON.

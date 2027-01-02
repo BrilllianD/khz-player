@@ -216,8 +216,9 @@ end)
 
 In the video window `]` `[` and Backspace change the speed, and `0` `*`, the wheel up and the
 volume-up key raise the volume, `9` `/`, the wheel down and the volume-down key lower it, with the
-same steps as in the player; the video shows the new value. `{`, `}`, `m` and the mute key do
-nothing there. `Shift+Backspace` there undoes the last seek, as in mpv.
+same steps as in the player; the video shows the new value. `←` and `→` there move 5 s back or
+forward, as in the player. `{`, `}`, `m` and the mute key do nothing there. `Shift+Backspace`
+there undoes the last seek, as in mpv.
 
 Clicking the playlist gives it keyboard focus (its border turns the accent
 color); clicking the library gives the tree focus the same way (its border turns

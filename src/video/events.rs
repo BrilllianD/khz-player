@@ -18,7 +18,8 @@ pub(crate) const KEY_MSG: &str = "khz-key";
 const VOLUME_UP: Option<Action> = Some(Action::VolumeDelta(0.02));
 const VOLUME_DOWN: Option<Action> = Some(Action::VolumeDelta(-0.02));
 
-/// Every mpv default key that changes speed, volume or mute; `None`: the key does nothing.
+/// Every mpv default key that changes speed, volume or mute, and the two that move 5 s; `None`: the
+/// key does nothing.
 pub(crate) const WINDOW_KEYS: &[(&str, Option<Action>)] = &[
     ("]", Some(Action::SpeedDelta(1))),
     ("[", Some(Action::SpeedDelta(-1))),
@@ -37,6 +38,8 @@ pub(crate) const WINDOW_KEYS: &[(&str, Option<Action>)] = &[
     ("}", None),
     ("m", None),
     ("MUTE", None),
+    ("LEFT", Some(Action::SeekRel(-5000))),
+    ("RIGHT", Some(Action::SeekRel(5000))),
 ];
 
 /// The action of a window key; `None` for an unknown name too.
@@ -515,6 +518,8 @@ mod tests {
             ("}", None),
             ("m", None),
             ("MUTE", None),
+            ("LEFT", Some(Action::SeekRel(-5000))),
+            ("RIGHT", Some(Action::SeekRel(5000))),
         ];
         assert_eq!(WINDOW_KEYS.len(), keys.len());
         let mut m = Mapper::new();
