@@ -5,7 +5,9 @@ use std::path::{Path, PathBuf};
 use rusqlite::Connection;
 use walkdir::WalkDir;
 
+use super::formats::{self, Container};
 use super::{Track, db, tags};
+use crate::audio::decoder::Decoder;
 use crate::job::{self, Job, Terminal};
 use crate::m3u;
 
@@ -25,10 +27,14 @@ pub fn is_playlist_file(p: &Path) -> bool {
         .is_some_and(|e| e.eq_ignore_ascii_case("m3u") || e.eq_ignore_ascii_case("m3u8"))
 }
 
-/// A file the player can open: an audio extension, else a probed video stream. The probe is
-/// blocking I/O and runs only for other extensions.
+/// A file the player can open when it is named itself: a scanned extension, else a probed video
+/// stream, else Matroska sound that this build decodes. The probes are blocking I/O and run only
+/// for other extensions.
 fn is_media(p: &Path) -> bool {
-    tags::is_audio(p) || tags::has_video(p)
+    tags::is_audio(p)
+        || tags::has_video(p)
+        || (formats::of(p).is_some_and(|f| f.container == Container::Matroska)
+            && Decoder::open(p).is_ok())
 }
 
 /// Track metadata from the library, else read from the file.
@@ -520,6 +526,94 @@ mod tests {
         assert_eq!(track_paths(&ev), vec![path.clone()]);
         assert!(problems(&ev).is_empty());
         std::fs::remove_file(path).unwrap();
+    }
+
+    /// One second of sound in `codec` at `path`, with a picture track too when `picture` is set.
+    fn make_media(path: &Path, codec: &str, picture: bool) -> bool {
+        use crate::audio::decoder::fixtures::ffmpeg_fixture;
+        let mut args = vec![
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=48000:duration=1",
+        ];
+        if picture {
+            args.extend([
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=size=160x120:rate=25:duration=1",
+                "-c:v",
+                "mpeg4",
+            ]);
+        }
+        args.extend(["-c:a", codec]);
+        ffmpeg_fixture(&args, path.to_str().unwrap()).is_some()
+    }
+
+    #[test]
+    fn sound_only_mkv_is_added_when_picked() {
+        let d = test_dir("adder-mkv-picked");
+        for (name, codec) in [
+            ("opus.mkv", "libopus"),
+            ("aac.mkv", "aac"),
+            ("CAPS.MKV", "aac"),
+        ] {
+            let path = d.join(name);
+            if !make_media(&path, codec, false) {
+                return;
+            }
+            let ev = run(std::slice::from_ref(&path));
+            assert_eq!(track_paths(&ev), vec![path], "{name}");
+            assert!(problems(&ev).is_empty(), "{name}");
+        }
+    }
+
+    #[test]
+    fn mkv_without_sound_this_build_decodes_is_a_problem() {
+        let d = test_dir("adder-mkv-refused");
+        let text = d.join("text.mkv");
+        std::fs::write(&text, "x").unwrap();
+        let ac3 = d.join("ac3.mkv");
+        if !make_media(&ac3, "ac3", false) {
+            return;
+        }
+        for path in [text, ac3] {
+            let ev = run(std::slice::from_ref(&path));
+            assert_eq!(track_paths(&ev), Vec::<PathBuf>::new());
+            assert_eq!(
+                problems(&ev),
+                vec![&format!("Not audio or video: {}", path.display())]
+            );
+        }
+    }
+
+    #[test]
+    fn a_folder_adds_its_mka_and_no_mkv() {
+        let d = test_dir("adder-mkv-folder");
+        if !(make_media(&d.join("sound.mka"), "libopus", false)
+            && make_media(&d.join("sound.mkv"), "libopus", false)
+            && make_media(&d.join("film.mkv"), "libopus", true))
+        {
+            return;
+        }
+        let ev = run(std::slice::from_ref(&d));
+        assert_eq!(track_paths(&ev), vec![d.join("sound.mka")]);
+        assert!(problems(&ev).is_empty());
+    }
+
+    #[test]
+    fn m3u_adds_a_sound_only_mkv() {
+        let d = test_dir("adder-mkv-m3u");
+        let path = d.join("sound.mkv");
+        if !make_media(&path, "libopus", false) {
+            return;
+        }
+        let list = d.join("l.m3u");
+        std::fs::write(&list, format!("{}\n", path.display())).unwrap();
+        let ev = run(&[list]);
+        assert_eq!(track_paths(&ev), vec![path]);
+        assert!(problems(&ev).is_empty());
     }
 
     #[test]

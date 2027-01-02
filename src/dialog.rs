@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use crossbeam_channel::Receiver;
 
-use crate::library::tags::AUDIO_EXTENSIONS;
+use crate::library::formats::FORMATS;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Purpose {
@@ -21,9 +21,10 @@ pub struct Picked {
 
 /// Extensions offered by the "Audio and playlists" filter.
 pub fn extensions() -> Vec<&'static str> {
-    AUDIO_EXTENSIONS
+    FORMATS
         .iter()
-        .copied()
+        .filter(|f| f.scanned)
+        .map(|f| f.ext)
         .chain(["m3u", "m3u8"])
         .collect()
 }

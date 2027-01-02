@@ -14,20 +14,12 @@ use symphonia::core::formats::{FormatOptions, FormatReader, Track as SymTrack};
 use symphonia::core::io::MediaSourceStream;
 use symphonia::core::meta::MetadataOptions;
 
+use super::formats::{self, Container};
 use super::{Meta, ReplayGain, Track};
 
-/// Extensions the scanner picks up. Every one must decode with the symphonia
-/// features enabled in `Cargo.toml` (Opus through the libopus adapter);
-/// WavPack, APE and Musepack do not.
-pub const AUDIO_EXTENSIONS: &[&str] = &[
-    "mp3", "mp2", "mp1", "flac", "ogg", "oga", "m4a", "mp4", "aac", "wav", "aif", "aiff", "aifc",
-    "opus", "webm",
-];
-
+/// A file that folders, the library scan and its watcher pick up.
 pub fn is_audio(path: &Path) -> bool {
-    path.extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| AUDIO_EXTENSIONS.iter().any(|a| a.eq_ignore_ascii_case(e)))
+    formats::of(path).is_some_and(|f| f.scanned)
 }
 
 /// `(mtime, size)`; `None` when the file cannot be stat'ed.
@@ -191,6 +183,7 @@ pub(super) fn read_as(file: &Path, name: &Path) -> Track {
         size,
         ..Default::default()
     };
+    let container = formats::of(name).map(|f| f.container);
     let probe = Probe::open(file).map(|p| {
         let p = p.options(parse_opts());
         match FileType::from_path(name) {
@@ -202,18 +195,17 @@ pub(super) fn read_as(file: &Path, name: &Path) -> Track {
         Ok(f) => f,
         Err(e) => {
             tracing::debug!("tags {}: {e}", file.display());
-            // lofty cannot parse Matroska; the container still gives the length and the title.
-            let matroska = name.extension().and_then(|e| e.to_str()).is_some_and(|e| {
-                ["mkv", "webm", "mka"]
-                    .iter()
-                    .any(|m| e.eq_ignore_ascii_case(m))
-            });
-            if matroska {
-                t.duration_ms = matroska_ms(file, name);
-                t.title = clean(
-                    super::matroska::title(file).map(std::borrow::Cow::Owned),
-                    false,
-                );
+            // What lofty cannot read.
+            match container {
+                // The container still gives the length and the title.
+                Some(Container::Matroska) => {
+                    t.duration_ms = matroska_ms(file, name);
+                    t.title = clean(
+                        super::matroska::title(file).map(std::borrow::Cow::Owned),
+                        false,
+                    );
+                }
+                Some(Container::Lofty | Container::Ogg) | None => {}
             }
             return t;
         }
@@ -225,12 +217,7 @@ pub(super) fn read_as(file: &Path, name: &Path) -> Track {
     }
     // lofty divides the last link's granule by the first link's rate, so for a chained Ogg
     // the result is neither link's length: sum the links instead.
-    let is_ogg = name.extension().and_then(|e| e.to_str()).is_some_and(|e| {
-        ["ogg", "oga", "opus"]
-            .iter()
-            .any(|o| e.eq_ignore_ascii_case(o))
-    });
-    if is_ogg {
+    if container == Some(Container::Ogg) {
         let len = crate::audio::decoder::scan_chain_path(file)
             .map(|links| crate::audio::decoder::chain_duration(&links))
             .or_else(|| crate::audio::decoder::ogg_length(open_format(file, name)?.as_ref()));
@@ -368,10 +355,11 @@ fn matroska_ms(file: &Path, name: &Path) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::{
-        AUDIO_EXTENSIONS, CODEC_ID_MJPEG, CodecParameters, SymTrack, apply_tag, decode_cp1251,
-        fix_cp1251, is_audio, is_lost, is_real_video, parse_rg, pick_replay_gain, url_from_tag,
+        CODEC_ID_MJPEG, CodecParameters, SymTrack, apply_tag, decode_cp1251, fix_cp1251, is_audio,
+        is_lost, is_real_video, parse_rg, pick_replay_gain, url_from_tag,
     };
     use super::{read, read_as};
+    use crate::library::formats::FORMATS;
     use crate::library::{Meta, ReplayGain, Track};
     use lofty::prelude::*;
     use lofty::tag::{Tag, TagType};
@@ -513,10 +501,10 @@ mod tests {
         // Containers and codecs covered by the enabled symphonia features.
         const DECODABLE: &[&str] = &[
             "mp3", "mp2", "mp1", "flac", "ogg", "oga", "m4a", "mp4", "aac", "wav", "aif", "aiff",
-            "aifc", "opus", "webm",
+            "aifc", "opus", "webm", "mka",
         ];
-        for ext in AUDIO_EXTENSIONS {
-            assert!(DECODABLE.contains(ext), "{ext} listed but not decodable");
+        for ext in FORMATS.iter().filter(|f| f.scanned).map(|f| f.ext) {
+            assert!(DECODABLE.contains(&ext), "{ext} listed but not decodable");
         }
         for ext in ["wv", "ape", "mpc", "txt"] {
             assert!(!is_audio(Path::new(&format!("a.{ext}"))), "{ext}");

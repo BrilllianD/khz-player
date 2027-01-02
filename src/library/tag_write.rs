@@ -28,7 +28,7 @@ use lofty::probe::Probe;
 use lofty::tag::items::Timestamp;
 use lofty::tag::{Tag, TagType};
 
-use super::{Track, tags};
+use super::{Track, formats, tags};
 
 /// Why a file was left as it was. Each message is one sentence that fits after the file name.
 #[derive(Debug)]
@@ -685,8 +685,9 @@ pub fn write(path: &Path, edit: &TagEdit) -> Result<Written, TagWriteError> {
     })
 }
 
-/// Extensions whose tags are written.
-const WRITTEN: &[&str] = &[
+/// Extensions whose tags are written, as the tests loop over them; `formats` decides.
+#[cfg(test)]
+pub(crate) const WRITTEN: &[&str] = &[
     "mp3", "mp2", "mp1", "aac", "wav", "aif", "aiff", "aifc", "flac", "ogg", "opus", "m4a", "mp4",
 ];
 
@@ -697,15 +698,12 @@ pub fn supported(path: &Path) -> Result<(), TagWriteError> {
     file_type(&real).map(drop)
 }
 
-/// The type of a file that may be written: what its extension says, if its content agrees.
+/// The type of a file that may be written: what its content is, if its extension allows that.
 fn file_type(real: &Path) -> Result<FileType, TagWriteError> {
-    let written = real
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| WRITTEN.iter().any(|w| w.eq_ignore_ascii_case(e)));
-    let kind = FileType::from_path(real)
-        .filter(|_| written)
-        .ok_or(TagWriteError::Unsupported)?;
+    let written = formats::of(real).map_or(&[][..], |f| f.written);
+    if written.is_empty() {
+        return Err(TagWriteError::Unsupported);
+    }
     // Not `Probe::open`: it takes the extension's word for content that has no known start.
     let start = File::open(real).map_err(failed(Step::Open))?;
     let content = Probe::new(io::BufReader::new(start))
@@ -713,10 +711,9 @@ fn file_type(real: &Path) -> Result<FileType, TagWriteError> {
         .guess_file_type()
         .map_err(failed(Step::Open))?
         .file_type();
-    if content != Some(kind) || tags::has_video(real) {
-        return Err(TagWriteError::Unsupported);
-    }
-    Ok(kind)
+    content
+        .filter(|kind| written.contains(kind) && !tags::has_video(real))
+        .ok_or(TagWriteError::Unsupported)
 }
 
 /// `file_type` of a file that is no chained Ogg.
