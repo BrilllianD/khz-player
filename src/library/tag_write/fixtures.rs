@@ -202,6 +202,24 @@ pub fn ogg_pages(bytes: &[u8]) -> Vec<(usize, usize)> {
     pages
 }
 
+pub fn base64(data: &[u8]) -> String {
+    const ABC: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for part in data.chunks(3) {
+        let mut three = [0; 3];
+        three[..part.len()].copy_from_slice(part);
+        let n = u32::from_be_bytes([0, three[0], three[1], three[2]]);
+        for i in 0..4 {
+            out.push(if i <= part.len() {
+                char::from(ABC[(n >> (18 - 6 * i)) as usize & 63])
+            } else {
+                '='
+            });
+        }
+    }
+    out
+}
+
 /// A FLAC picture block.
 pub fn flac_picture(kind: u32, mime: &str, description: &str, side: u32, data: &[u8]) -> Vec<u8> {
     let mut out = kind.to_be_bytes().to_vec();

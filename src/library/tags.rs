@@ -1,5 +1,7 @@
 //! Reads tags and audio properties with lofty.
 
+use std::fs::File;
+use std::io::{BufReader, Read};
 use std::path::Path;
 
 use lofty::config::{ParseOptions, ParsingMode};
@@ -164,6 +166,37 @@ pub(super) fn parse_opts() -> ParseOptions {
         .max_junk_bytes(64 * 1024)
 }
 
+/// lofty's probe of `file` for a file whose content will be `name`'s, typed by the extension of
+/// `name`. Ogg holds several codecs under one extension, so there the content is asked too.
+pub(super) fn probe_as(
+    file: &Path,
+    name: &Path,
+    opts: ParseOptions,
+) -> Result<Probe<BufReader<File>>, lofty::error::FileParseError> {
+    let probe = Probe::open(file)?.options(opts);
+    let ogg = formats::of(name).is_some_and(|f| f.container == Container::Ogg);
+    let kind = ogg
+        .then(|| known_start(file))
+        .flatten()
+        .or_else(|| FileType::from_path(name));
+    Ok(match kind {
+        Some(kind) => probe.set_file_type(kind),
+        None => probe,
+    })
+}
+
+/// The type the first bytes of `file` name. Not `Probe::guess_file_type`: for a start it does not
+/// know, as FLAC in Ogg, it searches on for an MPEG or AAC frame and finds one in the sound.
+fn known_start(file: &Path) -> Option<FileType> {
+    let mut start = Vec::new();
+    File::open(file)
+        .ok()?
+        .take(36)
+        .read_to_end(&mut start)
+        .ok()?;
+    FileType::from_buffer(&start)
+}
+
 /// Reads metadata; on failure returns a track with only path and file stamp,
 /// so the title falls back to the file stem.
 pub fn read(path: &Path) -> Track {
@@ -184,14 +217,7 @@ pub(super) fn read_as(file: &Path, name: &Path) -> Track {
         ..Default::default()
     };
     let container = formats::of(name).map(|f| f.container);
-    let probe = Probe::open(file).map(|p| {
-        let p = p.options(parse_opts());
-        match FileType::from_path(name) {
-            Some(kind) => p.set_file_type(kind),
-            None => p,
-        }
-    });
-    let tagged = match probe.and_then(Probe::read) {
+    let tagged = match probe_as(file, name, parse_opts()).and_then(Probe::read) {
         Ok(f) => f,
         Err(e) => {
             tracing::debug!("tags {}: {e}", file.display());
@@ -205,7 +231,9 @@ pub(super) fn read_as(file: &Path, name: &Path) -> Track {
                         false,
                     );
                 }
-                Some(Container::Lofty | Container::Ogg) | None => {}
+                // FLAC: the granules still give the length.
+                Some(Container::Ogg) => t.duration_ms = ogg_ms(file, name),
+                Some(Container::Lofty) | None => {}
             }
             return t;
         }
@@ -217,13 +245,10 @@ pub(super) fn read_as(file: &Path, name: &Path) -> Track {
     }
     // lofty divides the last link's granule by the first link's rate, so for a chained Ogg
     // the result is neither link's length: sum the links instead.
-    if container == Some(Container::Ogg) {
-        let len = crate::audio::decoder::scan_chain_path(file)
-            .map(|links| crate::audio::decoder::chain_duration(&links))
-            .or_else(|| crate::audio::decoder::ogg_length(open_format(file, name)?.as_ref()));
-        if let Some(len) = len {
-            t.duration_ms = Some(u64::try_from(len.as_millis()).unwrap_or(u64::MAX));
-        }
+    if container == Some(Container::Ogg)
+        && let Some(ms) = ogg_ms(file, name)
+    {
+        t.duration_ms = Some(ms);
     }
     // lofty's bitrate of an mp4 counts the picture too: ask for the audio track's own.
     let audio = (tagged.file_type() == FileType::Mp4)
@@ -242,6 +267,14 @@ pub(super) fn read_as(file: &Path, name: &Path) -> Track {
         t.replay_gain = pick_replay_gain(tagged.primary_tag(), tagged.tags());
     }
     t
+}
+
+/// The length of an Ogg file in ms: the sum of the links of a chain, else its granule range.
+fn ogg_ms(file: &Path, name: &Path) -> Option<u64> {
+    let len = crate::audio::decoder::scan_chain_path(file)
+        .map(|links| crate::audio::decoder::chain_duration(&links))
+        .or_else(|| crate::audio::decoder::ogg_length(open_format(file, name)?.as_ref()))?;
+    Some(u64::try_from(len.as_millis()).unwrap_or(u64::MAX))
 }
 
 /// ReplayGain of the primary tag if it has any, else of the first other tag that does.
@@ -277,7 +310,7 @@ fn url_from_tag(tag: &Tag) -> Option<String> {
 /// Page URL a downloader (yt-dlp) wrote into the tags, if any. `.webm` has none (lofty
 /// cannot read Matroska tags).
 pub fn source_url(path: &Path) -> Option<String> {
-    let tagged = match Probe::open(path).and_then(|p| p.options(parse_opts()).read()) {
+    let tagged = match probe_as(path, path, parse_opts()).and_then(Probe::read) {
         Ok(f) => f,
         Err(e) => {
             tracing::debug!("source_url {}: {e}", path.display());
@@ -358,7 +391,7 @@ mod tests {
         CODEC_ID_MJPEG, CodecParameters, SymTrack, apply_tag, decode_cp1251, fix_cp1251, is_audio,
         is_lost, is_real_video, parse_rg, pick_replay_gain, url_from_tag,
     };
-    use super::{read, read_as};
+    use super::{FileType, read, read_as};
     use crate::library::formats::FORMATS;
     use crate::library::{Meta, ReplayGain, Track};
     use lofty::prelude::*;
@@ -979,6 +1012,72 @@ mod tests {
         let _ = std::fs::remove_file(&p);
         assert_eq!(got, None);
         assert_eq!(super::source_url(Path::new("/nonexistent/x.mp3")), None);
+    }
+
+    /// `sine` of one second under `name`, with `more` arguments of ffmpeg.
+    fn ogg(name: &str, more: &[&str]) -> Option<std::path::PathBuf> {
+        let mut args = vec!["-f", "lavfi", "-i", "sine=duration=1"];
+        args.extend(more);
+        crate::audio::decoder::fixtures::ffmpeg_fixture(&args, name)
+    }
+
+    #[test]
+    fn vorbis_and_opus_in_oga_and_opus_named_ogg_are_read() {
+        for (name, codec) in [
+            ("read-vorbis.oga", "libvorbis"),
+            ("read-opus.oga", "libopus"),
+            ("read-opus.ogg", "libopus"),
+        ] {
+            let tagged = ["-metadata", "title=Khz", "-metadata", "artist=Oga"];
+            let Some(p) = ogg(name, &[&["-c:a", codec][..], &tagged].concat()) else {
+                return;
+            };
+            let t = read(&p);
+            assert_eq!(t.title.as_deref(), Some("Khz"), "{name}");
+            assert_eq!(t.artist.as_deref(), Some("Oga"), "{name}");
+            let ms = t.duration_ms.unwrap_or_else(|| panic!("{name}: no length"));
+            assert!((950..=1050).contains(&ms), "{name}: {ms}");
+            // A copy under a name without a type: the name given decides that content is asked.
+            let copy = p.with_extension("tmp");
+            std::fs::copy(&p, &copy).unwrap();
+            let got = read_as(&copy, &p);
+            assert_eq!(got.title.as_deref(), Some("Khz"), "{name} copy");
+            assert_eq!(got.duration_ms, t.duration_ms, "{name} copy");
+        }
+    }
+
+    #[test]
+    fn source_url_of_an_oga() {
+        const URL: &str = "https://example.com/watch?v=oga";
+        let comment = format!("comment={URL}");
+        for (name, codec) in [("url-vorbis.oga", "libvorbis"), ("url-opus.oga", "libopus")] {
+            let Some(p) = ogg(name, &["-c:a", codec, "-metadata", &comment]) else {
+                return;
+            };
+            assert_eq!(super::source_url(&p).as_deref(), Some(URL), "{name}");
+        }
+    }
+
+    /// lofty reads no FLAC in Ogg: the granules give the length.
+    #[test]
+    fn flac_in_oga_has_a_length() {
+        let more = ["-c:a", "flac", "-metadata", "title=Not read"];
+        for name in ["len-flac.oga", "len-flac.ogg"] {
+            let Some(p) = ogg(name, &[&more[..], &["-f", "ogg"]].concat()) else {
+                return;
+            };
+            let t = read(&p);
+            let ms = t.duration_ms.unwrap_or_else(|| panic!("{name}: no length"));
+            assert!((950..=1050).contains(&ms), "{name}: {ms}");
+            assert_eq!(t.title, None, "{name}");
+            let kind = super::probe_as(&p, &p, super::parse_opts())
+                .unwrap()
+                .file_type();
+            assert!(
+                !matches!(kind, Some(FileType::Aac | FileType::Mpeg)),
+                "{name} is taken for {kind:?}"
+            );
+        }
     }
 
     #[test]

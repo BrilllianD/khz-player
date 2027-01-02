@@ -83,7 +83,7 @@ pub const FORMATS: &[Format] = &[
         "oga",
         Container::Ogg,
         true,
-        &[],
+        &[FileType::Vorbis, FileType::Opus],
         &[
             "audio/ogg",
             "audio/x-vorbis+ogg",
@@ -193,8 +193,11 @@ mod tests {
             .filter(|f| !f.written.is_empty())
             .map(|f| f.ext)
             .collect();
-        let expected = crate::library::tag_write::WRITTEN;
-        assert_eq!(written, expected.iter().copied().collect());
+        let expected = BTreeSet::from([
+            "mp3", "mp2", "mp1", "aac", "wav", "aif", "aiff", "aifc", "flac", "ogg", "oga", "opus",
+            "m4a", "mp4",
+        ]);
+        assert_eq!(written, expected);
     }
 
     #[test]

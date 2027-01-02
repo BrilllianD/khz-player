@@ -33,29 +33,34 @@ const STEPS: [Step; 9] = [
     Step::SyncFolder,
 ];
 
+/// What the loops over the written formats go through: pairs of content and extension. Each
+/// written extension holds its own content, `oga` holds Vorbis or Opus.
+pub(super) fn written() -> Vec<(&'static str, &'static str)> {
+    let own = [
+        "mp3", "mp2", "mp1", "aac", "wav", "aif", "aiff", "aifc", "flac", "ogg", "opus", "m4a",
+        "mp4",
+    ];
+    let oga = [("ogg", "oga"), ("opus", "oga")];
+    own.into_iter().map(|ext| (ext, ext)).chain(oga).collect()
+}
+
+/// What the file holds: the type of its name, else Opus or Vorbis by the start of the first page.
+pub(super) fn kind_of(path: &Path) -> FileType {
+    FileType::from_path(path).unwrap_or_else(|| {
+        let bytes = fs::read(path).unwrap();
+        if bytes.get(28..36) == Some(b"OpusHead") {
+            FileType::Opus
+        } else {
+            FileType::Vorbis
+        }
+    })
+}
+
 fn title(value: &str) -> TagEdit {
     TagEdit {
         title: Change::Set(value.into()),
         ..Default::default()
     }
-}
-
-fn base64(data: &[u8]) -> String {
-    const ABC: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::new();
-    for part in data.chunks(3) {
-        let mut three = [0; 3];
-        three[..part.len()].copy_from_slice(part);
-        let n = u32::from_be_bytes([0, three[0], three[1], three[2]]);
-        for i in 0..4 {
-            out.push(if i <= part.len() {
-                char::from(ABC[(n >> (18 - 6 * i)) as usize & 63])
-            } else {
-                '='
-            });
-        }
-    }
-    out
 }
 
 /// A second artist and an item of its own for an Ogg file, which ffmpeg cannot write.
@@ -218,7 +223,9 @@ fn packets(path: &Path) -> Vec<(u32, String, Vec<u8>)> {
 
 /// The pictures of all tags, and the fields of all tags but those `edit` changes.
 fn pictures_and_fields(path: &Path, edit: &TagEdit) -> (Vec<Vec<u8>>, Vec<String>) {
-    let file = lofty::read_from_path(path).unwrap_or_else(|e| panic!("{path:?}: {e}"));
+    let file = lofty::probe::Probe::open(path)
+        .and_then(|p| p.guess_file_type()?.read())
+        .unwrap_or_else(|e| panic!("{path:?}: {e}"));
     let edited: Vec<ItemKey> = Field::ALL
         .into_iter()
         .filter(|&f| edit.changes(f))
@@ -245,7 +252,7 @@ fn pictures_and_fields(path: &Path, edit: &TagEdit) -> (Vec<Vec<u8>>, Vec<String
 /// The items of the tag that is edited, as the raw list shows them: each starts with its key and
 /// a space. They are sorted by key and status; entries that share both stay as the file has them.
 pub(crate) fn raw_items(path: &Path) -> Vec<String> {
-    let kind = FileType::from_path(path).unwrap();
+    let kind = kind_of(path);
     let mut file = fs::File::open(path).unwrap();
     let listing = raw::list(&mut file, kind).unwrap_or_else(|e| panic!("{path:?}: {e}"));
     let mut items = listing.items;
@@ -320,12 +327,12 @@ pub(crate) fn alone(dir: &Path, case: &str, ext: &str, bytes: &[u8]) -> PathBuf 
 fn an_error_at_any_step_keeps_every_format_whole() {
     let dir = test_dir("tag-lose-error");
     let edit = title("New");
-    for &ext in WRITTEN {
-        let Some(before) = rich("lose-error", ext) else {
+    for (content, ext) in written() {
+        let Some(before) = rich("lose-error", content) else {
             return;
         };
         for step in STEPS {
-            let path = alone(&dir, &format!("{ext}-{step:?}"), ext, &before);
+            let path = alone(&dir, &format!("{content}-{ext}-{step:?}"), ext, &before);
             FAIL_AT.set(Some(step));
             let result = write(&path, &edit);
             FAIL_AT.set(None);
@@ -417,8 +424,8 @@ fn on_a_full_disk(mount: &Path) {
     assert_ne!(fs::metadata(mount).unwrap().dev(), parent, "not mounted");
 
     let long = title(&"long ".repeat(20_000));
-    for &ext in WRITTEN {
-        let Some(before) = rich("lose-full", ext) else {
+    for (content, ext) in written() {
+        let Some(before) = rich("lose-full", content) else {
             return;
         };
         for growth in [false, true] {
@@ -467,13 +474,13 @@ fn a_kill_at_any_step_leaves_a_whole_file() {
         panic!("not killed: {:?}", result.map(|w| w.track.title));
     }
     let dir = test_dir("tag-lose-kill");
-    for &ext in WRITTEN {
-        let Some(before) = rich("lose-kill", ext) else {
+    for (content, ext) in written() {
+        let Some(before) = rich("lose-kill", content) else {
             return;
         };
         for step in STEPS {
-            let what = format!("{ext} {step:?}");
-            let path = alone(&dir, &format!("{ext}-{step:?}"), ext, &before);
+            let what = format!("{content} {ext} {step:?}");
+            let path = alone(&dir, &format!("{content}-{ext}-{step:?}"), ext, &before);
             let folder = path.parent().unwrap();
             let child = Command::new(std::env::current_exe().unwrap())
                 .args(this_test("a_kill_at_any_step_leaves_a_whole_file"))
@@ -525,6 +532,14 @@ fn long_sound(test: &str, ext: &str, more: &[&str]) -> Option<Vec<u8>> {
     Some(fs::read(path).unwrap())
 }
 
+/// The Ogg cases of the damaged pages: pairs of content and extension.
+const OGG: [(&str, &str); 4] = [
+    ("ogg", "ogg"),
+    ("opus", "opus"),
+    ("ogg", "oga"),
+    ("opus", "oga"),
+];
+
 /// Where the pages of an Ogg file start.
 fn pages(bytes: &[u8]) -> Vec<usize> {
     let mut pages = Vec::new();
@@ -547,12 +562,12 @@ fn a_damaged_file_is_refused() {
     // No padding holds it, so the whole file is written anew.
     let edit = title(&"x".repeat(4096));
     let mut cases: Vec<(String, &str, Vec<u8>, Vec<u8>)> = Vec::new();
-    for ext in ["ogg", "opus"] {
-        let more: &[&str] = match ext {
+    for (content, ext) in OGG {
+        let more: &[&str] = match content {
             "opus" => &["-c:a", "libopus"],
             _ => &[],
         };
-        let Some(whole) = long_sound("lose-damage", ext, more) else {
+        let Some(whole) = long_sound("lose-damage", content, more) else {
             return;
         };
         let at = pages(&whole);
@@ -560,7 +575,8 @@ fn a_damaged_file_is_refused() {
         for (name, page) in [("middle", at[at.len() / 2]), ("last", at[at.len() - 1])] {
             let mut damaged = whole.clone();
             damaged[page..page + 4].copy_from_slice(b"XXXX");
-            cases.push((format!("{ext} {name} page"), ext, whole.clone(), damaged));
+            let case = format!("{content} {ext} {name} page");
+            cases.push((case, ext, whole.clone(), damaged));
         }
         // A damaged page after the one that ends the stream: the sound reads to its end without
         // it, so only the bytes and the chain of pages show that a rewrite would drop it.
@@ -568,7 +584,7 @@ fn a_damaged_file_is_refused() {
         after[..4].copy_from_slice(b"XXXX");
         let damaged = [&whole[..], &after].concat();
         cases.push((
-            format!("{ext} page after the end"),
+            format!("{content} {ext} page after the end"),
             ext,
             whole.clone(),
             damaged,
@@ -632,28 +648,29 @@ fn assert_same_page(before: &[u8], after: &[u8], from_end: usize, but: Range<usi
 fn a_page_with_a_wrong_checksum_does_not_become_sound() {
     let dir = test_dir("tag-lose-checksum");
     let edit = title(&"x".repeat(4096));
-    for ext in ["ogg", "opus"] {
-        let more: &[&str] = match ext {
+    for (content, ext) in OGG {
+        let more: &[&str] = match content {
             "opus" => &["-c:a", "libopus"],
             _ => &[],
         };
-        let Some(whole) = long_sound("lose-checksum", ext, more) else {
+        let Some(whole) = long_sound("lose-checksum", content, more) else {
             return;
         };
         let all = ogg_pages(&whole);
         assert!(all.len() > 4, "{ext}: {} pages", all.len());
         for (name, index) in [("middle", all.len() / 2), ("last", all.len() - 1)] {
-            let (what, from_end) = (format!("{ext} {name}"), all.len() - 1 - index);
+            let what = format!("{content} {ext} {name}");
+            let from_end = all.len() - 1 - index;
             // The sound page comes through a write whole. A new number (bytes 18 to 21)
             // rightly gives it a new checksum (22 to 25).
-            let path = alone(&dir, &format!("{ext}-{name}-sound"), ext, &whole);
+            let path = alone(&dir, &format!("{content}-{ext}-{name}-sound"), ext, &whole);
             write(&path, &edit).unwrap_or_else(|e| panic!("{what}: {e}"));
             assert_same_page(&whole, &fs::read(&path).unwrap(), from_end, 18..26, &what);
 
             let (at, length) = all[index];
             let mut damaged = whole.clone();
             damaged[at + length - 1] ^= 0x01;
-            let path = alone(&dir, &format!("{ext}-{name}"), ext, &damaged);
+            let path = alone(&dir, &format!("{content}-{ext}-{name}"), ext, &damaged);
             let result = write(&path, &edit);
             let now = fs::read(&path).unwrap();
             match result {
@@ -727,12 +744,12 @@ fn ffmpeg_hash(file: &Path) -> Option<String> {
 fn other_tools_agree() {
     let dir = test_dir("tag-lose-tools");
     let new = "A title for other tools";
-    for &ext in WRITTEN {
-        let Some(before) = rich("lose-tools", ext) else {
+    for (content, ext) in written() {
+        let Some(before) = rich("lose-tools", content) else {
             return;
         };
-        let original = alone(&dir, &format!("{ext}-original"), ext, &before);
-        let path = alone(&dir, ext, ext, &before);
+        let original = alone(&dir, &format!("{content}-{ext}-original"), ext, &before);
+        let path = alone(&dir, &format!("{content}-{ext}"), ext, &before);
         write(&path, &title(new)).unwrap_or_else(|e| panic!("{ext}: {e}"));
         let (Some(was), Some(is)) = (ffmpeg_hash(&original), ffmpeg_hash(&path)) else {
             return;

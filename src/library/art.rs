@@ -10,6 +10,8 @@ use lofty::prelude::*;
 use lofty::probe::Probe;
 use lofty::tag::Tag;
 
+use super::tags::probe_as;
+
 static SWEPT: std::sync::Once = std::sync::Once::new();
 
 /// Cover of `track`: embedded front cover, else the first embedded JPEG/PNG (written once to
@@ -53,7 +55,7 @@ fn embedded(track: &Path) -> Option<Vec<u8>> {
         .read_cover_art(true)
         .read_properties(false)
         .max_junk_bytes(64 * 1024);
-    let tagged = match Probe::open(track).and_then(|p| p.options(opts).read()) {
+    let tagged = match probe_as(track, track, opts).and_then(Probe::read) {
         Ok(t) => t,
         Err(e) => {
             tracing::debug!("cover probe {}: {e}", track.display());
@@ -218,6 +220,26 @@ mod tests {
         assert_eq!(image_ext(PNG), Some("png"));
         assert_eq!(image_ext(JPG), Some("jpg"));
         assert_eq!(image_ext(b"GIF89a"), None);
+    }
+
+    /// lofty gives no picture for the one-pixel `PNG` of the writer's tests, so ffmpeg makes one.
+    #[test]
+    fn the_cover_of_an_oga_is_found() {
+        use crate::audio::decoder::fixtures::ffmpeg_fixture;
+        use crate::library::tag_write::fixtures::{base64, flac_picture};
+        let frame = ["-f", "lavfi", "-i", "testsrc=size=64x64", "-frames:v", "1"];
+        let Some(png) = ffmpeg_fixture(&frame, "art-oga.png") else {
+            return;
+        };
+        let png = std::fs::read(png).unwrap();
+        let block = base64(&flac_picture(3, "image/png", "front", 64, &png));
+        let comment = format!("METADATA_BLOCK_PICTURE={block}");
+        for (name, codec) in [("art-vorbis.oga", "libvorbis"), ("art-opus.oga", "libopus")] {
+            let args = ["-f", "lavfi", "-i", "sine=duration=0.2", "-c:a", codec];
+            let track = ffmpeg_fixture(&[&args[..], &["-metadata", &comment]].concat(), name)
+                .expect("ffmpeg made the picture");
+            assert_eq!(super::embedded(&track).as_ref(), Some(&png), "{name}");
+        }
     }
 
     #[test]

@@ -685,12 +685,6 @@ pub fn write(path: &Path, edit: &TagEdit) -> Result<Written, TagWriteError> {
     })
 }
 
-/// Extensions whose tags are written, as the tests loop over them; `formats` decides.
-#[cfg(test)]
-pub(crate) const WRITTEN: &[&str] = &[
-    "mp3", "mp2", "mp1", "aac", "wav", "aif", "aiff", "aifc", "flac", "ogg", "opus", "m4a", "mp4",
-];
-
 /// Whether the tags of the file at `path` can be written, as far as its start tells. A chained
 /// Ogg file passes: finding one reads the whole file, which `write` does.
 pub fn supported(path: &Path) -> Result<(), TagWriteError> {
@@ -711,9 +705,32 @@ fn file_type(real: &Path) -> Result<FileType, TagWriteError> {
         .guess_file_type()
         .map_err(failed(Step::Open))?
         .file_type();
-    content
+    let kind = content
         .filter(|kind| written.contains(kind) && !tags::has_video(real))
-        .ok_or(TagWriteError::Unsupported)
+        .ok_or(TagWriteError::Unsupported)?;
+    if matches!(kind, FileType::Mpeg | FileType::Aac) && !plays_as(real, kind)? {
+        return Err(TagWriteError::Unsupported);
+    }
+    Ok(kind)
+}
+
+/// Whether the decoder's reader takes the file for `kind` (MPEG or AAC) too. lofty takes any such
+/// frame near the start for the file, as in a Matroska file with an MP3 attached, and the tag
+/// would go in front of the other container.
+fn plays_as(real: &Path, kind: FileType) -> Result<bool, TagWriteError> {
+    let mut start = Vec::new();
+    File::open(real)
+        .and_then(|f| f.take(4).read_to_end(&mut start))
+        .map_err(failed(Step::Open))?;
+    // The reader takes an MPEG program stream for MP2.
+    if start == [0, 0, 1, 0xBA] {
+        return Ok(false);
+    }
+    let names: &[&str] = match kind {
+        FileType::Aac => &["aac"],
+        _ => &["mp1", "mp2", "mp3"],
+    };
+    Ok(tags::open_format(real, real).is_some_and(|r| names.contains(&r.format_info().short_name)))
 }
 
 /// `file_type` of a file that is no chained Ogg.
@@ -1415,7 +1432,7 @@ fn same_track(real: &Path, copy: &Path, edit: &TagEdit) -> Result<(), TagWriteEr
 }
 
 #[cfg(test)]
-mod fixtures;
+pub(super) mod fixtures;
 #[cfg(test)]
 mod format_tests;
 #[cfg(test)]

@@ -5,10 +5,11 @@ use std::path::PathBuf;
 
 use super::fixtures::*;
 use super::raw::{Item, Listing};
+use super::tests::{kind_of, written};
 use super::*;
 
 fn list(path: &Path) -> Listing {
-    let kind = FileType::from_path(path).expect("a known extension");
+    let kind = kind_of(path);
     raw::list(&mut File::open(path).unwrap(), kind).unwrap_or_else(|e| panic!("{path:?}: {e}"))
 }
 
@@ -51,7 +52,7 @@ fn kept(path: &Path, edit: &TagEdit) -> (Listing, Listing, Written) {
     let after = list(path);
     assert!(outside(path, &after) == sound, "{path:?}: outside the tag");
     assert_eq!(after.offsets, before.offsets, "{path:?}");
-    let kind = FileType::from_path(path).unwrap();
+    let kind = kind_of(path);
     let edited: Vec<&str> = Field::ALL
         .into_iter()
         .filter(|&f| edit.changes(f))
@@ -228,14 +229,16 @@ fn raw_value(kind: FileType, field: Field, value: &str, total: bool) -> Vec<u8> 
 fn every_format_sets_changes_and_clears_every_field() {
     let dir = crate::config::test_dir("tag-write-table");
     let mut failures = Vec::new();
-    for &ext in WRITTEN {
-        let (Some(bare), Some(full)) = (fixture("table", ext, false), fixture("table", ext, true))
-        else {
+    for (content, ext) in written() {
+        let (Some(bare), Some(full)) = (
+            fixture("table", content, false),
+            fixture("table", content, true),
+        ) else {
             return;
         };
         for field in Field::ALL {
             for mode in ["set", "change", "clear"] {
-                let what = format!("{ext} {mode} {field:?}");
+                let what = format!("{content} {ext} {mode} {field:?}");
                 let (edit, value) = match mode {
                     "clear" => (cleared(field), None),
                     _ => {
@@ -244,8 +247,9 @@ fn every_format_sets_changes_and_clears_every_field() {
                     }
                 };
                 let original = if mode == "set" { &bare } else { &full };
-                let path = put(&dir, &format!("{ext}-{mode}-{field:?}.{ext}"), original);
-                let kind = FileType::from_path(&path).unwrap();
+                let name = format!("{content}-{mode}-{field:?}.{ext}");
+                let path = put(&dir, &name, original);
+                let kind = kind_of(&path);
                 let outcome = std::panic::catch_unwind(|| {
                     let (before, after, written) = kept(&path, &edit);
                     assert_eq!(shows(&written.track, field), value, "{what}: read back");
@@ -367,7 +371,14 @@ fn commented(test: &str, ext: &str, comments: &[(&str, &str)]) -> Option<Vec<u8>
 #[test]
 fn comments_that_are_not_edited_keep_their_order() {
     let dir = crate::config::test_dir("tag-write-order");
-    for ext in ["flac", "ogg", "opus"] {
+    let files = [
+        ("flac", "flac"),
+        ("ogg", "ogg"),
+        ("opus", "opus"),
+        ("ogg", "oga"),
+        ("opus", "oga"),
+    ];
+    for (content, ext) in files {
         let artists = [("TITLE", "Old"), ("ARTIST", "One"), ("ARTIST", "Two")];
         // Removing the title of this one swaps the two composers, and no error tells it.
         let composers = [("COMPOSER", "One"), ("COMPOSER", "Two"), ("TITLE", "Old")];
@@ -375,10 +386,10 @@ fn comments_that_are_not_edited_keep_their_order() {
             ("artists", artists, "ARTIST"),
             ("composers", composers, "COMPOSER"),
         ] {
-            let Some(bytes) = commented("order", ext, &comments) else {
+            let Some(bytes) = commented("order", content, &comments) else {
                 return;
             };
-            let path = put(&dir, &format!("{name}.{ext}"), &bytes);
+            let path = put(&dir, &format!("{content}-{name}.{ext}"), &bytes);
             assert_eq!(values_of(&path, key), ["One", "Two"], "{ext} {name}");
             for new in ["First", "Second", "Third"] {
                 write(&path, &title(new)).unwrap_or_else(|e| panic!("{ext} {name} {new}: {e}"));
@@ -423,10 +434,10 @@ fn entries_of_one_key_that_change_places_are_refused() {
 fn repeated_entries_of_every_format_are_written() {
     let dir = crate::config::test_dir("tag-write-repeated");
     let texts = |id: &str, values: [&[u8]; 2]| values.map(|v| frame(3, id, v));
-    for &ext in WRITTEN {
-        let bytes = match ext {
+    for (content, ext) in written() {
+        let bytes = match content {
             "m4a" | "mp4" => {
-                let Some(bare) = sound_tagged("repeated", ext, &[("title", "Old")]) else {
+                let Some(bare) = sound_tagged("repeated", content, &[("title", "Old")]) else {
                     return;
                 };
                 let two: [(u32, u32, &[u8]); 2] = [(1, 0, b"Two"), (1, 0, b"One")];
@@ -438,7 +449,7 @@ fn repeated_entries_of_every_format_are_written() {
                 with_items(&bare, &items)
             }
             "flac" => {
-                let Some(bare) = sound("repeated", ext) else {
+                let Some(bare) = sound("repeated", content) else {
                     return;
                 };
                 flac(
@@ -453,13 +464,13 @@ fn repeated_entries_of_every_format_are_written() {
             }
             "ogg" | "opus" => {
                 let comments = [("ARTIST", "Two"), ("TITLE", "Old"), ("ARTIST", "One")];
-                let Some(bytes) = commented("repeated", ext, &comments) else {
+                let Some(bytes) = commented("repeated", content, &comments) else {
                     return;
                 };
                 bytes
             }
             _ => {
-                let Some(bare) = sound("repeated", ext) else {
+                let Some(bare) = sound("repeated", content) else {
                     return;
                 };
                 // The title is behind the frames that repeat.
@@ -470,16 +481,16 @@ fn repeated_entries_of_every_format_are_written() {
                 frames.extend(texts("COMM", [b"\0rus\0two", b"\0eng\0one"]));
                 frames.push(frame(3, "TIT2", &latin("Old")));
                 let tag = id3(3, &frames);
-                match ext {
+                match content {
                     "wav" => with_chunk(&bare, b"id3 ", &tag),
                     "aif" | "aiff" | "aifc" => with_chunk(&bare, b"ID3 ", &tag),
                     _ => [tag, bare].concat(),
                 }
             }
         };
-        let path = put(&dir, &format!("a.{ext}"), &bytes);
+        let path = put(&dir, &format!("{content}.{ext}"), &bytes);
         for new in ["First", "Second"] {
-            write(&path, &title(new)).unwrap_or_else(|e| panic!("{ext} {new}: {e}"));
+            write(&path, &title(new)).unwrap_or_else(|e| panic!("{content} {ext} {new}: {e}"));
         }
     }
 }
@@ -605,12 +616,18 @@ fn what_is_not_written_is_refused_before_the_copy() {
         "admit-video.mp4",
     )
     .unwrap();
-    let cases: [(&str, Vec<u8>); 7] = [
+    let speex = crate::audio::decoder::fixtures::ffmpeg_fixture(
+        &["-f", "lavfi", "-i", "sine=duration=0.2", "-c:a", "libspeex"],
+        "admit-speex.oga",
+    )
+    .unwrap();
+    let cases: [(&str, Vec<u8>); 8] = [
         ("text.mp3", b"just some words, no sound\n".to_vec()),
         ("a.txt", mp3.clone()),
         ("a.webm", mp3.clone()),
         ("flac.oga", std::fs::read(oga).unwrap()),
         ("opus.ogg", opus),
+        ("speex.oga", std::fs::read(speex).unwrap()),
         ("sound.flac", mp3),
         ("video.mp4", std::fs::read(video).unwrap()),
     ];
@@ -627,9 +644,12 @@ fn what_is_not_written_is_refused_before_the_copy() {
         "admit-chained.ogg",
     )
     .unwrap();
-    let chained = put(&dir, "chained.ogg", &std::fs::read(links).unwrap());
-    let error = refused(&chained, &title("New"));
-    assert!(matches!(error, TagWriteError::Chained), "{error}");
+    let links = std::fs::read(links).unwrap();
+    for name in ["chained.ogg", "chained.oga"] {
+        let chained = put(&dir, name, &links);
+        let error = refused(&chained, &title("New"));
+        assert!(matches!(error, TagWriteError::Chained), "{name}: {error}");
+    }
 }
 
 /// lofty estimates the duration of an AAC file from its length, and counts the ten bytes of the
@@ -1381,18 +1401,27 @@ fn bytes_behind_the_comments_are_refused() {
 #[test]
 fn a_gap_in_the_page_numbers_is_refused() {
     let dir = crate::config::test_dir("tag-write-gap");
-    for ext in ["ogg", "opus"] {
-        let Some(whole) = sound_tagged("gap", ext, &[("title", "Old")]) else {
+    for (content, ext) in [
+        ("ogg", "ogg"),
+        ("opus", "opus"),
+        ("ogg", "oga"),
+        ("opus", "oga"),
+    ] {
+        let Some(whole) = sound_tagged("gap", content, &[("title", "Old")]) else {
             return;
         };
         let mut gap = whole.clone();
         let (at, length) = *ogg_pages(&gap).last().unwrap();
         gap[at + 18] += 1;
         ogg_checksum(&mut gap, at, length);
-        kept(&put(&dir, &format!("whole.{ext}"), &whole), &title("New"));
-        let path = put(&dir, &format!("gap.{ext}"), &gap);
+        kept(
+            &put(&dir, &format!("{content}-whole.{ext}"), &whole),
+            &title("New"),
+        );
+        let path = put(&dir, &format!("{content}-gap.{ext}"), &gap);
         let error = refused(&path, &title("New"));
-        assert!(error.to_string().contains("page number"), "{ext}: {error}");
+        let text = error.to_string();
+        assert!(text.contains("page number"), "{content} {ext}: {text}");
     }
 }
 
@@ -1448,4 +1477,56 @@ fn a_name_that_only_starts_like_a_field_is_another_item() {
     };
     let (_, after, _) = kept(&put(&dir, "a.mp3", &bytes), &edit);
     assert!(after.items.iter().any(|i| i.key == "TXXX:ALBUMARTIST!X"));
+}
+
+/// lofty takes any MPEG frame near the start for the file: in a Matroska file with an MP3
+/// attached, and in a program stream. The decoder's reader has to see the same format.
+#[test]
+fn another_container_named_mp3_or_aac_is_refused() {
+    use crate::audio::decoder::fixtures::ffmpeg_fixture;
+
+    let dir = crate::config::test_dir("tag-write-other-container");
+    let Some(bare) = sound("other", "mp3") else {
+        return;
+    };
+    let attached = put(&dir, "a.mp3", &bare);
+    let sine = ["-f", "lavfi", "-i", "sine=duration=0.5"];
+    let mut args = sine.to_vec();
+    args.extend(["-c:a", "flac", "-attach", attached.to_str().unwrap()]);
+    args.extend(["-metadata:s:t", "mimetype=audio/mpeg"]);
+    let matroska = ffmpeg_fixture(&args, "other-attached.mka").unwrap();
+    let mut args = sine.to_vec();
+    args.extend(["-c:a", "mp2", "-f", "mpeg"]);
+    let program = ffmpeg_fixture(&args, "other-program.mpg").unwrap();
+    let mut wrong = Vec::new();
+    for (case, source) in [("matroska", matroska), ("program", program)] {
+        let bytes = std::fs::read(source).unwrap();
+        for name in ["x.mp3", "x.aac"] {
+            let path = put(&dir, name, &bytes);
+            let support = supported(&path);
+            let result = write(&path, &title("New")).map(|w| w.track.title);
+            let same = std::fs::read(&path).unwrap() == bytes;
+            if !matches!(support, Err(TagWriteError::Unsupported))
+                || !matches!(result, Err(TagWriteError::Unsupported))
+                || !same
+            {
+                wrong.push(format!(
+                    "{case} {name}: {support:?}, {result:?}, same bytes: {same}"
+                ));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+
+    let junk = [&[7; 90][..], &bare].concat();
+    for (name, bytes) in [
+        ("bare.mp3", &bare[..]),
+        ("cut.mp3", &bare[50..]),
+        ("junk.mp3", &junk),
+    ] {
+        let path = put(&dir, name, bytes);
+        write(&path, &title("New")).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!(tags::read(&path).title.as_deref(), Some("New"), "{name}");
+    }
+    no_temp_files(&dir);
 }
