@@ -19,7 +19,9 @@ use notify::event::{CreateKind, ModifyKind, RemoveKind, RenameMode};
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use walkdir::WalkDir;
 
-use crate::library::scanner::{Changes, folders_above, leads_above, missing, under_root};
+use crate::library::scanner::{
+    Changes, Left, can_leave, folders_above, leads_above, missing, under_root,
+};
 use crate::library::tags;
 
 /// File systems that report no change made by another computer.
@@ -210,13 +212,15 @@ impl Default for Times {
 struct Waiting {
     /// When the path changed last.
     at: Instant,
-    /// The path was seen leaving and nothing was found there since.
-    left: bool,
+    /// Nothing was there when it changed last.
+    gone: bool,
 }
 
 /// Changes that wait to be handed over.
 struct Pending {
     paths: BTreeMap<PathBuf, Waiting>,
+    /// Those of `paths` that were seen leaving.
+    left: Left,
     /// What was found on disk since the last hand-over. It outlives its path in `paths`, as the
     /// drive may be gone by then.
     found: BTreeSet<PathBuf>,
@@ -230,6 +234,7 @@ impl Pending {
     fn new(times: Times) -> Self {
         Self {
             paths: BTreeMap::new(),
+            left: Left::default(),
             found: BTreeSet::new(),
             first: None,
             newest: None,
@@ -244,21 +249,9 @@ impl Pending {
         self.insert(path, now, false);
     }
 
-    /// Something was at `path` after all that was noted before: nothing at it, under it or above
-    /// it is known to have left any more.
+    /// Something was at `path` after all that was noted before.
     fn note_found(&mut self, path: &Path, now: Instant) {
-        for (_, waiting) in self
-            .paths
-            .range_mut::<Path, _>((Bound::Included(path), Bound::Unbounded))
-            .take_while(|(below, _)| below.starts_with(path))
-        {
-            waiting.left = false;
-        }
-        for above in path.ancestors().skip(1) {
-            if let Some(waiting) = self.paths.get_mut(above) {
-                waiting.left = false;
-            }
-        }
+        self.left.found(path);
         self.found.insert(path.to_path_buf());
         self.first.get_or_insert(now);
         self.newest.get_or_insert(now);
@@ -266,12 +259,14 @@ impl Pending {
 
     /// Nothing is at `path` any more; `left` when it was seen leaving.
     fn note_missing(&mut self, path: PathBuf, now: Instant, left: bool) {
-        let before = self.paths.get(&path).is_some_and(|waiting| waiting.left);
-        self.insert(path, now, left || before);
+        if left {
+            self.left.add(path.clone());
+        }
+        self.insert(path, now, true);
     }
 
-    fn insert(&mut self, path: PathBuf, now: Instant, left: bool) {
-        self.paths.insert(path, Waiting { at: now, left });
+    fn insert(&mut self, path: PathBuf, now: Instant, gone: bool) {
+        self.paths.insert(path, Waiting { at: now, gone });
         self.first.get_or_insert(now);
         self.newest = Some(now);
     }
@@ -285,17 +280,21 @@ impl Pending {
     /// Drops the changes of which `keep` is false, not what was found.
     fn retain(&mut self, mut keep: impl FnMut(&Path) -> bool) {
         self.paths.retain(|path, _| keep(path));
+        self.left.retain(|path| self.paths.contains_key(path));
         if self.paths.is_empty() && self.found.is_empty() && !self.overflow {
             self.first = None;
             self.newest = None;
         }
     }
 
-    /// Forgets that a path was seen leaving when it is there again, reported or not.
+    /// Looks for what is there, reported or not. A path that is back frees what left, as a
+    /// report of it would; one that never went frees nothing.
     fn check_left(&mut self) {
         for (path, waiting) in &mut self.paths {
-            if (waiting.left || !self.found.contains(path)) && !missing(path) {
-                waiting.left = false;
+            if (waiting.gone || !self.found.contains(path)) && !missing(path) {
+                if std::mem::take(&mut waiting.gone) {
+                    self.left.found(path);
+                }
                 self.found.insert(path.clone());
             }
         }
@@ -332,12 +331,12 @@ impl Pending {
             found: std::mem::take(&mut self.found).into_iter().collect(),
             ..Changes::default()
         };
-        for (path, waiting) in &self.paths {
+        for path in self.paths.keys() {
             if held.contains(path) {
                 continue;
             }
             changes.paths.push(path.clone());
-            if waiting.left {
+            if self.left.contains(path) {
                 changes.left.push(path.clone());
             }
         }
@@ -345,6 +344,7 @@ impl Pending {
         // left takes no rows of a root inside it along, a file of that root does.
         changes.paths.dedup_by(|next, kept| next.starts_with(kept));
         self.paths.retain(|path, _| held.contains(path));
+        self.left.retain(|path| held.contains(path));
         self.first = (!held.is_empty()).then_some(now);
         if std::mem::take(&mut self.overflow) {
             Some(WatchEvent::Overflow)
@@ -580,9 +580,8 @@ impl<W: Watches> Folders<W> {
             // Not `Remove(Folder)`: the folder of a drive is removed after the drive went. Not a
             // link to a folder: what it led to may only be away.
             let leaves = from || kind == EventKind::Remove(RemoveKind::File);
-            let left = leaves
-                && !self.linked.contains(path)
-                && !self.roots.iter().any(|root| root == path);
+            let left =
+                leaves && !self.linked.contains(path) && can_leave(&self.roots, path).is_some();
             self.pending.note_missing(path.to_path_buf(), now, left);
         } else {
             self.pending.note(path.to_path_buf(), now);
@@ -1471,6 +1470,77 @@ mod tests {
             });
             assert_eq!(older.left, left, "{found}, handed over before");
         }
+    }
+
+    #[test]
+    fn a_folder_that_is_back_without_a_report_frees_what_left_under_it() {
+        let bed = Bed::new("watch-back-unreported");
+        bed.mkdir("m/album");
+        let (album, file) = (bed.path("m/album"), bed.path("m/album/a.wav"));
+        let base = Instant::now();
+        let mut failed = Vec::new();
+        // Also when the folder was reported as found before all that.
+        for found_before in [false, true] {
+            let mut pending = Pending::new(Times::default());
+            if found_before {
+                pending.note(album.clone(), base);
+            }
+            pending.note_missing(file.clone(), base, true);
+            pending.note_missing(album.clone(), base, false);
+            pending.check_left();
+            let Some(WatchEvent::Changed(changes)) = pending.take(ms(base, 3000)) else {
+                panic!("found before {found_before}");
+            };
+            assert_eq!(changes.found, std::slice::from_ref(&album));
+            if !changes.left.is_empty() {
+                failed.push((found_before, changes.left));
+            }
+        }
+        assert!(failed.is_empty(), "{failed:?}");
+    }
+
+    #[test]
+    fn a_mark_lasts_as_long_as_its_path_waits() {
+        let base = Instant::now();
+        let at = |s: u64| ms(base, s * 1000);
+        let mut pending = Pending::new(Times::default());
+        // Handed over once: a later report of the missing path starts anew.
+        pending.note_missing("/m/a.mp3".into(), at(0), true);
+        assert_eq!(
+            take(&mut pending, at(2)),
+            changed_left(&["/m/a.mp3"], &["/m/a.mp3"])
+        );
+        pending.note_missing("/m/a.mp3".into(), at(10), false);
+        assert_eq!(take(&mut pending, at(12)), changed(&["/m/a.mp3"]));
+
+        // Dropped, then reported again.
+        pending.note_missing("/m/b.mp3".into(), at(20), true);
+        pending.retain(|_| false);
+        pending.note_missing("/m/b.mp3".into(), at(20), false);
+        assert_eq!(take(&mut pending, at(22)), changed(&["/m/b.mp3"]));
+    }
+
+    #[test]
+    fn a_folder_that_is_held_and_never_went_frees_nothing_under_it() {
+        let bed = Bed::new("watch-held-mark");
+        bed.mkdir("m/album");
+        let (album, gone) = (bed.path("m/album"), bed.path("m/album/gone.wav"));
+        let base = Instant::now();
+        let at = |s: u64| ms(base, s * 1000);
+        let mut pending = Pending::new(Times::default());
+        pending.note(album.clone(), at(0));
+        for s in 1..=60 {
+            pending.note(album.join("long.wav"), at(s));
+        }
+        pending.note_missing(gone.clone(), at(60), true);
+        // Forced by the latest time, which holds the folder and what is under it.
+        take(&mut pending, at(60));
+        pending.check_left();
+        let Some(WatchEvent::Changed(changes)) = pending.take(at(63)) else {
+            panic!();
+        };
+        assert_eq!(changes.found, std::slice::from_ref(&album));
+        assert_eq!(changes.left, [gone]);
     }
 
     #[test]

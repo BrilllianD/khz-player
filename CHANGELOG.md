@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Tracks of a folder that went away and came back at once stay in the library.
 - Tags, length and cover of `.oga` files with Vorbis or Opus, and of Opus files named `.ogg`, are
   shown (of FLAC in `.oga` only the length), and the tags of an `.oga` with Vorbis or Opus can be
   edited. Files already in the library show them after "Re-read all tags".

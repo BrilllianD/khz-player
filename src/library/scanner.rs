@@ -58,19 +58,70 @@ pub struct Changes {
 }
 
 impl Changes {
-    /// Adds what was reported after these. A path is no longer known to have left when something
-    /// was found since then at it, under it or above it.
+    /// Adds what was reported after these. What was found since then is no longer known to have
+    /// left, see `Left::found`.
     pub fn extend(&mut self, later: Self) {
-        let found: BTreeSet<&Path> = later.found.iter().map(PathBuf::as_path).collect();
-        self.left.retain(|path| {
-            let from = (Bound::Included(path.as_path()), Bound::Unbounded);
-            // Sorted, so what lies under `path` follows it at once.
-            let below = found.range::<Path, _>(from).next();
-            !below.is_some_and(|below| below.starts_with(path))
-                && !path.ancestors().any(|above| found.contains(above))
-        });
+        let mut left: Left = std::mem::take(&mut self.left).into_iter().collect();
+        for path in &later.found {
+            left.found(path);
+        }
+        for path in later.left {
+            left.add(path);
+        }
+        self.left = left.into_iter().collect();
         self.paths.extend(later.paths);
-        self.left.extend(later.left);
+    }
+}
+
+/// Paths seen leaving of which nothing was found since.
+#[derive(Debug, Default)]
+pub(crate) struct Left(BTreeSet<PathBuf>);
+
+impl Left {
+    pub(crate) fn add(&mut self, path: PathBuf) {
+        self.0.insert(path);
+    }
+
+    /// Something is at `path`: nothing at it, under it or above it is known to have left any
+    /// more.
+    pub(crate) fn found(&mut self, path: &Path) {
+        let from = (Bound::Included(path), Bound::Unbounded);
+        // Sorted, so what lies under `path` follows it at once.
+        let under: Vec<PathBuf> = self
+            .0
+            .range::<Path, _>(from)
+            .take_while(|below| below.starts_with(path))
+            .cloned()
+            .collect();
+        for below in under {
+            self.0.remove(&below);
+        }
+        for above in path.ancestors().skip(1) {
+            self.0.remove(above);
+        }
+    }
+
+    pub(crate) fn contains(&self, path: &Path) -> bool {
+        self.0.contains(path)
+    }
+
+    pub(crate) fn retain(&mut self, mut keep: impl FnMut(&Path) -> bool) {
+        self.0.retain(|path| keep(path));
+    }
+}
+
+impl FromIterator<PathBuf> for Left {
+    fn from_iter<I: IntoIterator<Item = PathBuf>>(paths: I) -> Self {
+        Self(paths.into_iter().collect())
+    }
+}
+
+impl IntoIterator for Left {
+    type Item = PathBuf;
+    type IntoIter = std::collections::btree_set::IntoIter<PathBuf>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.into_iter()
     }
 }
 
@@ -445,13 +496,17 @@ pub(crate) fn under_root<'a>(roots: &'a [PathBuf], path: &Path) -> Option<(PathB
     Some((spelled, root))
 }
 
+/// `path` as `under_root` spells it, when it can have left: missing, in a root, no root itself.
+pub(crate) fn can_leave(roots: &[PathBuf], path: &Path) -> Option<PathBuf> {
+    let (path, root) = under_root(roots, path)?;
+    (path != root && missing(&path)).then_some(path)
+}
+
 fn find_paths(roots: &[PathBuf], changes: &Changes) -> Found {
     let left: BTreeSet<PathBuf> = changes
         .left
         .iter()
-        .filter_map(|path| under_root(roots, path))
-        .filter(|(path, root)| path != root && missing(path))
-        .map(|(path, _)| path)
+        .filter_map(|path| can_leave(roots, path))
         .collect();
     let mut paths: Vec<(PathBuf, &Path)> = changes
         .paths
@@ -708,6 +763,58 @@ pub(crate) mod tests {
         assert!(!walk(vec![], vec![], vec![]).prunable());
         assert!(walk(f(), e(), vec!["x".into()]).prunable());
         assert!(!walk(f(), e(), vec![]).prunable());
+    }
+
+    #[test]
+    fn what_left_is_freed_at_under_and_above_what_is_found() {
+        const ALL: &[&str] = &["/m", "/m/a", "/m/a/1.wav", "/m/ab", "/m/b/2.wav"];
+        let cases: [(&str, &[&str]); 5] = [
+            // At it, with what lies under and above; `/m/ab` is beside `/m/a`.
+            ("/m/a", &["/m/ab", "/m/b/2.wav"]),
+            ("/m/a/1.wav", &["/m/ab", "/m/b/2.wav"]),
+            // Above it.
+            ("/m/a/2.wav", &["/m/a/1.wav", "/m/ab", "/m/b/2.wav"]),
+            // Under it.
+            ("/m/b", &["/m/a", "/m/a/1.wav", "/m/ab"]),
+            ("/other", ALL),
+        ];
+        for (found, want) in cases {
+            let mut left: Left = ALL.iter().map(PathBuf::from).collect();
+            left.found(Path::new(found));
+            for path in ALL {
+                let kept = want.contains(path);
+                assert_eq!(left.contains(Path::new(path)), kept, "{found}: {path}");
+            }
+            let want: Vec<PathBuf> = want.iter().map(PathBuf::from).collect();
+            assert_eq!(left.into_iter().collect::<Vec<_>>(), want, "{found}");
+        }
+
+        // Left, found, left again.
+        let mut left = Left::default();
+        left.add("/m/a".into());
+        left.found(Path::new("/m/a"));
+        assert!(!left.contains(Path::new("/m/a")));
+        left.add("/m/a".into());
+        left.retain(|path| path.starts_with("/m"));
+        assert!(left.contains(Path::new("/m/a")));
+        left.retain(|_| false);
+        assert!(!left.contains(Path::new("/m/a")));
+    }
+
+    #[test]
+    fn only_a_missing_path_in_a_root_that_is_no_root_can_leave() {
+        let dir = crate::config::test_dir("scan-can-leave");
+        let music = dir.join("music");
+        std::fs::create_dir_all(&music).unwrap();
+        write_wav(&music.join("here.wav"), 10);
+        let roots = [music.clone(), music.join("gone/drive")];
+        let gone = music.join("gone");
+        assert_eq!(can_leave(&roots, &gone), Some(gone.clone()));
+        // It is there, it is a root, it is in no root.
+        assert_eq!(can_leave(&roots, &music.join("here.wav")), None);
+        assert_eq!(can_leave(&roots, &music.join("gone/drive")), None);
+        assert_eq!(can_leave(&roots, &dir.join("other.wav")), None);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
