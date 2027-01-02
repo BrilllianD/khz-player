@@ -1,6 +1,6 @@
 ## In progress
 0.9.2 (epic 319, 29 steps, plus the visible minor items of 350-358 listed in the plan; the audit epic 325 stays open for the rest of 347-361). Approved by the user on 2027-01-01. Plan: /home/bronnikov/.claude/plans/khz-0.9.2-plan.md, 17 slices by outline.md. Run directory: /home/bronnikov/.local/state/khz-runs/0.9.2/ (request, map, outline, slice plans, reports). Resume by the newest slice-*.md there and the git log.
-Now: slices 1 (panels, 1275ef0), 2 (playback and exit, 5cefba5), 3 (paths, 843b3d6), 4 (downloads, 91853cd) and 5 (dialog frame, 017690e) are done and reviewed; slice 6 (dialog behaviour): implementers, plan ready; slice 7: map ready, plan being written. Slices 1 to 3 hold the three critical fixes and can be released alone.
+Now: slices 1 (panels, 1275ef0), 2 (playback and exit, 5cefba5), 3 (paths, 843b3d6), 4 (downloads, 91853cd), 5 (dialog frame, 017690e) and 6 (dialog behaviour, 10cf1d4) are done and reviewed; slice 7 (equalizer, settings, focus): implementers; plans of 8 and 9 are ready, 10 and 11 being written. Slices 1 to 3 hold the three critical fixes and can be released alone.
 
 Released before: 0.9.1 (epic 318), 2026-12-31, tag v0.9.1 on 0b6faf6.
 
