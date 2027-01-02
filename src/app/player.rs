@@ -995,8 +995,10 @@ mod tests {
     /// mpv keeps its window without a file, so the player is closed when nothing follows.
     #[test]
     fn the_window_closes_when_no_video_follows() {
-        let end = |app: &mut App, ports: &crate::app::TestPorts, name: &str, error| {
-            ports.video.emit(VideoEvent::Started(video_file(name)));
+        let end = |app: &mut App, ports: &crate::app::TestPorts, name: &str, started, error| {
+            if started {
+                ports.video.emit(VideoEvent::Started(video_file(name)));
+            }
             ports.video.emit(VideoEvent::Ended {
                 path: video_file(name),
                 error,
@@ -1004,15 +1006,20 @@ mod tests {
             app.handle_video_events();
         };
 
-        for (row, error) in [("end", None), ("error", Some("bad".to_string()))] {
+        let bad = || Some("bad".to_string());
+        for (row, started, error) in [
+            ("end", true, None),
+            ("error while it plays", true, bad()),
+            ("never opened", false, bad()),
+        ] {
             let (mut app, ports) = open_app(&["a.mkv", "b.mkv"]);
             app.cfg.repeat = crate::playlist::Repeat::Off;
             let closed = closed_ports(&ports);
             app.play_index(0, 0);
-            end(&mut app, &ports, "a.mkv", error.clone());
+            end(&mut app, &ports, "a.mkv", started, error.clone());
             assert_eq!(loads(&ports).len(), 2, "{row}");
             assert_eq!(closed.load(Ordering::SeqCst), 0, "{row}: between videos");
-            end(&mut app, &ports, "b.mkv", error);
+            end(&mut app, &ports, "b.mkv", started, error);
             assert_eq!(closed.load(Ordering::SeqCst), 1, "{row}: after the last");
             assert!(app.video.is_none(), "{row}");
             assert_eq!(app.state, PlayerState::Stopped, "{row}");
@@ -1022,7 +1029,7 @@ mod tests {
         let (mut app, ports) = open_app(&["a.mkv", "b.mkv"]);
         app.video_probe.remove(&video_file("b.mkv"));
         app.play_index(0, 0);
-        end(&mut app, &ports, "a.mkv", None);
+        end(&mut app, &ports, "a.mkv", true, None);
         assert!(app.pick_parked());
         assert!(app.video.is_some());
         app.t_stop();
