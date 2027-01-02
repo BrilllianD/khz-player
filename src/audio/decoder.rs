@@ -306,6 +306,8 @@ pub struct Decoder {
     due: Option<i64>,
     /// `due` is the target of a seek: any gap behind it is silence.
     due_is_target: bool,
+    /// Native FLAC: the tick of the first packet, not 0 when a file was cut without encoding.
+    flac_start: Option<i64>,
     /// A seek landed behind a hole: the next packet is the first the decoder gets.
     unprimed: bool,
     /// Frames before this tick are dropped: the lead of a seek, the pre-skip of Opus.
@@ -587,6 +589,7 @@ impl Decoder {
             silent_frames: 0,
             due: None,
             due_is_target: false,
+            flac_start: None,
             unprimed: false,
             head: None,
             spent: false,
@@ -655,13 +658,17 @@ impl Decoder {
             let drops = format == FORMAT_ID_OGG || format == FORMAT_ID_FLAC;
             let mkv = format == FORMAT_ID_MKV;
             let dur = packet.dur.get() as i64;
+            if format == FORMAT_ID_FLAC {
+                self.flac_start.get_or_insert(pts);
+            }
             if drops {
                 // Ogg and FLAC readers drop damaged data without an error: a jump in packet
                 // times is the hole, and the packet with the later time goes back for next time.
                 // Not every hole shows at its place: symphonia's Ogg reader (0.6.1) times the
                 // first page behind a lost one as if nothing were lost, so that page comes one
-                // page early and the silence follows it. After a seek `due` is the target, and
-                // a packet that begins behind it has a hole before it, however short.
+                // page early and the silence follows it, or none when no page comes after it.
+                // After a seek `due` is the target, and a packet that begins behind it has a
+                // hole before it, however short.
                 if let Some(due) = self.due
                     && let Some(least) = if self.due_is_target {
                         Some(1)
@@ -945,6 +952,12 @@ impl Decoder {
             pos = pos.saturating_sub(base);
         }
         let until = if k == self.link {
+            if self.flac_start.is_none()
+                && self.reader.format_info().format == FORMAT_ID_FLAC
+                && let Ok(Some(first)) = self.reader.next_packet()
+            {
+                self.flac_start = Some(first.pts.get());
+            }
             let until = self.timing.seek(self.reader.as_mut(), self.track_id, pos);
             // The reader may have moved, also when the seek failed: what belongs to its old
             // place is forgotten.
@@ -967,8 +980,13 @@ impl Decoder {
     /// The reader stands before `until`: drops the frames up to there. Returns its position.
     fn sought(&mut self, until: i64) -> Duration {
         self.decoder.reset();
-        let format = self.reader.format_info().format;
-        self.due = (format == FORMAT_ID_OGG || format == FORMAT_ID_FLAC).then_some(until);
+        // Nothing is missing before the first packet of a stream.
+        let known = match self.reader.format_info().format {
+            FORMAT_ID_OGG => true,
+            FORMAT_ID_FLAC => self.flac_start.is_some_and(|start| start <= until),
+            _ => false,
+        };
+        self.due = known.then_some(until);
         self.due_is_target = self.due.is_some();
         self.unprimed = false;
         self.silent_frames = 0;
@@ -3506,12 +3524,44 @@ mod tests {
             };
             let (all, rates) = straight(&damaged);
             let (start, len) = silent_run(&all);
-            // 10 ms in: 1 s from there stays short of the first packet behind a hole of 1 s, which
-            // a Vorbis decoder cannot give when a seek lands on it.
+            // Near the start of the silence, so that most of it is still to come.
             let into = (len / 2).min(rate as usize / 100);
             let at = Duration::from_secs_f64((start + into) as f64 / f64::from(rate));
             let mut d = Decoder::open(&damaged).unwrap();
             check_seek_at(&mut d, &all, &rates, at, tolerance);
+        }
+    }
+
+    /// ffmpeg's stream copy keeps the frame numbers of the source, so the first packet of an
+    /// intact FLAC can have a late time. That is no hole: a seek before it gives sound at once.
+    #[test]
+    fn a_seek_before_the_first_packet_of_a_cut_flac_gives_sound_at_once() {
+        let Some(p) = noise("6", 44100, 1, "", &["-c:a", "flac"], "whole.flac") else {
+            return;
+        };
+        let source = p.to_str().unwrap();
+        let Some(cut) =
+            fixtures::ffmpeg_fixture(&["-ss", "3", "-i", source, "-c", "copy"], "cut.flac")
+        else {
+            return;
+        };
+        for read_first in [false, true] {
+            for secs in [0, 1] {
+                let mut d = Decoder::open(&cut).unwrap();
+                if read_first {
+                    assert!(d.next_frames(&mut Vec::new()).unwrap());
+                }
+                d.seek(Duration::from_secs(secs)).unwrap();
+                let mut out = Vec::new();
+                while out.is_empty() {
+                    assert!(d.next_frames(&mut out).unwrap());
+                }
+                let silent = out.chunks(2).take_while(|f| f[0] == 0.0).count();
+                assert!(
+                    silent < 10,
+                    "seek to {secs} s, read before: {read_first}: {silent} silent frames"
+                );
+            }
         }
     }
 
