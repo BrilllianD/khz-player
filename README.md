@@ -250,8 +250,8 @@ keys to the player.
   year and genre into fields; "Save", or `Enter` in a field, writes the changed ones into the
   file, and an emptied field is removed from it. `Esc` or "Cancel" drops the typed text without a
   question. Tags can be written to MP3, MP2, MP1, AAC, WAV, AIFF, FLAC, Ogg Vorbis (`.ogg`),
-  Opus, `.oga` with Vorbis or Opus, and M4A/MP4 with sound only; not to video, WebM, FLAC in
-  `.oga` or chained Ogg files. A save waits
+  Opus, `.oga` with Vorbis or Opus, and M4A/MP4 with sound only; not to video, WebM, `.mka`,
+  `.mkv`, FLAC in `.oga` or chained Ogg files. A save waits
   for a running library scan. Only the main tag of the format is written: an old ID3v1 or APE tag
   in an MP3, or the INFO list of a WAV, stays as it is, so another program that reads those can
   still show the old values.

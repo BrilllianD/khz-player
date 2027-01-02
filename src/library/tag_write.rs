@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use std::ffi::{CStr, CString};
 use std::fmt;
 use std::fs::{File, Metadata, OpenOptions, Permissions};
-use std::io::{self, Read, Seek, SeekFrom};
+use std::io::{self, BufRead, Read, Seek, SeekFrom};
 use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
@@ -714,16 +714,19 @@ fn file_type(real: &Path) -> Result<FileType, TagWriteError> {
     Ok(kind)
 }
 
-/// Whether the decoder's reader takes the file for `kind` (MPEG or AAC) too. lofty takes any such
-/// frame near the start for the file, as in a Matroska file with an MP3 attached, and the tag
-/// would go in front of the other container.
+/// Whether the file may be taken for `kind` (MPEG or AAC): it does not start as another container,
+/// and the decoder's reader sees that format too. lofty takes any such frame near the start for the
+/// file, as in a Matroska file with an MP3 attached, and the tag would go in front of the other
+/// container.
+///
+/// The start is looked at behind ID3v2 tags and zeros only: a container behind other junk is left
+/// to the decoder's reader, which does not know all of them. A search through the sound would
+/// refuse ordinary files.
 fn plays_as(real: &Path, kind: FileType) -> Result<bool, TagWriteError> {
-    let mut start = Vec::new();
-    File::open(real)
-        .and_then(|f| f.take(4).read_to_end(&mut start))
-        .map_err(failed(Step::Open))?;
-    // The reader takes an MPEG program stream for MP2.
-    if start == [0, 0, 1, 0xBA] {
+    if File::open(real)
+        .and_then(starts_another_container)
+        .map_err(failed(Step::Open))?
+    {
         return Ok(false);
     }
     let names: &[&str] = match kind {
@@ -731,6 +734,63 @@ fn plays_as(real: &Path, kind: FileType) -> Result<bool, TagWriteError> {
         _ => &["mp1", "mp2", "mp3"],
     };
     Ok(tags::open_format(real, real).is_some_and(|r| names.contains(&r.format_info().short_name)))
+}
+
+/// Whether the mark of a container that is neither MPEG nor AAC stands where the sound should
+/// start: behind any ID3v2 tags and zeros.
+fn starts_another_container(mut file: impl Read + Seek) -> io::Result<bool> {
+    let mut tags_end = 0;
+    let mut header = Vec::with_capacity(10);
+    loop {
+        header.clear();
+        file.seek(SeekFrom::Start(tags_end))?;
+        file.by_ref().take(10).read_to_end(&mut header)?;
+        if header.len() < 10 || !header.starts_with(b"ID3") {
+            break;
+        }
+        let size = header[6..]
+            .iter()
+            .fold(0, |n, &b| n << 7 | u64::from(b & 0x7f));
+        let footer = if header[5] & 0x10 != 0 { 10 } else { 0 };
+        tags_end += 10 + size + footer;
+    }
+
+    file.seek(SeekFrom::Start(tags_end))?;
+    let mut file = io::BufReader::new(file);
+    let mut zeros = 0;
+    loop {
+        let buffer = file.fill_buf()?;
+        if buffer.is_empty() {
+            return Ok(false);
+        }
+        let found = buffer.iter().position(|&b| b != 0);
+        let skipped = found.unwrap_or(buffer.len());
+        file.consume(skipped);
+        zeros += skipped;
+        if found.is_some() {
+            break;
+        }
+    }
+    // The last zeros stay in view: they may be the start of a pack header or of the size of a box.
+    let lead = zeros.min(4);
+    let mut start = vec![0; lead];
+    file.take(8).read_to_end(&mut start)?;
+    let sound = &start[lead..];
+
+    // An MPEG program stream: the reader takes it for MP2.
+    let pack = lead >= 2 && sound.starts_with(&[1, 0xBA]);
+    // CAF, RIFF (AVI), FLV and ASF.
+    let magic = [b"caff", b"RIFF", b"FLV\x01", b"0&\xb2u"]
+        .iter()
+        .any(|mark| sound.starts_with(*mark));
+    // MP4 and QuickTime: the type of a box follows the four bytes of its size.
+    let boxed = start.windows(4).skip(4).any(|kind| {
+        matches!(
+            kind,
+            b"ftyp" | b"moov" | b"mdat" | b"wide" | b"free" | b"skip"
+        )
+    });
+    Ok(pack || magic || boxed)
 }
 
 /// `file_type` of a file that is no chained Ogg.

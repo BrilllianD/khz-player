@@ -616,21 +616,27 @@ fn what_is_not_written_is_refused_before_the_copy() {
         "admit-video.mp4",
     )
     .unwrap();
-    let speex = crate::audio::decoder::fixtures::ffmpeg_fixture(
-        &["-f", "lavfi", "-i", "sine=duration=0.2", "-c:a", "libspeex"],
-        "admit-speex.oga",
-    )
-    .unwrap();
-    let cases: [(&str, Vec<u8>); 8] = [
+    let mut cases: Vec<(&str, Vec<u8>)> = vec![
         ("text.mp3", b"just some words, no sound\n".to_vec()),
         ("a.txt", mp3.clone()),
         ("a.webm", mp3.clone()),
         ("flac.oga", std::fs::read(oga).unwrap()),
         ("opus.ogg", opus),
-        ("speex.oga", std::fs::read(speex).unwrap()),
         ("sound.flac", mp3),
         ("video.mp4", std::fs::read(video).unwrap()),
     ];
+    let encoders = std::process::Command::new("ffmpeg")
+        .args(["-hide_banner", "-encoders"])
+        .output()
+        .unwrap();
+    if String::from_utf8_lossy(&encoders.stdout).contains("libspeex") {
+        let speex = crate::audio::decoder::fixtures::ffmpeg_fixture(
+            &["-f", "lavfi", "-i", "sine=duration=0.2", "-c:a", "libspeex"],
+            "admit-speex.oga",
+        )
+        .unwrap();
+        cases.push(("speex.oga", std::fs::read(speex).unwrap()));
+    }
     for (name, bytes) in cases {
         let path = put(&dir, name, &bytes);
         let error = refused(&path, &title("New"));
@@ -1480,7 +1486,8 @@ fn a_name_that_only_starts_like_a_field_is_another_item() {
 }
 
 /// lofty takes any MPEG frame near the start for the file: in a Matroska file with an MP3
-/// attached, and in a program stream. The decoder's reader has to see the same format.
+/// attached, in a program stream, and in containers that the decoder's reader does not know. No
+/// tag or zeros in front change that.
 #[test]
 fn another_container_named_mp3_or_aac_is_refused() {
     use crate::audio::decoder::fixtures::ffmpeg_fixture;
@@ -1495,40 +1502,105 @@ fn another_container_named_mp3_or_aac_is_refused() {
     args.extend(["-c:a", "flac", "-attach", attached.to_str().unwrap()]);
     args.extend(["-metadata:s:t", "mimetype=audio/mpeg"]);
     let matroska = ffmpeg_fixture(&args, "other-attached.mka").unwrap();
-    let mut args = sine.to_vec();
-    args.extend(["-c:a", "mp2", "-f", "mpeg"]);
-    let program = ffmpeg_fixture(&args, "other-program.mpg").unwrap();
-    let mut wrong = Vec::new();
-    for (case, source) in [("matroska", matroska), ("program", program)] {
-        let bytes = std::fs::read(source).unwrap();
-        for name in ["x.mp3", "x.aac"] {
-            let path = put(&dir, name, &bytes);
-            let support = supported(&path);
-            let result = write(&path, &title("New")).map(|w| w.track.title);
-            let same = std::fs::read(&path).unwrap() == bytes;
-            if !matches!(support, Err(TagWriteError::Unsupported))
-                || !matches!(result, Err(TagWriteError::Unsupported))
-                || !same
-            {
-                wrong.push(format!(
-                    "{case} {name}: {support:?}, {result:?}, same bytes: {same}"
-                ));
-            }
-        }
-    }
-    assert!(wrong.is_empty(), "{wrong:#?}");
+    let tag = id3(4, &[frame(4, "TIT2", &utf8("Old"))]);
 
     let junk = [&[7; 90][..], &bare].concat();
+    let zeros = [&[0; 64][..], &bare].concat();
     for (name, bytes) in [
         ("bare.mp3", &bare[..]),
         ("cut.mp3", &bare[50..]),
         ("junk.mp3", &junk),
+        ("zeros.mp3", &zeros),
     ] {
         let path = put(&dir, name, bytes);
         write(&path, &title("New")).unwrap_or_else(|e| panic!("{name}: {e}"));
         assert_eq!(tags::read(&path).title.as_deref(), Some("New"), "{name}");
     }
+
+    let made = |format: &[&str], name: &str| {
+        // Five seconds: the readers take a shorter ASF or AVI for no MPEG at all.
+        let args = [&["-f", "lavfi", "-i", "sine=duration=5"][..], format].concat();
+        std::fs::read(ffmpeg_fixture(&args, name).unwrap()).unwrap()
+    };
+    let mov = made(&["-c:a", "libmp3lame", "-f", "mov"], "other.mov");
+    let without_ftyp = mov[20..].to_vec();
+    assert_eq!(&without_ftyp[..8], b"\0\0\0\x08wide");
+    let sources = [
+        ("matroska", std::fs::read(matroska).unwrap()),
+        (
+            "program mp2",
+            made(&["-c:a", "mp2", "-f", "mpeg"], "other-mp2.mpg"),
+        ),
+        (
+            "program mp3",
+            made(&["-c:a", "libmp3lame", "-f", "mpeg"], "other-mp3.mpg"),
+        ),
+        (
+            "caf",
+            made(&["-c:a", "libmp3lame", "-f", "caf"], "other.caf"),
+        ),
+        ("mov without ftyp", without_ftyp),
+        (
+            "asf",
+            made(&["-c:a", "libmp3lame", "-f", "asf"], "other.asf"),
+        ),
+        ("avi", made(&["-c:a", "mp2", "-f", "avi"], "other.avi")),
+    ];
+    let two_tags = [&tag[..], &tag].concat();
+    let fronts: [(&str, &[u8]); 4] = [
+        ("bare", &[]),
+        ("id3", &tag),
+        ("two id3", &two_tags),
+        ("zeros", &[0; 64]),
+    ];
+    let mut wrong = Vec::new();
+    for (case, source) in &sources {
+        for (front, before) in fronts {
+            let bytes = [before, source].concat();
+            for name in ["x.mp3", "x.aac"] {
+                let path = put(&dir, name, &bytes);
+                let support = supported(&path);
+                let result = write(&path, &title("New")).map(|w| w.track.title);
+                let same = std::fs::read(&path).unwrap() == bytes;
+                if !matches!(support, Err(TagWriteError::Unsupported))
+                    || !matches!(result, Err(TagWriteError::Unsupported))
+                    || !same
+                {
+                    wrong.push(format!(
+                        "{case}, {front}, {name}: {support:?}, {result:?}, same bytes: {same}"
+                    ));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
     no_temp_files(&dir);
+}
+
+/// The marks that the files of the test above do not show, and where each may stand.
+#[test]
+fn a_mark_of_another_container_is_found_behind_tags_and_zeros() {
+    let found = |bytes: &[u8]| starts_another_container(std::io::Cursor::new(bytes)).unwrap();
+    for kind in [b"ftyp", b"moov", b"mdat", b"wide", b"free", b"skip"] {
+        // A size of eight, and the size 0 of a box that runs to the end of the file.
+        for size in [[0, 0, 0, 8], [0; 4]] {
+            let bytes = [&size[..], kind, &[0; 8]].concat();
+            assert!(found(&bytes), "{bytes:?}");
+            assert!(found(&[&[0; 9000][..], &bytes].concat()), "{bytes:?}");
+        }
+    }
+    assert!(found(b"FLV\x01\x05"));
+    // A footer adds ten bytes to a tag.
+    let footed = [&id3_flagged(4, 0x10, &[0; 4])[..], &[b'3'; 10], b"caff"].concat();
+    assert!(found(&footed));
+    // MP3 and AAC frames, alone and behind zeros, and words that are no box type there.
+    for sound in [&[0xff, 0xfb, 0x90, 0x64][..], &[0xff, 0xf1, 0x50, 0x80]] {
+        assert!(!found(sound));
+        assert!(!found(&[&[0; 64][..], sound].concat()));
+    }
+    assert!(!found(b"free"));
+    assert!(!found(&[0; 64]));
+    assert!(!found(b""));
 }
 
 /// Every extension of the table against every kind of content. The expected results are written
@@ -1620,6 +1692,12 @@ fn key_check_only_proven_formats_are_written() {
         let args = [picture, sine, &codecs].concat();
         add(name, made(&args, file), &[], &[]);
     }
+
+    let args = [sine, &["-c:a", "libmp3lame", "-f", "caf"]].concat();
+    add("mp3 in caf", made(&args, "key-mp3.caf"), &[], &[]);
+    let args = [sine, &["-c:a", "libmp3lame", "-f", "mov"]].concat();
+    let mov = made(&args, "key-mp3.mov")[20..].to_vec();
+    add("mp3 in mov without ftyp", mov, &[], &[]);
 
     let chains: [(&str, &str, u32, &[&str]); 2] = [
         ("vorbis chain", "libvorbis", 44100, &["ogg", "oga"]),

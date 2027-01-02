@@ -2,11 +2,12 @@
 
 ## Unreleased
 
-- Tags, length and cover of `.oga` files, and of Opus files named `.ogg`, are shown, and the tags
-  of an `.oga` with Vorbis or Opus can be edited. Files already in the library show them after
-  "Re-read all tags".
-- A tag edit no longer changes a file of another format under the name `.mp3`, such as a Matroska
-  file with an MP3 attached.
+- Tags, length and cover of `.oga` files with Vorbis or Opus, and of Opus files named `.ogg`, are
+  shown (of FLAC in `.oga` only the length), and the tags of an `.oga` with Vorbis or Opus can be
+  edited. Files already in the library show them after "Re-read all tags".
+- A tag edit no longer changes a Matroska, CAF, QuickTime or MPEG program stream file under the
+  name `.mp3`, also with an ID3v2 tag or zeros in front of it, and "Edit" is no longer offered for
+  ASF and AVI files under that name.
 - The file manager offers the player for WebM, MP4, Opus and MKA files too.
 - MKA files are found in folders and in the library, and an MKV file with sound only can be added
   by picking, dropping or naming it, or through an M3U list.
