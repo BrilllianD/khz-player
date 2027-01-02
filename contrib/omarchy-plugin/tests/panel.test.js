@@ -206,8 +206,10 @@ test("every button of the panel has a tooltip", () => {
     const button = objectBlock(panel, panel.indexOf("{", found.index))
     const action = /root\.apply\(\{ action: "(\w+)" \}\)/.exec(button)
     assert.ok(action, "a Button without an action")
-    assert.equal((button.match(/\btooltipText:/g) || []).length, 1, `tooltipText of ${action[1]}`)
-    tooltips[action[1]] = Array.from(button.matchAll(/strings\.t\("([\w.]+)"\)/g), (key) => strings[key[1]])
+    // The binding goes on in lines that begin with an operator.
+    const bindings = button.match(/\btooltipText:.*(?:\n\s*[?:&|].*)*/g) || []
+    assert.equal(bindings.length, 1, `tooltipText of ${action[1]}`)
+    tooltips[action[1]] = Array.from(bindings[0].matchAll(/strings\.t\("([\w.]+)"\)/g), (key) => strings[key[1]])
   }
   assert.deepEqual(tooltips, {
     shuffle: ["Shuffle"],

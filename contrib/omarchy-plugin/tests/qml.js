@@ -67,6 +67,8 @@ function objectAround(source, type, marker) {
 function bindingOf(source, name) {
   const found = new RegExp(`^\\s*(?:readonly property \\w+ )?${name}:[ \\t]*(.+)$`, "m").exec(source)
   assert.ok(found, `the QML has no binding ${name}`)
+  const rest = source.slice(found.index + found[0].length)
+  assert.doesNotMatch(rest, /^\s*[?:&|+*.<>=-]/, `the binding ${name} goes on in the next line`)
   return new Function("scope", `with (scope) { return (${found[1]}) }`)
 }
 
