@@ -93,24 +93,42 @@ fn read_page_header<R: Read>(r: &mut R) -> std::io::Result<Option<PageHeader>> {
     }))
 }
 
-/// Serial of the last page when it ends exactly at the end of `r` (`len` bytes).
+/// Serial of the last page when it ends exactly at the end of `r` (`len` bytes), or else of
+/// the last complete page when the bytes behind it begin another page.
 fn last_page_serial<R: Read + Seek>(r: &mut R, len: u64) -> Option<u32> {
-    let tail_len = len.min(OGG_MAX_PAGE as u64);
+    let tail_len = len.min(2 * OGG_MAX_PAGE as u64);
     r.seek(SeekFrom::Start(len - tail_len)).ok()?;
     let mut tail = vec![0u8; tail_len as usize];
     r.read_exact(&mut tail).ok()?;
-    (0..tail.len().saturating_sub(OGG_HEADER_LEN - 1))
-        .rev()
-        .find_map(|i| {
-            if &tail[i..i + 4] != b"OggS" || tail[i + 4] != 0 {
-                return None;
-            }
-            let ns = tail[i + 26] as usize;
-            let lacing = tail.get(i + OGG_HEADER_LEN..i + OGG_HEADER_LEN + ns)?;
-            let body: usize = lacing.iter().map(|&b| b as usize).sum();
-            (i + OGG_HEADER_LEN + ns + body == tail.len())
-                .then(|| u32::from_le_bytes(tail[i + 14..i + 18].try_into().unwrap()))
-        })
+    let page = |i: usize| -> Option<(usize, u32)> {
+        if &tail[i..i + 4] != b"OggS" || tail[i + 4] != 0 {
+            return None;
+        }
+        let ns = tail[i + 26] as usize;
+        let lacing = tail.get(i + OGG_HEADER_LEN..i + OGG_HEADER_LEN + ns)?;
+        let body: usize = lacing.iter().map(|&b| b as usize).sum();
+        let end = i + OGG_HEADER_LEN + ns + body;
+        let serial = u32::from_le_bytes(tail[i + 14..i + 18].try_into().unwrap());
+        Some((end, serial))
+    };
+    let starts = 0..tail.len().saturating_sub(OGG_HEADER_LEN - 1);
+    if let Some((_, serial)) = starts.clone().rev().find_map(|i| {
+        let (end, serial) = page(i)?;
+        (end == tail.len()).then_some((end, serial))
+    }) {
+        return Some(serial);
+    }
+    let (end, serial) = starts.rev().find_map(|i| {
+        let (end, serial) = page(i)?;
+        (end <= tail.len()).then_some((end, serial))
+    })?;
+    let rest = &tail[end..];
+    let another = if rest.len() < 4 {
+        !rest.is_empty() && b"OggS".starts_with(rest)
+    } else {
+        rest.starts_with(b"OggS")
+    };
+    another.then_some(serial)
 }
 
 fn frames_to_duration(frames: u64, rate: u32) -> Duration {
@@ -152,7 +170,8 @@ fn link_origin<R: Read + Seek>(r: &mut R, link: &LinkScan) -> Option<u64> {
 
 /// Links of a chained Ogg; `None` when not Ogg, fewer than 2 links, first and last page
 /// serial equal, a link without a Vorbis or Opus stream or without a granule, or a malformed
-/// page or read error. Reader position afterwards is unspecified.
+/// page or read error. A last page cut short is not an error: the complete pages before the
+/// cut count. Reader position afterwards is unspecified.
 pub fn scan_chain<R: Read + Seek>(r: &mut R) -> Option<Vec<OggLink>> {
     let len = r.seek(SeekFrom::End(0)).ok()?;
     r.seek(SeekFrom::Start(0)).ok()?;
@@ -164,9 +183,20 @@ pub fn scan_chain<R: Read + Seek>(r: &mut R) -> Option<Vec<OggLink>> {
     let mut scans: Vec<LinkScan> = Vec::new();
     let mut prev_bos = false;
     let mut pos = 0u64;
-    while let Some(page) = read_page_header(r).ok()? {
+    let mut cut = false;
+    loop {
+        let page = match read_page_header(r) {
+            Ok(Some(page)) => page,
+            Ok(None) => break,
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+                cut = true;
+                break;
+            }
+            Err(_) => return None,
+        };
         if pos + page.header_len + page.body_len > len {
-            return None;
+            cut = true;
+            break;
         }
         if page.bos {
             if !prev_bos {
@@ -207,6 +237,9 @@ pub fn scan_chain<R: Read + Seek>(r: &mut R) -> Option<Vec<OggLink>> {
         }
         prev_bos = page.bos;
         pos += page.header_len + page.body_len;
+    }
+    if cut && scans.last().is_some_and(|s| s.head_end.is_none()) {
+        scans.pop();
     }
     if scans.len() < 2 {
         return None;
@@ -2330,6 +2363,154 @@ mod tests {
             );
             let _ = std::fs::remove_file(&p);
         }
+    }
+
+    /// Seeks `d` to `at`; the returned position is within 20 ms and the next second matches the
+    /// straight decode `all`, whose rate changes are in `rates`.
+    fn check_seek_at(
+        d: &mut Decoder,
+        all: &[f32],
+        rates: &[(usize, u32)],
+        at: Duration,
+        tolerance: f32,
+    ) {
+        let reached = d.seek(at).unwrap();
+        assert!(
+            (reached.as_secs_f64() - at.as_secs_f64()).abs() <= 0.02,
+            "seek to {at:?} returned {reached:?}"
+        );
+        let total = all.len() / 2;
+        let (mut acc, mut first, mut rate) = (0.0f64, 0usize, rates[0].1);
+        for (j, &(from, r)) in rates.iter().enumerate() {
+            let end = rates.get(j + 1).map_or(total, |n| n.0);
+            let secs = (end - from) as f64 / f64::from(r);
+            if reached.as_secs_f64() < acc + secs || j + 1 == rates.len() {
+                let off = ((reached.as_secs_f64() - acc) * f64::from(r)).round() as usize;
+                first = from + off.min(end - from);
+                rate = r;
+                break;
+            }
+            acc += secs;
+        }
+        let want = (total - first).min(rate as usize) * 2;
+        let mut got = Vec::new();
+        // One frame past `want`, so that a frame past the end shows.
+        while got.len() < want + 2 && d.next_frames(&mut got).unwrap() {}
+        let rest = &all[first * 2..];
+        let most = got
+            .iter()
+            .zip(rest)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0, f32::max);
+        assert!(
+            most <= tolerance && got.len() <= rest.len() && got.len() >= want,
+            "seek to {at:?}: {} frames of {want}, difference {most}",
+            got.len()
+        );
+    }
+
+    #[test]
+    fn cut_chained_ogg_keeps_all_its_links() {
+        let Some(base) = offset_chain([None, None], "cut-chain") else {
+            return;
+        };
+        let bytes = std::fs::read(&base).unwrap();
+        let last = bytes.windows(4).rposition(|w| w == b"OggS").unwrap();
+        for (name, end) in [
+            ("cut-chain-500.ogg", bytes.len() - 500),
+            ("cut-chain-2.ogg", last + 2),
+            ("cut-chain-20.ogg", last + 20),
+        ] {
+            let p = base.with_file_name(name);
+            std::fs::write(&p, &bytes[..end]).unwrap();
+            assert!(
+                scan_chain_path(&p).is_some_and(|links| links.len() > 1),
+                "{name}: not a chain for writing tags"
+            );
+            let (all, rates) = straight(&p);
+            let total = all.len() / 2;
+            let (want, rate) = decoded_duration(&p);
+            let got = Decoder::open(&p).unwrap().info.duration.expect("duration");
+            let frame = Duration::from_secs_f64(1.0 / f64::from(rate));
+            assert!(
+                got.as_nanos().abs_diff(want.as_nanos()) <= frame.as_nanos(),
+                "{name}: duration {got:?}, decoded {want:?}"
+            );
+            let mut d = Decoder::open(&p).unwrap();
+            check_seek_at(&mut d, &all, &rates, Duration::from_secs(5), 0.0);
+            check_seek_at(&mut d, &all, &rates, want - Duration::from_millis(100), 0.0);
+            let mut d = Decoder::open(&p).unwrap();
+            assert!(
+                d.seek(Duration::from_secs(1000)).is_err(),
+                "{name}: seek past the end succeeded"
+            );
+            assert_eq!(decode_all(&mut d), total, "{name}: after failed seek");
+            let _ = std::fs::remove_file(&p);
+        }
+        let _ = std::fs::remove_file(&base);
+    }
+
+    /// Complete Ogg pages of `bytes` as (offset, end, granule).
+    fn ogg_pages(bytes: &[u8]) -> Vec<(usize, usize, i64)> {
+        let mut pages = Vec::new();
+        let mut pos = 0;
+        while pos + OGG_HEADER_LEN <= bytes.len()
+            && &bytes[pos..pos + 4] == b"OggS"
+            && bytes[pos + 4] == 0
+        {
+            let ns = bytes[pos + 26] as usize;
+            let Some(lacing) = bytes.get(pos + OGG_HEADER_LEN..pos + OGG_HEADER_LEN + ns) else {
+                break;
+            };
+            let body: usize = lacing.iter().map(|&b| b as usize).sum();
+            let end = pos + OGG_HEADER_LEN + ns + body;
+            if end > bytes.len() {
+                break;
+            }
+            let granule = i64::from_le_bytes(bytes[pos + 6..pos + 14].try_into().unwrap());
+            pages.push((pos, end, granule));
+            pos = end;
+        }
+        pages
+    }
+
+    #[test]
+    fn cut_chain_without_sound_and_trailing_bytes_is_no_chain() {
+        let Some(base) = offset_chain([None, None], "cut-edge") else {
+            return;
+        };
+        let bytes = std::fs::read(&base).unwrap();
+        let second = scan_chain_path(&base).expect("chain")[1].offset as usize;
+        let header_end = ogg_pages(&bytes)
+            .into_iter()
+            .find(|&(pos, _, granule)| pos >= second && granule > 0)
+            .expect("first page with sound")
+            .0;
+        // The second link keeps its header pages and one byte behind them.
+        let header_cut = base.with_file_name("cut-edge-headers.ogg");
+        std::fs::write(&header_cut, &bytes[..header_end + 1]).unwrap();
+        assert!(
+            scan_chain_path(&header_cut).is_none(),
+            "a cut link without a page with sound must be dropped"
+        );
+        // 100 zero bytes behind a whole chain.
+        let mut trailing = bytes.clone();
+        trailing.extend_from_slice(&[0u8; 100]);
+        let zeros = base.with_file_name("cut-edge-zeros.ogg");
+        std::fs::write(&zeros, &trailing).unwrap();
+        assert!(
+            scan_chain_path(&zeros).is_none(),
+            "trailing zero bytes must not look like a cut page"
+        );
+        let mut cursor = std::io::Cursor::new(trailing.as_slice());
+        assert_eq!(
+            last_page_serial(&mut cursor, trailing.len() as u64),
+            None,
+            "the last complete page is not followed by another page"
+        );
+        let _ = std::fs::remove_file(&header_cut);
+        let _ = std::fs::remove_file(&zeros);
+        let _ = std::fs::remove_file(&base);
     }
 
     #[test]

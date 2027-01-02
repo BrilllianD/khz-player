@@ -52,6 +52,8 @@
   and rows show a ring, and the title bar and the resize corner are no longer Tab stops.
 - An Ogg file that starts at a later time, such as a recorded part of a stream, shows its real
   length and can be seeked. The library shows the new length after "Re-read all tags".
+- A chained Ogg file whose end is cut off shows the length of all its parts and can be seeked in
+  each.
 
 ## 0.9.1 — 2026-12-31
 
