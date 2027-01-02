@@ -419,7 +419,19 @@ impl App {
         let path = resolve(path, &current_folder());
         let pl = &self.playlists[self.active];
         match m3u::write(&path, &pl.tracks) {
-            Ok(()) => self.notice(format!("Saved {}", path.display())),
+            Ok(left_out) => match left_out.first() {
+                None => self.notice(format!("Saved {}", path.display())),
+                Some(first) => {
+                    let n = left_out.len();
+                    let s = if n == 1 { "" } else { "s" };
+                    self.toast(format!(
+                        "Saved {} without {n} track{s}: an M3U list cannot hold a line break in a \
+                         file name ({})",
+                        path.display(),
+                        first.display().to_string().replace('\n', " ")
+                    ));
+                }
+            },
             Err(e) => self.toast(format!("Cannot write {}: {e}", path.display())),
         }
     }
@@ -2578,6 +2590,57 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn export_names_the_tracks_it_leaves_out() {
+        let dir = crate::config::test_dir("export-left-out");
+        let list = dir.join("l.m3u");
+        let good = Track::from_path(dir.join("a.mp3"));
+        let bad = Track::from_path(dir.join("b\nb.mp3"));
+        let other = Track::from_path(dir.join("c\n.mp3"));
+        let first = format!("{}/b b.mp3", dir.display());
+        let saved = format!("Saved {}", list.display());
+        let cut = |n: &str| {
+            format!(
+                "{saved} without {n}: an M3U list cannot hold a line break in a file name ({first})"
+            )
+        };
+        let header = "#EXTM3U\n#EXTENC:UTF-8\n".to_string();
+        let one = format!("{header}#EXTINF:-1,a\na.mp3\n");
+        let cases = [
+            (vec![good.clone()], saved.clone(), Severity::Notice, &one),
+            (
+                vec![good.clone(), bad.clone()],
+                cut("1 track"),
+                Severity::Failure,
+                &one,
+            ),
+            (
+                vec![bad, other],
+                cut("2 tracks"),
+                Severity::Failure,
+                &header,
+            ),
+            (vec![], saved.clone(), Severity::Notice, &header),
+        ];
+        for (tracks, message, severity, text) in cases {
+            let mut app = two_lists();
+            app.playlists[app.active].add(tracks);
+            app.ui.toasts.clear();
+            app.export_m3u(&list);
+            let told: Vec<_> = app.ui.toasts.iter().map(|t| (t.0.as_str(), t.2)).collect();
+            assert_eq!(told, [(message.as_str(), severity)]);
+            assert_eq!(&std::fs::read_to_string(&list).unwrap(), text);
+        }
+
+        let mut app = two_lists();
+        app.playlists[app.active].add(vec![Track::from_path(dir.join("b\nb.mp3"))]);
+        app.export_m3u(&dir.join("missing/l.m3u"));
+        let told: Vec<_> = app.ui.toasts.iter().map(|t| (t.0.as_str(), t.2)).collect();
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert!(told[0].0.starts_with("Cannot write "), "{told:?}");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

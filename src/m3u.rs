@@ -113,27 +113,66 @@ pub fn read(path: &Path) -> anyhow::Result<Vec<Entry>> {
     }
 }
 
-/// Writes extended M3U. Paths under `base_dir` are written relative to it.
-pub fn render(tracks: &[Track], base_dir: Option<&Path>) -> Vec<u8> {
+/// Writes extended M3U. Paths under `base_dir` are written relative to it. Also returns the paths
+/// left out, as no line holds them.
+pub fn render(tracks: &[Track], base_dir: Option<&Path>) -> (Vec<u8>, Vec<PathBuf>) {
     let mut s = b"#EXTM3U\n#EXTENC:UTF-8\n".to_vec();
+    let mut left_out = Vec::new();
     for t in tracks {
+        let Some(line) = path_line(&t.path, base_dir) else {
+            left_out.push(t.path.clone());
+            continue;
+        };
         let secs = t.duration_ms.map(|ms| (ms / 1000) as i64).unwrap_or(-1);
         let name = t.display_name().replace(['\r', '\n'], " ");
         s.extend_from_slice(format!("#EXTINF:{secs},{name}\n").as_bytes());
-        let p = base_dir
-            .and_then(|b| t.path.strip_prefix(b).ok())
-            .unwrap_or(&t.path);
-        if p.is_relative() && p.as_os_str().as_bytes().first() == Some(&b'#') {
-            s.extend_from_slice(b"./");
-        }
-        s.extend_from_slice(p.as_os_str().as_bytes());
+        s.extend_from_slice(&line);
         s.push(b'\n');
     }
-    s
+    (s, left_out)
 }
 
-pub fn write(path: &Path, tracks: &[Track]) -> anyhow::Result<()> {
-    crate::config::write_atomic_in_existing_dir(path, render(tracks, path.parent()))
+/// The plainest line that `parse_bytes` reads back as `path`.
+fn path_line(path: &Path, base_dir: Option<&Path>) -> Option<Vec<u8>> {
+    let base = base_dir.unwrap_or(Path::new("/"));
+    let want = crate::paths::resolve(path, base);
+    let relative = base_dir
+        .and_then(|b| path.strip_prefix(b).ok())
+        .unwrap_or(path)
+        .as_os_str()
+        .as_bytes();
+    // Each line is read alone: after `#EXTINF` this player takes a `#` line for a name, others do
+    // not.
+    let reads_back = |line: &Vec<u8>| {
+        !line.contains(&b'\n')
+            && matches!(&parse_bytes(line, base)[..], [e] if e.path.as_os_str() == want.as_os_str())
+    };
+    // `file://` could carry a line feed, but a name with one is left out.
+    let url = || (!want.as_os_str().as_bytes().contains(&b'\n')).then(|| file_url(&want));
+    [relative.to_vec(), [b"./", relative].concat()]
+        .into_iter()
+        .find(reads_back)
+        .or_else(|| url().filter(reads_back))
+}
+
+/// `path` as a `file://` address.
+fn file_url(path: &Path) -> Vec<u8> {
+    let mut out = b"file://".to_vec();
+    for &b in path.as_os_str().as_bytes() {
+        if b.is_ascii_alphanumeric() || b"/-._~".contains(&b) {
+            out.push(b);
+        } else {
+            out.extend_from_slice(format!("%{b:02X}").as_bytes());
+        }
+    }
+    out
+}
+
+/// Writes the list to `path` and returns the paths left out of it.
+pub fn write(path: &Path, tracks: &[Track]) -> anyhow::Result<Vec<PathBuf>> {
+    let (text, left_out) = render(tracks, path.parent());
+    crate::config::write_atomic_in_existing_dir(path, text)?;
+    Ok(left_out)
 }
 
 fn has_drive(b: &[u8]) -> bool {
@@ -226,7 +265,7 @@ mod tests {
         t.title = Some("B".into());
         t.duration_ms = Some(61_500);
         let t2 = Track::from_path(PathBuf::from("/other/x.flac"));
-        let text = String::from_utf8(render(&[t, t2], Some(Path::new("/music")))).unwrap();
+        let text = String::from_utf8(render(&[t, t2], Some(Path::new("/music"))).0).unwrap();
         assert!(text.contains("#EXTINF:61,A - B\nRock/a.mp3\n"));
         let e = parse(&text, Path::new("/music"));
         assert_eq!(e[0].path, PathBuf::from("/music/Rock/a.mp3"));
@@ -395,12 +434,131 @@ mod tests {
         assert_eq!(e[0].path, raw_path());
     }
 
+    fn named(path: &[u8], title: &str) -> Track {
+        let mut t = Track::from_path(PathBuf::from(OsStr::from_bytes(path)));
+        t.title = Some(title.into());
+        t
+    }
+
+    #[test]
+    fn every_name_without_a_line_feed_comes_back() {
+        // Below the folder of the music: the name, and whether only `file://` can hold it.
+        let names: &[(&[u8], bool)] = &[
+            (b"a.mp3", false),
+            (b" a.mp3", false),
+            (b"\ta.mp3", false),
+            (b"\x0ca.mp3", false),
+            (b"a.mp3 ", true),
+            (b"a.mp3\t", true),
+            (b"a.mp3\x0c", true),
+            (b"a.mp3\r", true),
+            (b" ", true),
+            (b"#a.mp3", false),
+            (b"#EXTINF:1,a.mp3", false),
+            (b"#EXT", false),
+            (b"a\\b.mp3", false),
+            (b"C:\\x", false),
+            (b"C:/x", false),
+            (b"~", false),
+            (b"~a", false),
+            (b"%20.mp3", false),
+            (b"file:", false),
+            (b"a#b", false),
+            (b"dir /a.mp3", false),
+            (b"a\rb.mp3", false),
+            ("50% Кино.mp3 ".as_bytes(), true),
+            (b"bad\xff%.mp3 ", true),
+            (b"bad\xff.mp3", false),
+            (b"a\nb.mp3", true),
+        ];
+        // The list in the folder of the music, in `/`, elsewhere and in a folder with a line feed.
+        for list in ["/music", "/", "/other", "/li\nsts"] {
+            let base = Path::new(list);
+            // Music below the folder of the list, and music that may lie outside it.
+            for music in [list.trim_end_matches('/'), "/music"] {
+                let mut tracks = Vec::new();
+                let mut want = Vec::new();
+                for (i, (name, needs_url)) in names.iter().enumerate() {
+                    let path = [music.as_bytes(), b"/", name].concat();
+                    let title = format!("t{i}");
+                    let t = named(&path, &title);
+                    // A `file://` line is not written for a path with a line feed.
+                    if !(name.contains(&b'\n') || *needs_url && music.contains('\n')) {
+                        want.push((t.path.clone(), title));
+                    }
+                    tracks.push(t);
+                }
+                let (text, left) = render(&tracks, Some(base));
+                let got = parse_bytes(&text, base);
+                let case = format!("list in {list:?}, music in {music:?}");
+                let got: Vec<_> = got
+                    .iter()
+                    .map(|e| (e.path.as_os_str(), e.title.as_deref().unwrap()))
+                    .collect();
+                let expected: Vec<_> = want
+                    .iter()
+                    .map(|(p, t)| (p.as_os_str(), t.as_str()))
+                    .collect();
+                assert_eq!(got, expected, "{case}");
+                assert_eq!(left.len(), names.len() - want.len(), "{case}");
+            }
+        }
+    }
+
+    #[test]
+    fn one_written_line_per_form() {
+        let cases: &[(&[u8], &[u8])] = &[
+            (b"/music/a.mp3", b"a.mp3"),
+            (b"/music/~a", b"~a"),
+            (b"/music/%20.mp3", b"%20.mp3"),
+            (b"/music/dir /a\rb", b"dir /a\rb"),
+            (b"/music/ a.mp3", b"./ a.mp3"),
+            (b"/music/#a.mp3", b"./#a.mp3"),
+            (b"/music/a\\b", b"./a\\b"),
+            (b"/music/C:/x", b"./C:/x"),
+            (b"/else/a.mp3", b"/else/a.mp3"),
+            (b"/music/a.mp3 ", b"file:///music/a.mp3%20"),
+            (b"/else/a-b_c~ ", b"file:///else/a-b_c~%20"),
+            (
+                b"/music/%\xd0\x9a\xff# ",
+                b"file:///music/%25%D0%9A%FF%23%20",
+            ),
+        ];
+        for (path, line) in cases {
+            let (text, left) = render(&[named(path, "T")], Some(Path::new("/music")));
+            let want = [b"#EXTM3U\n#EXTENC:UTF-8\n#EXTINF:-1,T\n", *line, b"\n"].concat();
+            assert_eq!(
+                text.escape_ascii().to_string(),
+                want.escape_ascii().to_string()
+            );
+            assert!(left.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_name_with_a_line_feed_is_left_out_with_its_extinf() {
+        let tracks = [
+            named(b"/music/a.mp3", "A"),
+            named(b"/music/b\nb.mp3", "B"),
+            named(b"/music/#c.mp3", "C"),
+        ];
+        let (text, left) = render(&tracks, Some(Path::new("/music")));
+        assert_eq!(
+            String::from_utf8(text).unwrap(),
+            "#EXTM3U\n#EXTENC:UTF-8\n#EXTINF:-1,A\na.mp3\n#EXTINF:-1,C\n./#c.mp3\n"
+        );
+        assert_eq!(left, [PathBuf::from("/music/b\nb.mp3")]);
+        let (text, left) = render(&tracks[1..2], Some(Path::new("/music")));
+        assert_eq!(text, b"#EXTM3U\n#EXTENC:UTF-8\n");
+        assert_eq!(left.len(), 1);
+    }
+
     #[test]
     fn render_newline_and_hash_name() {
         let mut t = Track::from_path(PathBuf::from("/music/a.mp3"));
         t.title = Some("a\nb".into());
         let t2 = Track::from_path(PathBuf::from("/music/#x.mp3"));
-        let text = String::from_utf8(render(&[t, t2], Some(Path::new("/music")))).unwrap();
+        let text = String::from_utf8(render(&[t, t2], Some(Path::new("/music"))).0).unwrap();
         assert!(text.contains("#EXTINF:-1,a b\n"));
         assert!(text.contains("\n./#x.mp3\n"));
         let e = parse(&text, Path::new("/music"));

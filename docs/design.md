@@ -82,7 +82,7 @@ src/
   ui/cover.rs        image decode (jpeg/png, <=256 px) off the UI thread, CoverTexture
   playlist.rs        in-memory Playlist (Vec<Track>, cursor, shuffle order, repeat, play queue (session only)), next/prev
   loudness.rs        on `job::Job`: decodes whole library files and stores what it measures, one file at a time
-  m3u.rs             parse/write M3U/M3U8 (#EXTM3U/#EXTINF, relative paths)
+  m3u.rs             parse/write M3U/M3U8 (#EXTM3U/#EXTINF, relative paths; names a plain line cannot hold as ./ or file://)
   mpris.rs           thread: mpris-server Player, zbus::block_on, `MprisAction` sender + async_channel updates, desktop notification on track change (org.freedesktop.Notifications)
   shortcuts.rs       key map -> Action
   signals.rs         SIGTERM, SIGINT, SIGHUP close the window like Quit

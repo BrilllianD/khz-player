@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- An exported M3U list keeps file names with a blank at the start or end, with `\` or like a
+  Windows drive letter; some are written as `file://` addresses. A name with a line break is left
+  out of the list and the message says so.
 - WebM, MKV and MKA files show their artist, album, sample rate and channel count. Files already
   in the library show them after "Re-read all tags".
 - Adding a folder to a playlist no longer adds the music of folders above it through a link.
