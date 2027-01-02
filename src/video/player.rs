@@ -103,7 +103,8 @@ impl VideoPlayer {
         }
         // mpv's own Alt+v (secondary subtitles) is dropped so the key means one thing here.
         Self::log("keybind", mpv.command("keybind", &["Alt+v", "ignore"]));
-        // mpv would change speed, volume and mute itself; these keys go to the app instead.
+        // mpv would change speed, volume, mute and position itself; these keys go to the app
+        // instead.
         for &(key, action) in WINDOW_KEYS {
             let command = match action {
                 // A seek through the client API draws no bar, so the binding shows it.

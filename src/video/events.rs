@@ -189,6 +189,8 @@ impl Mapper {
             Raw::TimePos(_) => {}
             Raw::Pause { on: b, at_end } => {
                 // mpv's own pause at the end may come before `eof-reached`: report the end now.
+                // Known limit: if the next file starts before that `eof-reached` is delivered, it
+                // counts for the next file. It needs an event thread that stalls right here.
                 if b && at_end {
                     self.eof = true;
                     self.end(None, &mut out);

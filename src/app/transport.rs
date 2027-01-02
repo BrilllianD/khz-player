@@ -1048,6 +1048,9 @@ mod tests {
                         "{what}: {sent:?}"
                     );
                     assert_eq!(app.state, PlayerState::Playing, "{what}");
+                    // The switch itself tried to open the player, not only the next video.
+                    assert_eq!(app.ui.toasts.len(), 1, "{what}");
+                    assert_eq!(app.video_error(), Some(ERR), "{what}");
                 }
                 if name != "b.mp3" {
                     end(&mut app, token);
