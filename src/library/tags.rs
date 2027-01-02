@@ -230,9 +230,13 @@ pub(super) fn read_as(file: &Path, name: &Path) -> Track {
             .iter()
             .any(|o| e.eq_ignore_ascii_case(o))
     });
-    if is_ogg && let Some(links) = crate::audio::decoder::scan_chain_path(file) {
-        let ms = crate::audio::decoder::chain_duration(&links).as_millis();
-        t.duration_ms = Some(u64::try_from(ms).unwrap_or(u64::MAX));
+    if is_ogg {
+        let len = crate::audio::decoder::scan_chain_path(file)
+            .map(|links| crate::audio::decoder::chain_duration(&links))
+            .or_else(|| crate::audio::decoder::ogg_length(open_format(file, name)?.as_ref()));
+        if let Some(len) = len {
+            t.duration_ms = Some(u64::try_from(len.as_millis()).unwrap_or(u64::MAX));
+        }
     }
     // lofty's bitrate of an mp4 counts the picture too: ask for the audio track's own.
     let audio = (tagged.file_type() == FileType::Mp4)
@@ -749,6 +753,30 @@ mod tests {
         let _ = std::fs::remove_file(&p);
         let ms = t.duration_ms.unwrap();
         assert!((39999..=40001).contains(&ms), "{ms}");
+    }
+
+    #[test]
+    fn ogg_offset_duration_ms_is_the_decoded_length() {
+        use crate::audio::decoder::fixtures::ffmpeg_fixture;
+        let Some(p) = ffmpeg_fixture(
+            &[
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:sample_rate=44100:duration=6",
+                "-c:a",
+                "libvorbis",
+                "-output_ts_offset",
+                "100",
+            ],
+            "tags-offset.ogg",
+        ) else {
+            return;
+        };
+        let t = read(&p);
+        let _ = std::fs::remove_file(&p);
+        let ms = t.duration_ms.expect("duration");
+        assert!(ms.abs_diff(6000) <= 1, "{ms}");
     }
 
     fn tag_with(ty: TagType, items: &[(ItemKey, &str)]) -> Tag {

@@ -50,6 +50,8 @@
   Escape keeps the old one, and a warning about a font file goes once the file is replaced.
 - The control that has the keyboard after Tab is now framed: buttons, toggles, bars, sliders
   and rows show a ring, and the title bar and the resize corner are no longer Tab stops.
+- An Ogg file that starts at a later time, such as a recorded part of a stream, shows its real
+  length and can be seeked. The library shows the new length after "Re-read all tags".
 
 ## 0.9.1 — 2026-12-31
 

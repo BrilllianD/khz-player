@@ -15,7 +15,7 @@ use symphonia::core::codecs::audio::{AudioCodecParameters, AudioDecoder, AudioDe
 use symphonia::core::codecs::registry::CodecRegistry;
 use symphonia::core::errors::Error;
 use symphonia::core::formats::probe::Hint;
-use symphonia::core::formats::well_known::{FORMAT_ID_ISOMP4, FORMAT_ID_MKV};
+use symphonia::core::formats::well_known::{FORMAT_ID_ISOMP4, FORMAT_ID_MKV, FORMAT_ID_OGG};
 use symphonia::core::formats::{FormatOptions, FormatReader, SeekMode, SeekTo, Track, TrackType};
 use symphonia::core::io::{MediaSource, MediaSourceStream};
 use symphonia::core::meta::MetadataOptions;
@@ -51,7 +51,7 @@ pub struct OggLink {
     pub offset: u64,
     /// Sum of the durations of all earlier links.
     pub start: Duration,
-    /// (last granule - pre-skip) / rate of the link's audio stream.
+    /// (last granule - origin) / rate of the link's audio stream.
     pub duration: Duration,
 }
 
@@ -121,9 +121,33 @@ fn frames_to_duration(frames: u64, rate: u32) -> Duration {
 
 struct LinkScan {
     offset: u64,
-    /// (serial, rate, pre-skip) of the first Vorbis or Opus stream.
+    /// (serial, rate, origin) of the first Vorbis or Opus stream.
     audio: Option<(u32, u32, u64)>,
     last_granule: Option<i64>,
+    /// End of the first page whose granule is above 0.
+    head_end: Option<u64>,
+}
+
+/// The origin of `link` as `Timing` sees it, from the bytes up to `head_end`.
+fn link_origin<R: Read + Seek>(r: &mut R, link: &LinkScan) -> Option<u64> {
+    const MAX_HEAD: u64 = 16 * 1024 * 1024;
+    let head_end = link.head_end?;
+    let len = head_end.checked_sub(link.offset)?;
+    if len > MAX_HEAD {
+        return None;
+    }
+    let len = usize::try_from(len).ok()?;
+    r.seek(SeekFrom::Start(link.offset)).ok()?;
+    let mut head = vec![0u8; len];
+    r.read_exact(&mut head).ok()?;
+    let reader = probe(Path::new("link.ogg"), Box::new(std::io::Cursor::new(head))).ok()?;
+    let (serial, _, _) = link.audio?;
+    let track = reader
+        .tracks()
+        .iter()
+        .find(|t| t.id == serial && t.codec_params.as_ref().and_then(|p| p.audio()).is_some())?;
+    let params = track.codec_params.as_ref()?.audio()?;
+    u64::try_from(Timing::new(reader.as_ref(), track, params).origin).ok()
 }
 
 /// Links of a chained Ogg; `None` when not Ogg, fewer than 2 links, first and last page
@@ -150,6 +174,7 @@ pub fn scan_chain<R: Read + Seek>(r: &mut R) -> Option<Vec<OggLink>> {
                     offset: pos,
                     audio: None,
                     last_granule: None,
+                    head_end: None,
                 });
             }
             let mut body = vec![0u8; page.body_len as usize];
@@ -164,11 +189,20 @@ pub fn scan_chain<R: Read + Seek>(r: &mut R) -> Option<Vec<OggLink>> {
                     link.audio = Some((page.serial, 48000, skip as u64));
                 }
             }
+            if link.audio.is_some_and(|(s, _, _)| s == page.serial)
+                && page.granule > 0
+                && link.head_end.is_none()
+            {
+                link.head_end = Some(pos + page.header_len + page.body_len);
+            }
         } else {
             r.seek(SeekFrom::Current(page.body_len as i64)).ok()?;
             let link = scans.last_mut()?;
             if link.audio.is_some_and(|(s, _, _)| s == page.serial) && page.granule != -1 {
                 link.last_granule = Some(page.granule);
+                if page.granule > 0 && link.head_end.is_none() {
+                    link.head_end = Some(pos + page.header_len + page.body_len);
+                }
             }
         }
         prev_bos = page.bos;
@@ -176,6 +210,12 @@ pub fn scan_chain<R: Read + Seek>(r: &mut R) -> Option<Vec<OggLink>> {
     }
     if scans.len() < 2 {
         return None;
+    }
+    for s in &mut scans {
+        let origin = link_origin(r, s);
+        if let (Some(origin), Some(audio)) = (origin, &mut s.audio) {
+            audio.2 = origin;
+        }
     }
     build_links(scans)
 }
@@ -186,11 +226,11 @@ fn build_links(scans: Vec<LinkScan>) -> Option<Vec<OggLink>> {
     let mut start = Duration::ZERO;
     let mut links = Vec::with_capacity(scans.len());
     for s in scans {
-        let (_, rate, skip) = s.audio?;
+        let (_, rate, origin) = s.audio?;
         if rate == 0 {
             return None;
         }
-        let frames = (s.last_granule?.max(0) as u64).saturating_sub(skip);
+        let frames = (s.last_granule?.max(0) as u64).saturating_sub(origin);
         let duration = frames_to_duration(frames, rate);
         links.push(OggLink {
             offset: s.offset,
@@ -311,6 +351,22 @@ pub(crate) fn track_duration(secs: Option<f64>) -> Option<Duration> {
         .and_then(|s| Duration::try_from_secs_f64(s).ok())
 }
 
+/// Length of an Ogg audio track from its granule range, with the start offset and pre-skip
+/// removed. `None` for another container, a missing audio track or time base, or a length below
+/// the origin.
+pub(crate) fn ogg_length(reader: &dyn FormatReader) -> Option<Duration> {
+    if reader.format_info().format != FORMAT_ID_OGG {
+        return None;
+    }
+    let track = reader.default_track(TrackType::Audio)?;
+    let params = track.codec_params.as_ref()?.audio()?;
+    let origin = Timing::new(reader, track, params).origin;
+    let end = i64::try_from(track.duration?.get()).ok()?;
+    let ticks = end.checked_sub(origin).filter(|&t| t >= 0)?;
+    let dur = track.time_base?.calc_duration(Ticks::new(ticks as u64))?;
+    track_duration(Some(dur.as_secs_f64()))
+}
+
 impl Decoder {
     pub fn open(path: &Path) -> anyhow::Result<Self> {
         let mut file = File::open(path).with_context(|| format!("open {}", path.display()))?;
@@ -416,7 +472,7 @@ impl Decoder {
                     Some(tb.calc_duration(media.duration?)?.as_secs_f64())
                 }),
         };
-        let duration = track_duration(secs);
+        let duration = ogg_length(reader.as_ref()).or_else(|| track_duration(secs));
         let duration = chain.as_deref().map(chain_duration).or(duration);
         if let Some(w) = edit {
             // Never before the end of the pre-skip, which the decoder does not cut. An edit one
@@ -766,6 +822,7 @@ impl Timing {
         let opus = codec == CODEC_ID_OPUS;
         let mpeg = [CODEC_ID_MP1, CODEC_ID_MP2, CODEC_ID_MP3].contains(&codec);
         let mkv = reader.format_info().format == FORMAT_ID_MKV;
+        let ogg = reader.format_info().format == FORMAT_ID_OGG;
         let coarse = track.time_base.filter(|_| opus && mkv);
         let clock = match coarse {
             Some(_) => TimeBase::try_from_recip(48000),
@@ -805,6 +862,10 @@ impl Timing {
             // The pre-skip is in frames of 48 kHz; an mp4 counts its ticks at its own rate.
             origin: if opus {
                 start + clock.map_or(pre_skip, |c| frames_to_ticks(pre_skip, c, 48000))
+            } else if ogg {
+                start
+                    .saturating_add(i64::from(track.delay.unwrap_or(0)))
+                    .max(0)
             } else {
                 0
             },
@@ -1477,6 +1538,7 @@ mod tests {
             offset,
             audio: Some((offset as u32, 1, 0)),
             last_granule: Some(i64::MAX),
+            head_end: None,
         };
         assert!(build_links(vec![link(0), link(1), link(2)]).is_none());
         assert_eq!(
@@ -2165,6 +2227,109 @@ mod tests {
         let bytes = [std::fs::read(&a).unwrap(), std::fs::read(b).unwrap()].concat();
         std::fs::write(&a, bytes).unwrap();
         check_seeks(&a, tolerance);
+    }
+
+    /// The length of a straight decode and its last rate.
+    fn decoded_duration(p: &Path) -> (Duration, u32) {
+        let (all, rates) = straight(p);
+        let total = all.len() / 2;
+        let (mut t, mut last) = (0.0f64, rates[0]);
+        for &(from, rate) in rates.iter().skip(1) {
+            t += (from - last.0) as f64 / f64::from(last.1);
+            last = (from, rate);
+        }
+        t += (total - last.0) as f64 / f64::from(last.1);
+        (Duration::from_secs_f64(t), last.1)
+    }
+
+    /// Asserts that the length `Decoder::open` reports is within one frame of the decoded one.
+    fn assert_duration_matches_decode(p: &Path) {
+        let mut d = Decoder::open(p).unwrap();
+        let got = d.info.duration.expect("duration");
+        let frames = decode_all(&mut d);
+        let rate = d.info.sample_rate;
+        let want = Duration::from_secs_f64(frames as f64 / f64::from(rate));
+        let frame = Duration::from_secs_f64(1.0 / f64::from(rate));
+        assert!(
+            got.as_nanos().abs_diff(want.as_nanos()) <= frame.as_nanos(),
+            "{}: duration {got:?}, decoded {frames} frames = {want:?}",
+            p.display()
+        );
+    }
+
+    #[test]
+    fn ogg_start_offset_seeks_and_length() {
+        let formats = [
+            ("libvorbis", 44100u32, "ogg", 0.0f32),
+            ("flac", 44100, "oga", 0.0),
+            ("libopus", 48000, "opus", OPUS),
+        ];
+        for (codec, rate, ext, tolerance) in formats {
+            for offset in ["100", "0.5"] {
+                let args = ["-c:a", codec, "-output_ts_offset", offset];
+                let name = format!("off-{codec}-{offset}.{ext}");
+                let Some(p) = noise("6", rate, 1, "", &args, &name) else {
+                    return;
+                };
+                check_seeks(&p, tolerance);
+                assert_duration_matches_decode(&p);
+                let _ = std::fs::remove_file(&p);
+            }
+        }
+        let Some(p) = noise("6", 48000, 1, "", &LIBOPUS, "plain.opus") else {
+            return;
+        };
+        check_seeks(&p, OPUS);
+        assert_duration_matches_decode(&p);
+        let _ = std::fs::remove_file(&p);
+    }
+
+    /// Two 4 s Vorbis links, the offsets given, as `check_chain` builds a chain.
+    fn offset_chain(offsets: [Option<&str>; 2], name: &str) -> Option<PathBuf> {
+        let rates = [44100u32, 32000];
+        let [a, b] = [0, 1].map(|i| {
+            let mut args = vec!["-c:a", "libvorbis"];
+            if let Some(offset) = offsets[i] {
+                args.extend(["-output_ts_offset", offset]);
+            }
+            noise(
+                "4",
+                rates[i],
+                7 + i as u32 * 2,
+                "",
+                &args,
+                &format!("{name}-{i}.ogg"),
+            )
+        });
+        let (Some(a), Some(b)) = (a, b) else {
+            return None;
+        };
+        let bytes = [std::fs::read(&a).unwrap(), std::fs::read(b).unwrap()].concat();
+        std::fs::write(&a, bytes).unwrap();
+        Some(a)
+    }
+
+    #[test]
+    fn chained_vorbis_with_offset_links() {
+        for (offsets, name) in [
+            ([Some("50"), None], "offchain-first.ogg"),
+            ([None, Some("50")], "offchain-second.ogg"),
+        ] {
+            let Some(p) = offset_chain(offsets, name) else {
+                return;
+            };
+            let links = scan_chain_path(&p).expect("chain");
+            assert_eq!(links.len(), 2, "{name}");
+            check_seeks(&p, 0.0);
+            let got = Decoder::open(&p).unwrap().info.duration.expect("duration");
+            let (want, rate) = decoded_duration(&p);
+            let frame = Duration::from_secs_f64(1.0 / f64::from(rate));
+            assert!(
+                got.as_nanos().abs_diff(want.as_nanos()) <= frame.as_nanos(),
+                "{name}: duration {got:?}, decoded {want:?}"
+            );
+            let _ = std::fs::remove_file(&p);
+        }
     }
 
     #[test]
