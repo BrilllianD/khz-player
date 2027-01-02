@@ -10,3 +10,7 @@ Item 12 done with 328 in efa1ba1. The other items stay open.
 
 Item 4 is done in 419a8b6.
 
+## 2027-01-02T19:13:17Z — claude
+
+Item 10 is closed: src/library/formats.rs is the one table since 0.9.2. The open items go with 372.
+
