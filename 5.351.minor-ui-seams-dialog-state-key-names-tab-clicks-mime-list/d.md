@@ -10,3 +10,7 @@ Item 5 done in 0.9.2 (cf26e24, 017690e): messages show above every dialog, a cli
 
 Item 6 is done in 261d0a8.
 
+## 2027-01-02T06:01:46Z — claude
+
+Item 8 is done in f021c9e.
+
