@@ -1,12 +1,13 @@
-status: doing
+status: done
 tags:
 - bug
 assignee: claude
 created: 2026-12-30T03:26:02Z
-updated: 2027-01-02T05:27:10Z
+updated: 2027-01-02T06:01:46Z
 attachments: []
 links: []
 related:
 - '259'
 - '319'
 type: feature
+closed: 2027-01-02T06:01:46Z
