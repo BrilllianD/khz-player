@@ -2088,7 +2088,7 @@ mod tests {
                 unreachable!()
             };
             let conn = app.db.as_ref().unwrap();
-            db::upsert_one(conn, &track.unwrap()).unwrap();
+            db::upsert_one(conn, track.as_ref().unwrap()).unwrap();
             let loudness = db::Loudness {
                 path: file.clone(),
                 stamp: tags::file_stamp(&file).unwrap(),
@@ -2097,7 +2097,9 @@ mod tests {
             db::store_loudness(conn, &[loudness]).unwrap();
 
             app.start_download("https://e/x", false);
-            send(&mut app, 0, read_event(&file));
+            // Not written again: in the next second the file would be another one.
+            let path = file.clone();
+            send(&mut app, 0, DownloadEvent::File { path, track });
             let (list, at) = app
                 .playlists
                 .iter()

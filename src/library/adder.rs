@@ -431,7 +431,16 @@ mod tests {
         symlink(&box_, &lnk).unwrap();
 
         let check = |dir: &Path, skipped: usize| {
-            let ev = run(&[dir.to_path_buf()]);
+            // The limit keeps a walk that follows `/` from reading the whole disk.
+            let (sink, calls) = (RefCell::new(Vec::new()), std::cell::Cell::new(0));
+            let limit = || {
+                calls.set(calls.get() + 1);
+                calls.get() > 100
+            };
+            collect(&[dir.to_path_buf()], None, &limit, &|ev| {
+                sink.borrow_mut().push(ev)
+            });
+            let ev = sink.into_inner();
             let expected: Vec<PathBuf> = ["b.wav", "else/e.wav", "far/f.wav", "in/c.wav"]
                 .iter()
                 .map(|f| dir.join(f))
@@ -444,7 +453,7 @@ mod tests {
         };
         check(&box_, 2);
         check(&lnk, 2);
-        // Made last: a walk that follows it reads the whole disk.
+        // Made last: a walk that follows it ends at the limit.
         symlink("/", box_.join("root")).unwrap();
         check(&box_, 3);
         check(&lnk, 3);

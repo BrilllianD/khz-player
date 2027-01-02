@@ -426,7 +426,7 @@ impl App {
                     let s = if n == 1 { "" } else { "s" };
                     self.toast(format!(
                         "Saved {} without {n} track{s}: an M3U list cannot hold a line break in a \
-                         file name ({})",
+                         path ({})",
                         path.display(),
                         first.display().to_string().replace('\n', " ")
                     ));
@@ -2602,9 +2602,7 @@ mod tests {
         let first = format!("{}/b b.mp3", dir.display());
         let saved = format!("Saved {}", list.display());
         let cut = |n: &str| {
-            format!(
-                "{saved} without {n}: an M3U list cannot hold a line break in a file name ({first})"
-            )
+            format!("{saved} without {n}: an M3U list cannot hold a line break in a path ({first})")
         };
         let header = "#EXTM3U\n#EXTENC:UTF-8\n".to_string();
         let one = format!("{header}#EXTINF:-1,a\na.mp3\n");
