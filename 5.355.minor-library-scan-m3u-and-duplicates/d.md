@@ -6,3 +6,7 @@ User, 2027-01-01: of the minor tasks, 0.9.2 takes only items in code it changes 
 
 Item 2 is done in 9ee5f4e.
 
+## 2027-01-02T19:13:17Z — claude
+
+Item 1 is closed: fixed in efa1ba1, delete_outside_roots also keeps the row of the root itself. Item 5: RB42 is fixed in 0.9.3, the others are written down as accepted limits in docs/design.md.
+
