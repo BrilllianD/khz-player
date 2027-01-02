@@ -14,3 +14,7 @@ Seen in slice 6 of 0.9.2: audio::engine::tests::baseline::a_chained_ogg failed o
 
 The callback half is done in 654037f: one helper, compared with the real callback. The time limits of the download and watcher tests are left (slice 14).
 
+## 2027-01-02T08:37:26Z — claude
+
+Done in 0.9.2: one callback helper (654037f); the download and watcher tests use the real stall limit with a movable clock, other limits end only a hang (479c7f9, affebb6, 60f88f3). Green idle and while the process is stopped for 700 ms again and again. Limit: a_finished_pin_closes_both_connections fails when stops come closer than 500 ms.
+
