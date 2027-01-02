@@ -1306,6 +1306,142 @@ mod tests {
         assert_eq!(painted(&mut app, &mut window, &ctx), (true, true, true));
     }
 
+    /// No panel switch, double size or restart changes a saved size, from 400, 560 and 1000
+    /// points; a restart opens the saved window and never 400 points.
+    #[test]
+    fn key_check_switches_keep_the_saved_window() {
+        use crate::shortcuts::Action::{
+            FocusLibrarySearch, ToggleEq, ToggleLibrary, TogglePlaylist,
+        };
+        let monitor = Some(egui::vec2(5000.0, 3000.0));
+        let file = test_dir("persist-key-check").join("config.toml");
+        let switches = [ToggleEq, TogglePlaylist, ToggleLibrary];
+        for double in [false, true] {
+            let z = if double { 2.0 } else { 1.0 };
+            for show_library in [false, true] {
+                for width in [400.0, 560.0, 1000.0] {
+                    let state = format!("zoom {z}, library {show_library}, width {width}");
+                    let saved: [Option<f32>; 4] = match (show_library, width) {
+                        (false, 400.0) => [Some(1200.0), Some(706.0), None, None],
+                        (false, 560.0) => [Some(560.0), Some(706.0), None, None],
+                        (false, 1000.0) => [Some(1000.0), Some(706.0), None, None],
+                        (true, 400.0) | (true, 560.0) => [Some(780.0), Some(706.0), None, None],
+                        (true, 1000.0) => [Some(580.0), Some(706.0), None, None],
+                        _ => unreachable!(),
+                    };
+                    let cfg = Config {
+                        show_library,
+                        double_size: double,
+                        ..Default::default()
+                    };
+                    let (mut app, _ports) = App::for_test(cfg, None);
+                    let (mut window, ctx) = FakeWindow::start(&mut app, monitor, None);
+                    settled(&mut app, &mut window, &ctx);
+                    // The user makes the window 1200x800, then W x 706 points.
+                    for (w, h) in [(1200.0, 800.0), (width, 706.0)] {
+                        window.px = egui::vec2(w, h) * z;
+                        window.run(&mut app, &ctx, Instant::now());
+                    }
+                    assert_eq!(saved_all(&app), saved, "{state}: dragged");
+                    let check = |app: &App, window: &FakeWindow, what: &str| {
+                        assert_eq!(saved_all(app), saved, "{state}: {what}");
+                        let want = if width == 400.0 {
+                            400.0 * z
+                        } else {
+                            crate::app::window_size(&app.cfg).x * z
+                        };
+                        assert_eq!(window.px.x, want, "{state}: {what}, px.x");
+                    };
+                    let press = |app: &mut App, window: &mut FakeWindow| {
+                        for &switch in &switches {
+                            for turn in 1..=2 {
+                                app.dispatch(&ctx, switch);
+                                settled(app, window, &ctx);
+                                check(app, window, &format!("{switch:?} {turn}"));
+                            }
+                        }
+                        app.dispatch(&ctx, FocusLibrarySearch);
+                        settled(app, window, &ctx);
+                        check(app, window, "Ctrl+F");
+                    };
+                    press(&mut app, &mut window);
+
+                    // Double size over and back: the saved sizes stay, the window takes the saved
+                    // width at the new zoom.
+                    for to in [!double, double] {
+                        app.cfg.double_size = to;
+                        settled(&mut app, &mut window, &ctx);
+                        assert_eq!(saved_all(&app), saved, "{state}: double size {to}");
+                        let want = crate::app::window_size(&app.cfg).x * zoom(&app.cfg);
+                        assert_eq!(window.px.x, want, "{state}: double size {to}, px.x");
+                    }
+
+                    // A restart opens the saved window, never 400 points.
+                    let (mut app, _ports) = restarted(&app, &file);
+                    let (mut window, ctx) = FakeWindow::start(&mut app, monitor, None);
+                    settled(&mut app, &mut window, &ctx);
+                    assert_eq!(saved_all(&app), saved, "{state}: restart");
+                    let want = crate::app::window_size(&app.cfg) * z;
+                    assert_eq!(window.px, want, "{state}: restart, px");
+                    assert!(
+                        window.px.x >= crate::ui::MAIN_W * z,
+                        "{state}: restart width"
+                    );
+                    for &switch in &switches {
+                        for turn in 1..=2 {
+                            app.dispatch(&ctx, switch);
+                            settled(&mut app, &mut window, &ctx);
+                            assert_eq!(
+                                saved_all(&app),
+                                saved,
+                                "{state}: restart {switch:?} {turn}"
+                            );
+                            let want = crate::app::window_size(&app.cfg).x * z;
+                            assert_eq!(
+                                window.px.x, want,
+                                "{state}: restart {switch:?} {turn}, px.x"
+                            );
+                        }
+                    }
+                    app.dispatch(&ctx, FocusLibrarySearch);
+                    settled(&mut app, &mut window, &ctx);
+                    assert_eq!(saved_all(&app), saved, "{state}: restart Ctrl+F");
+                    let want = crate::app::window_size(&app.cfg).x * z;
+                    assert_eq!(window.px.x, want, "{state}: restart Ctrl+F, px.x");
+                }
+            }
+        }
+
+        // First starts after an update: a config without saved sizes, and one with all four set.
+        // A start and the next start open the same window and keep the same saved sizes.
+        for double in [false, true] {
+            let z = if double { 2.0 } else { 1.0 };
+            for all_set in [false, true] {
+                let state = format!("zoom {z}, first start, all four set: {all_set}");
+                let mut cfg = if all_set {
+                    config_with_saved_window()
+                } else {
+                    Config::default()
+                };
+                cfg.double_size = double;
+                if all_set {
+                    cfg.window.library_shown = Some(300.0);
+                }
+                let (mut app, _ports) = App::for_test(cfg, None);
+                let (mut window, ctx) = FakeWindow::start(&mut app, monitor, None);
+                settled(&mut app, &mut window, &ctx);
+                let saved = saved_all(&app);
+                let px = window.px;
+                assert!(px.x / z >= crate::ui::MAIN_W, "{state}: width");
+                let (mut app, _ports) = restarted(&app, &file);
+                let (mut window, ctx) = FakeWindow::start(&mut app, monitor, None);
+                settled(&mut app, &mut window, &ctx);
+                assert_eq!(saved_all(&app), saved, "{state}: saved");
+                assert_eq!(window.px, px, "{state}: px");
+            }
+        }
+    }
+
     /// A floating window on a wide monitor, started and settled, then made 1200x800 and
     /// 400x706 points.
     fn narrow_floating(
