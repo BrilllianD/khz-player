@@ -6,3 +6,7 @@ User, 2027-01-01: of the minor tasks, 0.9.2 takes only items in code it changes 
 
 Item 5 (stale Hyprland signature, Alt+V) leaves 0.9.2. Measured while designing it: mpv's ontop raises a window only on X11, so the planned fallback would change nothing on Hyprland. What would help is to look for the running Hyprland instance under the runtime folder when the connect fails. Item 4 (short Paused at the end of a video) is confirmed with libmpv of mpv 0.42.0, pause comes before eof-reached in 12 of 12 runs, and is fixed in 0.9.2.
 
+## 2027-01-02T02:55:36Z — claude
+
+Item 1 (damaged packets) is in work: slice 9 of 0.9.2, Task 4.
+
