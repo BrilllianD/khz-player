@@ -31,7 +31,10 @@ impl App {
             }
             match ev {
                 Event::Loaded { info, .. } => self.on_track_started(info, false),
-                Event::Advanced { info, .. } => self.on_track_started(info, true),
+                Event::Advanced { info, .. } => {
+                    self.load_failures = 0;
+                    self.on_track_started(info, true);
+                }
                 Event::StateChanged(s) => {
                     self.set_state(s);
                     if s != PlayerState::Stopped {
@@ -99,6 +102,7 @@ impl App {
 
     /// The current track ended: stop as asked, or play the next one.
     pub(super) fn on_track_end(&mut self) {
+        self.load_failures = 0;
         self.finish_play();
         let (repeat, shuffle) = self.play_order();
         self.playing();
@@ -188,20 +192,26 @@ impl App {
                 }
                 VideoEvent::Ended { path, error: None } => {
                     // Stopped or given up: an end still queued moves nothing on.
-                    if !self.video_cur.as_mut().is_some_and(|c| {
-                        c.answered = true;
-                        std::mem::take(&mut c.loaded)
-                    }) {
+                    let Some(c) = &mut self.video_cur else {
+                        continue;
+                    };
+                    let opened = std::mem::replace(&mut c.answered, true);
+                    if !std::mem::take(&mut c.loaded) {
                         continue;
                     }
+                    let play = c.play;
                     self.set_state(PlayerState::Stopped);
                     // A parked pick is newer than the video that ended.
-                    if !self.pick_parked() {
-                        // A file may end without `Started`: with no next row nothing
-                        // else ends its wait.
+                    if self.pick_parked() {
+                        continue;
+                    }
+                    if opened {
                         self.end_opening(&path);
                         self.sync_title();
                         self.on_track_end();
+                    } else {
+                        // mpv never opened the file.
+                        self.on_load_failed(&path, "The file cannot be played".into(), play);
                     }
                 }
                 VideoEvent::Ended {
@@ -301,9 +311,12 @@ impl App {
         }
     }
 
-    /// Moves on from a track that could not be loaded, unless every track of
-    /// the list has failed in a row.
+    /// Moves on from a track that could not be loaded, unless repeat one holds it or every
+    /// track of the list has failed in a row.
     pub(super) fn skip_failed(&mut self, path: &Path) {
+        if self.cfg.repeat == Repeat::One {
+            return;
+        }
         let pl = self.playing();
         let current = pl.current_track().map(|t| t.path.clone());
         let len = pl.len();
@@ -403,7 +416,6 @@ impl App {
     }
 
     pub(super) fn on_track_started(&mut self, info: TrackInfo, gapless: bool) {
-        self.load_failures = 0;
         self.failed.remove(&info.path);
         // Before the opening ends.
         let reopened = self.reopens(&info.path);
@@ -2070,6 +2082,59 @@ mod routing_tests {
                 token: 1,
             },
         ]
+    }
+
+    /// A list of files without sound ends by itself; repeat one stops at the first.
+    #[test]
+    fn a_list_without_sound_stops_after_one_pass() {
+        use crate::audio::Command;
+
+        for (repeat, rows, loads) in [
+            (Repeat::One, 3, 1),
+            (Repeat::All, 3, 3),
+            (Repeat::All, 1, 1),
+            (Repeat::Off, 3, 3),
+        ] {
+            for shuffle in [false, true] {
+                let case = format!("{repeat:?}, {rows} rows, shuffle {shuffle}");
+                let mut cfg = Config::default();
+                cfg.video.enabled = false;
+                cfg.repeat = repeat;
+                cfg.shuffle = shuffle;
+                let (mut app, ports) = App::for_test(cfg, None);
+                let mut list = Playlist::new("A");
+                list.add((0..rows).map(|i| Track::from_path(format!("/m/{i}.wav").into())));
+                app.playlists = vec![list];
+                app.play_index(0, 0);
+                let mut seen = Vec::new();
+                while seen.len() < 20 {
+                    let next = std::iter::from_fn(|| ports.commands.try_recv().ok())
+                        .filter_map(|c| match c {
+                            Command::Load { path, .. } => Some(path),
+                            _ => None,
+                        })
+                        .last();
+                    let Some(path) = next else {
+                        break;
+                    };
+                    seen.push(path.clone());
+                    // The engine opens the file and then finds no frame in it.
+                    app.on_track_started(info(path.to_str().unwrap()), false);
+                    app.on_load_failed(&path, "The file has no sound".into(), true);
+                }
+                assert_eq!(seen.len(), loads, "{case}: {seen:?}");
+                if repeat == Repeat::One {
+                    assert!(app.failed.contains(&seen[0]), "{case}");
+                    assert!(
+                        app.ui
+                            .toasts
+                            .iter()
+                            .any(|t| t.0 == "0.wav: The file has no sound"),
+                        "{case}"
+                    );
+                }
+            }
+        }
     }
 
     fn info(p: &str) -> TrackInfo {

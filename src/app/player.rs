@@ -1051,6 +1051,34 @@ mod tests {
         assert_eq!(app.state, PlayerState::Playing);
     }
 
+    /// An end of a video that mpv never opened is a failed load.
+    #[test]
+    fn a_video_that_ends_unopened_is_a_failed_load() {
+        let (mut app, ports) = open_app(&["a.mkv", "b.mkv"]);
+        app.cfg.repeat = crate::playlist::Repeat::One;
+        app.play_index(0, 0);
+        loads(&ports);
+        ports.video.emit(VideoEvent::Ended {
+            path: video_file("a.mkv"),
+            error: None,
+        });
+        app.handle_video_events();
+        assert_eq!(loads(&ports), []);
+        assert_eq!(toasts(&app), ["a.mkv: The file cannot be played"]);
+        assert!(app.failed.contains(&video_file("a.mkv")));
+        assert_eq!(app.state, PlayerState::Stopped);
+
+        app.play_index(0, 0);
+        loads(&ports);
+        ports.video.emit(VideoEvent::Started(video_file("a.mkv")));
+        ports.video.emit(VideoEvent::Ended {
+            path: video_file("a.mkv"),
+            error: None,
+        });
+        app.handle_video_events();
+        assert_eq!(loads(&ports).len(), 1, "an opened video repeats");
+    }
+
     #[test]
     fn a_video_behind_a_stuck_one_gets_a_new_player() {
         let load = |play, start| MpvCall::Load {

@@ -10,7 +10,7 @@ use anyhow::Context as _;
 use crossbeam_channel::{Receiver, Sender, select};
 
 use crate::audio::chain::Chain;
-use crate::audio::decoder::{DAMAGED, Decoder, Plain, TrackInfo, plain_words};
+use crate::audio::decoder::{DAMAGED, Decoder, NO_SOUND, Plain, TrackInfo, plain_words};
 use crate::audio::lent::{self, Answer, Call, Reader, Refused, Released, Reopen};
 use crate::audio::shared::Shared;
 use crate::audio::{
@@ -95,6 +95,9 @@ struct Current {
     /// Tags of this track; `Shared` turns them into a factor on every `fill`.
     gain: ReplayGain,
     chain: Chain,
+    /// It gave a frame, or a seek moved it past its start. Without that, an end or an error
+    /// is a failed load.
+    sounded: bool,
 }
 
 /// A tempo change made in place: from output frame `mark` on, track time
@@ -732,6 +735,7 @@ impl Engine {
             decoder,
             gain,
             chain,
+            sounded: false,
         });
         self.eof = false;
         Ok(())
@@ -949,6 +953,10 @@ impl Engine {
             self.seek(pos, None);
             return;
         }
+        // The predecessor has been heard.
+        if let Some(cur) = self.cur.as_mut() {
+            cur.sounded = true;
+        }
         let (_, info, gain, token) = self.transitions.pop_front().expect("front");
         self.transitions.clear();
         self.cancel_prefetch();
@@ -1024,6 +1032,8 @@ impl Engine {
         self.flush();
         let cur = self.cur.as_mut().expect("current");
         cur.chain.reset();
+        // A decode from past the start may give no frame: that is the end of the track.
+        cur.sounded |= !reached.is_zero();
         self.eof = false;
         let frames = time_to_frames(reached, self.out_rate, self.speed);
         self.rebase(self.pushed_total - frames);
@@ -1365,6 +1375,11 @@ impl Engine {
         let Some(cur) = self.cur.as_mut() else {
             return;
         };
+        cur.sounded |= !frames.is_empty();
+        if !cur.sounded && !matches!(more, Ok(true)) {
+            self.scratch = frames;
+            return self.no_frame(more.err().unwrap_or_else(|| anyhow::anyhow!(NO_SOUND)));
+        }
         let g = self.shared.rg_factor(&cur.gain);
         let done = match more {
             Ok(true) => {
@@ -1413,6 +1428,32 @@ impl Engine {
         self.scratch = frames;
     }
 
+    /// The current file ended or broke before its first frame: a failed load. A gapless
+    /// successor that the app was not told about is dropped, as one that did not open: it
+    /// fails on its own load.
+    fn no_frame(&mut self, e: anyhow::Error) {
+        let Some(mut cur) = self.cur.take() else {
+            return;
+        };
+        let path = cur.decoder.info.path.clone();
+        if self.transitions.pop_back().is_none() {
+            let play = self.state == PlayerState::Playing;
+            self.stop();
+            self.load_failed(path, e, play);
+            return;
+        }
+        self.cancel_prefetch();
+        tracing::debug!("successor {}: {e:#}", path.display());
+        // The chain can still hold the end of the predecessor.
+        cur.chain.finish();
+        if cur.chain.held()
+            && let Err(e) = cur.chain.drain(&mut self.buf)
+        {
+            tracing::warn!("chain drain: {e:#}");
+        }
+        self.eof = true;
+    }
+
     fn switch_to_next(&mut self) {
         let Some((_, decoder, gain, token)) = self.next.take() else {
             return;
@@ -1432,6 +1473,7 @@ impl Engine {
                 decoder,
                 gain,
                 chain,
+                sounded: false,
             });
             self.eof = false;
             self.transitions.push_back((mark, info, gain, token));
@@ -4893,23 +4935,182 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// Runs the fill / progress / consume loop for a file that never sounds; returns all
+    /// events seen.
+    fn run_silent(
+        e: &mut Engine,
+        events: &Receiver<Event>,
+        ring: &mut rtrb::Consumer<f32>,
+    ) -> Vec<Event> {
+        let _guard = Watchdog::new(events.clone());
+        let mut seen = Vec::new();
+        for _ in 0..20 {
+            consume(e, ring, 777);
+            e.fill();
+            e.check_progress();
+            seen.extend(events.try_iter());
+        }
+        seen
+    }
+
+    /// `evs` are one `LoadFailed` of `file` and no end of a track.
+    fn assert_failed_load(evs: &[Event], file: &Path, words: &str, asked: bool, token: LoadToken) {
+        let failed: Vec<_> = evs
+            .iter()
+            .filter_map(|ev| match ev {
+                Event::LoadFailed {
+                    path,
+                    msg,
+                    play,
+                    token,
+                } => Some((path.as_path(), msg.as_str(), *play, *token)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(failed, [(file, words, asked, token)], "{evs:?}");
+        assert!(
+            !evs.iter()
+                .any(|ev| matches!(ev, Event::Error { .. } | Event::TrackEnded { .. })),
+            "{evs:?}"
+        );
+    }
+
     #[test]
-    fn a_rate_of_zero_is_reported_and_the_track_ends() {
+    fn a_file_without_a_frame_is_a_failed_load() {
+        use crate::audio::decoder::fixtures::TestSource;
+        let dir = crate::config::test_dir("engine-no-frame");
+        let [empty, broken] = ["empty.wav", "broken.wav"].map(|n| dir.join(n));
+        crate::library::scanner::tests::write_wav(&empty, 0);
+        crate::library::scanner::tests::write_wav(&broken, 8000);
+        for (p, words) in [
+            (&empty, "The file has no sound"),
+            (&broken, "The file cannot be read"),
+        ] {
+            for play in [true, false] {
+                let (mut e, events, mut ring) = test_engine();
+                e.load(p.clone(), play, ReplayGain::default(), 7);
+                if *p == broken {
+                    let bytes = std::fs::read(p).unwrap();
+                    let source = Box::new(TestSource::new(bytes, Some(44), false));
+                    e.cur.as_mut().unwrap().decoder = lent_source(&e.released, p, source).unwrap();
+                }
+                events.try_iter().for_each(drop);
+                let evs = run_silent(&mut e, &events, &mut ring);
+                assert_failed_load(&evs, p, words, play, 7);
+                assert_eq!(e.state, PlayerState::Stopped);
+            }
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_successor_without_a_frame_leaves_its_predecessor_alone() {
+        use crate::audio::decoder::fixtures::TestSource;
+        let dir = crate::config::test_dir("engine-successor-no-frame");
+        for rate in [8000, 44100, 48000] {
+            let [a, empty, broken] =
+                ["a", "empty", "broken"].map(|n| dir.join(format!("{n}-{rate}.wav")));
+            write_tone_wav(&a, rate, 0, rate, 440.0);
+            write_tone_wav(&empty, rate, 0, 0, 440.0);
+            write_tone_wav(&broken, rate, 0, rate, 440.0);
+            for mode in [SpeedMode::Varispeed, SpeedMode::Tempo] {
+                let play = |next: Option<&PathBuf>| {
+                    let (mut e, events, mut ring) = test_engine();
+                    e.handle(Command::SetSpeedMode(mode));
+                    e.handle(Command::SetSpeed(1.25));
+                    e.load(a.clone(), true, ReplayGain::default(), 1);
+                    consume(&e, &mut ring, 0);
+                    if let Some(next) = next {
+                        prefetch_now(&mut e, next.clone());
+                        if *next == broken {
+                            let bytes = std::fs::read(next).unwrap();
+                            let source = Box::new(TestSource::new(bytes, Some(44), false));
+                            e.next.as_mut().unwrap().1 =
+                                lent_source(&e.released, next, source).unwrap();
+                        }
+                    }
+                    events.try_iter().for_each(drop);
+                    let evs = run_to_end(&mut e, &events, &mut ring);
+                    assert!(
+                        !evs.iter().any(|ev| matches!(
+                            ev,
+                            Event::Advanced { .. } | Event::Error { .. } | Event::LoadFailed { .. }
+                        )),
+                        "{rate} {mode:?} {next:?}: {evs:?}"
+                    );
+                    assert_eq!(count_ended(&evs), 1, "{rate} {mode:?} {next:?}: {evs:?}");
+                    e.consumed()
+                };
+                let alone = play(None);
+                assert_eq!(play(Some(&empty)), alone, "{rate} {mode:?} empty");
+                assert_eq!(play(Some(&broken)), alone, "{rate} {mode:?} broken");
+            }
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The first decode after a seek may give no frame: that is the end of the track.
+    #[test]
+    fn no_frame_after_a_seek_is_a_normal_end() {
+        let dir = crate::config::test_dir("engine-no-frame-after-seek");
+        let [whole, short] = ["whole.wav", "short.wav"].map(|n| dir.join(n));
+        crate::library::scanner::tests::write_wav(&whole, 8000);
+        // The header names 1 s, the file holds the first half.
+        crate::library::scanner::tests::write_wav(&short, 8000);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&short)
+            .unwrap()
+            .set_len(44 + 8000)
+            .unwrap();
+        let end = Duration::from_secs(1);
+        for p in [&whole, &short] {
+            for resume in [true, false] {
+                let (mut e, events, mut ring) = test_engine();
+                let gain = ReplayGain::default();
+                if resume {
+                    e.handle(Command::Resume {
+                        path: p.clone(),
+                        at: end,
+                        gain,
+                        token: 1,
+                    });
+                    settle_load(&mut e);
+                    e.handle(Command::Play);
+                } else {
+                    e.handle(Command::Load {
+                        path: p.clone(),
+                        play: true,
+                        gain,
+                        token: 1,
+                    });
+                    e.handle(Command::Seek(end));
+                    settle_load(&mut e);
+                }
+                let mut evs: Vec<Event> = events.try_iter().collect();
+                consume(&e, &mut ring, 0);
+                evs.extend(run_to_end(&mut e, &events, &mut ring));
+                assert!(
+                    !evs.iter()
+                        .any(|ev| matches!(ev, Event::LoadFailed { .. } | Event::Error { .. })),
+                    "{p:?} {resume}: {evs:?}"
+                );
+                assert_eq!(count_ended(&evs), 1, "{p:?} {resume}: {evs:?}");
+            }
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_rate_of_zero_is_a_failed_load() {
         let dir = crate::config::test_dir("engine-rate-zero");
         let a = dir.join("zero.wav");
         write_tone_wav(&a, 0, 0, 800, 440.0);
         let (mut e, events, mut ring) = test_engine();
         e.load(a.clone(), true, ReplayGain::default(), 1);
-        let evs = run_to_end(&mut e, &events, &mut ring);
-        let errors: Vec<_> = evs
-            .iter()
-            .filter_map(|ev| match ev {
-                Event::Error { path, msg } => Some((path.clone(), msg.as_str())),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(errors, [(Some(a), "The file is damaged")], "{evs:?}");
-        assert_eq!(count_ended(&evs), 1, "{evs:?}");
+        events.try_iter().for_each(drop);
+        let evs = run_silent(&mut e, &events, &mut ring);
+        assert_failed_load(&evs, &a, "The file is damaged", true, 1);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -5653,8 +5854,8 @@ mod tests {
                 assert!(!due, "{speed}: Advanced late at {}", e.consumed());
                 consume(&e, &mut ring, 777);
             }
-            assert_eq!(advanced, 4, "{speed}");
-            assert_eq!(ended, [4], "{speed}");
+            assert_eq!(advanced, 3, "{speed}");
+            assert_eq!(ended, [3], "{speed}");
             assert_eq!(e.consumed(), at(lens.len()), "{speed}");
         }
         std::fs::remove_dir_all(dir).unwrap();
@@ -5996,13 +6197,13 @@ mod tests {
     }
 
     #[test]
-    fn empty_successor_past_the_last_frame_still_ends() {
-        let dir = crate::config::test_dir("engine-empty-successor");
+    fn short_successor_past_the_last_frame_still_ends() {
+        let dir = crate::config::test_dir("engine-short-successor");
         let [a, b] = ["a.wav", "b.wav"].map(|n| dir.join(n));
         // At this length and speed the carried mark is one frame past the last
         // frame the chain ever puts out.
         write_tone_wav(&a, 44100, 0, 30011, 440.0);
-        write_tone_wav(&b, 44100, 0, 0, 440.0);
+        write_tone_wav(&b, 44100, 0, 1, 440.0);
         let (mut e, events, ring) = tempo_engine(1.5);
         let mut cb = crate::audio::output::test_callback(e.shared.clone(), ring, 48000);
         let mut data = vec![0.0f32; 1024 * 2];

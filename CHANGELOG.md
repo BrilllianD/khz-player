@@ -5,6 +5,10 @@
 - The video window closes after Stop and after the last video of the list; it stayed open, black
   and over the player.
 - Shuffle plays a track that was only loaded or stopped later in the round; it was left out.
+- A file without sound, or one that breaks before its first sound, gives a message and counts as
+  a file that cannot be played.
+- Repeat one stops with a message at a file that fails or has no sound; a list of only such files
+  stops too.
 
 ## 0.9.2 — 2027-01-02
 
