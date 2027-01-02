@@ -58,6 +58,10 @@ impl Gain {
     /// Scales interleaved stereo frames at `rate` on the way to `to`. The first
     /// frame gets `to` at once.
     fn apply(&mut self, buf: &mut [f32], to: f32, rate: u32) {
+        // Nobody hears the gain of an empty packet.
+        if buf.is_empty() {
+            return;
+        }
         let (mut now, target) = self.state.unwrap_or((to, to));
         if to != target {
             self.left = ((rate as f32 * RAMP_SECONDS) as usize).max(1);
@@ -290,6 +294,7 @@ mod tests {
             out.into_iter().step_by(2).collect()
         }
         let mut chain = Chain::new(48000, 48000, 1.0, SpeedMode::Varispeed).unwrap();
+        assert!(ones(&mut chain, 2.0, 0).is_empty());
         assert_eq!(ones(&mut chain, 0.5, 100), vec![0.5; 100], "first gain");
 
         // 10 ms are 480 frames; the ramp goes on from packet to packet.

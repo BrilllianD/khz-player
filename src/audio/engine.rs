@@ -3321,7 +3321,7 @@ mod tests {
                 .map(|w| w.iter().fold(0.0f32, |m, s| m.max(s.abs())))
                 .collect();
             let full = peaks.iter().filter(|&&p| p > 0.4).count();
-            let reduced = peaks.iter().filter(|&&p| p < 0.15).count();
+            let reduced = peaks.iter().filter(|p| (0.1..0.15).contains(*p)).count();
             assert!(full > 50, "{mode:?}: {full} windows at full level");
             assert!(reduced > 50, "{mode:?}: {reduced} windows reduced");
             let got = step(&out);
@@ -3832,7 +3832,10 @@ mod tests {
             e.check_progress();
             for ev in events.try_iter() {
                 match ev {
-                    Event::Error { path, msg } => errors.push((path, msg)),
+                    Event::Error { path, msg } => {
+                        assert!(!ended, "the error came after the end");
+                        errors.push((path, msg));
+                    }
                     Event::TrackEnded { .. } => ended = true,
                     _ => {}
                 }
