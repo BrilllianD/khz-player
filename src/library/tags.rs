@@ -12,9 +12,9 @@ use lofty::tag::{Tag, TagType};
 use symphonia::core::codecs::CodecParameters;
 use symphonia::core::codecs::video::well_known::CODEC_ID_MJPEG;
 use symphonia::core::formats::probe::Hint;
-use symphonia::core::formats::{FormatOptions, FormatReader, Track as SymTrack};
+use symphonia::core::formats::{FormatOptions, FormatReader, Track as SymTrack, TrackType};
 use symphonia::core::io::MediaSourceStream;
-use symphonia::core::meta::MetadataOptions;
+use symphonia::core::meta::{MetadataOptions, RawValue};
 
 use super::formats::{self, Container};
 use super::{Meta, ReplayGain, Track};
@@ -225,7 +225,9 @@ pub(super) fn read_as(file: &Path, name: &Path) -> Track {
             match container {
                 // The container still gives the length and the title.
                 Some(Container::Matroska) => {
-                    t.duration_ms = matroska_ms(file, name);
+                    if let Some(mut reader) = open_format(file, name) {
+                        apply_matroska(&mut t, reader.as_mut());
+                    }
                     t.title = clean(
                         super::matroska::title(file).map(std::borrow::Cow::Owned),
                         false,
@@ -376,9 +378,69 @@ pub(super) fn open_format(file: &Path, name: &Path) -> Option<Box<dyn FormatRead
         .ok()
 }
 
+/// Length, sample rate, channel count, artist and album from the open reader of a Matroska file.
+fn apply_matroska(t: &mut Track, reader: &mut dyn FormatReader) {
+    t.duration_ms = matroska_ms(reader);
+    // Of the track the decoder plays.
+    let audio = reader
+        .default_track(TrackType::Audio)
+        .and_then(|track| track.codec_params.as_ref()?.audio());
+    t.sample_rate = audio.and_then(|p| p.sample_rate).filter(|&r| r > 0);
+    t.channels = audio
+        .and_then(|p| u8::try_from(p.channels.as_ref()?.count()).ok())
+        .filter(|&c| c > 0);
+
+    let mut log = reader.metadata();
+    let mut revisions: Vec<_> = std::iter::from_fn(|| log.pop()).collect();
+    revisions.extend(log.current().cloned());
+    let of_file = revisions.iter().flat_map(|r| &r.media.tags);
+    // The reader names a track's tags by its UID, which it does not give for the tracks
+    // themselves: all tracks count, in the order of the UIDs.
+    let mut tracks: Vec<_> = revisions.iter().flat_map(|r| &r.per_track).collect();
+    tracks.sort_by_key(|t| t.track_id);
+    let of_tracks = tracks.iter().flat_map(|t| &t.metadata.tags);
+    let tags = of_file
+        .map(|tag| (false, tag))
+        .chain(of_tracks.map(|tag| (true, tag)));
+    // The raw tags: the reader gives no standard tag to `ALBUM@ALBUM`, ffmpeg's album.
+    (t.artist, t.album) =
+        matroska_names(tags.filter_map(|(from_track, tag)| match &tag.raw.value {
+            RawValue::String(value) => Some((from_track, tag.raw.key.as_str(), value.as_str())),
+            _ => None,
+        }));
+}
+
+/// Artist and album among the tags of a Matroska file, each `(from_track, key, value)`. A key is
+/// `LEVEL@NAME`, or `NAME` alone. A tag of the file wins over one of a track, then one of the
+/// level of a track over any other, then the first.
+fn matroska_names<'a>(
+    tags: impl IntoIterator<Item = (bool, &'a str, &'a str)>,
+) -> (Option<String>, Option<String>) {
+    let (mut artist, mut album) = (None, None);
+    for (from_track, key, value) in tags {
+        let (level, name) = key.split_once('@').unwrap_or(("", key));
+        let slot = if name.eq_ignore_ascii_case("ARTIST") {
+            &mut artist
+        } else if name.eq_ignore_ascii_case("ALBUM") {
+            &mut album
+        } else {
+            continue;
+        };
+        let Some(value) = clean(Some(value.into()), false) else {
+            continue;
+        };
+        let other_level =
+            !(level.eq_ignore_ascii_case("TRACK") || level.eq_ignore_ascii_case("SONG"));
+        let rank = (from_track, other_level);
+        if slot.as_ref().is_none_or(|(best, _)| rank < *best) {
+            *slot = Some((rank, value));
+        }
+    }
+    (artist.map(|(_, v)| v), album.map(|(_, v)| v))
+}
+
 /// The length a Matroska container declares, in ms.
-fn matroska_ms(file: &Path, name: &Path) -> Option<u64> {
-    let reader = open_format(file, name)?;
+fn matroska_ms(reader: &dyn FormatReader) -> Option<u64> {
     let info = reader.media_info();
     let secs = info.time_base?.calc_duration(info.duration?)?.as_secs_f64();
     let dur = crate::audio::decoder::track_duration(Some(secs))?;
@@ -653,6 +715,180 @@ mod tests {
         assert_eq!(t.duration_ms, None);
         assert_eq!(t.title, None);
         assert!(matches!(t.meta, Meta::Read { .. }), "{:?}", t.meta);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn matroska_names_are_chosen_by_level_and_place() {
+        let pick = |tags: &[(bool, &str, &str)]| super::matroska_names(tags.iter().copied());
+        let some = |s: &str| Some(s.to_string());
+        // The keys of a file with sound only, and of one with video.
+        assert_eq!(
+            pick(&[(false, "ALBUM@ARTIST", "A"), (false, "ALBUM@ALBUM", "B")]),
+            (some("A"), some("B"))
+        );
+        assert_eq!(
+            pick(&[(false, "MOVIE@ARTIST", "A"), (false, "MOVIE@ALBUM", "B")]),
+            (some("A"), some("B"))
+        );
+        assert_eq!(
+            pick(&[(false, "album@artist", " A "), (false, "Album", "B")]),
+            (some("A"), some("B"))
+        );
+        // The file wins over the track, in any order.
+        let both = [
+            (true, "ALBUM@ARTIST", "track"),
+            (false, "ALBUM@ARTIST", "file"),
+        ];
+        assert_eq!(pick(&both).0, some("file"));
+        assert_eq!(pick(&[both[1], both[0]]).0, some("file"));
+        assert_eq!(pick(&both[..1]).0, some("track"));
+        for level in ["TRACK", "SONG", "track"] {
+            let key = format!("{level}@ARTIST");
+            let two = [
+                (false, "ALBUM@ARTIST", "album"),
+                (false, key.as_str(), "own"),
+            ];
+            assert_eq!(pick(&two).0, some("own"), "{level}");
+        }
+        // Between equals the first wins; an empty or lost value takes no place.
+        assert_eq!(
+            pick(&[(false, "ARTIST", "one"), (false, "ARTIST", "two")]).0,
+            some("one")
+        );
+        for empty in ["", "  ", "????"] {
+            assert_eq!(pick(&[(false, "ALBUM@ARTIST", empty)]).0, None, "{empty:?}");
+            let next = [
+                (false, "ALBUM@ARTIST", empty),
+                (true, "ALBUM@ARTIST", "next"),
+            ];
+            assert_eq!(pick(&next).0, some("next"), "{empty:?}");
+        }
+        // Other fields: the album title of mkvtoolnix, sub-tags, the muxer.
+        assert_eq!(
+            pick(&[
+                (false, "ALBUM@TITLE", "t"),
+                (false, "ALBUM@ALBUM_ARTIST", "x"),
+                (false, "ALBUM@ORIGINAL/ARTIST", "x"),
+                (false, "ALBUM@ARTIST/SORT_WITH", "x"),
+                (false, "ENCODER", "Lavf"),
+            ]),
+            (None, None)
+        );
+    }
+
+    #[test]
+    fn matroska_artist_and_album_are_read() {
+        use crate::audio::decoder::fixtures::ffmpeg_fixture;
+        let inputs = [
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=size=160x120:rate=25:duration=1",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=48000:duration=1",
+        ];
+        let webm: &[&str] = &["-vn", "-c:a", "libopus"];
+        let mkv: &[&str] = &["-c:v", "mpeg4", "-c:a", "aac"];
+        let mka: &[&str] = &["-vn", "-c:a", "flac"];
+        let file: &[&str] = &["-metadata", "artist=Кино", "-metadata", "album=Альбом"];
+        let track: &[&str] = &[
+            "-metadata:s:a",
+            "artist=Track",
+            "-metadata:s:a",
+            "album=Single",
+        ];
+        let both = [file, track].concat();
+        let lost: &[&str] = &["-metadata", "artist=????", "-metadata", "album="];
+        // Name, ffmpeg arguments, artist and album.
+        type Case<'a> = (&'a str, &'a [&'a str], Option<&'a str>, Option<&'a str>);
+        let cases: [Case; 5] = [
+            ("file", file, Some("Кино"), Some("Альбом")),
+            ("track", track, Some("Track"), Some("Single")),
+            ("both", &both, Some("Кино"), Some("Альбом")),
+            ("lost", lost, None, None),
+            ("none", &[], None, None),
+        ];
+        let read_one = |name: &str, codec: &[&str], more: &[&str]| {
+            let mut args = inputs.to_vec();
+            args.extend(codec);
+            args.extend(more);
+            let p = ffmpeg_fixture(&args, name)?;
+            let t = super::read(&p);
+            let _ = std::fs::remove_file(&p);
+            Some(t)
+        };
+        for (ext, codec) in [("webm", webm), ("mkv", mkv), ("mka", mka)] {
+            for (tags, more, artist, album) in &cases {
+                let name = format!("names-{tags}.{ext}");
+                let Some(t) = read_one(&name, codec, more) else {
+                    return;
+                };
+                assert_eq!(
+                    (t.artist.as_deref(), t.album.as_deref()),
+                    (*artist, *album),
+                    "{name}"
+                );
+            }
+        }
+        let live = [file, &["-live", "1"]].concat();
+        let Some(t) = read_one("names-live.mkv", mkv, &live) else {
+            return;
+        };
+        assert_eq!(t.artist.as_deref(), Some("Кино"));
+        assert_eq!(t.album.as_deref(), Some("Альбом"));
+    }
+
+    #[test]
+    fn matroska_rate_and_channels_are_the_sound_tracks() {
+        use crate::audio::decoder::fixtures::ffmpeg_fixture;
+        let video = [
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=size=160x120:rate=25:duration=1",
+        ];
+        let sound = |rate: &str| format!("sine=frequency=440:sample_rate={rate}:duration=1");
+        let (high, low) = (sound("48000"), sound("44100"));
+        let mut mkv = video.to_vec();
+        mkv.extend([
+            "-f", "lavfi", "-i", &high, "-ac", "2", "-c:v", "mpeg4", "-c:a", "aac",
+        ]);
+        mkv.extend(["-metadata", "title=Name"]);
+        let webm = ["-f", "lavfi", "-i", &low, "-ac", "1", "-c:a", "libvorbis"];
+        let mut silent = video.to_vec();
+        silent.extend(["-c:v", "mpeg4"]);
+        let (Some(mkv), Some(webm), Some(silent)) = (
+            ffmpeg_fixture(&mkv, "rate.mkv"),
+            ffmpeg_fixture(&webm, "rate.webm"),
+            ffmpeg_fixture(&silent, "rate-silent.mkv"),
+        ) else {
+            return;
+        };
+        let values = |p: &Path| {
+            let t = super::read(p);
+            (t.sample_rate, t.channels)
+        };
+        assert_eq!(values(&mkv), (Some(48_000), Some(2)));
+        assert_eq!(values(&webm), (Some(44_100), Some(1)));
+        assert_eq!(values(&silent), (None, None));
+
+        let dir = crate::config::test_dir("tags-matroska-rate");
+        // Cut behind the title, ahead of the tracks.
+        let whole = std::fs::read(&mkv).unwrap();
+        let end = whole.windows(4).position(|w| w == b"Name").unwrap() + 4;
+        let cut = dir.join("cut.mkv");
+        std::fs::write(&cut, &whole[..end]).unwrap();
+        assert_eq!(values(&cut), (None, None));
+        assert_eq!(super::read(&cut).title.as_deref(), Some("Name"));
+        let text = dir.join("text.mkv");
+        std::fs::write(&text, b"not a video").unwrap();
+        assert_eq!(values(&text), (None, None));
+        for p in [mkv, webm, silent] {
+            let _ = std::fs::remove_file(p);
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -1070,6 +1306,7 @@ mod tests {
             let ms = t.duration_ms.unwrap_or_else(|| panic!("{name}: no length"));
             assert!((950..=1050).contains(&ms), "{name}: {ms}");
             assert_eq!(t.title, None, "{name}");
+            assert_eq!((t.sample_rate, t.channels), (None, None), "{name}");
             let kind = super::probe_as(&p, &p, super::parse_opts())
                 .unwrap()
                 .file_type();

@@ -1358,6 +1358,20 @@ mod tests {
         app.video_probe.insert(mp4.clone(), true);
         app.video_probe.insert(webm.clone(), true);
         app.video_probe.insert(flac.clone(), false);
+        // No sound track, so nothing to name.
+        let args = [
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=black:size=64x64:rate=10:d=1",
+            "-c:v",
+            "libvpx",
+        ];
+        let Some(silent) = ffmpeg_fixture(&args, "line-video-silent.webm") else {
+            return;
+        };
+        app.playlists[0].add([tags::read(&silent)]);
+        app.video_probe.insert(silent.clone(), true);
         let start_video = |app: &mut App, row: usize, path: &Path| {
             app.play_index(0, row);
             ports.video.emit(VideoEvent::Started(path.to_path_buf()));
@@ -1378,8 +1392,15 @@ mod tests {
         };
 
         start_video(&mut app, first + 1, &webm);
-        assert_eq!(info_line(&mut app, &ctx), unknown, "WebM video");
-        no_values(&app, "WebM video");
+        let [kbps, khz, layout] = info_line(&mut app, &ctx);
+        assert_eq!(
+            [kbps.as_str(), &khz, &layout],
+            ["--- kbps", "48 kHz", "stereo"],
+            "WebM video"
+        );
+        start_video(&mut app, first + 3, &silent);
+        assert_eq!(info_line(&mut app, &ctx), unknown, "silent WebM video");
+        no_values(&app, "silent WebM video");
 
         ports.commands.try_iter().for_each(drop);
         app.play_index(0, first + 2);
@@ -1396,9 +1417,13 @@ mod tests {
         let [_, khz, layout] = info_line(&mut app, &ctx);
         assert_eq!([khz.as_str(), &layout], ["44 kHz", "stereo"], "FLAC");
 
-        start_video(&mut app, first + 1, &webm);
-        assert_eq!(info_line(&mut app, &ctx), unknown, "WebM after the FLAC");
-        no_values(&app, "WebM after the FLAC");
+        start_video(&mut app, first + 3, &silent);
+        assert_eq!(
+            info_line(&mut app, &ctx),
+            unknown,
+            "silent WebM after the FLAC"
+        );
+        no_values(&app, "silent WebM after the FLAC");
     }
 
     fn load(app: &mut App, name: &str) {

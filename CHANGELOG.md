@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- WebM, MKV and MKA files show their artist, album, sample rate and channel count. Files already
+  in the library show them after "Re-read all tags".
 - Adding a folder to a playlist no longer adds the music of folders above it through a link.
 - Tracks of a folder that went away and came back at once stay in the library.
 - Tags, length and cover of `.oga` files with Vorbis or Opus, and of Opus files named `.ogg`, are
