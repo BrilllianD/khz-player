@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.9.2 — 2027-01-02
+
 - The man page names the log file, `XDG_STATE_HOME`, the proxy variables and the keys of the
   library and the jump dialog. README and man page say that saving the settings replaces a linked
   `config.toml` with a regular file.
