@@ -6,3 +6,7 @@ Seen on 2027-01-01 while the full suite ran beside other builds: audio::engine::
 
 Seen in slice 6 of 0.9.2: audio::engine::tests::baseline::a_chained_ogg failed once under parallel load ("0 late of 93 calls") and passed when run again. baseline::pause_and_resume is known to do the same. Slice 14 should look at both.
 
+## 2027-01-02T06:36:07Z — claude
+
+0.9.2 slice 13
+
