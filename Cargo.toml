@@ -13,7 +13,10 @@ publish = false
 eframe = { version = "0.36.2", default-features = false, features = ["glow", "wayland", "x11", "default_fonts"] }
 egui = "0.36.2"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
-cpal = { version = "0.18.2", features = ["pulseaudio"] }
+# Exact: `sink_pin` finds our stream by a client name inside cpal. Before another
+# version, run the ignored live test `named_output_stays` of `src/audio/sink_pin.rs`
+# against a private server.
+cpal = { version = "=0.18.2", features = ["pulseaudio"] }
 pulseaudio = "0.3.2"
 symphonia = { version = "0.6.1", default-features = false, features = ["mp3", "mp1", "mp2", "flac", "vorbis", "ogg", "aac", "alac", "adpcm", "isomp4", "aiff", "wav", "pcm", "id3v1", "id3v2", "ape", "mkv", "opt-simd"] }
 symphonia-adapter-libopus = "0.3"

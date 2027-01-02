@@ -308,6 +308,9 @@ fn run(
     // cpal's client name.
     let name = CString::new(format!("cpal-pulseaudio-{}", std::process::id()))?;
     let Some(index) = ask.find_stream(&name)? else {
+        // Not a normal end: the pin starts while the stream plays, and an
+        // output that goes closes `ask` first, which is an error here.
+        tracing::warn!("sink pin: no stream named {name:?}; {want:?} will follow the default sink");
         return Ok(());
     };
     let mut pin = Pin::new(want);
@@ -507,6 +510,8 @@ mod tests {
         /// `GetServerInfo` requests answered: one per look of the pin.
         looks: usize,
         moves: usize,
+        /// The client name of our stream, None for no stream.
+        client: Option<String>,
         /// How long the answer to a move takes.
         move_delay: Duration,
     }
@@ -533,6 +538,7 @@ mod tests {
                 default,
                 looks: 0,
                 moves: 0,
+                client: Some(format!("cpal-pulseaudio-{}", process::id())),
                 move_delay: Duration::ZERO,
             }));
             let (events_tx, events) = crossbeam_channel::bounded(1);
@@ -593,17 +599,23 @@ mod tests {
                     version,
                 ),
                 Command::GetSinkInputInfoList => {
-                    let mut props = Props::new();
-                    let name =
-                        CString::new(format!("cpal-pulseaudio-{}", process::id())).expect("name");
-                    props.set(Prop::ApplicationName, name.as_c_str());
-                    let input = protocol::SinkInputInfo {
-                        index: 7,
-                        sink_index: world.lock().expect("world").sink,
-                        props,
-                        ..Default::default()
-                    };
-                    protocol::write_reply_message(w, seq, &vec![input], version)
+                    let world = world.lock().expect("world");
+                    let inputs: Vec<_> = world
+                        .client
+                        .iter()
+                        .map(|client| {
+                            let mut props = Props::new();
+                            let name = CString::new(client.as_str()).expect("name");
+                            props.set(Prop::ApplicationName, name.as_c_str());
+                            protocol::SinkInputInfo {
+                                index: 7,
+                                sink_index: world.sink,
+                                props,
+                                ..Default::default()
+                            }
+                        })
+                        .collect();
+                    protocol::write_reply_message(w, seq, &inputs, version)
                 }
                 Command::GetSinkInfo(ask) => {
                     let index = ask.index.expect("index");
@@ -653,6 +665,96 @@ mod tests {
             protocol::MAX_VERSION,
         )
         .expect("event");
+    }
+
+    /// `run` for sink A on this thread, and the warnings it logged.
+    fn logged_run(fake: &Fake) -> (anyhow::Result<()>, String) {
+        #[derive(Clone)]
+        struct Buf(Arc<Mutex<Vec<u8>>>);
+        impl io::Write for Buf {
+            fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+                self.0.lock().expect("log").extend_from_slice(b);
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Buf {
+            type Writer = Buf;
+            fn make_writer(&'a self) -> Buf {
+                self.clone()
+            }
+        }
+
+        let buf = Buf(Arc::new(Mutex::new(Vec::new())));
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .with_writer(buf.clone())
+            .finish();
+        let connect = || connect_nonblocking(&fake.path).expect("connect");
+        // The fake takes the first connection for the events.
+        let (events, ask) = (connect(), connect());
+        let limit = Duration::from_secs(5);
+        let ended = tracing::subscriber::with_default(subscriber, || {
+            run("A".into(), events, ask, Vec::new(), limit)
+        });
+        let log = String::from_utf8(buf.0.lock().expect("log").clone()).expect("utf-8");
+        (ended, log)
+    }
+
+    #[test]
+    fn a_pin_without_a_stream_of_ours_says_so_once() {
+        let name = format!("cpal-pulseaudio-{}", process::id());
+        for (dir, client) in [("pin-none", None), ("pin-other", Some("cpal-9"))] {
+            let fake = Fake::new(dir, 1, 2);
+            fake.world.lock().expect("world").client = client.map(str::to_owned);
+            let (ended, log) = logged_run(&fake);
+            ended.expect("run");
+            assert_eq!(log.lines().count(), 1, "{client:?}: {log}");
+            assert!(log.contains("WARN"), "{client:?}: {log}");
+            assert!(log.contains(&name), "{client:?}: {log}");
+            assert_eq!(fake.world.lock().expect("world").moves, 0, "{client:?}");
+        }
+    }
+
+    #[test]
+    fn an_ordinary_end_of_a_pin_warns_of_nothing() {
+        // The default takes the stream: one move, done.
+        let fake = Fake::new("pin-quiet-done", 1, 2);
+        let (ended, log) = logged_run(&fake);
+        ended.expect("done");
+        assert_eq!(log, "", "done");
+        assert_eq!(fake.world.lock().expect("world").moves, 1);
+
+        // `run` with `then` done to the server after its first look.
+        let after_the_first_look = |dir: &str, then: fn(&Fake, UnixStream)| {
+            let fake = Fake::new(dir, 1, 1);
+            thread::scope(|scope| {
+                scope.spawn(|| {
+                    let events = fake
+                        .events
+                        .recv_timeout(Duration::from_secs(5))
+                        .expect("no connection");
+                    fake.wait_for("first look", |w| w.looks > 0);
+                    then(&fake, events);
+                });
+                logged_run(&fake)
+            })
+        };
+        let (ended, log) = after_the_first_look("pin-quiet-gone", |fake, mut events| {
+            fake.world.lock().expect("world").client = None;
+            event(&mut events);
+        });
+        ended.expect("stream gone");
+        assert_eq!(log, "", "stream gone");
+
+        let (ended, log) = after_the_first_look("pin-quiet-server", |_, events| {
+            events.shutdown(std::net::Shutdown::Both).expect("shutdown");
+        });
+        ended.expect_err("server gone");
+        assert_eq!(log, "", "server gone");
     }
 
     #[test]
