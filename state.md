@@ -1,10 +1,10 @@
 ## In progress
-Nothing. On main after the release, in Unreleased: the video window closes after Stop and after the last video (369 item 6). 0.9.2 (epic 319) is released: 2027-01-02, tag v0.9.2 on aeb1425, GitHub release, Arch package in ~/pkgs/. All 17 slices reviewed; no slice without a second review. Plan: /home/bronnikov/.claude/plans/khz-0.9.2-plan.md. Run directory: /home/bronnikov/.local/state/khz-runs/0.9.2/ (slice plans, rulings, manual/report.md). The audit epic 325 stays open for the rest of 347-361.
+Nothing. On main after the release, in Unreleased: the video window closes after Stop and after the last video (369 item 6; 808e06a, a347403; reviewed by codex, notes in /home/bronnikov/.local/state/khz-runs/after-0.9.2/). Everything is committed and pushed; no agent runs. The session stopped here on 2027-01-02 at the user's word, to be continued. 0.9.2 (epic 319) is released: 2027-01-02, tag v0.9.2 on aeb1425, GitHub release, Arch package in ~/pkgs/. All 17 slices reviewed; no slice without a second review. Plan: /home/bronnikov/.claude/plans/khz-0.9.2-plan.md. Run directory: /home/bronnikov/.local/state/khz-runs/0.9.2/ (slice plans, rulings, manual/report.md). The audit epic 325 stays open for the rest of 347-361.
 
 Released before: 0.9.1 (epic 318), 2026-12-31, tag v0.9.1 on 0b6faf6.
 
 ## Next steps
-1. When the user says "начинаем ручные проверки": the open hand checks (267, 287, 292, 298, 301, 305, 324, 370) by /mem/projects/khz-player/runs/khz-0.9.0-hand-checks-walkthrough.md; first update it for 0.9.1 and 0.9.2. Two of them (0.8.0: 3 and 8) need days. Skip what is marked.
+1. When the user says "начинаем ручные проверки": the open hand checks (267, 287, 292, 298, 301, 305, 324, 370), on 0.9.2 (the user has 0.9.0.r7.g4405ace installed, so first `sudo pacman -U ~/pkgs/khz-player-0.9.2-1-x86_64.pkg.tar.zst` by the user, then "Re-read all tags" once), by /mem/projects/khz-player/runs/khz-0.9.0-hand-checks-walkthrough.md; first update it for 0.9.1 and 0.9.2. Two of them (0.8.0: 3 and 8) need days. Skip what is marked.
 2. Design session of 218 with the user, from /mem/projects/khz-player/notes/ab-loop-spike.md, together with 341. Then 0.10.0 (DJ panel), 0.11.0 (246).
 3. Smaller work without a release yet: 362 to 369, and the open items of 347 to 361.
 
