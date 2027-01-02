@@ -1,6 +1,6 @@
 //! A source that stops answering on demand, as a file on a dead mount does (yman 262).
 
-use super::baseline::{input, noise, write_pcm, xorshift};
+use super::baseline::{input, noise, write_pcm};
 use super::*;
 use crate::library::scanner::tests::write_wav;
 use std::collections::BTreeMap;
@@ -30,8 +30,6 @@ struct StallState {
     reads: usize,
     seeks: usize,
     opens: usize,
-    /// Set for a delaying source: the generator state and the longest delay.
-    delay: Option<(u64, Duration)>,
 }
 
 /// The switch of one registered file.
@@ -62,25 +60,8 @@ impl Stall {
         self.0.0.lock().unwrap().held > 0
     }
 
-    /// Sleeps before a read or seek of a delaying source; true for such a source.
-    fn delay(&self, op: Op) -> bool {
-        let wait = {
-            let mut s = self.0.0.lock().unwrap();
-            let Some((x, max)) = s.delay.as_mut() else {
-                return false;
-            };
-            if op == Op::Close {
-                return true;
-            }
-            Duration::from_micros(xorshift(x) % (max.as_micros() as u64 + 1))
-        };
-        std::thread::sleep(wait);
-        true
-    }
-
     /// Every read, seek and close goes through here.
     fn pass(&self, op: Op) -> std::io::Result<()> {
-        self.delay(op);
         let (state, mended) = &*self.0;
         let mut s = state.lock().unwrap();
         match op {
@@ -97,6 +78,15 @@ impl Stall {
             return Err(std::io::Error::other("the source failed"));
         }
         Ok(())
+    }
+
+    /// Registers `path` under this switch too; the guard mends on drop.
+    pub(super) fn also(&self, path: &Path) -> StallGuard {
+        REGISTRY
+            .lock()
+            .unwrap()
+            .insert(path.to_path_buf(), self.clone());
+        StallGuard(path.to_path_buf(), self.clone())
     }
 
     /// How often the call that `during` is about reached this file.
@@ -127,17 +117,16 @@ impl Drop for StallGuard {
 /// Registers `path`; the guard mends on drop.
 pub(super) fn stall(path: &Path) -> (Stall, StallGuard) {
     let stall = Stall::default();
-    REGISTRY
-        .lock()
-        .unwrap()
-        .insert(path.to_path_buf(), stall.clone());
-    (stall.clone(), StallGuard(path.to_path_buf(), stall))
+    let guard = stall.also(path);
+    (stall, guard)
 }
 
 /// The whole file in memory, behind the switch.
 struct StallSource {
     cur: Cursor<Vec<u8>>,
     stall: Stall,
+    /// The most bytes one read gives.
+    piece: usize,
 }
 
 impl Drop for StallSource {
@@ -149,11 +138,7 @@ impl Drop for StallSource {
 impl Read for StallSource {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         self.stall.pass(Op::Read)?;
-        // A delaying source hands out small pieces, so that more reads reach it.
-        let most = match self.stall.0.0.lock().unwrap().delay {
-            Some(_) => buf.len().min(4096),
-            None => buf.len(),
-        };
+        let most = buf.len().min(self.piece);
         self.cur.read(&mut buf[..most])
     }
 }
@@ -174,8 +159,8 @@ impl MediaSource for StallSource {
     }
 }
 
-/// Opens a registered `path`. Fits `Engine::reopen`.
-pub(super) fn open_stalling(path: &Path) -> anyhow::Result<Decoder> {
+/// The source of the registered `path`, which reads at most `piece` bytes at a time.
+fn registered(path: &Path, piece: usize) -> anyhow::Result<Box<StallSource>> {
     let stall = REGISTRY
         .lock()
         .unwrap()
@@ -184,18 +169,18 @@ pub(super) fn open_stalling(path: &Path) -> anyhow::Result<Decoder> {
         .ok_or_else(|| anyhow::anyhow!("not registered: {}", path.display()))?;
     stall.0.0.lock().unwrap().opens += 1;
     let cur = Cursor::new(std::fs::read(path)?);
-    Decoder::open_source(path, Box::new(StallSource { cur, stall }))
+    Ok(Box::new(StallSource { cur, stall, piece }))
 }
 
-/// Opens `path` behind a source that sleeps 0 to `MAX_MS` ms before each read and seek,
-/// drawn from `SEED`. Fits `Engine::reopen`.
-pub(super) fn open_delaying<const SEED: u64, const MAX_MS: u64>(
-    path: &Path,
-) -> anyhow::Result<Decoder> {
-    let stall = Stall::default();
-    stall.0.0.lock().unwrap().delay = Some((SEED, Duration::from_millis(MAX_MS)));
-    let cur = Cursor::new(std::fs::read(path)?);
-    Decoder::open_chained_source(path, Box::new(StallSource { cur, stall }))
+/// Opens a registered `path`. Fits `Engine::reopen`.
+pub(super) fn open_stalling(path: &Path) -> anyhow::Result<Decoder> {
+    Decoder::open_source(path, registered(path, usize::MAX)?)
+}
+
+/// As `open_stalling`, with the links of a chained Ogg and in pieces of 256 bytes, so that
+/// about every packet needs a read of the source. Fits `Engine::reopen`.
+pub(super) fn open_in_pieces(path: &Path) -> anyhow::Result<Decoder> {
+    Decoder::open_chained_source(path, registered(path, 256)?)
 }
 
 /// Where the engine meets the file that stops.
@@ -311,6 +296,7 @@ fn a_cut_read_is_held_until_the_guard_drops() {
     let mut source = StallSource {
         cur: Cursor::new(vec![0; 16]),
         stall: stall.clone(),
+        piece: usize::MAX,
     };
     let mut buf = [0; 4];
     source.read_exact(&mut buf).unwrap();
@@ -334,6 +320,7 @@ fn a_cut_after_the_guard_dropped_holds_nothing() {
     let mut source = StallSource {
         cur: Cursor::new(vec![0; 16]),
         stall: stall.clone(),
+        piece: usize::MAX,
     };
     drop(guard);
     stall.cut(Op::Read);

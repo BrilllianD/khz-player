@@ -4,7 +4,7 @@
 //! Where the audio passes unchanged (48 kHz file, speed 1) the expectation is the input
 //! itself; elsewhere `want` calls `Decoder` and `Chain` directly.
 
-use super::stall::{open_delaying, open_stalling, stall};
+use super::stall::{Op, Stall, StallGuard, open_in_pieces, open_stalling, stall};
 use super::*;
 use crate::audio::lent::{CALLS, REOPENS};
 use std::cell::Cell;
@@ -159,35 +159,34 @@ enum Steps {
     Random(u64),
 }
 
+/// When the answers to the calls of a rig come.
+#[derive(Clone, Copy)]
+enum Late {
+    /// As the file thread gets to them.
+    AsItComes,
+    /// Every one late, or every one in time.
+    Always(bool),
+    /// Each late or in time, drawn from this seed.
+    Drawn(u64),
+}
+
 thread_local! {
-    /// The `call_wait` of the rigs of this test; `None` keeps that of `test_engine`.
-    static WAIT: Cell<Option<Duration>> = const { Cell::new(None) };
+    /// What the rigs of this test do.
+    static LATE: Cell<Late> = const { Cell::new(Late::AsItComes) };
 }
 
-/// Runs `case` again, each rig waiting `wait` for an answer, with the delaying decoders
-/// of `open`: answers must come both in time and late.
+/// Runs `case` again with late answers, from two seeds: answers must come both in time
+/// and late.
 #[track_caller]
-fn late_answers(case: fn(Open, &Path), open: Open, wait: Duration, dir: &Path) {
-    WAIT.set(Some(wait));
-    CALLS.set((0, 0));
-    case(open, dir);
-    WAIT.set(None);
-    let (calls, late) = CALLS.get();
-    assert!(0 < late && late < calls, "{late} late of {calls} calls");
-}
-
-/// Delays of 0 to 1 ms around a wait of 500 µs, from two seeds.
-#[track_caller]
-fn with_delays(case: fn(Open, &Path), dir: &Path) {
-    let wait = Duration::from_micros(500);
-    late_answers(case, open_delaying::<1, 1>, wait, dir);
-    late_answers(case, open_delaying::<2, 1>, wait, dir);
-}
-
-/// Delays of 0 to 60 ms around the wait of the player.
-#[track_caller]
-fn with_real_wait(case: fn(Open, &Path), dir: &Path) {
-    late_answers(case, open_delaying::<3, 60>, CALL_WAIT, dir);
+fn with_late_answers(case: fn(Open, &Path), dir: &Path) {
+    for seed in [1, 2] {
+        LATE.set(Late::Drawn(seed));
+        CALLS.set((0, 0));
+        case(open_in_pieces, dir);
+        let (calls, late) = CALLS.get();
+        assert!(0 < late && late < calls, "{late} late of {calls} calls");
+    }
+    LATE.set(Late::AsItComes);
 }
 
 /// An engine driven by hand. It takes frames, sends commands and notes events only once
@@ -206,21 +205,28 @@ struct Rig {
     clock: Option<(usize, i64)>,
     steps: Steps,
     /// A read that is held on purpose: `settle` does not wait for its answer.
-    held: Option<super::stall::Stall>,
+    held: Option<Stall>,
+    late: Late,
+    /// The switch of every file this rig opens, unless answers come as they come.
+    gate: Stall,
+    guards: Vec<StallGuard>,
 }
 
 impl Rig {
     /// Loads `a` to play.
     fn new(open: Open, mode: SpeedMode, speed: f32, a: &Path) -> Rig {
+        let late = LATE.get();
+        let gate = Stall::default();
+        let guards = match late {
+            Late::AsItComes => Vec::new(),
+            _ => vec![gate.also(a)],
+        };
         let (mut e, events, ring) = test_engine();
         e.reopen = open;
         e.handle(Command::SetSpeedMode(mode));
         e.handle(Command::SetSpeed(speed));
         e.load(a.to_path_buf(), true, ReplayGain::default(), 1);
         e.cur.as_mut().expect("loaded").decoder = Reader::spawn(open(a).unwrap(), &e.released);
-        if let Some(wait) = WAIT.get() {
-            e.call_wait = wait;
-        }
         let mut rig = Rig {
             e,
             events,
@@ -231,6 +237,9 @@ impl Rig {
             clock: Some((0, 0)),
             steps: Steps::Fixed,
             held: None,
+            late,
+            gate,
+            guards,
         };
         rig.settle();
         rig.note();
@@ -241,6 +250,26 @@ impl Rig {
         self.heard.len() / 2
     }
 
+    /// Runs `f`, which may send a call to a file, with the answer late or in time as
+    /// `late` says. A late one comes from a source that is held until `f` has returned,
+    /// so that the load of the machine decides nothing. `f` must not open a file on this
+    /// thread.
+    fn choose(&mut self, f: impl FnOnce(&mut Engine)) {
+        let late = match &mut self.late {
+            Late::AsItComes => return f(&mut self.e),
+            Late::Always(late) => *late,
+            Late::Drawn(seed) => xorshift(seed) & 1 == 0,
+        };
+        if late {
+            self.gate.cut(Op::Read);
+            self.e.call_wait = Duration::ZERO;
+        } else {
+            self.e.call_wait = Duration::from_secs(10);
+        }
+        f(&mut self.e);
+        self.gate.mend();
+    }
+
     /// The only place that waits for data or an answer.
     fn settle(&mut self) {
         let start = Instant::now();
@@ -249,6 +278,9 @@ impl Rig {
             callback(&self.e.shared, &mut self.ring, 0);
             while self.e.pending.is_some() {
                 let (generation, path, result) = recv_prefetch(&self.e);
+                if !matches!(self.late, Late::AsItComes) {
+                    self.guards.push(self.gate.also(&path));
+                }
                 let result = result
                     .and_then(|_| (self.open)(&path))
                     .map(|d| Reader::spawn(d, &self.e.released));
@@ -264,7 +296,7 @@ impl Rig {
                 let a = self.e.answers().recv_timeout(Duration::from_secs(10));
                 self.e.answered(a.ok());
             }
-            self.e.fill();
+            self.choose(Engine::fill);
             // A late seek flushes here, after the flush was acknowledged above.
             let flushing = self.e.shared.flush.load(Ordering::Acquire);
             if !flushing && (self.e.ring.slots() < 2 || self.e.drained()) {
@@ -351,7 +383,7 @@ impl Rig {
     }
 
     fn send(&mut self, c: Command) {
-        assert!(self.e.handle(c));
+        self.choose(|e| assert!(e.handle(c)));
     }
 
     /// Prefetches `b` under token 2.
@@ -732,7 +764,7 @@ fn a_revoke_while_the_first_read_of_the_successor_is_out() {
             // The successor is open and nothing of it was read.
             rig.settle();
             assert!(rig.e.next.is_some(), "{name}: no successor");
-            stall.cut(super::stall::Op::Read);
+            stall.cut(Op::Read);
             rig.held = Some(stall.clone());
             rig.e.call_wait = CALL_WAIT;
             while !(rig.e.waiting() && stall.stuck()) {
@@ -752,10 +784,11 @@ fn a_revoke_while_the_first_read_of_the_successor_is_out() {
     }
 }
 
-/// Two Vorbis links of 1 s, at 44.1 and then 48 kHz; `None` without ffmpeg.
+/// Two Vorbis links of 8 s and 1 s, at 44.1 and then 48 kHz; `None` without ffmpeg. The
+/// first is long enough that the open does not read it whole, so its reads can be held.
 fn chained_ogg() -> Option<PathBuf> {
     crate::audio::decoder::fixtures::chained_fixture(
-        &[("libvorbis", 44100, "1"), ("libvorbis", 48000, "1")],
+        &[("libvorbis", 44100, "8"), ("libvorbis", 48000, "1")],
         "chain.ogg",
     )
 }
@@ -779,15 +812,15 @@ fn case_chained_seek_back(open: Open, _dir: &Path) {
     };
     let pos = Duration::from_millis(200);
     let mut rig = Rig::new(open, SpeedMode::Varispeed, 1.0, &path);
-    rig.play(60_000);
+    rig.play(396_000);
     rig.send(Command::Seek(pos));
     rig.play(usize::MAX);
     let whole = want(SpeedMode::Varispeed, 1.0, &[(&path, Duration::ZERO)], None);
     let rest = want(SpeedMode::Varispeed, 1.0, &[(&path, pos)], None);
-    let samples = [frames(&whole.samples, 0..60_000), &rest.samples].concat();
+    let samples = [frames(&whole.samples, 0..396_000), &rest.samples].concat();
     let mut log = loaded(&path);
-    log.push(seeked(60_000, pos));
-    log.extend(ended(60_000 + rest.frames(), 1));
+    log.push(seeked(396_000, pos));
+    log.extend(ended(396_000 + rest.frames(), 1));
     rig.check("chained seek back", &samples, &log);
 }
 
@@ -804,113 +837,110 @@ fn a_reference_at_speed_1_is_the_input() {
 fn one_track() {
     let dir = crate::config::test_dir("engine-base-one-track");
     case_one_track(Decoder::open, &dir);
-    with_delays(case_one_track, &dir);
+    with_late_answers(case_one_track, &dir);
 }
 
 #[test]
 fn a_seek_forward() {
     let dir = crate::config::test_dir("engine-base-seek");
     case_seek(Decoder::open, &dir);
-    with_delays(case_seek, &dir);
-    with_real_wait(case_seek, &dir);
+    with_late_answers(case_seek, &dir);
 }
 
 #[test]
 fn the_second_of_two_seeks_counts() {
     let dir = crate::config::test_dir("engine-base-two-seeks");
     case_two_seeks(Decoder::open, &dir);
-    with_delays(case_two_seeks, &dir);
+    with_late_answers(case_two_seeks, &dir);
 }
 
 #[test]
 fn pause_and_resume() {
     let dir = crate::config::test_dir("engine-base-pause");
     case_pause(Decoder::open, &dir);
-    with_delays(case_pause, &dir);
+    with_late_answers(case_pause, &dir);
 }
 
 #[test]
 fn a_join() {
     let dir = crate::config::test_dir("engine-base-join");
     case_join(Decoder::open, &dir);
-    with_delays(case_join, &dir);
-    with_real_wait(case_join, &dir);
+    with_late_answers(case_join, &dir);
 }
 
 #[test]
 fn a_seek_inside_the_join() {
     let dir = crate::config::test_dir("engine-base-seek-in-join");
     case_seek_in_join(Decoder::open, &dir);
-    REOPENS.set((0, 0));
-    with_delays(case_seek_in_join, &dir);
-    with_real_wait(case_seek_in_join, &dir);
-    // Those waits are shorter than a delayed open. With the wait of the player, delays of
-    // 0 to 1 ms leave the reopen in time.
-    WAIT.set(Some(CALL_WAIT));
-    case_seek_in_join(open_delaying::<1, 1>, &dir);
-    case_seek_in_join(open_delaying::<2, 1>, &dir);
-    WAIT.set(None);
-    let (reopens, late) = REOPENS.get();
-    assert!(
-        0 < late && late < reopens,
-        "{late} late of {reopens} reopens"
-    );
+    with_late_answers(case_seek_in_join, &dir);
+    // The one reopen, in time and late.
+    for late in [false, true] {
+        LATE.set(Late::Always(late));
+        REOPENS.set((0, 0));
+        case_seek_in_join(open_in_pieces, &dir);
+        assert_eq!(
+            REOPENS.get(),
+            (1, usize::from(late)),
+            "reopens, late {late}"
+        );
+    }
+    LATE.set(Late::AsItComes);
 }
 
 #[test]
 fn a_revoke_before_the_mark() {
     let dir = crate::config::test_dir("engine-base-revoke");
     case_revoke(Decoder::open, &dir);
-    with_delays(case_revoke, &dir);
+    with_late_answers(case_revoke, &dir);
 }
 
 #[test]
 fn a_late_revoke() {
     let dir = crate::config::test_dir("engine-base-late-revoke");
     case_late_revoke(Decoder::open, &dir);
-    with_delays(case_late_revoke, &dir);
+    with_late_answers(case_late_revoke, &dir);
 }
 
 #[test]
 fn resampled_joins() {
     let dir = crate::config::test_dir("engine-base-resampled-join");
     case_resampled_join(Decoder::open, &dir);
-    with_delays(case_resampled_join, &dir);
+    with_late_answers(case_resampled_join, &dir);
 }
 
 #[test]
 fn resampled_seeks() {
     let dir = crate::config::test_dir("engine-base-resampled-seek");
     case_resampled_seek(Decoder::open, &dir);
-    with_delays(case_resampled_seek, &dir);
+    with_late_answers(case_resampled_seek, &dir);
 }
 
 #[test]
 fn resampled_seeks_inside_the_join() {
     let dir = crate::config::test_dir("engine-base-resampled-seek-in-join");
     case_resampled_seek_in_join(Decoder::open, &dir);
-    with_delays(case_resampled_seek_in_join, &dir);
+    with_late_answers(case_resampled_seek_in_join, &dir);
 }
 
 #[test]
 fn resampled_revokes() {
     let dir = crate::config::test_dir("engine-base-resampled-revoke");
     case_resampled_revoke(Decoder::open, &dir);
-    with_delays(case_resampled_revoke, &dir);
+    with_late_answers(case_resampled_revoke, &dir);
 }
 
 #[test]
 fn a_tempo_change_in_place() {
     let dir = crate::config::test_dir("engine-base-tempo-change");
     case_tempo_change(Decoder::open, &dir);
-    with_delays(case_tempo_change, &dir);
+    with_late_answers(case_tempo_change, &dir);
 }
 
 #[test]
 fn a_varispeed_change() {
     let dir = crate::config::test_dir("engine-base-varispeed-change");
     case_varispeed_change(Decoder::open, &dir);
-    with_delays(case_varispeed_change, &dir);
+    with_late_answers(case_varispeed_change, &dir);
 }
 
 #[test]
@@ -919,7 +949,7 @@ fn a_chained_ogg() {
     case_chained(Decoder::open, &dir);
     // Without ffmpeg there is no file, and no call to count.
     if chained_ogg().is_some() {
-        with_delays(case_chained, &dir);
+        with_late_answers(case_chained, &dir);
     }
 }
 
@@ -929,6 +959,6 @@ fn a_seek_back_over_a_link() {
     case_chained_seek_back(Decoder::open, &dir);
     // Without ffmpeg there is no file, and no call to count.
     if chained_ogg().is_some() {
-        with_delays(case_chained_seek_back, &dir);
+        with_late_answers(case_chained_seek_back, &dir);
     }
 }
