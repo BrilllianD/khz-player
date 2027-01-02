@@ -297,12 +297,17 @@ pub struct Decoder {
     timing: Timing,
     pub info: TrackInfo,
     tmp: Vec<f32>,
-    /// Frames and channels of the last decoded packet; `None` before the first.
-    last_decoded: Option<(i64, usize)>,
+    /// Frames of the last decoded packet; `None` before the first.
+    last_decoded: Option<i64>,
     /// Frames of silence given in a row at the current rate.
     silent_frames: i64,
     /// Tick behind the last packet of an Ogg or FLAC stream, for readers that drop damaged data.
+    /// Counted as the `pts` of `next_frames`.
     due: Option<i64>,
+    /// `due` is the target of a seek: any gap behind it is silence.
+    due_is_target: bool,
+    /// A seek landed behind a hole: the next packet is the first the decoder gets.
+    unprimed: bool,
     /// Frames before this tick are dropped: the lead of a seek, the pre-skip of Opus.
     skip_until: Option<i64>,
     /// Opus in mkv, at the start: `skip_until` counts from the first packet, which can come late.
@@ -581,6 +586,8 @@ impl Decoder {
             last_decoded: None,
             silent_frames: 0,
             due: None,
+            due_is_target: false,
+            unprimed: false,
             head: None,
             spent: false,
             edit,
@@ -597,12 +604,15 @@ impl Decoder {
         loop {
             let packet = match self.head.take() {
                 Some(p) => Ok(Some(p)),
-                None => self.reader.next_packet(),
+                None => {
+                    let read = self.reader.next_packet();
+                    #[cfg(test)]
+                    if matches!(&read, Ok(Some(_))) {
+                        self.packets += 1;
+                    }
+                    read
+                }
             };
-            #[cfg(test)]
-            if matches!(&packet, Ok(Some(_))) {
-                self.packets += 1;
-            }
             let packet = match packet {
                 Ok(Some(p)) => p,
                 Ok(None) => {
@@ -637,26 +647,37 @@ impl Decoder {
             if let Some(w) = self.edit
                 && w.end.is_some_and(|end| pts >= end)
             {
+                // Put back: further calls answer the same without reading on.
+                self.head = Some(packet);
                 return Ok(false);
             }
             let format = self.reader.format_info().format;
             let drops = format == FORMAT_ID_OGG || format == FORMAT_ID_FLAC;
             let mkv = format == FORMAT_ID_MKV;
-            let raw_pts = packet.pts.get();
             let dur = packet.dur.get() as i64;
             if drops {
                 // Ogg and FLAC readers drop damaged data without an error: a jump in packet
                 // times is the hole, and the packet with the later time goes back for next time.
-                if let (Some(due), Some((last_frames, _))) = (self.due, self.last_decoded) {
-                    let gap_ticks = raw_pts.saturating_sub(due);
+                // Not every hole shows at its place: symphonia's Ogg reader (0.6.1) times the
+                // first page behind a lost one as if nothing were lost, so that page comes one
+                // page early and the silence follows it. After a seek `due` is the target, and
+                // a packet that begins behind it has a hole before it, however short.
+                if let Some(due) = self.due
+                    && let Some(least) = if self.due_is_target {
+                        Some(1)
+                    } else {
+                        self.last_decoded
+                    }
+                {
+                    let gap_ticks = pts.saturating_sub(due);
                     if gap_ticks > 0 {
                         let rate = self.info.sample_rate;
                         let gap = ticks_to_frames(gap_ticks, self.timing.clock, rate);
-                        let max = hole_frames(rate);
-                        if gap >= last_frames && gap <= max {
+                        if gap >= least && gap <= hole_frames(rate) {
                             self.head = Some(packet);
                             self.due = None;
-                            if self.emit_gap_silence(out, gap, rate) {
+                            self.unprimed = self.due_is_target;
+                            if self.emit_silence(out, due, gap, rate) {
                                 return Ok(true);
                             }
                             continue;
@@ -664,7 +685,8 @@ impl Decoder {
                     }
                 }
                 if dur > 0 || self.due.is_some() {
-                    self.due = Some(raw_pts.saturating_add(dur));
+                    self.due = Some(pts.saturating_add(dur));
+                    self.due_is_target = false;
                 }
             }
             let buf = match self.decoder.decode(&packet) {
@@ -686,7 +708,17 @@ impl Decoder {
                 Err(e) => return Err(anyhow!("decode error: {e}")),
             };
             let frames = buf.frames();
+            let unprimed = std::mem::take(&mut self.unprimed);
             if frames == 0 {
+                // Vorbis gives nothing for the first packet after a reset. Behind a hole no
+                // packet of a lead takes that place, so its time is silence too.
+                if unprimed {
+                    let rate = self.info.sample_rate;
+                    let n = ticks_to_frames(dur, self.timing.clock, rate);
+                    if self.emit_silence(out, pts, n, rate) {
+                        return Ok(true);
+                    }
+                }
                 continue;
             }
             let frames = frames as i64;
@@ -698,7 +730,7 @@ impl Decoder {
                 self.silent_frames = 0;
             }
             buf.copy_to_vec_interleaved(&mut self.tmp);
-            self.last_decoded = Some((frames, ch));
+            self.last_decoded = Some(frames);
             self.silent_frames = 0;
 
             // Frames of this packet to keep: `lo..hi`.
@@ -740,7 +772,7 @@ impl Decoder {
     /// Silence for a packet the decoder could not decode: its length in frames. Skipped before
     /// the first decoded packet, and once a run of silence reaches `MAX_HOLE_MS`.
     fn silence_for_error(&mut self, out: &mut Vec<f32>, pts: i64, dur: i64, mkv: bool) -> bool {
-        let Some((last, ch)) = self.last_decoded else {
+        let Some(last) = self.last_decoded else {
             return false;
         };
         let rate = self.info.sample_rate;
@@ -749,41 +781,22 @@ impl Decoder {
         } else {
             ticks_to_frames(dur, self.timing.clock, rate)
         };
-        self.emit_silence(out, pts, n, ch, rate)
+        self.emit_silence(out, pts, n, rate)
     }
 
-    /// Appends `n` frames of silence at `pts`, trimmed like sound and capped at `MAX_HOLE_MS` in
-    /// a row. Returns false when nothing is kept.
-    fn emit_silence(&mut self, out: &mut Vec<f32>, pts: i64, n: i64, ch: usize, rate: u32) -> bool {
-        let room = hole_frames(rate).saturating_sub(self.silent_frames);
-        let n = n.min(room);
-        if n <= 0 || ch == 0 {
-            return false;
-        }
-        self.silent_frames += n;
-        self.tmp.clear();
-        self.tmp.resize(n as usize * ch, 0.0);
-        let Some((lo, hi)) = self.trim(pts, n, rate) else {
-            return false;
-        };
-        let start = out.len();
-        mix_to_stereo(&self.tmp[lo * ch..hi * ch], ch, out);
-        sanitize(&mut out[start..]);
-        true
-    }
-
-    /// Appends the silence of a gap between packets, capped at `MAX_HOLE_MS` in a row. It goes
-    /// out before the packet after the gap, at the tick after the last packet (`due`).
-    fn emit_gap_silence(&mut self, out: &mut Vec<f32>, n: i64, rate: u32) -> bool {
+    /// Appends the silence for `n` frames of damaged data at `pts`, trimmed like sound and
+    /// capped at `MAX_HOLE_MS` in a row. Returns false when nothing is kept.
+    fn emit_silence(&mut self, out: &mut Vec<f32>, pts: i64, n: i64, rate: u32) -> bool {
         let room = hole_frames(rate).saturating_sub(self.silent_frames);
         let n = n.min(room);
         if n <= 0 {
             return false;
         }
         self.silent_frames += n;
-        let start = out.len();
-        out.resize(start + n as usize * 2, 0.0);
-        sanitize(&mut out[start..]);
+        let Some((lo, hi)) = self.trim(pts, n, rate) else {
+            return false;
+        };
+        out.resize(out.len() + (hi - lo) * 2, 0.0);
         true
     }
 
@@ -806,6 +819,7 @@ impl Decoder {
         self.last_decoded = None;
         self.silent_frames = 0;
         self.due = None;
+        self.head = None;
         if let Some(rate) = setup.rate {
             self.info.sample_rate = rate;
         }
@@ -858,9 +872,10 @@ impl Decoder {
     /// seek into another link, or one that opens the file anew (mkv, an mp4 read to its end),
     /// leaves `self` unchanged; another failed seek may move the reader.
     pub fn seek(&mut self, pos: Duration) -> anyhow::Result<Duration> {
-        let reached = match self.reader.format_info().format {
+        match self.reader.format_info().format {
             FORMAT_ID_MKV => {
                 let mut fresh = self.open_mkv_at(pos)?;
+                fresh.last_decoded = self.last_decoded;
                 let until = fresh.timing.target(pos)?;
                 let reached = fresh.sought(until);
                 *self = fresh;
@@ -869,17 +884,13 @@ impl Decoder {
             // symphonia's mp4 reader (0.6.1) gives no packets after its end.
             FORMAT_ID_ISOMP4 if self.spent => {
                 let mut fresh = self.reopen()?;
+                fresh.last_decoded = self.last_decoded;
                 let reached = fresh.seek_reader(pos)?;
                 *self = fresh;
                 Ok(reached)
             }
             _ => self.seek_reader(pos),
-        };
-        if reached.is_ok() {
-            self.due = None;
-            self.silent_frames = 0;
         }
-        reached
     }
 
     /// The file opened anew, its next packet the first one of the lead of `pos`. symphonia's mkv
@@ -935,6 +946,11 @@ impl Decoder {
         }
         let until = if k == self.link {
             let until = self.timing.seek(self.reader.as_mut(), self.track_id, pos);
+            // The reader may have moved, also when the seek failed: what belongs to its old
+            // place is forgotten.
+            self.head = None;
+            self.due = None;
+            self.silent_frames = 0;
             self.spent |= until.is_err();
             until?
         } else {
@@ -951,6 +967,11 @@ impl Decoder {
     /// The reader stands before `until`: drops the frames up to there. Returns its position.
     fn sought(&mut self, until: i64) -> Duration {
         self.decoder.reset();
+        let format = self.reader.format_info().format;
+        self.due = (format == FORMAT_ID_OGG || format == FORMAT_ID_FLAC).then_some(until);
+        self.due_is_target = self.due.is_some();
+        self.unprimed = false;
+        self.silent_frames = 0;
         self.skip_until = Some(until);
         self.skip_from_first = false;
         self.timing.position(until)
@@ -969,9 +990,11 @@ const OPUS_LEAD_MS: i64 = 400;
 const MP3_LOW_LEAD_MS: i64 = 2500;
 /// The longest run of silence given for damaged data.
 const MAX_HOLE_MS: i64 = 5000;
+/// A file can claim any sample rate: the silence is counted at this one at most.
+const MAX_HOLE_RATE: u32 = 768_000;
 
 fn hole_frames(rate: u32) -> i64 {
-    i64::from(rate) * MAX_HOLE_MS / 1000
+    i64::from(rate.min(MAX_HOLE_RATE)) * MAX_HOLE_MS / 1000
 }
 
 fn make_decoder(params: &AudioCodecParameters) -> anyhow::Result<Box<dyn AudioDecoder>> {
@@ -2706,8 +2729,8 @@ mod tests {
         }
     }
 
-    /// Seeks `d` to `at`; the returned position is within 20 ms and the next second matches the
-    /// straight decode `all`, whose rate changes are in `rates`.
+    /// Seeks `d` to `at`; the returned position is within one frame and the next second matches
+    /// the straight decode `all`, whose rate changes are in `rates`.
     fn check_seek_at(
         d: &mut Decoder,
         all: &[f32],
@@ -2716,10 +2739,6 @@ mod tests {
         tolerance: f32,
     ) {
         let reached = d.seek(at).unwrap();
-        assert!(
-            (reached.as_secs_f64() - at.as_secs_f64()).abs() <= 0.02,
-            "seek to {at:?} returned {reached:?}"
-        );
         let total = all.len() / 2;
         let (mut acc, mut first, mut rate) = (0.0f64, 0usize, rates[0].1);
         for (j, &(from, r)) in rates.iter().enumerate() {
@@ -2733,6 +2752,11 @@ mod tests {
             }
             acc += secs;
         }
+        // The position is cut to nanoseconds.
+        assert!(
+            (reached.as_secs_f64() - at.as_secs_f64()).abs() <= 1.0 / f64::from(rate) + 1e-9,
+            "seek to {at:?} returned {reached:?}"
+        );
         let want = (total - first).min(rate as usize) * 2;
         let mut got = Vec::new();
         // One frame past `want`, so that a frame past the end shows.
@@ -3331,12 +3355,19 @@ mod tests {
 
     /// The longest run of exactly silent stereo frames.
     fn longest_silence(samples: &[f32]) -> usize {
-        let mut longest = 0;
+        silent_run(samples).1
+    }
+
+    /// Start and length, in frames, of the longest run of exactly silent stereo frames.
+    fn silent_run(samples: &[f32]) -> (usize, usize) {
+        let mut longest = (0, 0);
         let mut run = 0;
-        for frame in samples.as_chunks::<2>().0 {
+        for (i, frame) in samples.as_chunks::<2>().0.iter().enumerate() {
             if *frame == [0.0, 0.0] {
                 run += 1;
-                longest = longest.max(run);
+                if run > longest.1 {
+                    longest = (i + 1 - run, run);
+                }
             } else {
                 run = 0;
             }
@@ -3361,15 +3392,17 @@ mod tests {
         let (got, got_rate) = decoded(&damaged);
         assert_eq!(got_rate, rate);
         assert!(got != want, "the first packet was not broken");
-        assert!(longest_silence(&got) <= rate as usize * 5);
+        // The intact file without that packet of 1024 frames.
+        assert_eq!(got.len(), want.len() - 2048);
         for p in [p, damaged] {
             let _ = std::fs::remove_file(p);
         }
     }
 
-    /// Garbage to the end of an `.aac` gives no panic and no endless silence.
+    /// Garbage to the end of an `.aac` gives no panic. It has no sync word, so it gives no
+    /// packets either: this proves nothing about the limit of the silence.
     #[test]
-    fn garbage_to_the_end_of_an_aac_stops_after_a_bounded_hole() {
+    fn garbage_to_the_end_of_an_aac_does_not_panic() {
         let Some(p) = noise("6", 44100, 1, "", &AAC, "tail.aac") else {
             return;
         };
@@ -3386,6 +3419,261 @@ mod tests {
         for p in [p, damaged] {
             let _ = std::fs::remove_file(p);
         }
+    }
+
+    /// Noise of `secs` and a copy of it with `len` zero bytes at its middle.
+    fn damaged_noise(
+        secs: &str,
+        rate: u32,
+        args: &[&str],
+        name: &str,
+        len: impl Fn(usize) -> usize,
+    ) -> Option<(PathBuf, PathBuf)> {
+        let p = noise(secs, rate, 1, "", args, name)?;
+        let size = std::fs::read(&p).unwrap().len();
+        let len = len(size);
+        let damaged = zeroed(&p, &format!("bad-{name}"), (size - len) / 2, len);
+        Some((p, damaged))
+    }
+
+    /// Calls `next_frames` until it gives silence; returns the frames given before it.
+    fn play_to_silence(d: &mut Decoder) -> usize {
+        let mut frames = 0;
+        loop {
+            let mut out = Vec::new();
+            assert!(d.next_frames(&mut out).unwrap(), "no silence came");
+            if !out.is_empty() && out.iter().all(|&s| s == 0.0) {
+                return frames;
+            }
+            frames += out.len() / 2;
+        }
+    }
+
+    /// The packet behind a hole is put back for the next call; a seek forgets it.
+    #[test]
+    fn a_seek_after_the_silence_of_a_gap_forgets_the_packet_behind_it() {
+        let formats: [(u32, &[&str], &str, f32); 4] = [
+            (44100, &["-c:a", "flac"], "head.flac", 0.0),
+            (44100, &["-c:a", "libvorbis"], "head.ogg", 0.0),
+            (48000, &["-c:a", "libopus"], "head.opus", OPUS),
+            (44100, &["-c:a", "flac"], "head.oga", 0.0),
+        ];
+        for (rate, args, name, tolerance) in formats {
+            let Some((_, damaged)) = damaged_noise("6", rate, args, name, |_| 16) else {
+                return;
+            };
+            let (all, rates) = straight(&damaged);
+            // Forward past the hole and the first packet behind it.
+            for step in [-1.0, 1.5] {
+                let mut d = Decoder::open(&damaged).unwrap();
+                let at = play_to_silence(&mut d) as f64 / f64::from(rate) + step;
+                check_seek_at(&mut d, &all, &rates, Duration::from_secs_f64(at), tolerance);
+            }
+        }
+        // Into the other link of a chain.
+        let Some((_, first)) = damaged_noise("4", 44100, &["-c:a", "libvorbis"], "a.ogg", |_| 16)
+        else {
+            return;
+        };
+        let Some(second) = noise("4", 32000, 3, "", &["-c:a", "libvorbis"], "b.ogg") else {
+            return;
+        };
+        let bytes = [
+            std::fs::read(&first).unwrap(),
+            std::fs::read(second).unwrap(),
+        ]
+        .concat();
+        let chain = first.with_file_name("head-chain.ogg");
+        std::fs::write(&chain, bytes).unwrap();
+        let (all, rates) = straight(&chain);
+        let mut d = Decoder::open(&chain).unwrap();
+        play_to_silence(&mut d);
+        check_seek_at(&mut d, &all, &rates, Duration::from_secs(5), 0.0);
+    }
+
+    /// The silence of a gap is cut at the target of a seek, as sound is: the lead of Opus finds
+    /// the gap before the target. Not with Vorbis or Ogg FLAC: without a lead their reader lands
+    /// behind the hole, where its times differ from those of a straight decode.
+    #[test]
+    fn a_seek_into_the_silence_of_a_gap_starts_at_its_target() {
+        let formats: [(u32, &[&str], &str, f32); 2] = [
+            (44100, &["-c:a", "flac"], "trim.flac", 0.0),
+            (48000, &["-c:a", "libopus"], "trim.opus", OPUS),
+        ];
+        for (rate, args, name, tolerance) in formats {
+            let Some((_, damaged)) = damaged_noise("6", rate, args, name, |_| 16) else {
+                return;
+            };
+            let (all, rates) = straight(&damaged);
+            let (start, len) = silent_run(&all);
+            // 10 ms in: 1 s from there stays short of the first packet behind a hole of 1 s, which
+            // a Vorbis decoder cannot give when a seek lands on it.
+            let into = (len / 2).min(rate as usize / 100);
+            let at = Duration::from_secs_f64((start + into) as f64 / f64::from(rate));
+            let mut d = Decoder::open(&damaged).unwrap();
+            check_seek_at(&mut d, &all, &rates, at, tolerance);
+        }
+    }
+
+    /// A seek into a hole, or just behind it, returns the position of the first frame given, and
+    /// the sound from there stands at its place to the very end. An Ogg reader gives the page
+    /// behind the hole one page early, so there the frames are compared behind that page's
+    /// silence only.
+    #[test]
+    fn a_seek_into_a_hole_returns_where_its_first_frame_is() {
+        let formats: [(u32, &[&str], &str, f32); 4] = [
+            (44100, &["-c:a", "flac"], "hole.flac", 0.0),
+            (44100, &["-c:a", "libvorbis"], "hole.ogg", 0.0),
+            (48000, &["-c:a", "libopus"], "hole.opus", OPUS),
+            (44100, &["-c:a", "flac"], "hole.oga", 0.0),
+        ];
+        let mut bad = Vec::new();
+        for (rate, args, name, tolerance) in formats {
+            let Some((p, damaged)) = damaged_noise("6", rate, args, name, |_| 16) else {
+                return;
+            };
+            let (intact, _) = decoded(&p);
+            let (all, _) = decoded(&damaged);
+            // The hole itself, and the silence of the straight decode, which in Ogg comes later.
+            let from = intact.iter().zip(&all).position(|(a, b)| a != b).unwrap() / 2;
+            let (silence, len) = silent_run(&all);
+            let (end, in_place) = (from + len, silence + len + rate as usize / 20);
+            let total = intact.len() / 2;
+            for (what, target) in [
+                ("inside", (from + end) / 2),
+                ("behind", end + rate as usize / 10),
+            ] {
+                let at = Duration::from_secs_f64(target as f64 / f64::from(rate));
+                let mut d = Decoder::open(&damaged).unwrap();
+                let reached = d.seek(at).unwrap();
+                let mut got = Vec::new();
+                while d.next_frames(&mut got).unwrap() {}
+                let first = (reached.as_secs_f64() * f64::from(rate)).round() as usize;
+                if first.abs_diff(target) > 1 || got.len() / 2 != total - first {
+                    bad.push(format!(
+                        "{name} {what}: {} frames from {first}, target {target}, total {total}",
+                        got.len() / 2
+                    ));
+                    continue;
+                }
+                // Native FLAC has its hole at its place: silence up to its end.
+                if name.ends_with(".flac") {
+                    let silent = end.saturating_sub(first + rate as usize / 20);
+                    if got[..silent * 2].iter().any(|&s| s != 0.0) {
+                        bad.push(format!("{name} {what}: sound inside the hole"));
+                    }
+                }
+                let sound = in_place.max(first);
+                let most = got[(sound - first) * 2..]
+                    .iter()
+                    .zip(&all[sound * 2..])
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0, f32::max);
+                if most > tolerance {
+                    bad.push(format!(
+                        "{name} {what}: differs from the damaged file by {most}"
+                    ));
+                }
+            }
+        }
+        assert!(bad.is_empty(), "{bad:#?}");
+    }
+
+    /// Silence for damaged data ends at `MAX_HOLE_MS`: a longer run of broken packets is given
+    /// as silence up to the limit, a longer gap between packets gives none.
+    #[test]
+    fn silence_for_damaged_data_has_a_limit() {
+        let Some(p) = noise("16", 44100, 1, "", &AAC, "limit.m4a") else {
+            return;
+        };
+        let mut bytes = std::fs::read(&p).unwrap();
+        // The sample data, which ffmpeg writes before the sample table.
+        let mdat = bytes.windows(4).position(|w| w == b"mdat").unwrap() + 4;
+        let moov = bytes.windows(4).rposition(|w| w == b"moov").unwrap() - 4;
+        let tenth = (moov - mdat) / 10;
+        // About 8 s of the 16.
+        bytes[mdat + tenth * 2..mdat + tenth * 7].fill(0);
+        let damaged = p.with_file_name("limit-bad.m4a");
+        std::fs::write(&damaged, bytes).unwrap();
+        let (got, rate) = decoded(&damaged);
+        let silent = longest_silence(&got);
+        assert!(silent > 0 && silent <= rate as usize * 5, "{silent}");
+
+        for (args, name) in [
+            (["-c:a", "flac"], "limit.flac"),
+            (["-c:a", "libvorbis"], "limit.ogg"),
+        ] {
+            let Some((p, damaged)) = damaged_noise("16", 44100, &args, name, |size| size * 2 / 5)
+            else {
+                return;
+            };
+            let (want, _) = decoded(&p);
+            let (got, rate) = decoded(&damaged);
+            let lost = (want.len() - got.len()) / 2;
+            assert!(lost > rate as usize * 5, "{name}: a hole of {lost} frames");
+            assert_eq!(longest_silence(&got), 0, "{name}");
+        }
+    }
+
+    /// The sample rate comes from the file unchecked: the silence of 5 s stays bounded.
+    #[test]
+    fn the_silence_of_a_crafted_sample_rate_is_bounded() {
+        assert_eq!(hole_frames(44_100), 220_500);
+        assert_eq!(hole_frames(u32::MAX), 768_000 * 5);
+    }
+
+    /// An edit that ends early stops there; further calls read nothing.
+    #[test]
+    fn calls_at_the_end_of_an_edit_read_nothing_more() {
+        let Some(p) = noise("30", 44100, 1, "", &AAC, "edit-end.m4a") else {
+            return;
+        };
+        let edited = with_segment(&p, "edit-end-edited.m4a", 1024, 4410);
+        let (source, read) = fixtures::CountingSource::new(std::fs::read(&edited).unwrap());
+        let mut d = Decoder::open_source(&edited, Box::new(source)).unwrap();
+        let mut out = Vec::new();
+        while d.next_frames(&mut out).unwrap() {}
+        let (bytes, packets) = (read.load(Ordering::Relaxed), d.packets);
+        for _ in 0..20 {
+            assert!(!d.next_frames(&mut out).unwrap());
+        }
+        assert_eq!(read.load(Ordering::Relaxed) - bytes, 0);
+        assert_eq!(d.packets, packets, "packets read at the end");
+        assert_eq!(out.len(), 4410 * 2);
+        d.seek(Duration::ZERO).unwrap();
+        let mut again = Vec::new();
+        while d.next_frames(&mut again).unwrap() {}
+        assert_eq!(again.len(), 4410 * 2);
+    }
+
+    /// A seek that opens the file anew keeps the length of the last decoded packet.
+    #[test]
+    fn a_seek_that_opens_the_file_anew_keeps_the_last_packet_length() {
+        for name in ["last.mka", "last.m4a"] {
+            let Some(p) = noise("3", 44100, 1, "", &AAC, name) else {
+                return;
+            };
+            let mut d = Decoder::open(&p).unwrap();
+            while d.next_frames(&mut Vec::new()).unwrap() {}
+            let last = d.last_decoded;
+            assert!(last.is_some(), "{name}");
+            d.seek(Duration::from_secs(1)).unwrap();
+            assert_eq!(d.last_decoded, last, "{name}");
+        }
+    }
+
+    /// A seek that fails after it has moved the reader forgets what belonged to the old place.
+    #[test]
+    fn a_failed_seek_in_the_present_reader_forgets_the_old_place() {
+        let Some((_, damaged)) = damaged_noise("6", 44100, &["-c:a", "flac"], "fail.flac", |_| 16)
+        else {
+            return;
+        };
+        let mut d = Decoder::open(&damaged).unwrap();
+        play_to_silence(&mut d);
+        assert!(d.head.is_some() && d.silent_frames > 0);
+        assert!(d.seek(Duration::from_secs(1000)).is_err());
+        assert!(d.head.is_none() && d.due.is_none() && d.silent_frames == 0);
     }
 
     /// A seek to before the damage gives the same frames as a straight damaged decode.
@@ -3466,7 +3754,9 @@ mod tests {
     }
 
     /// A damaged packet or dropped page becomes silence of its own length, so the frames behind
-    /// it keep their place.
+    /// it keep their place. Only the count and the last second are compared: in Ogg the first
+    /// page behind a lost one still comes one page early, as symphonia's reader (0.6.1) times
+    /// it, and this test does not see that.
     #[test]
     fn damaged_place_becomes_silence_of_its_length() {
         let formats: [(&str, u32, &[&str], &str, f32); 7] = [
