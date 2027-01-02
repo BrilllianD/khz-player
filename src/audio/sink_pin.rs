@@ -568,7 +568,7 @@ mod tests {
         }
 
         fn wait_for(&self, what: &str, done: impl Fn(&World) -> bool) {
-            let deadline = Instant::now() + Duration::from_secs(5);
+            let deadline = Instant::now() + HANG;
             while !done(&self.world.lock().expect("world")) {
                 assert!(Instant::now() < deadline, "no {what}");
                 thread::sleep(Duration::from_millis(5));
@@ -653,6 +653,11 @@ mod tests {
     }
 
     fn event(to: &mut UnixStream) {
+        assert!(try_event(to), "event");
+    }
+
+    /// False once the client has closed the connection.
+    fn try_event(to: &mut UnixStream) -> bool {
         let event = protocol::SubscriptionEvent {
             event_facility: protocol::SubscriptionEventFacility::SinkInput,
             event_type: protocol::SubscriptionEventType::Changed,
@@ -664,7 +669,25 @@ mod tests {
             &Command::SubscribeEvent(event),
             protocol::MAX_VERSION,
         )
-        .expect("event");
+        .is_ok()
+    }
+
+    /// Longest wait of a test: only a hang reaches it.
+    const HANG: Duration = Duration::from_secs(30);
+
+    /// `logged_run` on its own thread, `meanwhile` on this one. A `run` that does not end fails
+    /// the test, and so does a panic in `meanwhile`.
+    fn logged_run_beside(
+        fake: Fake,
+        meanwhile: impl FnOnce(&Fake),
+    ) -> (anyhow::Result<()>, String, Arc<Fake>) {
+        let fake = Arc::new(fake);
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        let ran = Arc::clone(&fake);
+        thread::spawn(move || tx.send(logged_run(&ran)));
+        meanwhile(&fake);
+        let (ended, log) = rx.recv_timeout(HANG).expect("run did not end");
+        (ended, log, fake)
     }
 
     /// `run` for sink A on this thread, and the warnings it logged.
@@ -696,9 +719,8 @@ mod tests {
         let connect = || connect_nonblocking(&fake.path).expect("connect");
         // The fake takes the first connection for the events.
         let (events, ask) = (connect(), connect());
-        let limit = Duration::from_secs(5);
         let ended = tracing::subscriber::with_default(subscriber, || {
-            run("A".into(), events, ask, Vec::new(), limit)
+            run("A".into(), events, ask, Vec::new(), HANG)
         });
         let log = String::from_utf8(buf.0.lock().expect("log").clone()).expect("utf-8");
         (ended, log)
@@ -722,26 +744,29 @@ mod tests {
     #[test]
     fn an_ordinary_end_of_a_pin_warns_of_nothing() {
         // The default takes the stream: one move, done.
-        let fake = Fake::new("pin-quiet-done", 1, 2);
-        let (ended, log) = logged_run(&fake);
+        let (ended, log, fake) = logged_run_beside(Fake::new("pin-quiet-done", 1, 2), |fake| {
+            // Events all the while: each stop signal starts the pin's own wait over, so a
+            // machine that stops again and again would never let it run out.
+            let mut events = fake.events.recv_timeout(HANG).expect("no connection");
+            // Not before the handshake, whose answers an event would get between.
+            fake.wait_for("first look", |w| w.looks > 0);
+            let deadline = Instant::now() + HANG;
+            while Instant::now() < deadline && try_event(&mut events) {
+                thread::sleep(Duration::from_millis(50));
+            }
+        });
         ended.expect("done");
         assert_eq!(log, "", "done");
         assert_eq!(fake.world.lock().expect("world").moves, 1);
 
         // `run` with `then` done to the server after its first look.
         let after_the_first_look = |dir: &str, then: fn(&Fake, UnixStream)| {
-            let fake = Fake::new(dir, 1, 1);
-            thread::scope(|scope| {
-                scope.spawn(|| {
-                    let events = fake
-                        .events
-                        .recv_timeout(Duration::from_secs(5))
-                        .expect("no connection");
-                    fake.wait_for("first look", |w| w.looks > 0);
-                    then(&fake, events);
-                });
-                logged_run(&fake)
-            })
+            let (ended, log, _) = logged_run_beside(Fake::new(dir, 1, 1), |fake| {
+                let events = fake.events.recv_timeout(HANG).expect("no connection");
+                fake.wait_for("first look", |w| w.looks > 0);
+                then(fake, events);
+            });
+            (ended, log)
         };
         let (ended, log) = after_the_first_look("pin-quiet-gone", |fake, mut events| {
             fake.world.lock().expect("world").client = None;

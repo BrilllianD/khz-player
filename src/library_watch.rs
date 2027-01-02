@@ -2574,6 +2574,11 @@ mod tests {
         }
         let watcher = start_fast(vec![dir.clone()]);
         ready(&watcher);
+        // Changes are under way when the file leaves.
+        for _ in 0..5 {
+            write_wav(&busy, 10);
+            std::thread::sleep(Duration::from_millis(20));
+        }
         fs::remove_file(&gone).unwrap();
         let mut left = Vec::new();
         let deadline = Instant::now() + LIMIT;

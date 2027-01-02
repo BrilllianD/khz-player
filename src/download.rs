@@ -1828,6 +1828,10 @@ mod tests {
         matches!(e, DownloadEvent::Progress { .. })
     }
 
+    fn is_title(e: &DownloadEvent) -> bool {
+        matches!(e, DownloadEvent::Title(_))
+    }
+
     fn is_retrying(e: &DownloadEvent) -> bool {
         matches!(e, DownloadEvent::Retrying(_))
     }
@@ -1852,7 +1856,8 @@ mod tests {
                 egui::Context::default(),
                 RunOpts {
                     stall: STALL_LIMIT,
-                    exit_drain: EXIT_DRAIN,
+                    // Ends with the last writer; no pause after the exit loses a line.
+                    exit_drain: WAIT,
                     cutoff_gate: None,
                     copy: false,
                     copy_gate: None,
@@ -1968,6 +1973,8 @@ mod tests {
                 Ok(_) => std::thread::sleep(Duration::from_millis(20)),
             }
         }
+        // SAFETY: plain syscall; no memory is touched.
+        unsafe { libc::kill(pid, libc::SIGKILL) };
         false
     }
 
@@ -3223,7 +3230,7 @@ exit 1"#
             egui::Context::default(),
             RunOpts {
                 stall: STALL_LIMIT,
-                exit_drain: EXIT_DRAIN,
+                exit_drain: WAIT,
                 cutoff_gate: None,
                 copy: true,
                 copy_gate: Some(gate),
@@ -3647,7 +3654,10 @@ exit 1"#
     #[test]
     fn cancel_then_wait_kills_group_within_bound() {
         // The bound itself, from the constants of the stop: no test of it depends on the load.
-        const { assert!(KILL_AFTER.as_millis() + 4 * STOP_DRAIN.as_millis() < QUIT_WAIT.as_millis()) }
+        const {
+            let stop = TICK.as_millis() + KILL_AFTER.as_millis() + 4 * STOP_DRAIN.as_millis();
+            assert!(stop <= QUIT_WAIT.as_millis())
+        }
         let (mut job, _evs, base, root) = started_job("quitwait", "trap '' TERM");
         let t = Instant::now();
         job.cancel();
@@ -3720,11 +3730,11 @@ exit 1"#
     fn a_file_finished_at_the_stall_is_reported() {
         let base = tdir("stall-file");
         let body = format!(
-            "{FIND}\ntrap 'echo whole > \"$H/a.opus\"; echo \"KHZ|F|$H/a.opus\"; exit 0' TERM\n: > '{b}/ready'\nsleep 60 &\nwait",
-            b = base.display()
+            "{FIND}\ntrap 'echo whole > \"$H/a.opus\"; echo \"KHZ|F|$H/a.opus\"; exit 0' TERM\necho 'KHZ|T|x'\nsleep 60 &\nwait"
         );
-        let job = StallJob::start(&base, &body);
-        await_path(&base.join("ready"));
+        let mut job = StallJob::start(&base, &body);
+        // An event of the job: its stall clock runs by now.
+        job.until(1, is_title);
         job.pass(10);
         let evs = job.finish();
         let p = base.join("dest").join("a.opus");
@@ -3742,11 +3752,11 @@ exit 1"#
     fn stall_limit_fails_silent_child() {
         let base = tdir("stall");
         let body = format!(
-            "sleep 60 &\necho $! > {b}/pid\n: > {b}/ready\nwait",
+            "sleep 60 &\necho $! > {b}/pid\necho 'KHZ|T|x'\nwait",
             b = base.display()
         );
-        let job = StallJob::start(&base, &body);
-        await_path(&base.join("ready"));
+        let mut job = StallJob::start(&base, &body);
+        job.until(1, is_title);
         job.pass(10);
         let evs = job.finish();
         match evs.last() {
@@ -3766,6 +3776,8 @@ exit 1"#
 
     #[test]
     fn key_check_done_keeps_every_file() {
+        // The production drain, which the long one below does not try.
+        const { assert!(EXIT_DRAIN.as_millis() >= 200 && EXIT_DRAIN.as_millis() <= 1000) }
         let body = format!(
             r#"{FIND}
 : > "$H/a.opus"
@@ -4350,7 +4362,7 @@ exit 0"#,
         let body = format!(
             r#"{FIND}
 echo $$ > {b}/pid
-sleep 30 >&2 &
+sleep 60 >&2 &
 echo $! > {b}/child
 exit 7"#,
             b = base.display()
@@ -4483,7 +4495,7 @@ exit 0"#,
         let base = tdir("endless");
         let body = format!(
             r#"{FIND}
-( while :; do echo "noise"; done ) &
+( trap '' PIPE; while :; do echo "noise"; done ) &
 echo $! > {b}/pid
 : > "$H/a.opus"
 echo "KHZ|F|$H/a.opus"

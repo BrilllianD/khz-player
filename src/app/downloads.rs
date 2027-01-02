@@ -407,6 +407,9 @@ pub(super) struct Downloads {
     probes: Vec<(Tool, Job<Probed>)>,
     /// The programs they run, killed on exit.
     probe_groups: ProbeGroups,
+    /// A test's own time limit of a probe, in place of `PROBE_LIMIT`.
+    #[cfg(test)]
+    probe_limit: Option<std::time::Duration>,
     /// `None` until the probes start, which happens once.
     tools: Option<ToolStatus>,
     #[cfg(test)]
@@ -417,11 +420,14 @@ impl Downloads {
     /// One job per tool, so that a slow one holds up no other.
     fn start_probes(&mut self, tools: Tools, repaint: &egui::Context) {
         self.tools = Some(ToolStatus::default());
+        let limit = download::PROBE_LIMIT;
+        #[cfg(test)]
+        let limit = self.probe_limit.unwrap_or(limit);
         for tool in [Tool::Ytdlp, Tool::Ffmpeg, Tool::Mpv] {
             let tools = tools.clone();
             let groups = self.probe_groups.clone();
             let job = job::spawn("tool-probe", repaint.clone(), move |sink, _| {
-                let answer = download::probe(tool, &tools, download::PROBE_LIMIT, &groups);
+                let answer = download::probe(tool, &tools, limit, &groups);
                 sink.send(Probed(tool, answer));
             });
             self.probes.push((tool, job));
@@ -2298,13 +2304,16 @@ mod tests {
             ytdlp: script(
                 &dir,
                 "yt-dlp",
-                &format!("sleep 30 & echo $! > {}; wait", pid_file.display()),
+                &format!("sleep 120 & echo $! > {}; wait", pid_file.display()),
             ),
             ffmpeg: script(&dir, "ffmpeg", "echo ffmpeg version 1"),
         };
         let (mut app, _ports) = App::for_test(Config::default(), None);
+        // Far above the wait of `assert_dies`: only the exit ends this probe in time.
+        app.dl.probe_limit = Some(Duration::from_secs(3600));
         app.dl.start_probes(tools, &app.ctx);
-        let deadline = Instant::now() + Duration::from_secs(2);
+        // Only a hang reaches this.
+        let deadline = Instant::now() + Duration::from_secs(30);
         while !std::fs::read_to_string(&pid_file).is_ok_and(|s| s.ends_with('\n')) {
             assert!(Instant::now() < deadline, "the probe did not start");
             std::thread::sleep(Duration::from_millis(10));
@@ -2312,7 +2321,6 @@ mod tests {
 
         eframe::App::on_exit(&mut app, None);
 
-        // Well under `PROBE_LIMIT`, at which the probe would kill it anyway.
         download::assert_dies(&pid_file);
     }
 
