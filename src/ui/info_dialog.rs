@@ -1298,6 +1298,23 @@ mod tests {
         rig.click("Edit");
         assert!(rig.app.ui.modals.info_edit.is_none(), "fields opened");
         assert!(rig.open());
+        // "Edit" is off while the read is pending; "Copy path" acts without it.
+        let at = rig
+            .settle()
+            .into_iter()
+            .find(|(t, _)| t == "Edit")
+            .expect("Edit")
+            .1
+            .center();
+        rig.frame(vec![Event::PointerMoved(at + vec2(1.0, 0.0))]);
+        let start = Instant::now();
+        while !rig.shows("Reading the file…") {
+            assert!(start.elapsed() < Duration::from_secs(5), "no hover text");
+        }
+        rig.click("Copy path");
+        assert!(rig.shows("Copied"), "Copied");
+        assert!(rig.open(), "the dialog closed");
+        assert!(!rig.shows("Source"), "Source shown before the read ended");
 
         rig.click("Close");
         assert!(!rig.open());
@@ -1419,6 +1436,44 @@ mod tests {
                 rig.click("Close");
                 assert!(!rig.open(), "Close works");
             }
+        }
+    }
+
+    #[test]
+    fn a_click_on_the_switched_off_edit_asks_nothing() {
+        for asked_edit in [false, true] {
+            let mut rig = Rig::new(&format!("off-edit-{asked_edit}"));
+            let tx = fake_question(&mut rig, asked_edit);
+            // A pending fake job never ends by itself.
+            rig.held = true;
+            rig.click("Edit");
+            rig.click("Edit");
+            assert!(
+                rig.app.ui.modals.info_edit.is_none(),
+                "asked_edit {asked_edit}: fields opened"
+            );
+            let answer = if asked_edit {
+                Answer::Fields(Box::new(Track {
+                    title: Some("From the job".into()),
+                    ..Track::from_path(rig.file.clone())
+                }))
+            } else {
+                Answer::Opened {
+                    source: Some("https://job/".into()),
+                    refusal: None,
+                }
+            };
+            tx.send(answer)
+                .expect("a click on the off Edit replaced the pending job");
+            rig.held = false;
+            rig.settle();
+            if asked_edit {
+                assert_eq!(rig.edit().text[0], "From the job");
+            } else {
+                assert!(rig.shows("https://job/"), "the source is painted");
+                assert!(rig.app.ui.modals.info_edit.is_none());
+            }
+            assert!(rig.open(), "asked_edit {asked_edit}");
         }
     }
 
@@ -1670,7 +1725,7 @@ mod tests {
                     if let Move::CloseThenOpenOther = how {
                         rig.app.close_info();
                     }
-                    rig.app.open_info(Track::from_path(next));
+                    rig.app.open_info(Track::from_path(next.clone()));
                     let send = |tx: &crossbeam_channel::Sender<Answer>| {
                         // The job of the old opening is gone: a dropped receiver is the expected case.
                         let _ = if asked_edit {
@@ -1707,6 +1762,7 @@ mod tests {
                     );
                     assert!(rig.open(), "{case}");
                     let open = rig.app.ui.modals.info.as_ref().unwrap().path.clone();
+                    assert_eq!(open, next, "{case}: the dialog shows another file");
                     let (title, artist, other, other_before) = if open == b {
                         ("Title B", "Artist B", &a, &a_before)
                     } else {
@@ -1744,15 +1800,16 @@ mod tests {
         rig.app
             .request_scan(ScanRequest::Full { force: false }, true);
         rig.click("Save");
-        assert!(rig.edit().saving.is_some(), "a run");
+        let id = rig.edit().saving().expect("a run");
 
         rig.app.open_info(Track::from_path(b.clone()));
         rig.click("Edit");
         rig.type_into(0, "Typed B");
         assert!(rig.edit().saving.is_none());
 
+        // Wait until the run of A has ended and its report has been handled.
         let start = Instant::now();
-        while tags::read(&a).title.as_deref() != Some("Typed A") {
+        while rig.app.tag_run(id).is_some() {
             assert!(
                 start.elapsed() < Duration::from_secs(10),
                 "A is not written"
