@@ -108,7 +108,11 @@ pub(crate) enum Raw {
         reason: EndReason,
         error: Option<String>,
     },
-    Pause(bool),
+    /// `at_end`: `eof-reached` read by the thread when the pause arrived.
+    Pause {
+        on: bool,
+        at_end: bool,
+    },
     TimePos(Option<f64>),
     Duration(Option<f64>),
     EofReached(bool),
@@ -183,7 +187,12 @@ impl Mapper {
                 }
             }
             Raw::TimePos(_) => {}
-            Raw::Pause(b) => {
+            Raw::Pause { on: b, at_end } => {
+                // mpv's own pause at the end may come before `eof-reached`: report the end now.
+                if b && at_end {
+                    self.eof = true;
+                    self.end(None, &mut out);
+                }
                 if b != self.paused {
                     self.paused = b;
                     if self.current.is_some() && !(b && self.eof) {
@@ -369,17 +378,78 @@ mod tests {
         let mut m = Mapper::new();
         started(&mut m, "/a");
         m.feed(Raw::EofReached(true));
-        assert!(m.feed(Raw::Pause(true)).is_empty());
+        assert!(
+            m.feed(Raw::Pause {
+                on: true,
+                at_end: false,
+            })
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn mpvs_own_pause_is_silent_in_both_orders() {
+        let own = || Raw::Pause {
+            on: true,
+            at_end: true,
+        };
+        for order in [
+            [own(), Raw::EofReached(true)],
+            [Raw::EofReached(true), own()],
+        ] {
+            let mut m = Mapper::new();
+            started(&mut m, "/a");
+            let out: Vec<_> = order.iter().flat_map(|r| m.feed(r.clone())).collect();
+            assert_eq!(out, vec![ended("/a", None)], "{order:?}");
+            let next = m.feed(Raw::Pause {
+                on: false,
+                at_end: false,
+            });
+            assert_eq!(next, vec![VideoEvent::Paused(false)], "{order:?}");
+        }
+        // The user's pause, before the end is reached.
+        let mut m = Mapper::new();
+        started(&mut m, "/a");
+        let user = Raw::Pause {
+            on: true,
+            at_end: false,
+        };
+        assert_eq!(m.feed(user), vec![VideoEvent::Paused(true)]);
+        assert_eq!(m.feed(Raw::EofReached(true)), vec![ended("/a", None)]);
     }
 
     #[test]
     fn pause_mirrors_property() {
         let mut m = Mapper::new();
-        assert!(m.feed(Raw::Pause(false)).is_empty());
+        assert!(
+            m.feed(Raw::Pause {
+                on: false,
+                at_end: false,
+            })
+            .is_empty()
+        );
         started(&mut m, "/a");
-        assert_eq!(m.feed(Raw::Pause(true)), vec![VideoEvent::Paused(true)]);
-        assert!(m.feed(Raw::Pause(true)).is_empty());
-        assert_eq!(m.feed(Raw::Pause(false)), vec![VideoEvent::Paused(false)]);
+        assert_eq!(
+            m.feed(Raw::Pause {
+                on: true,
+                at_end: false,
+            }),
+            vec![VideoEvent::Paused(true)]
+        );
+        assert!(
+            m.feed(Raw::Pause {
+                on: true,
+                at_end: false,
+            })
+            .is_empty()
+        );
+        assert_eq!(
+            m.feed(Raw::Pause {
+                on: false,
+                at_end: false,
+            }),
+            vec![VideoEvent::Paused(false)]
+        );
     }
 
     #[test]

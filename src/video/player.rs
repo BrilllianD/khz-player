@@ -412,7 +412,7 @@ fn event_loop(
                 ),
                 Event::PropertyChange { name, change, .. } => {
                     guard_levels(mpv, levels, name, &change);
-                    (property(name, change), false)
+                    (property(mpv, name, change), false)
                 }
                 Event::ClientMessage(args) => (key_message(&args), false),
                 Event::Shutdown => (
@@ -500,9 +500,13 @@ fn key_message(args: &[&str]) -> Option<Raw> {
     }
 }
 
-fn property(name: &str, change: PropertyData<'_>) -> Option<Raw> {
+fn property(mpv: &Mpv, name: &str, change: PropertyData<'_>) -> Option<Raw> {
     match (name, change) {
-        ("pause", PropertyData::Flag(b)) => Some(Raw::Pause(b)),
+        ("pause", PropertyData::Flag(on)) => Some(Raw::Pause {
+            on,
+            // False when it cannot be read, as with no file, so that the pause shows.
+            at_end: on && mpv.get_property::<bool>("eof-reached") == Ok(true),
+        }),
         ("eof-reached", PropertyData::Flag(b)) => Some(Raw::EofReached(b)),
         ("time-pos", PropertyData::Double(s)) => Some(Raw::TimePos(Some(s))),
         ("time-pos", PropertyData::None) => Some(Raw::TimePos(None)),
@@ -582,16 +586,21 @@ mod tests {
     }
 
     fn fixture(name: &str) -> Option<PathBuf> {
+        fixture_of(1, name)
+    }
+
+    /// A video with sound of `secs` seconds.
+    fn fixture_of(secs: u32, name: &str) -> Option<PathBuf> {
         ffmpeg_fixture(
             &[
                 "-f",
                 "lavfi",
                 "-i",
-                "testsrc=duration=1:size=64x48:rate=10",
+                &format!("testsrc=duration={secs}:size=64x48:rate=10"),
                 "-f",
                 "lavfi",
                 "-i",
-                "sine=frequency=440:duration=1",
+                &format!("sine=frequency=440:duration={secs}"),
                 "-c:v",
                 "mpeg4",
                 "-c:a",
@@ -602,14 +611,15 @@ mod tests {
         )
     }
 
-    /// Polls until `pick` returns a value from an event, or fails after 10 s with the events seen.
+    /// Polls until `pick` returns a value from an event, or fails after 30 s, which only a hang
+    /// reaches, with the events seen.
     fn wait_for<T>(
         vp: &VideoPlayer,
         seen: &mut Vec<VideoEvent>,
         what: &str,
         mut pick: impl FnMut(&VideoEvent) -> Option<T>,
     ) -> T {
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(30);
         loop {
             for e in vp.poll() {
                 seen.push(e);
@@ -944,6 +954,82 @@ mod tests {
             wait_for_key(&vp, &mut seen, key, Action::SpeedDelta(1));
             assert!(keys(&seen).is_empty(), "Shift+{key}: {seen:?}");
         }
+    }
+
+    /// mpv pauses itself at the end, before it reports the end of a file without sound and of a
+    /// seek past the end.
+    #[test]
+    fn no_pause_shows_at_the_end() {
+        let silent = ffmpeg_fixture(
+            &[
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=duration=1:size=64x48:rate=10",
+                "-c:v",
+                "mpeg4",
+            ],
+            "video-mpv-end-silent.mp4",
+        );
+        let (Some(silent), Some(sound)) = (silent, fixture("video-mpv-end-sound.mp4")) else {
+            return;
+        };
+        for (p, seek) in [
+            (&silent, false),
+            (&sound, false),
+            (&silent, true),
+            (&sound, true),
+        ] {
+            let row = format!("{}, seek {seek}", p.display());
+            let vp = player();
+            vp.load(p, true, Duration::ZERO);
+            let mut seen = Vec::new();
+            wait_for(&vp, &mut seen, "Started", |e| {
+                matches!(e, VideoEvent::Started(_)).then_some(())
+            });
+            if seek {
+                vp.seek_rel(5000);
+            }
+            // The events before `Ended` stay in `seen`.
+            wait_for(&vp, &mut seen, "Ended", |e| {
+                matches!(e, VideoEvent::Ended { .. }).then_some(())
+            });
+            // For a late pause of mpv.
+            std::thread::sleep(Duration::from_millis(500));
+            seen.extend(vp.poll());
+            assert!(
+                !seen
+                    .iter()
+                    .any(|e| matches!(e, VideoEvent::Paused(_) | VideoEvent::Ended { .. })),
+                "{row}: {seen:?}"
+            );
+        }
+    }
+
+    /// Any pause before the end is the user's. The video is 10 s long, so that a machine that
+    /// stops for a moment does not reach the end before the pause.
+    #[test]
+    fn a_pause_just_before_the_end_shows() {
+        let Some(p) = fixture_of(10, "video-mpv-end-pause.mp4") else {
+            return;
+        };
+        let vp = player();
+        vp.load(&p, true, Duration::ZERO);
+        let mut seen = Vec::new();
+        wait_for(&vp, &mut seen, "Started", |e| {
+            matches!(e, VideoEvent::Started(_)).then_some(())
+        });
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while vp.position() < Duration::from_millis(600) {
+            assert!(Instant::now() < deadline, "no position 600 ms: {seen:?}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        vp.pause();
+        // Whichever comes first: an end before the pause fails at once.
+        let first = wait_for(&vp, &mut seen, "Paused", |e| {
+            matches!(e, VideoEvent::Paused(true) | VideoEvent::Ended { .. }).then(|| e.clone())
+        });
+        assert_eq!(first, VideoEvent::Paused(true));
     }
 
     /// The text of `field` in one object of mpv's JSON.

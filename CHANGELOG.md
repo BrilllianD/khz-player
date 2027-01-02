@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- The end of a video no longer shows "Paused" for a moment.
 - With the output on "System default", a default device that changes just while the player starts
   is followed too.
 - A ReplayGain change while a track plays no longer clicks.
