@@ -3565,4 +3565,280 @@ mod tests {
         };
         assert!(straight(&late).0 == straight(&on_time).0);
     }
+
+    /// FNV-1a, 64 bit, over the bits of each sample.
+    fn sample_hash(samples: &[f32]) -> u64 {
+        let mut h = 0xcbf2_9ce4_8422_2325u64;
+        for sample in samples {
+            for b in sample.to_bits().to_le_bytes() {
+                h ^= u64::from(b);
+                h = h.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        }
+        h
+    }
+
+    /// The numbers the key check compares: length in ns, frames of a straight decode, and for
+    /// seeks to 1234, 0, 3001, 2500 and 3900 ms in one decoder the position returned and the
+    /// frames left. With `hash`, an FNV-1a hash of the sample bits follows each frame count.
+    fn line(path: &Path, hash: bool) -> String {
+        let mut d = Decoder::open(path).unwrap();
+        let length = d
+            .info
+            .duration
+            .map_or_else(|| "none".to_string(), |d| d.as_nanos().to_string());
+        let mut out = format!("length {length}");
+        let part = |d: &mut Decoder| {
+            let mut samples = Vec::new();
+            while d.next_frames(&mut samples).unwrap() {}
+            let frames = samples.len() / 2;
+            if hash {
+                format!("frames {frames} hash {:016x}", sample_hash(&samples))
+            } else {
+                format!("frames {frames}")
+            }
+        };
+        out.push_str(" straight ");
+        out.push_str(&part(&mut d));
+        for ms in [1234u64, 0, 3001, 2500, 3900] {
+            let at = d.seek(Duration::from_millis(ms)).unwrap();
+            out.push_str(&format!(" seek {ms} at {} ", at.as_nanos()));
+            out.push_str(&part(&mut d));
+        }
+        out
+    }
+
+    /// 6 s of mono samples at 44100 Hz: `i16 / 32768` from the generator of `check_seeks`.
+    fn lossless_wav(dir: &Path, name: &str) -> PathBuf {
+        let mut x = 99u64;
+        let mut samples = Vec::with_capacity(44100 * 6);
+        for _ in 0..44100 * 6 {
+            x = x
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            samples.push(f32::from((x >> 48) as i16) / 32768.0);
+        }
+        let p = dir.join(name);
+        fixtures::write_float_wav(&p, 44100, &samples);
+        p
+    }
+
+    /// Encodes the lossless WAV with ffmpeg; `None` only when ffmpeg is missing.
+    fn lossless_fixture(
+        wav: &Path,
+        codec: Option<&str>,
+        sample_fmt: &str,
+        name: &str,
+    ) -> Option<PathBuf> {
+        let wav = wav.to_str().unwrap();
+        let mut args = vec!["-i", wav];
+        if let Some(codec) = codec {
+            args.extend(["-c:a", codec]);
+        }
+        args.extend(["-sample_fmt", sample_fmt]);
+        fixtures::ffmpeg_fixture(&args, name)
+    }
+
+    /// Two Vorbis links of 4 s, at 44100 and 32000 Hz, as `check_chain` makes them.
+    fn vorbis_chain() -> Option<PathBuf> {
+        let parts = [0u32, 1].map(|i| {
+            noise(
+                "4",
+                [44100, 32000][i as usize],
+                7 + i * 2,
+                "",
+                &["-c:a", "libvorbis"],
+                &format!("chain-{i}.ogg"),
+            )
+        });
+        let [Some(a), Some(b)] = parts else {
+            return None;
+        };
+        let bytes = [std::fs::read(&a).unwrap(), std::fs::read(b).unwrap()].concat();
+        std::fs::write(&a, bytes).unwrap();
+        Some(a)
+    }
+
+    /// Every format of the key check: the numbers and samples of ordinary files as in 0.9.1.
+    #[test]
+    fn key_check_ordinary_files_as_in_0_9_1() {
+        enum Made {
+            Noise(u32, &'static [&'static str]),
+            Lossless(Option<&'static str>, &'static str),
+            Chain,
+        }
+        const PCM: &str = "length 6000000000 straight frames 264600 hash 046ec604326aa931 \
+            seek 1234 at 1233990929 frames 210181 hash 1cbb7e62bf1a9e51 \
+            seek 0 at 0 frames 264600 hash 046ec604326aa931 \
+            seek 3001 at 3000997732 frames 132256 hash 2581bc785cd47a85 \
+            seek 2500 at 2500000000 frames 154350 hash da05948d17084b35 \
+            seek 3900 at 3900000000 frames 92610 hash 5e8014a2a8a1f099";
+        // MP3, AAC in mp4 and Vorbis give the same line. 0.9.1 could not seek in the Vorbis file
+        // with offset 100, so that file expects the line of the ordinary Vorbis file.
+        const SIX_SECONDS: &str = "length 6000000000 straight frames 264600 \
+            seek 1234 at 1233990929 frames 210181 \
+            seek 0 at 0 frames 264600 \
+            seek 3001 at 3000997732 frames 132256 \
+            seek 2500 at 2500000000 frames 154350 \
+            seek 3900 at 3900000000 frames 92610";
+        let table: &[(&str, Made, &str)] = &[
+            ("wav.wav", Made::Lossless(None, "s16"), PCM),
+            ("aiff.aiff", Made::Lossless(None, "s16"), PCM),
+            ("flac.flac", Made::Lossless(Some("flac"), "s16"), PCM),
+            ("alac.m4a", Made::Lossless(Some("alac"), "s16p"), PCM),
+            ("flac.oga", Made::Lossless(Some("flac"), "s16"), PCM),
+            (
+                "mka-flac.mka",
+                Made::Lossless(Some("flac"), "s16"),
+                "length 6000000000 straight frames 264600 hash 046ec604326aa931 \
+                 seek 1234 at 1234000000 frames 210161 hash 1423cc71b6bc5511 \
+                 seek 0 at 0 frames 264600 hash 046ec604326aa931 \
+                 seek 3001 at 3001000000 frames 132249 hash ecb6807cbf3560f9 \
+                 seek 2500 at 2500000000 frames 154008 hash 965f7e78cf8f3321 \
+                 seek 3900 at 3900000000 frames 92568 hash 047cd356728ee495",
+            ),
+            (
+                "mp3.mp3",
+                Made::Noise(44100, &["-b:a", "192k"]),
+                SIX_SECONDS,
+            ),
+            (
+                "mp2.mp2",
+                Made::Noise(44100, &["-c:a", "mp2"]),
+                "length 6008163265 straight frames 264960 \
+                 seek 1234 at 1233990929 frames 210541 \
+                 seek 0 at 0 frames 264960 \
+                 seek 3001 at 3000997732 frames 132616 \
+                 seek 2500 at 2500000000 frames 154710 \
+                 seek 3900 at 3900000000 frames 92970",
+            ),
+            (
+                "aac.aac",
+                Made::Noise(44100, &AAC),
+                "length 6013968253 straight frames 266240 \
+                 seek 1234 at 1233990929 frames 211821 \
+                 seek 0 at 0 frames 266240 \
+                 seek 3001 at 3000997732 frames 133896 \
+                 seek 2500 at 2500000000 frames 155990 \
+                 seek 3900 at 3900000000 frames 94250",
+            ),
+            ("aac.m4a", Made::Noise(44100, &AAC), SIX_SECONDS),
+            (
+                "vorbis.ogg",
+                Made::Noise(44100, &["-c:a", "libvorbis"]),
+                SIX_SECONDS,
+            ),
+            (
+                "vorbis-offset.ogg",
+                Made::Noise(44100, &["-c:a", "libvorbis", "-output_ts_offset", "100"]),
+                SIX_SECONDS,
+            ),
+            // The length of Opus in Ogg is the 0.9.1 value, 6006500000 ns, with the pre-skip of
+            // 312 samples at 48000 Hz taken off.
+            (
+                "opus.opus",
+                Made::Noise(48000, &LIBOPUS),
+                "length 6000000000 straight frames 288000 \
+                 seek 1234 at 1234000000 frames 228768 \
+                 seek 0 at 0 frames 288000 \
+                 seek 3001 at 3001000000 frames 143952 \
+                 seek 2500 at 2500000000 frames 168000 \
+                 seek 3900 at 3900000000 frames 100800",
+            ),
+            (
+                "webm.webm",
+                Made::Noise(48000, &LIBOPUS),
+                "length 6008000000 straight frames 288648 \
+                 seek 1234 at 1234000000 frames 229416 \
+                 seek 0 at 0 frames 288648 \
+                 seek 3001 at 3001000000 frames 144600 \
+                 seek 2500 at 2500000000 frames 168648 \
+                 seek 3900 at 3900000000 frames 101448",
+            ),
+            (
+                "opus.mp4",
+                Made::Noise(48000, &LIBOPUS),
+                "length 6000000000 straight frames 288000 \
+                 seek 1234 at 1234000000 frames 228768 \
+                 seek 0 at 0 frames 288000 \
+                 seek 3001 at 3001000000 frames 143952 \
+                 seek 2500 at 2500000000 frames 168000 \
+                 seek 3900 at 3900000000 frames 100800",
+            ),
+            (
+                "mka-vorbis.mka",
+                Made::Noise(44100, &["-c:a", "libvorbis"]),
+                "length 6003000000 straight frames 264704 \
+                 seek 1234 at 1234000000 frames 210311 \
+                 seek 0 at 0 frames 264704 \
+                 seek 3001 at 3001000000 frames 132399 \
+                 seek 2500 at 2500000000 frames 154486 \
+                 seek 3900 at 3900000000 frames 92771",
+            ),
+            (
+                "mka-mp3.mka",
+                Made::Noise(44100, &["-c:a", "libmp3lame"]),
+                "length 6025000000 straight frames 266112 \
+                 seek 1234 at 1234000000 frames 210595 \
+                 seek 0 at 0 frames 265009 \
+                 seek 3001 at 3001000000 frames 132662 \
+                 seek 2500 at 2500000000 frames 154770 \
+                 seek 3900 at 3900000000 frames 93003",
+            ),
+            (
+                "mka-aac.mka",
+                Made::Noise(44100, &AAC),
+                "length 6023000000 straight frames 266240 \
+                 seek 1234 at 1234000000 frames 210812 \
+                 seek 0 at 0 frames 265226 \
+                 seek 3001 at 3001000000 frames 132855 \
+                 seek 2500 at 2500000000 frames 154986 \
+                 seek 3900 at 3900000000 frames 93238",
+            ),
+            (
+                "chained-vorbis.ogg",
+                Made::Chain,
+                "length 8000000000 straight frames 304400 \
+                 seek 1234 at 1233990929 frames 249981 \
+                 seek 0 at 0 frames 304400 \
+                 seek 3001 at 3000997732 frames 172056 \
+                 seek 2500 at 2500000000 frames 194150 \
+                 seek 3900 at 3900000000 frames 132410",
+            ),
+        ];
+        let dir = crate::config::test_dir("key-check-ordinary-files");
+        let wav = lossless_wav(&dir, "source.wav");
+        let mut bad = Vec::new();
+        for &(name, ref made, want) in table {
+            let (path, hash) = match made {
+                Made::Noise(rate, args) => {
+                    let Some(p) = noise("6", *rate, 1, "", args, name) else {
+                        return;
+                    };
+                    (p, false)
+                }
+                Made::Lossless(codec, sample_fmt) => {
+                    let Some(p) = lossless_fixture(&wav, *codec, sample_fmt, name) else {
+                        return;
+                    };
+                    (p, true)
+                }
+                Made::Chain => {
+                    let Some(p) = vorbis_chain() else {
+                        return;
+                    };
+                    (p, false)
+                }
+            };
+            let got = line(&path, hash);
+            if got != want {
+                bad.push(format!("{name}\n  want {want}\n  got  {got}"));
+            }
+        }
+        assert!(
+            bad.is_empty(),
+            "ordinary files differ from 0.9.1:\n{}",
+            bad.join("\n")
+        );
+    }
 }
