@@ -98,7 +98,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
         .map(|(l, x)| (pos2(x, title.center().y), l, color, app.downloads_active()));
     // Registered after "title-drag" (inside the helper) so the indicator wins
     // the hit test; the window buttons below stay clickable the same way.
-    let (drag, open_jobs) = title_interactions(ui, title, download);
+    let (drag, open_jobs) = title_interactions(ui, title, download, &theme);
     if drag.drag_started() {
         ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
     }
@@ -106,13 +106,16 @@ pub fn show(app: &mut App, ui: &mut Ui) {
         app.open_jobs();
     }
     // Also after "title-drag": a click opens About, a drag from here still moves the window.
-    if let Some(rect) = version_r
-        && ui
+    if let Some(rect) = version_r {
+        let resp = ui
             .interact(rect.expand(2.0), Id::new("title-version"), Sense::click())
-            .on_hover_text(hint("About", Action::About))
-            .clicked()
-    {
-        app.open_about();
+            .on_hover_text(hint("About", Action::About));
+        if resp.has_focus() {
+            widgets::focus_ring(ui.painter(), resp.rect, &[theme.bg, theme.panel], &theme);
+        }
+        if resp.clicked() {
+            app.open_about();
+        }
     }
     if widgets::button_at(
         ui,
@@ -208,7 +211,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
         }
     }
     if let Some(t) = speed_mark(speed)
-        && speed_mark_at(ui, speed_pos(digits_r), &t, theme.accent)
+        && speed_mark_at(ui, speed_pos(digits_r), &t, theme.accent, &theme)
     {
         app.dispatch(&ctx, Action::SpeedReset);
     }
@@ -283,7 +286,8 @@ pub fn show(app: &mut App, ui: &mut Ui) {
     if place == TogglePlace::Strip {
         spec_r.max.y = strip.top() - STRIP_GAP;
     }
-    if ui.allocate_rect(spec_r, Sense::click()).clicked() {
+    let spec_resp = ui.allocate_rect(spec_r, Sense::click());
+    if spec_resp.clicked() {
         app.cycle_visualization();
     }
     match app.cfg.visualization {
@@ -299,6 +303,9 @@ pub fn show(app: &mut App, ui: &mut Ui) {
             widgets::scope(ui, spec_r, &s, &theme);
         }
         Visualization::Off => widgets::lcd(ui, spec_r, &theme),
+    }
+    if spec_resp.has_focus() {
+        widgets::focus_ring(ui.painter(), spec_r, &[theme.bg_darker], &theme);
     }
     if let Some(r) = cover_r {
         // Only a lookup that answered "no cover": never before one that is still coming.
@@ -644,15 +651,19 @@ fn title_interactions(
     ui: &mut Ui,
     title: Rect,
     download: Option<(Pos2, &str, Color32, usize)>,
+    theme: &crate::theme::Theme,
 ) -> (egui::Response, bool) {
-    let drag = ui.interact(title, Id::new("title-drag"), Sense::click_and_drag());
+    let drag = ui.interact(title, Id::new("title-drag"), Sense::CLICK | Sense::DRAG);
     let mut open_jobs = false;
     if let Some((pos, label, color, active)) = download {
         let rect = widgets::small_label(ui, pos, Align2::RIGHT_CENTER, label, color);
-        open_jobs = ui
+        let resp = ui
             .interact(rect.expand(2.0), Id::new("dl-indicator"), Sense::click())
-            .on_hover_text(format!("Downloads: {active} active"))
-            .clicked();
+            .on_hover_text(format!("Downloads: {active} active"));
+        if resp.has_focus() {
+            widgets::focus_ring(ui.painter(), resp.rect, &[theme.bg, theme.panel], theme);
+        }
+        open_jobs = resp.clicked();
     }
     (drag, open_jobs)
 }
@@ -861,7 +872,13 @@ fn speed_pos(digits_r: Rect) -> Pos2 {
 }
 
 /// Paints the speed mark in the LCD strip; true when it was clicked.
-fn speed_mark_at(ui: &mut Ui, pos: Pos2, text: &str, color: Color32) -> bool {
+fn speed_mark_at(
+    ui: &mut Ui,
+    pos: Pos2,
+    text: &str,
+    color: Color32,
+    theme: &crate::theme::Theme,
+) -> bool {
     let rect = ui.painter().text(
         pos,
         Align2::LEFT_CENTER,
@@ -869,12 +886,16 @@ fn speed_mark_at(ui: &mut Ui, pos: Pos2, text: &str, color: Color32) -> bool {
         FontId::monospace(ARMED_FONT),
         color,
     );
-    ui.interact(rect.expand(2.0), Id::new("speed-mark"), Sense::click())
+    let resp = ui
+        .interact(rect.expand(2.0), Id::new("speed-mark"), Sense::click())
         .on_hover_text(format!(
             "Playback speed: click or {} resets to 1.00x",
             key_of(Action::SpeedReset)
-        ))
-        .clicked()
+        ));
+    if resp.has_focus() {
+        widgets::focus_ring(ui.painter(), resp.rect, &[theme.bg_darker], theme);
+    }
+    resp.clicked()
 }
 
 #[cfg(test)]
@@ -1305,7 +1326,7 @@ mod tests {
                 |ui| {
                     let digits = widgets::digits(ui, digits_r, "0:07", &theme);
                     let mark_clicked =
-                        speed_mark_at(ui, speed_pos(digits_r), "1.25x", theme.accent);
+                        speed_mark_at(ui, speed_pos(digits_r), "1.25x", theme.accent, &theme);
                     out = (mark_clicked, digits.clicked());
                 },
             )
@@ -1374,6 +1395,7 @@ mod tests {
                         ui,
                         title,
                         Some((target, "DL 42%", egui::Color32::GREEN, 1)),
+                        &crate::theme::Theme::winamp(),
                     );
                     open = clicked;
                 },

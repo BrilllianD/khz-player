@@ -414,6 +414,8 @@ struct RowView<'a> {
     muted: bool,
     /// Place in the queue, from 0.
     queue: Option<usize>,
+    /// The row has the keyboard.
+    focused: bool,
 }
 
 /// Paints one row into `rect`; `num_w` is the width of the number column. True when the title
@@ -497,14 +499,18 @@ fn paint_row(
         pos2(rect.left() + num_w, rect.top()),
         pos2(name_right - 8.0, rect.bottom()),
     );
-    widgets::elided(
+    let cut = widgets::elided(
         &painter.with_clip_rect(name_clip),
         pos2(name_clip.left(), rect.center().y),
         name_clip.width(),
         &row.track.display_name(),
         font,
         color,
-    )
+    );
+    if row.focused {
+        widgets::focus_ring(&painter, rect, &[ground], theme);
+    }
+    cut
 }
 
 /// Paints the ghosts of `fade` into the list content that starts at height `origin`.
@@ -537,6 +543,7 @@ fn paint_ghosts(
             cursor: false,
             muted: row_muted(&ghost.track, failed),
             queue: ghost.queue,
+            focused: false,
         };
         paint_row(&p, rect, theme, m, num_w, player, &row);
     }
@@ -806,6 +813,7 @@ fn rows(app: &mut App, ui: &mut Ui) {
         let origin = ui.max_rect().top() - range.start as f32 * m.height;
         let x = ui.max_rect().x_range();
         let mut hovered: Option<usize> = None;
+        let mut focused: Option<usize> = None;
         // The hovered row's response, and whether its title was cut.
         let mut tip: Option<egui::Response> = None;
         let mut cut = false;
@@ -818,6 +826,9 @@ fn rows(app: &mut App, ui: &mut Ui) {
             let selected = pl.selected.contains(&i);
             if resp.hovered() {
                 hovered = Some(i);
+            }
+            if resp.has_focus() {
+                focused = Some(i);
             }
             if resp.drag_started_by(egui::PointerButton::Primary) {
                 drag_start = Some(i);
@@ -942,6 +953,7 @@ fn rows(app: &mut App, ui: &mut Ui) {
                 cursor: pl.cursor == Some(i),
                 muted: row_muted(t, &app.failed),
                 queue: pl.queue_pos(i),
+                focused: focused == Some(i),
             };
             let cut_row = paint_row(&painter, rect, &theme, m, num_w, app.state, &row);
             if hovered == Some(i) {
@@ -2640,6 +2652,77 @@ mod tests {
             assert!(number >= Theme::MARK_CONTRAST, "row {row}: {number}");
             assert!(name >= Theme::TEXT_CONTRAST, "row {row}: {name}");
         }
+    }
+
+    #[test]
+    fn focused_row_ring_is_readable_and_cut_with_the_row() {
+        use crate::theme::contrast;
+        let mut rig = Rig::new(200, 12.0, 1.0);
+        let h = band(12.0);
+        let row = 2;
+        for theme in Theme::test_palettes() {
+            rig.app.theme = theme.clone();
+            rig.app.theme.apply(&rig.ctx);
+            rig.settle();
+            let id = row_id(list_id(&rig.app.playlists[0]), row);
+            rig.ctx.memory_mut(|m| m.request_focus(id));
+            let (top, bottom) = rig.inside(row);
+            let y = (top + bottom) / 2.0;
+            let base = rig.app.theme.bg_darker;
+            let ground = row_fills(&rig, y)
+                .iter()
+                .fold(base, |ground, &fill| ground.blend(fill));
+            let color = rig
+                .shapes
+                .iter()
+                .find_map(|c| match &c.shape {
+                    egui::Shape::Rect(r)
+                        if r.stroke.width == 2.0 && (r.rect.height() - h).abs() < 0.01 =>
+                    {
+                        Some(r.stroke.color)
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("{}: no ring on row {row}", rig.app.theme.name));
+            let ratio = contrast(color, ground);
+            assert!(
+                ratio >= Theme::MARK_CONTRAST,
+                "{}: row {row} ring {color:?} on {ground:?} is {ratio}",
+                rig.app.theme.name
+            );
+        }
+        rig.frame(vec![egui::Event::PointerGone]);
+        rig.wheel(10.4 * h);
+        let list = rig.background();
+        let offset = rig.offset();
+        let first = (offset / h).floor() as usize;
+        let part = offset / h - first as f32;
+        assert!(part > 0.1 && part < 0.9, "offset {offset}");
+        let id = row_id(list_id(&rig.app.playlists[0]), first);
+        rig.ctx.memory_mut(|m| m.request_focus(id));
+        rig.frame(Vec::new());
+        let (ring_rect, clip) = rig
+            .shapes
+            .iter()
+            .find_map(|c| match &c.shape {
+                egui::Shape::Rect(r)
+                    if r.stroke.width == 2.0 && (r.rect.height() - h).abs() < 0.01 =>
+                {
+                    Some((r.rect, c.clip_rect))
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("no ring on half-scrolled row {first}"));
+        assert!(
+            ring_rect.top() < list.top() && ring_rect.bottom() > list.top(),
+            "row not half cut at the top: {ring_rect:?} in {list:?}"
+        );
+        let expected = ring_rect.intersect(list);
+        assert!(
+            expected.height() < h && expected.height() > 0.0,
+            "row not half cut: {expected:?}"
+        );
+        assert_eq!(clip, expected, "half-scrolled row {first}");
     }
 
     #[test]

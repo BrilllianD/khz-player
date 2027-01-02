@@ -211,7 +211,7 @@ impl Theme {
 
     /// `readable` for a colour used on several grounds. When none passes on all of them, the tried
     /// colour whose worst contrast is best.
-    fn readable_on(fg: Color32, grounds: &[Color32], min: f32) -> Color32 {
+    pub fn readable_on(fg: Color32, grounds: &[Color32], min: f32) -> Color32 {
         let worst = |c: Color32| {
             grounds
                 .iter()

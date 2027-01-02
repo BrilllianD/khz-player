@@ -49,6 +49,17 @@ pub fn steady_selectable_min<'a>(
     r
 }
 
+/// Marks the control with the keyboard: a ring inside `rect`, readable on each of `grounds`.
+pub fn focus_ring(p: &egui::Painter, rect: Rect, grounds: &[Color32], theme: &Theme) {
+    let color = Theme::readable_on(theme.accent, grounds, Theme::MARK_CONTRAST);
+    p.rect_stroke(
+        rect,
+        CornerRadius::ZERO,
+        Stroke::new(2.0, color),
+        StrokeKind::Inside,
+    );
+}
+
 /// `Ui::selectable_value` built on `steady_selectable`.
 pub fn steady_value<'a, V: PartialEq>(
     ui: &mut Ui,
@@ -91,6 +102,10 @@ pub fn slider(ui: &mut Ui, theme: &Theme, enabled: bool, slider: egui::Slider<'_
         }
     });
     ui.visuals_mut().widgets.inactive.bg_fill = rest;
+    if r.has_focus() {
+        let grounds = [theme.bg, theme.bg_dark, theme.panel, theme.bg_darker];
+        focus_ring(ui.painter(), r.rect, &grounds, theme);
+    }
     r
 }
 
@@ -322,6 +337,9 @@ pub fn digits(ui: &mut Ui, rect: Rect, text: &str, theme: &Theme) -> Response {
             p.rect_filled(s.shrink(0.5), CornerRadius::ZERO, col);
         }
     }
+    if resp.has_focus() {
+        focus_ring(p, rect, &[theme.bg_darker], theme);
+    }
     resp
 }
 
@@ -544,6 +562,9 @@ pub fn led_toggle(ui: &mut Ui, on: bool, label: &str, theme: &Theme) -> Response
         g,
         color,
     );
+    if resp.has_focus() {
+        focus_ring(p, rect, &[bg], theme);
+    }
     resp
 }
 
@@ -604,6 +625,9 @@ fn paint_button(
         StrokeKind::Inside,
     );
     p.text(rect.center(), Align2::CENTER_CENTER, glyph, font, fg);
+    if resp.has_focus() {
+        focus_ring(p, rect, &[bg], theme);
+    }
 }
 
 /// Horizontal bar slider (seek / volume / balance). Returns the new fraction while
@@ -656,6 +680,10 @@ pub fn bar(
         Stroke::new(1.0, theme.bg_darker),
         StrokeKind::Inside,
     );
+    if resp.has_focus() {
+        let grounds = [theme.bg, theme.bg_dark, theme.panel, theme.bg_darker];
+        focus_ring(p, rect, &grounds, theme);
+    }
 
     let new = if resp.dragged() || resp.clicked() || resp.drag_started() {
         resp.interact_pointer_pos()
@@ -865,6 +893,157 @@ mod tests {
                 });
                 let at = format!("{} centred={centred}", theme.name);
                 assert_eq!(outlines(&rects, track), [theme.control], "{at}");
+            }
+        }
+    }
+
+    /// The contrast of the 2-point focus ring in `shapes` to the fill painted under it.
+    #[track_caller]
+    fn ring_contrast(theme: &Theme, shapes: &[egui::Shape], what: &str) {
+        let at = shapes
+            .iter()
+            .position(|s| matches!(s, egui::Shape::Rect(r) if r.stroke.width == 2.0))
+            .unwrap_or_else(|| panic!("{what}: no 2-point ring"));
+        let egui::Shape::Rect(ring) = &shapes[at] else {
+            unreachable!()
+        };
+        let ground = shapes[..at]
+            .iter()
+            .filter_map(|s| match s {
+                egui::Shape::Rect(r)
+                    if r.fill != Color32::TRANSPARENT && r.rect.contains(ring.rect.center()) =>
+                {
+                    Some(r.fill)
+                }
+                _ => None,
+            })
+            .fold(theme.bg, |under, fill| under.blend(fill));
+        let ratio = crate::theme::contrast(ring.stroke.color, ground);
+        assert!(
+            ratio >= Theme::MARK_CONTRAST,
+            "{what}: ring {:?} on {ground:?} is {ratio}",
+            ring.stroke.color
+        );
+    }
+
+    #[test]
+    fn focus_differs_from_every_other_look() {
+        use egui::Event;
+        let key = |key| {
+            vec![Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Default::default(),
+            }]
+        };
+        let tab = key(egui::Key::Tab);
+        let esc = key(egui::Key::Escape);
+        let move_to = |p| vec![Event::PointerMoved(p)];
+        let press = |p, pressed| {
+            vec![Event::PointerButton {
+                pos: p,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            }]
+        };
+        for theme in Theme::test_palettes() {
+            for kind in ["button", "toggle"] {
+                let pointer = if kind == "button" {
+                    pos2(17.0, 11.0)
+                } else {
+                    pos2(20.0, 9.0)
+                };
+                let look = |on: bool, frames: Vec<Vec<Event>>| {
+                    painted_shapes(&theme, frames, |ui| {
+                        if kind == "button" {
+                            button(ui, vec2(34.0, 22.0), "▶", on, &theme);
+                        } else {
+                            led_toggle(ui, on, "SHUF", &theme);
+                        }
+                    })
+                };
+                let rest_off = look(false, vec![Vec::new()]);
+                let rest_on = look(true, vec![Vec::new()]);
+                let hover_off = look(false, vec![Vec::new(), move_to(pointer), Vec::new()]);
+                let hover_on = look(true, vec![Vec::new(), move_to(pointer), Vec::new()]);
+                let press_off = look(
+                    false,
+                    vec![
+                        Vec::new(),
+                        move_to(pointer),
+                        press(pointer, true),
+                        Vec::new(),
+                    ],
+                );
+                let press_on = look(
+                    true,
+                    vec![
+                        Vec::new(),
+                        move_to(pointer),
+                        press(pointer, true),
+                        Vec::new(),
+                    ],
+                );
+                let focus_off = look(false, vec![Vec::new(), tab.clone(), Vec::new()]);
+                let focus_on = look(true, vec![Vec::new(), tab.clone(), Vec::new()]);
+                let focus_hover_off = look(
+                    false,
+                    vec![Vec::new(), tab.clone(), move_to(pointer), Vec::new()],
+                );
+                let focus_hover_on = look(
+                    true,
+                    vec![Vec::new(), tab.clone(), move_to(pointer), Vec::new()],
+                );
+                let esc_off = look(
+                    false,
+                    vec![Vec::new(), tab.clone(), esc.clone(), Vec::new()],
+                );
+                let esc_on = look(true, vec![Vec::new(), tab.clone(), esc.clone(), Vec::new()]);
+                let at = format!("{}, {kind}", theme.name);
+                for (on, focus, rest, hover, pressed, focus_hover, escaped, other_on) in [
+                    (
+                        false,
+                        &focus_off,
+                        &rest_off,
+                        &hover_off,
+                        &press_off,
+                        &focus_hover_off,
+                        &esc_off,
+                        &rest_on,
+                    ),
+                    (
+                        true,
+                        &focus_on,
+                        &rest_on,
+                        &hover_on,
+                        &press_on,
+                        &focus_hover_on,
+                        &esc_on,
+                        &rest_off,
+                    ),
+                ] {
+                    assert_ne!(focus, rest, "{at}, on {on}: focused looks resting");
+                    assert_ne!(focus, hover, "{at}, on {on}: focused looks hovered");
+                    assert_ne!(focus, pressed, "{at}, on {on}: focused looks pressed");
+                    assert_ne!(
+                        focus, other_on,
+                        "{at}, on {on}: focused looks like the other on/off look"
+                    );
+                    assert_ne!(
+                        focus, focus_hover,
+                        "{at}, on {on}: hovered and focused looks like focused"
+                    );
+                    assert_eq!(escaped, rest, "{at}, on {on}: Esc leaves the ring");
+                    ring_contrast(&theme, focus, &format!("{at}, on {on}, at rest"));
+                    ring_contrast(&theme, focus_hover, &format!("{at}, on {on}, hovered"));
+                }
+                assert_ne!(
+                    focus_on, focus_off,
+                    "{at}: on and off focused look the same"
+                );
             }
         }
     }

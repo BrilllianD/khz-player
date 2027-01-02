@@ -201,11 +201,33 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         let w = resp.response.rect.width().round();
         // egui registers a panel's resize handle under this id (`resize_widget_id`).
         let edge = Id::new("library").with("__resize");
+        let edge_resp = ctx.read_response(edge);
+        if edge_resp.as_ref().is_some_and(|r| r.has_focus()) {
+            let grounds = [
+                app.theme.bg,
+                app.theme.bg_dark,
+                app.theme.panel,
+                app.theme.bg_darker,
+            ];
+            let color = crate::theme::Theme::readable_on(
+                app.theme.accent,
+                &grounds,
+                crate::theme::Theme::MARK_CONTRAST,
+            );
+            let rect = resp.response.rect;
+            ui.painter().line_segment(
+                [
+                    pos2(rect.left(), rect.top()),
+                    pos2(rect.left(), rect.bottom()),
+                ],
+                egui::Stroke::new(2.0, color),
+            );
+        }
         // Only a drag of the edge is a choice. Any other width is one the window forced, and
         // egui can keep it for frames after the limit has moved on. The panel takes the
         // released pointer's width on the `drag_stopped` frame.
-        if ctx
-            .read_response(edge)
+        if edge_resp
+            .as_ref()
             .is_some_and(|r| r.dragged() || r.drag_stopped())
             && !library_at_limit(w, app.cfg.window.library_w, cap)
         {
@@ -450,7 +472,7 @@ fn resize_grip(ctx: &egui::Context, theme: &crate::theme::Theme) {
         .fixed_pos(rect.min)
         .order(egui::Order::Foreground)
         .show(ctx, |ui| {
-            let (resp, painter) = ui.allocate_painter(rect.size(), egui::Sense::drag());
+            let (resp, painter) = ui.allocate_painter(rect.size(), egui::Sense::DRAG);
             let c = if resp.hovered() {
                 theme.accent
             } else {
@@ -6061,48 +6083,131 @@ mod tests {
     #[test]
     fn focused_buttons_are_readable_as_painted() {
         use crate::theme::{Theme, contrast};
-        const SIZE: Vec2 = Vec2::new(900.0, 700.0);
+        const SIZE: Vec2 = Vec2::new(1100.0, 700.0);
+        let tab = Event::Key {
+            key: egui::Key::Tab,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Default::default(),
+        };
         for theme in Theme::test_palettes() {
-            let cfg = Config {
-                show_eq: true,
-                show_playlist: true,
-                ..Config::default()
-            };
-            let (mut app, _ports, ctx) = painted_window(&theme, cfg, SIZE);
-            let mut read = std::collections::HashSet::new();
-            for _ in 0..60 {
-                let tab = Event::Key {
-                    key: egui::Key::Tab,
-                    physical_key: None,
-                    pressed: true,
-                    repeat: false,
-                    modifiers: Default::default(),
-                };
-                texts(&mut app, &ctx, SIZE, vec![tab]);
-                let out = output(&mut app, &ctx, SIZE);
-                let focused = ctx
-                    .memory(|m| m.focused())
-                    .and_then(|id| ctx.read_response(id));
-                if let Some(focused) = focused {
-                    for (text, at) in painted_texts(&out) {
-                        if !focused.rect.contains(at.center()) {
-                            continue;
-                        }
-                        let (color, ground, _) = painted(&out, &text);
-                        if ground != theme.bg.blend(theme.accent) {
-                            continue;
-                        }
-                        let ratio = contrast(color, ground);
-                        assert!(
-                            ratio >= Theme::TEXT_CONTRAST,
-                            "{}: {text} focused: {color:?} on {ground:?} is {ratio}",
-                            theme.name
-                        );
-                        read.insert(text);
+            let (mut app, ports) = strip_app(true, false, "focus-walk");
+            app.theme = theme.clone();
+            app.update_cfg(|c| {
+                c.show_eq = true;
+                c.show_playlist = true;
+                c.library_view = LibraryView::TrackList;
+                c.speed = 1.25;
+                c.repeat = crate::playlist::Repeat::All;
+            });
+            ports.shared.speed.store(1.25);
+            app.playlists = vec![Playlist::new("Default")];
+            app.active = 0;
+            app.playlists[0].add(some_tracks(3));
+            app.library = some_tracks(3).collect();
+            let ctx = themed(&mut app, SIZE, 1.0);
+            resize(&mut app, &ctx, SIZE.x, 3);
+            settle(&mut app, &ctx, SIZE, Vec::new(), 4);
+
+            let base = output(&mut app, &ctx, SIZE);
+            let baseline: Vec<egui::Shape> = leaf_shapes(&base)
+                .into_iter()
+                .map(|(s, _)| s.clone())
+                .collect();
+            let base_texts = painted_texts(&base);
+            let icons = icons(app.nerd_font);
+            let play_at = base_texts
+                .iter()
+                .filter(|(t, _)| *t == icons.play)
+                .map(|(_, r)| r.center())
+                .max_by(|a, b| a.y.total_cmp(&b.y))
+                .expect("the play glyph is painted");
+            let shuffle_at = base_texts
+                .iter()
+                .find(|(t, _)| *t == format!("{} SHUF", icons.shuffle))
+                .expect("the SHUF toggle is painted")
+                .1
+                .center();
+            let track_centers: Vec<Pos2> = leaf_shapes(&base)
+                .into_iter()
+                .filter_map(|(s, _)| match s {
+                    egui::Shape::Rect(r)
+                        if r.stroke.width > 0.0 && (r.rect.height() - 6.0).abs() < 0.1 =>
+                    {
+                        Some(r.rect.center())
                     }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                track_centers.len(),
+                3,
+                "{}: the three bars are painted",
+                theme.name
+            );
+            let list = egui::Id::new(("pl-view", app.playlists[0].view_key));
+            let playlist_rows: Vec<egui::Id> = (0..3).map(|i| list.with(("row", i))).collect();
+            let library_rows: Vec<egui::Id> = app
+                .library
+                .iter()
+                .map(|t| egui::Id::new(("lib-track", &t.path)))
+                .collect();
+            base.drop_without_applying_deltas();
+
+            let mut read = std::collections::HashSet::new();
+            let mut reached: Vec<(egui::Id, Rect)> = Vec::new();
+            let mut first: Option<egui::Id> = None;
+            let mut cycled = false;
+            for _ in 0..200 {
+                texts(&mut app, &ctx, SIZE, vec![tab.clone()]);
+                let out = output(&mut app, &ctx, SIZE);
+                let id = ctx
+                    .memory(|m| m.focused())
+                    .unwrap_or_else(|| panic!("{}: nothing has the focus after Tab", theme.name));
+                let focused = ctx.read_response(id).unwrap_or_else(|| {
+                    panic!("{}: focused response {id:?} is missing", theme.name)
+                });
+                let rect = focused.rect;
+                if first == Some(id) {
+                    cycled = true;
+                }
+                first.get_or_insert(id);
+                let marked = leaf_shapes(&out).into_iter().any(|(s, _)| {
+                    !baseline.contains(s) && s.visual_bounding_rect().intersects(rect)
+                });
+                assert!(
+                    marked,
+                    "{}: stop {id:?} at {rect:?} shows no new shape",
+                    theme.name
+                );
+                reached.push((id, rect));
+                for (text, at) in painted_texts(&out) {
+                    if !rect.contains(at.center()) {
+                        continue;
+                    }
+                    let (color, ground, _) = painted(&out, &text);
+                    if ground != theme.bg.blend(theme.accent) {
+                        continue;
+                    }
+                    let ratio = contrast(color, ground);
+                    assert!(
+                        ratio >= Theme::TEXT_CONTRAST,
+                        "{}: {text} focused: {color:?} on {ground:?} is {ratio}",
+                        theme.name
+                    );
+                    read.insert(text);
                 }
                 out.drop_without_applying_deltas();
+                if cycled {
+                    break;
+                }
             }
+            assert!(
+                cycled,
+                "{}: the first focused id {first:?} never came again",
+                theme.name
+            );
             for text in ["Save…", "ADD", "+"] {
                 assert!(
                     read.contains(text),
@@ -6110,6 +6215,43 @@ mod tests {
                     theme.name
                 );
             }
+            let touched = |at: Pos2| reached.iter().any(|(_, r)| r.contains(at));
+            assert!(touched(play_at), "{}: Play not reached", theme.name);
+            assert!(touched(shuffle_at), "{}: SHUF not reached", theme.name);
+            for at in &track_centers {
+                assert!(
+                    touched(*at),
+                    "{}: the bar at {at:?} not reached",
+                    theme.name
+                );
+            }
+            assert!(
+                playlist_rows
+                    .iter()
+                    .any(|row| reached.iter().any(|(id, _)| id == row)),
+                "{}: no playlist row reached",
+                theme.name
+            );
+            assert!(
+                library_rows
+                    .iter()
+                    .any(|row| reached.iter().any(|(id, _)| id == row)),
+                "{}: no library row reached",
+                theme.name
+            );
+            assert!(
+                !reached
+                    .iter()
+                    .any(|(id, _)| *id == egui::Id::new("title-drag")),
+                "{}: title-drag is a Tab stop",
+                theme.name
+            );
+            let corner = Rect::from_min_size(pos2(SIZE.x - 12.0, SIZE.y - 12.0), vec2(12.0, 12.0));
+            assert!(
+                reached.iter().all(|(_, r)| !r.intersects(corner)),
+                "{}: a Tab stop lies in the resize corner",
+                theme.name
+            );
         }
     }
 

@@ -976,6 +976,7 @@ pub fn tree(
                     Row::Track(i) => egui::Id::new(("lib-track", &lib[i].path)),
                 };
                 let resp = ui.interact(rect, id, Sense::click());
+                let focused = resp.has_focus();
                 let p = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
                 let key = cache.key(line.row);
                 let selected = cache.sel.contains(&key);
@@ -1106,6 +1107,9 @@ pub fn tree(
                             resp.on_hover_text(tip);
                         }
                     }
+                }
+                if focused {
+                    widgets::focus_ring(&p, rect, &[ground], theme);
                 }
             }
         });

@@ -45,6 +45,8 @@
   its name is used as written.
 - A number typed in Settings takes effect when Enter, Tab or a click elsewhere confirms it;
   Escape keeps the old one, and a warning about a font file goes once the file is replaced.
+- The control that has the keyboard after Tab is now framed: buttons, toggles, bars, sliders
+  and rows show a ring, and the title bar and the resize corner are no longer Tab stops.
 
 ## 0.9.1 — 2026-12-31
 
