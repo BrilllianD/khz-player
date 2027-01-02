@@ -65,7 +65,10 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         });
     });
     // Escape only: a click beside the prompt would lose the typed text.
-    if resp.should_close() && !resp.backdrop_response.clicked() {
+    if resp.backdrop_response.clicked() {
+        // The press took the keyboard from the field.
+        ctx.memory_mut(|m| m.request_focus(Id::new("prompt-text")));
+    } else if resp.should_close() {
         cancel = true;
     }
     if submit {
@@ -198,13 +201,20 @@ mod tests {
                 .as_ref()
                 .unwrap_or_else(|| panic!("{kind:?}: a click beside closed the prompt"));
             assert_eq!(prompt.text, "typed", "{kind:?}: the text changed");
+            // The field still takes what is typed.
+            frame(&ctx, &mut app, vec![Event::Text(" on".into())]).drop_without_applying_deltas();
+            assert_eq!(
+                app.ui.modals.prompt.as_ref().map(|p| p.text.as_str()),
+                Some("typed on"),
+                "{kind:?}: the field lost the keyboard"
+            );
             // A second click beside leaves it open; Escape then closes it.
             click(&ctx, &mut app, beside);
             let prompt =
                 app.ui.modals.prompt.as_ref().unwrap_or_else(|| {
                     panic!("{kind:?}: the second click beside closed the prompt")
                 });
-            assert_eq!(prompt.text, "typed", "{kind:?}: the text changed");
+            assert_eq!(prompt.text, "typed on", "{kind:?}: the text changed");
             frame(&ctx, &mut app, vec![escape()]).drop_without_applying_deltas();
             assert!(
                 app.ui.modals.prompt.is_none(),

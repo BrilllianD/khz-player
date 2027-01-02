@@ -50,8 +50,8 @@
   "Flat" holds another curve.
 - File info opens at once for a file on a slow or dead disk, and "Edit" waits for the file without
   stopping the window.
-- A click beside a text prompt no longer closes it and loses what was typed; Escape and "Cancel"
-  close it.
+- A click beside a text prompt no longer closes it and loses what was typed: the field keeps the
+  keyboard, and Escape and "Cancel" close the prompt.
 - Messages show above every dialog. A click on a message leaves the dialog open and presses
   nothing under it, and "Details" of a failed download opens Downloads above the open dialog.
 - The buttons of "Delete playlist" and "Clear playlist" stay in a small window when the playlist
@@ -93,7 +93,8 @@
   each.
 - An M4A file that plays only a part of a long recording starts at once, and the next track follows
   without a wait.
-- A damaged place in a file is silent and no longer shifts the position behind it.
+- A damaged place in a file is silent and no longer shifts the position behind it. MP3, MP2 and
+  raw AAC files do not say where their sound belongs, so there the position can still shift.
 - Left and Right in the video window move exactly 5 s, where they jumped to the nearest
   keyframe.
 
