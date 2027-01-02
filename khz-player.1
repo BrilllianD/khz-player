@@ -1,4 +1,4 @@
-.TH KHZ-PLAYER 1 2026-12-23 khz-player "User Commands"
+.TH KHZ-PLAYER 1 2027-01-02 khz-player "User Commands"
 .SH NAME
 khz\-player \- Winamp-classic style music player
 .SH SYNOPSIS
@@ -56,7 +56,7 @@ Volume up or down in steps of 2 percent.
 .B Up
 and
 .B Down
-move the cursor instead while the playlist has focus.
+move the cursor instead while the playlist or the library tree has focus.
 .TP
 .B R
 Cycle repeat (off, all, one).
@@ -146,6 +146,19 @@ confirmation, and a ticked empty field is removed from the files.
 lets the file being written finish. The report names every file that could not be changed, such
 as a video, WebM, missing or read\-only file, with its reason. There is no undo.
 .TP
+.BR Tab ", " Shift+Tab
+Move keyboard focus through the buttons, EQ sliders and presets.
+.B Up
+and
+.B Down
+move a focused slider,
+.B Space
+and
+.B Enter
+press a focused button;
+.B Esc
+or a click returns the keys to the player.
+.TP
 .B F1
 About window: version, licence, tool versions and the main keys. A click on the version in the
 title bar opens it too.
@@ -166,6 +179,44 @@ Volume up.
 Volume down.
 .TP
 .BR { ", " } ", " m ", " "mute key"
+Nothing.
+.SS Jump dialog
+.TP
+.BR Up ", " Down ", " PgUp ", " PgDn ", " Ctrl+Home ", " Ctrl+End
+Select a track, move by a page, go to the first or last hit.
+.TP
+.B Enter
+Play the selected track.
+.TP
+.B Ctrl+Enter
+Enqueue the selected track.
+.TP
+.B Esc
+Close the dialog.
+.SS Library tree focused
+A click in the library gives its tree keyboard focus.
+.TP
+.BR Up ", " Down
+Move the cursor through the visible lines.
+.TP
+.BR Shift+Up ", " Shift+Down
+Extend the selection.
+.TP
+.BR PgUp ", " PgDn ", " Home ", " End
+Move the cursor by a page, or to the ends; with
+.B Shift
+they extend the selection.
+.TP
+.B Ctrl+A
+Select every visible line.
+.TP
+.B Enter
+Add the selection to the playlist, without playing it.
+.TP
+.B Q
+Enqueue the selection.
+.TP
+.BR Ctrl+Up ", " Ctrl+Down ", " Del
 Nothing.
 .SS Playlist focused
 A click in the playlist gives it keyboard focus.
@@ -216,11 +267,19 @@ For example,
 .B RUST_LOG=khz_player=debug khz\-player
 logs in detail.
 .TP
-.BR XDG_CONFIG_HOME ", " XDG_DATA_HOME ", " XDG_CACHE_HOME ", " XDG_RUNTIME_DIR
+.BR XDG_CONFIG_HOME ", " XDG_DATA_HOME ", " XDG_CACHE_HOME ", " XDG_STATE_HOME ", " XDG_RUNTIME_DIR
 Base directories, as read by the
 .I directories
 crate.
-They move the paths under FILES.
+They move the paths under FILES;
+.B XDG_STATE_HOME
+moves the log file.
+.TP
+.BR http_proxy ", " https_proxy ", " all_proxy ", " HTTP_PROXY ", " HTTPS_PROXY ", " ALL_PROXY
+Proxy used for downloads.
+.B \-\-proxy
+in the yt\-dlp configuration wins over them.
+Without any of them the GNOME proxy settings are used (mode manual, HTTP and HTTPS proxy without a login).
 .TP
 .B PATH
 .BR yt\-dlp (1)
@@ -234,6 +293,9 @@ Paths are written for the default base directories; the XDG variables above move
 Settings, window state, last track and position.
 khz\-player rewrites it on every save, so comments and edits made while it runs are lost.
 Edit it only while the player is closed.
+A save puts a new file in its place, so a symbolic link there is replaced by a regular file and
+the linked file stops changing; to keep the settings elsewhere, link the folder
+.IR \%~/.config/khz\-player .
 .TP
 .I \%~/.config/khz\-player/eq_presets.toml
 Your equalizer presets.
@@ -250,6 +312,12 @@ It also keeps what
 (library panel; Settings, Library) computes for tracks without ReplayGain tags.
 The files are not changed, and tags win over a measured gain.
 The next run takes what a cancelled one left.
+.TP
+.I \%~/.local/state/khz\-player/khz\-player.log
+Messages of the player.
+Above 1 MiB it is moved to
+.B khz\-player.log.old
+at the next start.
 .TP
 .I \%~/.cache/khz\-player/art/
 Cover art cache.

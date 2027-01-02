@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- The man page names the log file, `XDG_STATE_HOME`, the proxy variables and the keys of the
+  library and the jump dialog. README and man page say that saving the settings replaces a linked
+  `config.toml` with a regular file.
 - Previous, play/pause and next in the Omarchy panel have tooltips.
 - On a vertical bar the Omarchy widget is one bar wide: a note button below play/pause stands for
   the title, which is its tooltip.

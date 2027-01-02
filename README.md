@@ -229,11 +229,12 @@ seek. Clicking anywhere else or hiding the panel returns the arrows to volume. I
 window narrower than 560 points the library is always below the player, and in one
 lower than 606 points it takes the equalizer's place too; `Alt+G` then closes it to
 show the equalizer. A window narrower than 560 points keeps its width when a panel is
-switched, and the next start uses the last width of 560 points or more. In a window
-narrower than 820 points and high enough it is below the player too: the arrows then
-change the volume until the library has the focus (a click or Ctrl+F). Holding a key
-repeats only seek, volume and cursor or block moves; toggles and one-shot keys fire once
-per press.
+switched, and the next start uses the saved width. A width is saved only while the player
+itself has at least 560 points: not in a window narrower than 560 or, with the library on,
+narrower than 820. In a window narrower than 820 points and high enough it is below the
+player too: the arrows then change the volume until the library has the focus (a click or
+Ctrl+F). Holding a key repeats only seek, volume and cursor or block moves; toggles and
+one-shot keys fire once per press.
 
 `Tab` / `Shift+Tab` move keyboard focus through the widgets. While a widget reached this way
 holds focus, the global keys wait, so arrows move a focused slider and `Space` / `Enter` press a
@@ -317,9 +318,10 @@ AIFF become FLAC, which can hold the cover and the tags).
   write extra files (`-k`/`--keep-video`, `--write-info-json`, `--write-thumbnail`,
   `--write-subs`) leave those files in the download folder.
 - Proxy: `--proxy` in your yt-dlp config wins, then the variables `http_proxy`, `https_proxy` and
-  `all_proxy` of the player, then the GNOME settings (`org.gnome.system.proxy`, mode "manual", HTTP
-  and HTTPS proxy without a login). They are read again at every download, so Retry is enough after
-  a change. A proxy script (PAC) and a SOCKS-only setting are not used.
+  `all_proxy` of the player (the upper case forms `HTTP_PROXY`, `HTTPS_PROXY` and `ALL_PROXY` count
+  too), then the GNOME settings (`org.gnome.system.proxy`, mode "manual", HTTP and HTTPS proxy
+  without a login). They are read again at every download, so Retry is enough after a change. A
+  proxy script (PAC) and a SOCKS-only setting are not used.
 
 ## Files
 
@@ -357,7 +359,9 @@ location automatically on first start.
 khz-player rewrites `config.toml` from its own settings on every save (about a second
 after a change, and on exit), so comments, unknown keys and edits made while it runs are
 lost. Edit the file only while the player is closed. An unknown key is named in a notice
-at start.
+at start. A save puts a new file in the place of `config.toml`. If that is a symbolic link, a
+regular file replaces the link and the linked file stops changing. To keep the settings
+elsewhere, link the folder `~/.config/khz-player`.
 
 Naming: a key whose value has a unit carries it as a suffix (`last_position_ms`,
 `sleep_minutes`, `[replaygain]` `preamp_db` and `untagged_db`). `[eq]` `preamp` and `bands`
@@ -400,9 +404,12 @@ Useful keys in `config.toml`:
   player's own engine).
 
 `Ctrl+P` (or the gear in the title bar) opens the settings window. It has five
-sections: Library (library folders, watch folders, rescan, re-read all tags, measure loudness, clear cover cache), Playback (speed, speed mode, gapless, sleep timer, "Play video in a separate window", "Notify on track change"), Audio (ReplayGain, output device), Appearance (theme,
-animation frame rate, remaining-time display, show cover, visualization, interface scale, double size, font file)
-and Downloads (folder, keep video default, highest resolution, whole playlists, tool versions).
+sections: Library (Folders, Watch folders, Rescan now, Re-read all tags, Measure loudness, Clear
+cover cache), Playback (Gapless playback, Speed, Speed mode, Video window, Sleep timer,
+Notifications), Audio (ReplayGain, Output device), Appearance (Omarchy theme, Interface scale,
+Double size, Playlist text, Playlist row effects, Frame rate, Remaining time, Cover,
+Visualization, Font file) and Downloads (Folder, Keep video, Highest resolution, Whole playlists,
+tool versions).
 
 A music folder added in Settings is scanned at once, or right after the scan that is running. The
 tracks of a removed folder leave the library with the next scan that finds music. An empty library
@@ -461,7 +468,7 @@ khz-player registers as `org.mpris.MediaPlayer2.khz-player`. The cover (embedded
 `cover`/`folder`/`front` `.jpg`/`.png` next to the file) is published as `mpris:artUrl`;
 embedded covers are cached in `~/.cache/khz-player/art`.
 
-Settings > Playback has "Notify on track change" (off by default): while the window is
+Settings > Playback has "Notifications" (off by default): while the window is
 unfocused, each started track shows a desktop notification with title, artist, album and cover.
 It needs a notification daemon such as mako or swaync.
 
