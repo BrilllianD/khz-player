@@ -250,6 +250,8 @@ pub struct App {
     scan_quiet: bool,
     /// Roots of the running scan.
     scan_roots: Vec<PathBuf>,
+    /// What the running scan reads: the roots, or the paths of a scan of paths.
+    scan_scope: Vec<PathBuf>,
     /// Watches the library folders; `None` while the switch is off.
     library_watch: Option<LibraryWatcher>,
     /// `cfg.library_roots` as last given to the watcher.
@@ -534,6 +536,7 @@ impl App {
             scan_queued: None,
             scan_quiet: false,
             scan_roots: Vec::new(),
+            scan_scope: Vec::new(),
             library_watch: None,
             watch_roots: Vec::new(),
             start_scan: None,

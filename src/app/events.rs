@@ -508,6 +508,7 @@ impl App {
                     }
                     // Also without a change: an entry can be older than the library.
                     self.refresh_playlist_metadata();
+                    self.recheck_grey_rows();
                     if updated + removed > 0 {
                         tracing::info!("library: {updated} updated, {removed} removed");
                     }
@@ -2999,6 +3000,121 @@ mod tests {
         assert_eq!(found, [file.as_path()]);
         assert!(app.ui.toasts.is_empty());
         assert!(app.db_path.is_file());
+    }
+
+    #[test]
+    fn a_scan_turns_the_rows_of_returned_files_normal() {
+        use crate::library::Meta;
+        use crate::library::scanner::tests::write_wav;
+
+        let dir = test_dir("grey-return");
+        let root = dir.join("music");
+        let (album, album2) = (root.join("album"), root.join("album2"));
+        std::fs::create_dir_all(&album).unwrap();
+        std::fs::create_dir(&album2).unwrap();
+        let (a, b, gone) = (
+            album.join("a.wav"),
+            album.join("b.wav"),
+            album.join("gone.wav"),
+        );
+        // Beside the album: one by name, one whose folder starts like the album's.
+        let (other, x) = (root.join("other.wav"), album2.join("x.wav"));
+        std::fs::write(&other, b"junk").unwrap();
+        write_wav(&x, 800);
+        let (mut app, _ports) = app_with_roots(vec![root]);
+        app.db_path = dir.join("library.db");
+        let rows = [&a, &b, &gone, &other, &x].map(|p| Track::from_path(p.clone()));
+        app.playlists[app.active].add(rows.to_vec());
+        let grey = |app: &mut App| {
+            let failed = [&a, &gone, &other, &x];
+            app.failed = failed.into_iter().cloned().collect();
+            let active = app.active;
+            app.playlists[active].tracks[1] = Track {
+                meta: Meta::Missing,
+                ..Track::from_path(b.clone())
+            };
+        };
+        grey(&mut app);
+        write_wav(&a, 800);
+        write_wav(&b, 800);
+
+        let settle = |app: &mut App, request: ScanRequest| {
+            app.request_scan(request, true);
+            let start = Instant::now();
+            while app.scan.is_some() || app.adding() {
+                assert!(start.elapsed() < Duration::from_secs(10), "the scan hangs");
+                app.handle_scan_events();
+                app.handle_add_events();
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+        // The second scan of the album finds no change.
+        for (what, request, mut want) in [
+            (
+                "paths",
+                ScanRequest::Paths(vec![album.clone()].into()),
+                vec![&gone, &other, &x],
+            ),
+            (
+                "no change",
+                ScanRequest::Paths(vec![album.clone()].into()),
+                vec![&gone, &other, &x],
+            ),
+            ("full", ScanRequest::Full { force: false }, vec![&gone]),
+        ] {
+            grey(&mut app);
+            settle(&mut app, request);
+            let mut failed: Vec<&PathBuf> = app.failed.iter().collect();
+            failed.sort();
+            want.sort();
+            assert_eq!(failed, want, "{what}");
+            let row = &app.playlists[app.active].tracks[1];
+            assert!(matches!(row.meta, Meta::Read { .. }), "{what}: {row:?}");
+        }
+    }
+
+    #[test]
+    fn grey_rows_are_asked_once_each() {
+        use crate::app::playlists::AddJob;
+        use crate::library::Meta;
+        use crate::playlist::Playlist;
+
+        let (mut app, _ports) = App::for_test(Config::default(), None);
+        let (one, two) = (PathBuf::from("/m/one.mp3"), PathBuf::from("/m/two.mp3"));
+        app.scan_scope = vec![PathBuf::from("/m")];
+        app.playlists[0].add(vec![
+            Track::from_path(one.clone()),
+            Track {
+                meta: Meta::Missing,
+                ..Track::from_path(two.clone())
+            },
+        ]);
+        // The same path in a second list.
+        let mut second = Playlist::new("second");
+        second.add(vec![Track::from_path(one.clone())]);
+        app.playlists.push(second);
+        app.failed.insert(one.clone());
+        // A job that runs, so that requests wait.
+        let (_tx, job) = AddJob::fake(0);
+        app.add_job = Some(job);
+        let waiting = |app: &App| -> Vec<Vec<PathBuf>> {
+            app.add_queue.iter().map(|r| r.paths.clone()).collect()
+        };
+        let both = vec![one.clone(), two];
+
+        app.recheck_grey_rows();
+        assert_eq!(waiting(&app), std::slice::from_ref(&both), "a new request");
+
+        app.add_queue[0].paths = vec![one];
+        app.recheck_grey_rows();
+        assert_eq!(waiting(&app), [both], "merged into the waiting one");
+
+        app.add_job = None;
+        app.add_queue.clear();
+        app.failed.clear();
+        app.playlists[0].tracks[1].meta = Meta::Unread;
+        app.recheck_grey_rows();
+        assert!(!app.adding(), "no grey row");
     }
 
     #[test]

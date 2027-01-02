@@ -200,6 +200,41 @@ impl App {
         }
     }
 
+    /// Looks the grey rows at or under what the scan read up again, on an add job: it
+    /// answers only for files that are there.
+    pub(super) fn recheck_grey_rows(&mut self) {
+        let scope: HashSet<&Path> = self.scan_scope.iter().map(PathBuf::as_path).collect();
+        let mut seen = HashSet::new();
+        let paths: Vec<PathBuf> = self
+            .playlists
+            .iter()
+            .flat_map(|p| p.tracks.iter())
+            .filter(|t| t.meta == Meta::Missing || self.failed.contains(&t.path))
+            .map(|t| t.path.as_path())
+            .filter(|p| p.ancestors().any(|a| scope.contains(a)) && seen.insert(*p))
+            .map(Path::to_path_buf)
+            .collect();
+        if paths.is_empty() {
+            return;
+        }
+        let waiting = self
+            .add_queue
+            .iter_mut()
+            .find(|r| r.target == AddTarget::Fill);
+        if let Some(req) = waiting {
+            let asked: HashSet<PathBuf> = req.paths.iter().cloned().collect();
+            req.paths
+                .extend(paths.into_iter().filter(|p| !asked.contains(p)));
+        } else {
+            self.add_queue.push_back(AddRequest {
+                paths,
+                target: AddTarget::Fill,
+                play: false,
+            });
+        }
+        self.start_next_add();
+    }
+
     /// True while an add job runs or requests wait.
     pub fn adding(&self) -> bool {
         self.add_job.is_some() || !self.add_queue.is_empty()
@@ -314,6 +349,10 @@ impl App {
                             for t in &tracks {
                                 j.unanswered.remove(&t.path);
                             }
+                        }
+                        // The file is there, so an earlier failure no longer greys it.
+                        for t in &tracks {
+                            self.failed.remove(&t.path);
                         }
                         self.fill_metadata(tracks);
                     }
@@ -881,6 +920,10 @@ impl App {
         let request = ask.capped().request;
         self.scan_quiet = quiet;
         self.scan_progress = (!quiet).then_some((0, 0));
+        self.scan_scope = match &request {
+            ScanRequest::Full { .. } => roots.clone(),
+            ScanRequest::Paths(changes) => changes.paths.clone(),
+        };
         self.scan_roots = roots;
         #[cfg(test)]
         {

@@ -9,6 +9,7 @@
   a file that cannot be played.
 - Repeat one stops with a message at a file that fails or has no sound; a list of only such files
   stops too.
+- Tracks shown grey turn normal again when their folder comes back.
 
 ## 0.9.2 — 2027-01-02
 
