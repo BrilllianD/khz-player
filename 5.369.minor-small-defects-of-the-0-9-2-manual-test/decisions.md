@@ -22,3 +22,11 @@ why: Nothing parses message text, and a run longer than five seconds keeps the r
 evidence: measured: seven junk files in the headless box gave one message
 result: open
 
+## 2027-01-02T20:25:27Z — claude
+
+phase: -
+decision: 369.4: the dim text is raised to 3:1 in light themes only
+why: the item names the light theme white, and the approved plan lists the colours of dark themes as not to break; 12 dark themes stay under 3:1
+evidence: measured: tokyo-night 2.35, white 1.00 to 3.46 after the change
+result: open
+
