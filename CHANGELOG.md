@@ -56,6 +56,7 @@
   each.
 - An M4A file that plays only a part of a long recording starts at once, and the next track follows
   without a wait.
+- A damaged place in a file is silent and no longer shifts the position behind it.
 
 ## 0.9.1 — 2026-12-31
 
