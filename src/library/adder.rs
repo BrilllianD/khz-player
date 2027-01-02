@@ -3,9 +3,9 @@
 use std::path::{Path, PathBuf};
 
 use rusqlite::Connection;
-use walkdir::WalkDir;
 
 use super::formats::{self, Container};
+use super::scanner::{folders_above, walk_dir};
 use super::{Track, db, tags};
 use crate::audio::decoder::Decoder;
 use crate::job::{self, Job, Terminal};
@@ -65,34 +65,20 @@ fn collect(
 ) {
     for p in paths {
         if p.is_dir() {
-            let mut found = Vec::new();
-            let mut unreadable = 0usize;
-            let mut first_error = String::new();
-            for entry in WalkDir::new(p).follow_links(true) {
+            let real = std::fs::canonicalize(p).unwrap_or_else(|_| p.clone());
+            let walk = walk_dir(p, &folders_above(&real, Path::new("/")), cancel);
+            if let Some(first_error) = walk.errors.first() {
+                // A cancelled walk is incomplete, so its count is not told.
                 if cancel() {
                     return;
                 }
-                match entry {
-                    Ok(e) => found.push(e),
-                    Err(e) => {
-                        if unreadable == 0 {
-                            first_error = e.to_string();
-                        }
-                        unreadable += 1;
-                    }
-                }
-            }
-            if unreadable > 0 {
                 send(AddEvent::Problem(format!(
-                    "{}: {unreadable} entries could not be read ({first_error})",
-                    p.display()
+                    "{}: {} entries could not be read ({first_error})",
+                    p.display(),
+                    walk.errors.len()
                 )));
             }
-            let mut files: Vec<PathBuf> = found
-                .into_iter()
-                .filter(|e| e.file_type().is_file() && tags::is_audio(e.path()))
-                .map(|e| e.into_path())
-                .collect();
+            let mut files = walk.files;
             files.sort();
             let mut batch = Vec::new();
             for f in &files {
@@ -417,6 +403,75 @@ mod tests {
         // Per-entry check is call 1, final check before sending is call 2.
         let (ev, _) = run_cancel_at(std::slice::from_ref(&list), 2);
         assert_eq!(tracks_sent(&ev), 0);
+    }
+
+    #[test]
+    fn a_folder_adds_nothing_from_above_it_through_a_link() {
+        use std::os::unix::fs::symlink;
+        let d = test_dir("adder-link-up");
+        let m = d.join("m");
+        let box_ = m.join("box");
+        std::fs::create_dir_all(box_.join("in")).unwrap();
+        std::fs::create_dir_all(m.join("else")).unwrap();
+        std::fs::create_dir_all(d.join("far")).unwrap();
+        for f in [
+            "m/a.wav",
+            "m/else/e.wav",
+            "m/box/b.wav",
+            "m/box/in/c.wav",
+            "far/f.wav",
+        ] {
+            write_wav(&d.join(f), 800);
+        }
+        symlink(&m, box_.join("up")).unwrap();
+        symlink("..", box_.join("in/self")).unwrap();
+        symlink(d.join("far"), box_.join("far")).unwrap();
+        symlink(m.join("else"), box_.join("else")).unwrap();
+        let lnk = d.join("lnk");
+        symlink(&box_, &lnk).unwrap();
+
+        let check = |dir: &Path, skipped: usize| {
+            let ev = run(&[dir.to_path_buf()]);
+            let expected: Vec<PathBuf> = ["b.wav", "else/e.wav", "far/f.wav", "in/c.wav"]
+                .iter()
+                .map(|f| dir.join(f))
+                .collect();
+            assert_eq!(track_paths(&ev), expected);
+            let p = problems(&ev);
+            assert_eq!(p.len(), 1);
+            let start = format!("{}: {skipped} entries could not be read (", dir.display());
+            assert!(p[0].starts_with(&start), "{}", p[0]);
+        };
+        check(&box_, 2);
+        check(&lnk, 2);
+        // Made last: a walk that follows it reads the whole disk.
+        symlink("/", box_.join("root")).unwrap();
+        check(&box_, 3);
+        check(&lnk, 3);
+        std::fs::remove_file(box_.join("root")).unwrap();
+    }
+
+    #[test]
+    fn cancel_during_the_walk_sends_nothing() {
+        let d = test_dir("adder-cancel-walk");
+        write_wav(&d.join("a.wav"), 800);
+        std::os::unix::fs::symlink(&d, d.join("self")).unwrap();
+        // Walk: 3 entries (calls 1-3), one of them a problem; call 4 follows the walk.
+        for n in 1..=4 {
+            let sink = RefCell::new(Vec::new());
+            let calls = std::cell::Cell::new(0usize);
+            collect(
+                std::slice::from_ref(&d),
+                None,
+                &|| {
+                    calls.set(calls.get() + 1);
+                    calls.get() >= n
+                },
+                &|ev| sink.borrow_mut().push(ev),
+            );
+            let ev = sink.into_inner();
+            assert!(ev.is_empty(), "cancel at call {n}: {ev:?}");
+        }
     }
 
     #[test]

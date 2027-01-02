@@ -155,9 +155,9 @@ pub fn start(
 }
 
 /// Result of walking one library root.
-struct RootWalk {
-    files: Vec<PathBuf>,
-    errors: Vec<String>,
+pub(super) struct RootWalk {
+    pub(super) files: Vec<PathBuf>,
+    pub(super) errors: Vec<String>,
     /// Paths of the walk errors that carry one; rows at or under them are kept.
     error_paths: Vec<PathBuf>,
 }
@@ -181,12 +181,12 @@ thread_local! {
 }
 
 fn walk_root(root: &Path) -> RootWalk {
-    walk_dir(root, &[])
+    walk_dir(root, &[], &|| false)
 }
 
 /// Walks `dir`; `above` holds the canonical paths of the folders over it, and a link to one of
-/// them is not followed.
-fn walk_dir(dir: &Path, above: &[PathBuf]) -> RootWalk {
+/// them is not followed. `cancel` is asked before each entry; when true, the walk ends there.
+pub(super) fn walk_dir(dir: &Path, above: &[PathBuf], cancel: &dyn Fn() -> bool) -> RootWalk {
     #[cfg(test)]
     WALKS.with_borrow_mut(|w| w.push(dir.to_path_buf()));
     let mut walk = RootWalk {
@@ -196,6 +196,9 @@ fn walk_dir(dir: &Path, above: &[PathBuf]) -> RootWalk {
     };
     let mut entries = WalkDir::new(dir).follow_links(true).into_iter();
     while let Some(entry) = entries.next() {
+        if cancel() {
+            break;
+        }
         match entry {
             // A full scan reports such a link as a loop too.
             Ok(e)
@@ -546,7 +549,7 @@ fn find_paths(roots: &[PathBuf], changes: &Changes) -> Found {
                 found.keep.push(path.clone());
             }
             Ok(m) if m.is_dir() => {
-                let walk = walk_dir(path, &folders_above(path, root));
+                let walk = walk_dir(path, &folders_above(path, root), &|| false);
                 if walk.prunable() {
                     found.prune.push(path.clone());
                     found.keep.extend(walk.error_paths);
