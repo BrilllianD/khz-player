@@ -2566,6 +2566,30 @@ mod tests {
     }
 
     #[test]
+    fn key_check_a_file_that_leaves_is_told_while_others_change() {
+        let dir = test_dir("watch-keycheck-busy");
+        let [gone, stays, busy] = ["gone.wav", "stays.wav", "busy.wav"].map(|p| dir.join(p));
+        for file in [&gone, &stays, &busy] {
+            write_wav(file, 10);
+        }
+        let watcher = start_fast(vec![dir.clone()]);
+        ready(&watcher);
+        fs::remove_file(&gone).unwrap();
+        let mut left = Vec::new();
+        let deadline = Instant::now() + LIMIT;
+        while left.is_empty() {
+            assert!(Instant::now() < deadline, "nothing was told as leaving");
+            write_wav(&busy, 10);
+            match watcher.events.recv_timeout(Duration::from_millis(20)) {
+                Ok(WatchEvent::Changed(changes)) => left.extend(changes.left),
+                Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
+                other => panic!("{other:?}"),
+            }
+        }
+        assert_eq!(left, [gone]);
+    }
+
+    #[test]
     fn the_owner_never_waits_for_the_thread() {
         let dir = test_dir("watch-hang");
         let (entered_tx, entered) = unbounded();

@@ -3874,6 +3874,36 @@ done";
     }
 
     #[test]
+    fn key_check_a_stalled_download_ends_at_the_limit_not_before() {
+        let base = tdir("keycheck-limit");
+        let body = format!(
+            r#"echo $$ > {b}/pid
+echo 'KHZ|T|x'
+while :; do
+echo '[download] Got error: Read timed out. Retrying (1/10)...'
+sleep 0.02
+done"#,
+            b = base.display()
+        );
+        let mut job = StallJob::start(&base, &body);
+        job.until(1, is_retrying);
+        job.pass(9);
+        // Lines that the job read at 90 % of the limit: it is still alive.
+        job.until_more(3, is_retrying);
+        job.pass(1);
+        let evs = job.finish();
+        assert_eq!(
+            evs.last(),
+            Some(&DownloadEvent::Failed(
+                "no progress from yt-dlp for 300s: \
+                 [download] Got error: Read timed out. Retrying (1/10)..."
+                    .into()
+            ))
+        );
+        assert_dies(&base.join("pid"));
+    }
+
+    #[test]
     fn key_check_endless_retries_end_with_reason() {
         let base = tdir("keycheck-retries");
         let body = format!(
