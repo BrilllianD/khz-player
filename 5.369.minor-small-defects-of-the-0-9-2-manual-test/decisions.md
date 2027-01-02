@@ -14,3 +14,11 @@ why: At 4.5:1 only 2 of 24 built-in themes and not the Winamp palette keep their
 evidence: measured: 24 built-in themes; at 3:1 seven dark themes, lupine and Winamp stay, white goes from 1.00 to 3.46
 result: open
 
+## 2027-01-02T20:22:27Z — Bronnikov Aleksandr
+
+phase: 0.9.3 slice 2 design
+decision: Item 2: the message keeps the reason of the first file as its text, N lives in Severity::Skipped(N), and ' (and N more)' is added when it is painted; each further failure renews its time and makes it the newest
+why: Nothing parses message text, and a run longer than five seconds keeps the reason of the picked file
+evidence: measured: seven junk files in the headless box gave one message
+result: open
+
