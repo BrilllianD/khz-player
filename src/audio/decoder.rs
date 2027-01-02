@@ -309,6 +309,9 @@ pub struct Decoder {
     chain: Option<Vec<OggLink>>,
     /// Index into `chain` of the link the reader is in; 0 when not chained.
     link: usize,
+    /// Packets read from the reader; only tests count them.
+    #[cfg(test)]
+    packets: u64,
 }
 
 /// Bytes `start..start + len` of a file, presented as a whole stream.
@@ -401,7 +404,21 @@ pub(crate) fn ogg_length(reader: &dyn FormatReader) -> Option<Duration> {
 }
 
 impl Decoder {
+    /// Opens a file and, when its edit starts far into it, seeks to the start of the edit at
+    /// once instead of decoding everything before it.
     pub fn open(path: &Path) -> anyhow::Result<Self> {
+        let mut d = Self::open_plain(path)?;
+        if let Some(w) = d.edit
+            && let Some(clock) = d.timing.clock
+            && w.start.saturating_sub(d.timing.first) > ticks_in(clock, FAR_START_MS)
+            && d.seek(Duration::ZERO).is_err()
+        {
+            return Self::open_plain(path);
+        }
+        Ok(d)
+    }
+
+    fn open_plain(path: &Path) -> anyhow::Result<Self> {
         let mut file = File::open(path).with_context(|| format!("open {}", path.display()))?;
         let size = file.metadata().map(|m| m.len()).unwrap_or(0);
         // A named pipe cannot be scanned or rewound; Symphonia probes it as it is.
@@ -432,7 +449,16 @@ impl Decoder {
     #[cfg(test)]
     pub(crate) fn open_source(path: &Path, source: Box<dyn MediaSource>) -> anyhow::Result<Self> {
         let size = source.byte_len().unwrap_or(0);
-        Self::from_source(path, source, size, None, Vec::new())
+        // The edit list of an mp4 is read from the file at `path`, as `open` does.
+        let mp4 = File::open(path)
+            .ok()
+            .filter(is_regular_file)
+            .map(|mut file| {
+                let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+                super::mp4::audio_traks(&mut file, len)
+            })
+            .unwrap_or_default();
+        Self::from_source(path, source, size, None, mp4)
     }
 
     /// Test seam: `open_source` with the links of a chained Ogg at `path`, as `open` finds
@@ -549,6 +575,8 @@ impl Decoder {
             edit,
             chain,
             link: 0,
+            #[cfg(test)]
+            packets: 0,
         })
     }
 
@@ -560,6 +588,10 @@ impl Decoder {
                 Some(p) => Ok(Some(p)),
                 None => self.reader.next_packet(),
             };
+            #[cfg(test)]
+            if matches!(&packet, Ok(Some(_))) {
+                self.packets += 1;
+            }
             let packet = match packet {
                 Ok(Some(p)) => p,
                 Ok(None) => {
@@ -589,6 +621,12 @@ impl Decoder {
             let pts = self.timing.ticks(packet.pts) + packet.trim_start.get() as i64;
             if std::mem::take(&mut self.skip_from_first) {
                 self.skip_until = self.skip_until.map(|origin| origin.saturating_add(pts));
+            }
+            // The edit ends here: the reader is not spent and can seek again.
+            if let Some(w) = self.edit
+                && w.end.is_some_and(|end| pts >= end)
+            {
+                return Ok(false);
             }
             let buf = match self.decoder.decode(&packet) {
                 Ok(b) => b,
@@ -707,7 +745,7 @@ impl Decoder {
         let path = &self.info.path;
         let meta = std::fs::metadata(path).with_context(|| format!("open {}", path.display()))?;
         anyhow::ensure!(meta.is_file(), "{} is not a file", path.display());
-        Self::open(path)
+        Self::open_plain(path)
     }
 
     /// Seeks to `pos`; returns the position of the first frame `next_frames` then gives. A failed
@@ -811,6 +849,8 @@ impl Decoder {
 /// A packet of an mkv is at most `i16::MAX` ticks after its cluster; with some room.
 const MKV_CLUSTER_TICKS: i64 = i16::MAX as i64 + 1000;
 
+/// An edit that starts this far into a file is reached by a seek at opening.
+const FAR_START_MS: i64 = 2000;
 /// Decoded and dropped before the target of a seek, until the codec has settled.
 const LEAD_MS: i64 = 200;
 const OPUS_LEAD_MS: i64 = 400;
@@ -1130,7 +1170,8 @@ pub(crate) mod fixtures {
     use std::io::{Cursor, Read, Seek, SeekFrom};
     use std::path::{Path, PathBuf};
     use std::process::{Command, Stdio};
-    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
     use symphonia::core::io::MediaSource;
 
@@ -1169,6 +1210,48 @@ pub(crate) mod fixtures {
     impl MediaSource for TestSource {
         fn is_seekable(&self) -> bool {
             self.seekable
+        }
+        fn byte_len(&self) -> Option<u64> {
+            Some(self.cur.get_ref().len() as u64)
+        }
+    }
+
+    /// In-memory media source that counts the bytes its `read` gives.
+    pub(crate) struct CountingSource {
+        cur: Cursor<Vec<u8>>,
+        read: Arc<AtomicU64>,
+    }
+
+    impl CountingSource {
+        pub(crate) fn new(bytes: Vec<u8>) -> (CountingSource, Arc<AtomicU64>) {
+            let read = Arc::new(AtomicU64::new(0));
+            (
+                CountingSource {
+                    cur: Cursor::new(bytes),
+                    read: Arc::clone(&read),
+                },
+                read,
+            )
+        }
+    }
+
+    impl Read for CountingSource {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let n = self.cur.read(buf)?;
+            self.read.fetch_add(n as u64, Ordering::Relaxed);
+            Ok(n)
+        }
+    }
+
+    impl Seek for CountingSource {
+        fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+            self.cur.seek(pos)
+        }
+    }
+
+    impl MediaSource for CountingSource {
+        fn is_seekable(&self) -> bool {
+            true
         }
         fn byte_len(&self) -> Option<u64> {
             Some(self.cur.get_ref().len() as u64)
@@ -1350,6 +1433,7 @@ pub(crate) mod fixtures {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::Ordering;
 
     #[test]
     fn track_duration_drops_out_of_range() {
@@ -1967,6 +2051,40 @@ mod tests {
         out
     }
 
+    /// Copy of the mp4 at `p` with the start and length of its one-entry `elst` replaced.
+    fn with_segment(p: &Path, name: &str, start: u32, len: u32) -> PathBuf {
+        let mut bytes = std::fs::read(p).unwrap();
+        let at = bytes.windows(4).rposition(|w| w == b"elst").unwrap() + 4;
+        // Version 0 and one entry.
+        assert_eq!(bytes[at..at + 8], [0, 0, 0, 0, 0, 0, 0, 1]);
+        bytes[at + 8..at + 12].copy_from_slice(&len.to_be_bytes());
+        bytes[at + 12..at + 16].copy_from_slice(&start.to_be_bytes());
+        let out = p.with_file_name(name);
+        std::fs::write(&out, bytes).unwrap();
+        out
+    }
+
+    /// The timescale and duration of the single `mdhd` of an mp4 (version 0).
+    fn media_clock(bytes: &[u8]) -> (u32, u32) {
+        let at = bytes.windows(4).rposition(|w| w == b"mdhd").unwrap() + 4;
+        assert_eq!(bytes[at], 0, "mdhd version");
+        let get = |o: usize| u32::from_be_bytes(bytes[o..o + 4].try_into().unwrap());
+        (get(at + 12), get(at + 16))
+    }
+
+    /// Asserts that two interleaved stereo buffers are equal, naming the first frame that differs.
+    fn assert_same_frames(got: &[f32], want: &[f32], what: &str) {
+        if let Some(i) = got.iter().zip(want).position(|(a, b)| a != b) {
+            panic!(
+                "{what}: frame {} differs: {} against {}",
+                i / 2,
+                got[i],
+                want[i]
+            );
+        }
+        assert_eq!(got.len() / 2, want.len() / 2, "{what}: frames");
+    }
+
     #[test]
     fn edit_longer_than_the_media_reports_the_media_duration() {
         let Some(p) = sine_fixture("aac", "1", "over.m4a") else {
@@ -2121,6 +2239,112 @@ mod tests {
         });
         assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok((true, false)));
         std::fs::remove_file(&p).unwrap();
+    }
+
+    /// An edited mp4 stops before the packet behind its edit; the packet that holds the end is
+    /// trimmed to the frame, as in 0.9.1.
+    #[test]
+    fn an_edited_mp4_stops_at_the_end_of_its_edit() {
+        let Some(p) = noise("120", 44100, 1, "", &AAC, "edit-end.m4a") else {
+            return;
+        };
+        let mut plain = Decoder::open(&p).unwrap();
+        let mut want = Vec::new();
+        while plain.next_frames(&mut want).unwrap() {}
+        let (_, media) = media_clock(&std::fs::read(&p).unwrap());
+        for (name, len) in [
+            ("edit-10000.m4a", 10_000u32),
+            ("edit-border.m4a", 10_240),
+            ("edit-long.m4a", i32::MAX as u32),
+        ] {
+            let patched = with_segment(&p, name, 1024, len);
+            let bytes = std::fs::read(&patched).unwrap();
+            let (source, read) = fixtures::CountingSource::new(bytes);
+            let mut d = Decoder::open_source(&patched, Box::new(source)).unwrap();
+            let mut got = Vec::new();
+            let last_read = loop {
+                let before = read.load(Ordering::Relaxed);
+                let more = d.next_frames(&mut got).unwrap();
+                let now = read.load(Ordering::Relaxed);
+                if !more {
+                    break now - before;
+                }
+            };
+            let short = len != i32::MAX as u32;
+            assert!(
+                last_read < 256 * 1024,
+                "{name}: the last call read {last_read} bytes"
+            );
+            if short {
+                assert_same_frames(&got, &want[..len as usize * 2], name);
+                assert!(!d.spent, "{name}: the edit end is not the end of the file");
+            } else {
+                let common = got.len().min(want.len());
+                assert_same_frames(&got[..common], &want[..common], name);
+                assert_eq!(
+                    got.len() / 2,
+                    media as usize - 1024,
+                    "{name}: frames to the media end"
+                );
+            }
+            assert!(!d.next_frames(&mut got).unwrap(), "{name}: a second call");
+            assert_eq!(
+                d.seek(Duration::ZERO).unwrap(),
+                Duration::ZERO,
+                "{name}: seek(0)"
+            );
+            let mut again = Vec::new();
+            while d.next_frames(&mut again).unwrap() {}
+            assert_same_frames(&again, &got, &format!("{name}: after seek(0)"));
+        }
+    }
+
+    /// An edit that starts 100 s in is reached by a seek at open, not by decoding before it.
+    #[test]
+    fn an_edit_that_starts_far_in_seeks_to_it_at_open() {
+        let Some(p) = noise("120", 44100, 1, "", &AAC, "far-edit.m4a") else {
+            return;
+        };
+        let mut plain = Decoder::open(&p).unwrap();
+        let mut all = Vec::new();
+        while plain.next_frames(&mut all).unwrap() {}
+        let bytes = std::fs::read(&p).unwrap();
+        let at = bytes.windows(4).rposition(|w| w == b"elst").unwrap() + 4;
+        let old_len = u32::from_be_bytes(bytes[at + 8..at + 12].try_into().unwrap());
+        let old_start = u32::from_be_bytes(bytes[at + 12..at + 16].try_into().unwrap());
+        let (scale, _) = media_clock(&bytes);
+        // 100 s into the media, ending where the unpatched edit ends.
+        let start = 100 * scale;
+        let len = old_start + old_len - start;
+        let patched = with_segment(&p, "far-edit-patched.m4a", start, len);
+        let from = (start - old_start) as usize * 2;
+        let before = u64::from(start / 1024);
+        let mut d = Decoder::open(&patched).unwrap();
+        let mut got = Vec::new();
+        assert!(d.next_frames(&mut got).unwrap());
+        let read = d.packets;
+        assert!(
+            read < before / 3,
+            "{read} packets of {before} before the edit"
+        );
+        while d.next_frames(&mut got).unwrap() {}
+        assert_same_frames(&got, &all[from..], "frames from 100 s");
+    }
+
+    /// A failed seek at opening keeps the file opened from 0, as in 0.9.1.
+    #[test]
+    fn an_edit_that_starts_past_the_media_opens_from_the_start() {
+        let Some(p) = m4a(&[], "past-edit.m4a") else {
+            return;
+        };
+        let bytes = std::fs::read(&p).unwrap();
+        let at = bytes.windows(4).rposition(|w| w == b"elst").unwrap() + 4;
+        let old_len = u32::from_be_bytes(bytes[at + 8..at + 12].try_into().unwrap());
+        let (scale, _) = media_clock(&bytes);
+        let patched = with_segment(&p, "past-edit-patched.m4a", 100 * scale, old_len);
+        let mut d = Decoder::open(&patched).unwrap();
+        assert_eq!(decode_all(&mut d), 0);
+        assert_eq!(d.info.duration, None);
     }
 
     /// A straight decode: its frames, and each rate with the first frame that has it, listed

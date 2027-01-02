@@ -54,6 +54,8 @@
   length and can be seeked. The library shows the new length after "Re-read all tags".
 - A chained Ogg file whose end is cut off shows the length of all its parts and can be seeked in
   each.
+- An M4A file that plays only a part of a long recording starts at once, and the next track follows
+  without a wait.
 
 ## 0.9.1 — 2026-12-31
 
