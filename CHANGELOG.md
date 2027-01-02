@@ -43,6 +43,8 @@
 - One broken site plugin no longer disables the others, and a failed download names it.
 - A line break in a page title no longer confuses a download, and a download folder with `$` in
   its name is used as written.
+- A number typed in Settings takes effect when Enter, Tab or a click elsewhere confirms it;
+  Escape keeps the old one, and a warning about a font file goes once the file is replaced.
 
 ## 0.9.1 — 2026-12-31
 

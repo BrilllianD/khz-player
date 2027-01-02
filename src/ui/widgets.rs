@@ -75,7 +75,7 @@ pub fn slider(ui: &mut Ui, theme: &Theme, enabled: bool, slider: egui::Slider<'_
     let layer = ui.layer_id();
     let next = |g: &mut egui::layers::GraphicLayers| g.entry(layer).next_idx().0;
     let from = ui.ctx().graphics_mut(next);
-    let r = ui.add_enabled(enabled, slider);
+    let r = ui.add_enabled(enabled, slider.update_while_editing(false));
     ui.ctx().graphics_mut(|g| {
         let to = next(g);
         for i in from..to {

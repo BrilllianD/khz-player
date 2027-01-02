@@ -37,6 +37,10 @@ fn font_id() -> Id {
     Id::new("settings-font")
 }
 
+fn font_check_id() -> Id {
+    Id::new("settings-font-check")
+}
+
 fn dl_folder_id() -> Id {
     Id::new("settings-dl-folder")
 }
@@ -278,8 +282,10 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     if close || resp.should_close() {
         app.ui.modals.settings_open = false;
         app.ui.scale_drag = None;
+        app.ui.speed_drag = None;
         ctx.data_mut(|d| {
             d.remove::<String>(font_id());
+            d.remove::<(String, Option<String>)>(font_check_id());
             d.remove::<String>(dl_folder_id());
             d.remove::<Vec<(String, String)>>(devices_id());
         });
@@ -692,7 +698,7 @@ fn appearance(app: &mut App, ui: &mut egui::Ui) {
             "Empty = automatic Nerd Font. Applies after restart.",
             dim,
         );
-        let check_id = Id::new("settings-font-check");
+        let check_id = font_check_id();
         let text = font_text.trim();
         let cached: Option<(String, Option<String>)> = ui.ctx().data(|d| d.get_temp(check_id));
         let rejected = match cached {
@@ -724,8 +730,7 @@ fn interface_scale_row(app: &mut App, ui: &mut egui::Ui) {
         let slider = egui::Slider::new(&mut s, UI_SCALE_MIN..=UI_SCALE_MAX)
             .step_by(step)
             .fixed_decimals(2)
-            .suffix("x")
-            .update_while_editing(false);
+            .suffix("x");
         let resp = widgets::slider(ui, &theme, true, slider);
         let (held, apply) = slider_apply(
             resp.dragged(),
@@ -756,8 +761,7 @@ fn playlist_text_row(app: &mut App, ui: &mut egui::Ui) {
         let mut s = app.cfg.playlist_text_size;
         let slider = egui::Slider::new(&mut s, PLAYLIST_TEXT_MIN..=PLAYLIST_TEXT_MAX)
             .step_by(f64::from(PLAYLIST_TEXT_STEP))
-            .fixed_decimals(0)
-            .update_while_editing(false);
+            .fixed_decimals(0);
         if widgets::slider(ui, &theme, true, slider).changed() {
             app.set_playlist_text_size(ui.ctx(), s);
         }
@@ -805,7 +809,12 @@ fn downloads(app: &mut App, ui: &mut egui::Ui) {
         row(ui, "Highest resolution", |ui| {
             let mut h = app.cfg.download.max_height;
             if ui
-                .add(egui::DragValue::new(&mut h).range(144..=4320).suffix("p"))
+                .add(
+                    egui::DragValue::new(&mut h)
+                        .range(144..=4320)
+                        .suffix("p")
+                        .update_while_editing(false),
+                )
                 .changed()
             {
                 app.update_cfg(|c| c.download.max_height = h);
@@ -991,6 +1000,385 @@ mod tests {
             .find(|(t, r)| t == text && (r.center().y - y).abs() < 6.0)
             .unwrap_or_else(|| panic!("no {text} beside {label}: {found:?}"))
             .1
+    }
+
+    /// Opens Settings at `section`, with no sound devices listed, and lays it out.
+    fn settings_at(app: &mut App, ctx: &egui::Context, section: Section) {
+        app.ui.modals.settings_open = true;
+        ctx.data_mut(|d| d.insert_temp(Id::new("settings-section"), section));
+        ctx.data_mut(|d| d.insert_temp(devices_id(), Vec::<(String, String)>::new()));
+        for _ in 0..4 {
+            settings_frame(app, ctx, SCREEN, Vec::new());
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    enum Reading {
+        Speed,
+        Preamp,
+        Untagged,
+        FrameRate,
+        MaxHeight,
+    }
+
+    #[derive(Clone, Copy)]
+    struct NumberField {
+        section: Section,
+        label: &'static str,
+        shown: &'static str,
+        typed: &'static str,
+        old: f32,
+        new: f32,
+        read: Reading,
+    }
+
+    impl NumberField {
+        fn check(&self, app: &App, ports: &crate::app::TestPorts, want: f32, at: &str) {
+            let close = |got: f32| (got - want).abs() <= 1e-4;
+            match self.read {
+                Reading::Speed => {
+                    assert!(
+                        close(app.cfg.speed),
+                        "{at}: speed {} != {want}",
+                        app.cfg.speed
+                    );
+                }
+                Reading::Preamp => {
+                    let cfg = app.cfg.replaygain.preamp_db;
+                    let engine = ports.shared.rg_preamp_db.load();
+                    assert!(close(cfg), "{at}: config preamp {cfg} != {want}");
+                    assert!(close(engine), "{at}: engine preamp {engine} != {want}");
+                }
+                Reading::Untagged => {
+                    let cfg = app.cfg.replaygain.untagged_db;
+                    let engine = ports.shared.rg_untagged_db.load();
+                    assert!(close(cfg), "{at}: config untagged {cfg} != {want}");
+                    assert!(close(engine), "{at}: engine untagged {engine} != {want}");
+                }
+                Reading::FrameRate => {
+                    assert_eq!(app.cfg.animation_fps, want as u32, "{at}: frame rate");
+                }
+                Reading::MaxHeight => {
+                    assert_eq!(app.cfg.download.max_height, want as u32, "{at}: max height");
+                }
+            }
+        }
+    }
+
+    const NUMBER_FIELDS: [NumberField; 5] = [
+        NumberField {
+            section: Section::Playback,
+            label: "Speed",
+            shown: "1.00",
+            typed: "0.75",
+            old: 1.0,
+            new: 0.75,
+            read: Reading::Speed,
+        },
+        NumberField {
+            section: Section::Audio,
+            label: "Preamp",
+            shown: "0.0",
+            typed: "10",
+            old: 0.0,
+            new: 10.0,
+            read: Reading::Preamp,
+        },
+        NumberField {
+            section: Section::Audio,
+            label: "Untagged tracks",
+            shown: "0.0",
+            typed: "5",
+            old: 0.0,
+            new: 5.0,
+            read: Reading::Untagged,
+        },
+        NumberField {
+            section: Section::Appearance,
+            label: "Frame rate",
+            shown: "30",
+            typed: "45",
+            old: 30.0,
+            new: 45.0,
+            read: Reading::FrameRate,
+        },
+        NumberField {
+            section: Section::Downloads,
+            label: "Highest resolution",
+            shown: "1080",
+            typed: "720",
+            old: 1080.0,
+            new: 720.0,
+            read: Reading::MaxHeight,
+        },
+    ];
+
+    #[derive(Clone, Copy, Debug)]
+    enum Ending {
+        Enter,
+        Tab,
+        Click,
+        Escape,
+    }
+
+    fn test_cfg() -> crate::config::Config {
+        let mut cfg = crate::config::Config::default();
+        cfg.replaygain.mode = crate::config::ReplayGainMode::Track;
+        cfg
+    }
+
+    /// Opens `field`, clicks its value, selects it and types `text`, one event per frame.
+    /// Returns the app, ports and context.
+    fn start_typing(field: &NumberField) -> (App, crate::app::TestPorts, egui::Context) {
+        let (mut app, ports) = App::for_test(test_cfg(), None);
+        let ctx = ctx();
+        settings_at(&mut app, &ctx, field.section);
+        let found = settings_frame(&mut app, &ctx, SCREEN, Vec::new());
+        let at = on_row(&found, field.label, field.shown).center();
+        click(&mut app, &ctx, at);
+        settings_frame(
+            &mut app,
+            &ctx,
+            SCREEN,
+            vec![key(egui::Key::A, egui::Modifiers::COMMAND)],
+        );
+        (app, ports, ctx)
+    }
+
+    #[test]
+    fn typed_values_wait_for_the_end() {
+        for field in NUMBER_FIELDS {
+            for ending in [Ending::Enter, Ending::Tab, Ending::Click, Ending::Escape] {
+                let at = format!("{} / {ending:?}", field.label);
+                let (mut app, ports, ctx) = start_typing(&field);
+                for (i, c) in field.typed.chars().enumerate() {
+                    settings_frame(&mut app, &ctx, SCREEN, vec![Event::Text(c.to_string())]);
+                    field.check(
+                        &app,
+                        &ports,
+                        field.old,
+                        &format!("{at}: applied while typing char {}", i + 1),
+                    );
+                }
+                match ending {
+                    Ending::Enter => {
+                        settings_frame(
+                            &mut app,
+                            &ctx,
+                            SCREEN,
+                            vec![key(egui::Key::Enter, egui::Modifiers::NONE)],
+                        );
+                    }
+                    Ending::Tab => {
+                        settings_frame(
+                            &mut app,
+                            &ctx,
+                            SCREEN,
+                            vec![key(egui::Key::Tab, egui::Modifiers::NONE)],
+                        );
+                    }
+                    Ending::Click => {
+                        let modal = ctx
+                            .memory(|m| m.area_rect(Id::new("settings")))
+                            .expect("the modal");
+                        click(&mut app, &ctx, modal.left_top() + egui::vec2(2.0, 2.0));
+                        assert!(app.ui.modals.settings_open, "{at}: click closed Settings");
+                    }
+                    Ending::Escape => {
+                        settings_frame(
+                            &mut app,
+                            &ctx,
+                            SCREEN,
+                            vec![key(egui::Key::Escape, egui::Modifiers::NONE)],
+                        );
+                        assert!(!app.ui.modals.settings_open, "{at}: Escape did not close");
+                        // A closed frame, as between the closing and the next opening.
+                        settings_frame(&mut app, &ctx, SCREEN, Vec::new());
+                        settings_at(&mut app, &ctx, field.section);
+                        let found = settings_frame(&mut app, &ctx, SCREEN, Vec::new());
+                        on_row(&found, field.label, field.shown);
+                        field.check(&app, &ports, field.old, &format!("{at}: after reopening"));
+                        continue;
+                    }
+                }
+                settings_frame(&mut app, &ctx, SCREEN, Vec::new());
+                field.check(
+                    &app,
+                    &ports,
+                    field.new,
+                    &format!("{at}: after confirmation"),
+                );
+                settings_frame(&mut app, &ctx, SCREEN, Vec::new());
+                field.check(
+                    &app,
+                    &ports,
+                    field.new,
+                    &format!("{at}: after another frame"),
+                );
+            }
+        }
+
+        // Other cases for Preamp.
+        let preamp = NUMBER_FIELDS[1];
+
+        // "abc", then Enter: old value.
+        let (mut app, ports, ctx) = start_typing(&preamp);
+        for c in ["a", "b", "c"] {
+            settings_frame(&mut app, &ctx, SCREEN, vec![Event::Text(c.to_owned())]);
+            preamp.check(
+                &app,
+                &ports,
+                0.0,
+                "Preamp: applied while typing invalid text",
+            );
+        }
+        settings_frame(
+            &mut app,
+            &ctx,
+            SCREEN,
+            vec![key(egui::Key::Enter, egui::Modifiers::NONE)],
+        );
+        settings_frame(&mut app, &ctx, SCREEN, Vec::new());
+        preamp.check(&app, &ports, 0.0, "Preamp: invalid text changed the value");
+        let found = settings_frame(&mut app, &ctx, SCREEN, Vec::new());
+        on_row(&found, "Preamp", "0.0");
+
+        // Empty, then Enter: old value.
+        let (mut app, ports, ctx) = start_typing(&preamp);
+        settings_frame(
+            &mut app,
+            &ctx,
+            SCREEN,
+            vec![key(egui::Key::Backspace, egui::Modifiers::NONE)],
+        );
+        settings_frame(
+            &mut app,
+            &ctx,
+            SCREEN,
+            vec![key(egui::Key::Enter, egui::Modifiers::NONE)],
+        );
+        settings_frame(&mut app, &ctx, SCREEN, Vec::new());
+        preamp.check(&app, &ports, 0.0, "Preamp: empty text changed the value");
+        let found = settings_frame(&mut app, &ctx, SCREEN, Vec::new());
+        on_row(&found, "Preamp", "0.0");
+
+        // "99", then Enter: the end of the range.
+        let (mut app, ports, ctx) = start_typing(&preamp);
+        for c in ["9", "9"] {
+            settings_frame(&mut app, &ctx, SCREEN, vec![Event::Text(c.to_owned())]);
+            preamp.check(&app, &ports, 0.0, "Preamp: applied while typing 99");
+        }
+        settings_frame(
+            &mut app,
+            &ctx,
+            SCREEN,
+            vec![key(egui::Key::Enter, egui::Modifiers::NONE)],
+        );
+        settings_frame(&mut app, &ctx, SCREEN, Vec::new());
+        preamp.check(&app, &ports, 15.0, "Preamp: 99 is not clamped to 15");
+
+        // Up once in the field: one step at once.
+        let (mut app, ports, ctx) = start_typing(&preamp);
+        settings_frame(
+            &mut app,
+            &ctx,
+            SCREEN,
+            vec![key(egui::Key::ArrowUp, egui::Modifiers::NONE)],
+        );
+        preamp.check(&app, &ports, 0.5, "Preamp: Up once did not step at once");
+
+        // Wheel over the rail: does nothing, as today.
+        let (mut app, ports) = App::for_test(test_cfg(), None);
+        let wheel_ctx = self::ctx();
+        settings_at(&mut app, &wheel_ctx, Section::Audio);
+        let found = settings_frame(&mut app, &wheel_ctx, SCREEN, Vec::new());
+        let value = on_row(&found, "Preamp", "0.0");
+        let spacing = wheel_ctx.global_style().spacing.clone();
+        let rail_right = value.left() - spacing.button_padding.x - spacing.item_spacing.x;
+        let on_rail = Pos2::new(rail_right - spacing.slider_width * 0.5, value.center().y);
+        settings_frame(
+            &mut app,
+            &wheel_ctx,
+            SCREEN,
+            vec![Event::PointerMoved(on_rail)],
+        );
+        settings_frame(
+            &mut app,
+            &wheel_ctx,
+            SCREEN,
+            vec![Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(0.0, -5.0),
+                phase: egui::TouchPhase::Move,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        settings_frame(&mut app, &wheel_ctx, SCREEN, Vec::new());
+        preamp.check(&app, &ports, 0.0, "Preamp: wheel over the rail changed it");
+    }
+
+    /// The texts painted after scrolling the open Settings body to its end.
+    fn settings_scrolled(app: &mut App, ctx: &egui::Context) -> Vec<(String, Rect)> {
+        let over = Pos2::new(SCREEN.x / 2.0, SCREEN.y / 2.0);
+        settings_frame(app, ctx, SCREEN, vec![Event::PointerMoved(over)]);
+        let mut found = settings_frame(
+            app,
+            ctx,
+            SCREEN,
+            vec![Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(0.0, -5000.0),
+                phase: egui::TouchPhase::Move,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        for _ in 0..40 {
+            found = settings_frame(app, ctx, SCREEN, Vec::new());
+        }
+        found
+    }
+
+    #[test]
+    fn reopened_settings_check_the_font_again() {
+        let dir = crate::config::test_dir("settings-font-reopen");
+        let path = dir.join("a.ttf");
+        let hack = egui::FontDefinitions::default().font_data["Hack"]
+            .font
+            .to_vec();
+        std::fs::write(&path, b"not a font").unwrap();
+        let cfg = crate::config::Config {
+            font_path: Some(path.clone()),
+            ..Default::default()
+        };
+        let (mut app, _ports) = App::for_test(cfg, None);
+        let ctx = ctx();
+        let rejected =
+            |found: &[(String, Rect)]| found.iter().any(|(t, _)| t.starts_with("Rejected:"));
+        let close = |app: &mut App| {
+            settings_frame(
+                app,
+                &ctx,
+                SCREEN,
+                vec![key(egui::Key::Escape, egui::Modifiers::NONE)],
+            );
+            assert!(!app.ui.modals.settings_open);
+        };
+
+        appearance_settings(&mut app, &ctx, SCREEN);
+        let found = settings_scrolled(&mut app, &ctx);
+        assert!(rejected(&found), "broken font warning: {found:?}");
+        close(&mut app);
+
+        std::fs::write(&path, &hack).unwrap();
+        appearance_settings(&mut app, &ctx, SCREEN);
+        let found = settings_scrolled(&mut app, &ctx);
+        assert!(!rejected(&found), "old warning after valid font: {found:?}");
+        close(&mut app);
+
+        std::fs::write(&path, b"not a font").unwrap();
+        appearance_settings(&mut app, &ctx, SCREEN);
+        let found = settings_scrolled(&mut app, &ctx);
+        assert!(rejected(&found), "no warning after broken font: {found:?}");
     }
 
     #[test]
@@ -1214,6 +1602,7 @@ mod tests {
         let ctx = ctx();
         appearance_settings(&mut app, &ctx, SCREEN);
         app.ui.scale_drag = Some(1.5);
+        app.ui.speed_drag = Some(1.5);
         settings_frame(
             &mut app,
             &ctx,
@@ -1221,7 +1610,10 @@ mod tests {
             vec![key(egui::Key::Escape, egui::Modifiers::NONE)],
         );
         assert!(!app.ui.modals.settings_open);
-        assert_eq!((app.ui.scale_drag, app.cfg.ui_scale), (None, 1.0));
+        assert_eq!(
+            (app.ui.scale_drag, app.ui.speed_drag, app.cfg.ui_scale),
+            (None, None, 1.0)
+        );
     }
 
     #[test]
