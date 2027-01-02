@@ -6,3 +6,11 @@ why: A damaged file elsewhere keeps its grey, and a dead drive outside the libra
 evidence: inferred: a full scan covers all library folders, a watcher scan only the changed ones
 result: open
 
+## 2027-01-02T20:22:27Z — Bronnikov Aleksandr
+
+phase: 0.9.3 slice 2 design
+decision: Item 4: text_dim is raised to 3:1 (MARK_CONTRAST) on bg, bg_dark, panel and bg_darker, not to 4.5:1
+why: At 4.5:1 only 2 of 24 built-in themes and not the Winamp palette keep their dim colour, and in catppuccin-latte and rose-pine dim text becomes almost as strong as normal text; 3:1 is what dim row text already uses
+evidence: measured: 24 built-in themes; at 3:1 seven dark themes, lupine and Winamp stay, white goes from 1.00 to 3.46
+result: open
+
