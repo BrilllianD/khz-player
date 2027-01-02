@@ -1148,6 +1148,259 @@ mod tests {
         assert_eq!((info.sample_rate, info.channels), (None, None));
     }
 
+    const LINE_SIZE: egui::Vec2 = egui::vec2(crate::ui::MAIN_W, crate::ui::MAIN_H);
+
+    /// One frame of the window; every text it painted.
+    fn paint(
+        app: &mut App,
+        ctx: &egui::Context,
+        events: Vec<egui::Event>,
+    ) -> Vec<(String, egui::Rect)> {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, LINE_SIZE)),
+            events,
+            ..Default::default()
+        };
+        let out = ctx.run_ui(input, |ui| crate::ui::show(app, ui));
+        let found = crate::ui::painted_texts(&out);
+        out.drop_without_applying_deltas();
+        found
+    }
+
+    /// The painted info line: bitrate, rate and channels.
+    fn info_line(app: &mut App, ctx: &egui::Context) -> [String; 3] {
+        let found = paint(app, ctx, Vec::new());
+        let (kbps, at) = found
+            .iter()
+            .find(|(t, _)| t.ends_with(" kbps"))
+            .expect("the bitrate");
+        // The title strip says "kHz" too: only the texts level with the bitrate.
+        let level = |r: &egui::Rect| (r.center().y - at.center().y).abs() < 4.0;
+        let on_line = |want: &dyn Fn(&str) -> bool| {
+            let mut hits = found.iter().filter(|(t, r)| level(r) && want(t));
+            let hit = hits.next().expect("a text of the line").0.clone();
+            assert!(hits.next().is_none(), "{found:?}");
+            hit
+        };
+        [
+            kbps.trim().to_owned(),
+            on_line(&|t| t.ends_with(" kHz")),
+            on_line(&|t| matches!(t, "mono" | "stereo" | "--")),
+        ]
+    }
+
+    /// Clicks the middle of the seek bar; the positions asked for.
+    fn click_mid_bar(
+        app: &mut App,
+        ports: &crate::app::TestPorts,
+        ctx: &egui::Context,
+    ) -> Vec<f64> {
+        let found = paint(app, ctx, Vec::new());
+        let vol = found.iter().find(|(t, _)| t == "VOL").expect("VOL").1;
+        let pos = egui::pos2(LINE_SIZE.x / 2.0, vol.center().y + 30.0);
+        let button = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        ports.commands.try_iter().for_each(drop);
+        paint(app, ctx, vec![egui::Event::PointerMoved(pos)]);
+        paint(app, ctx, vec![button(true)]);
+        paint(app, ctx, vec![button(false)]);
+        paint(app, ctx, vec![egui::Event::PointerGone]);
+        ports
+            .commands
+            .try_iter()
+            .filter_map(|c| match c {
+                Command::Seek(to) => Some(to.as_secs_f64()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The line and the middle of the bar for generated files whose values ffmpeg was told.
+    #[test]
+    fn key_check_info_line_and_bar() {
+        use crate::audio::decoder::{Decoder, fixtures::ffmpeg_fixture};
+        use crate::library::tags;
+
+        // (extension, encoder, rate, channels, shown rate, shown channels, shows a bitrate)
+        type Row = (
+            &'static str,
+            &'static str,
+            u32,
+            u8,
+            &'static str,
+            &'static str,
+            bool,
+        );
+        const TABLE: &[Row] = &[
+            ("wav", "pcm_s16le", 44100, 2, "44", "stereo", true),
+            ("wav", "pcm_s16le", 48000, 1, "48", "mono", true),
+            ("aiff", "pcm_s16be", 44100, 2, "44", "stereo", true),
+            ("aiff", "pcm_s16be", 48000, 1, "48", "mono", true),
+            ("mp3", "libmp3lame", 44100, 2, "44", "stereo", true),
+            ("mp3", "libmp3lame", 48000, 1, "48", "mono", true),
+            ("flac", "flac", 44100, 2, "44", "stereo", true),
+            ("flac", "flac", 48000, 1, "48", "mono", true),
+            ("ogg", "libvorbis", 44100, 2, "44", "stereo", true),
+            ("ogg", "libvorbis", 48000, 1, "48", "mono", true),
+            // Opus has one rate.
+            ("opus", "libopus", 48000, 2, "48", "stereo", true),
+            ("opus", "libopus", 48000, 1, "48", "mono", true),
+            // Neither the decoder nor the tag reader names a bitrate for Matroska.
+            ("webm", "libopus", 48000, 2, "48", "stereo", false),
+            ("webm", "libopus", 48000, 1, "48", "mono", false),
+            ("m4a", "aac", 44100, 2, "44", "stereo", true),
+            ("m4a", "aac", 48000, 1, "48", "mono", true),
+            ("aac", "aac", 44100, 2, "44", "stereo", true),
+            ("aac", "aac", 48000, 1, "48", "mono", true),
+            ("m4a", "alac", 44100, 2, "44", "stereo", true),
+            ("m4a", "alac", 48000, 1, "48", "mono", true),
+            ("mka", "flac", 44100, 2, "44", "stereo", false),
+            ("mka", "flac", 48000, 1, "48", "mono", false),
+            ("flac", "flac", 8000, 2, "8", "stereo", true),
+            ("flac", "flac", 22050, 2, "22", "stereo", true),
+            ("flac", "flac", 96000, 2, "96", "stereo", true),
+            ("flac", "flac", 192000, 2, "192", "stereo", true),
+            ("flac", "flac", 48000, 6, "48", "stereo", true),
+        ];
+
+        let mut cfg = crate::config::Config::default();
+        cfg.video.enabled = true;
+        let (mut app, ports) = App::for_test(cfg, None);
+        let ctx = egui::Context::default();
+        app.theme.apply(&ctx);
+
+        for &(ext, codec, rate, channels, khz, layout, has_kbps) in TABLE {
+            let what = format!("{codec}.{ext}, {rate} Hz, {channels} ch");
+            let source = format!("anoisesrc=r={rate}:d=6:a=0.3");
+            let (r, c) = (rate.to_string(), channels.to_string());
+            let args = [
+                "-f", "lavfi", "-i", &source, "-ac", &c, "-ar", &r, "-c:a", codec,
+            ];
+            let name = format!("line-{codec}-{rate}-{channels}.{ext}");
+            let Some(path) = ffmpeg_fixture(&args, &name) else {
+                return;
+            };
+            let info = Decoder::open(&path).expect(&what).info;
+            app.playlists[0].add([tags::read(&path)]);
+            let last = app.playlists[0].tracks.len() - 1;
+            app.playlists[0].set_current(last);
+            app.on_track_started(info, false);
+            app.state = PlayerState::Playing;
+
+            let [kbps, shown_khz, shown_layout] = info_line(&mut app, &ctx);
+            assert_eq!(
+                (shown_khz, shown_layout.as_str()),
+                (format!("{khz} kHz"), layout),
+                "{what}"
+            );
+            if has_kbps {
+                let real = std::fs::metadata(&path).unwrap().len() as f64 * 8.0 / 6.0 / 1000.0;
+                let shown: f64 = kbps.trim_end_matches(" kbps").parse().expect(&what);
+                assert!(
+                    (shown - real).abs() <= real * 0.1,
+                    "{what}: {shown} kbps, the file has {real:.0}"
+                );
+            } else {
+                assert_eq!(kbps, "--- kbps", "{what}");
+            }
+
+            let asked = click_mid_bar(&mut app, &ports, &ctx);
+            assert!(
+                matches!(asked[..], [to] if (to - 3.0).abs() <= 0.05),
+                "{what}: asked for {asked:?}"
+            );
+        }
+
+        let video = |name: &str, vcodec: &str, acodec: &str| {
+            let args = [
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=black:size=64x64:rate=10:d=1",
+                "-f",
+                "lavfi",
+                "-i",
+                "anoisesrc=r=44100:d=1:a=0.3",
+                "-ac",
+                "2",
+                "-c:v",
+                vcodec,
+                "-c:a",
+                acodec,
+            ];
+            ffmpeg_fixture(&args, name)
+        };
+        let (Some(mp4), Some(webm), Some(flac)) = (
+            video("line-video.mp4", "libx264", "aac"),
+            video("line-video.webm", "libvpx", "libopus"),
+            ffmpeg_fixture(
+                &[
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "anoisesrc=r=44100:d=1:a=0.3",
+                    "-ac",
+                    "2",
+                ],
+                "line-between.flac",
+            ),
+        ) else {
+            return;
+        };
+        let first = app.playlists[0].tracks.len();
+        for path in [&mp4, &webm, &flac] {
+            app.playlists[0].add([tags::read(path)]);
+        }
+        app.video_probe.insert(mp4.clone(), true);
+        app.video_probe.insert(webm.clone(), true);
+        app.video_probe.insert(flac.clone(), false);
+        let start_video = |app: &mut App, row: usize, path: &Path| {
+            app.play_index(0, row);
+            ports.video.emit(VideoEvent::Started(path.to_path_buf()));
+            app.handle_video_events();
+            assert_eq!(app.now.as_ref().map(|n| n.path.as_path()), Some(path));
+        };
+
+        start_video(&mut app, first, &mp4);
+        let [kbps, khz, layout] = info_line(&mut app, &ctx);
+        assert_ne!(kbps, "--- kbps", "mp4 video");
+        assert_eq!([khz.as_str(), &layout], ["44 kHz", "stereo"], "mp4 video");
+
+        let unknown = ["--- kbps", "-- kHz", "--"];
+        // The line hides a 0, so the track info is read as well: unknown is `None` there.
+        let no_values = |app: &App, what: &str| {
+            let now = app.now.as_ref().expect(what);
+            assert_eq!((now.sample_rate, now.channels), (None, None), "{what}");
+        };
+
+        start_video(&mut app, first + 1, &webm);
+        assert_eq!(info_line(&mut app, &ctx), unknown, "WebM video");
+        no_values(&app, "WebM video");
+
+        ports.commands.try_iter().for_each(drop);
+        app.play_index(0, first + 2);
+        let token = ports
+            .commands
+            .try_iter()
+            .find_map(|c| match c {
+                Command::Load { token, .. } => Some(token),
+                _ => None,
+            })
+            .expect("the FLAC is loaded");
+        let info = Decoder::open(&flac).expect("flac").info;
+        app.feed_engine([Event::Loaded { info, token }]);
+        let [_, khz, layout] = info_line(&mut app, &ctx);
+        assert_eq!([khz.as_str(), &layout], ["44 kHz", "stereo"], "FLAC");
+
+        start_video(&mut app, first + 1, &webm);
+        assert_eq!(info_line(&mut app, &ctx), unknown, "WebM after the FLAC");
+        no_values(&app, "WebM after the FLAC");
+    }
+
     fn load(app: &mut App, name: &str) {
         app.t_load(probe_path(name), true, ReplayGain::default());
     }
