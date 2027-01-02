@@ -6,3 +6,7 @@ User, 2027-01-01: of the minor tasks, 0.9.2 takes only items in code it changes 
 
 Items 2 and 3 done in 884911f, item 4 in afe792c (slice 4 of 0.9.2). Items 1 and 8 are planned for slice 16.
 
+## 2027-01-02T14:35:10Z — claude
+
+Items 1 and 8 are in work: slice 16 of 0.9.2.
+
