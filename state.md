@@ -1,5 +1,5 @@
 ## In progress
-Nothing. 0.9.2 (epic 319) is released: 2027-01-02, tag v0.9.2 on aeb1425, GitHub release, Arch package in ~/pkgs/. All 17 slices reviewed; no slice without a second review. Plan: /home/bronnikov/.claude/plans/khz-0.9.2-plan.md. Run directory: /home/bronnikov/.local/state/khz-runs/0.9.2/ (slice plans, rulings, manual/report.md). The audit epic 325 stays open for the rest of 347-361.
+Nothing. On main after the release, in Unreleased: the video window closes after Stop and after the last video (369 item 6). 0.9.2 (epic 319) is released: 2027-01-02, tag v0.9.2 on aeb1425, GitHub release, Arch package in ~/pkgs/. All 17 slices reviewed; no slice without a second review. Plan: /home/bronnikov/.claude/plans/khz-0.9.2-plan.md. Run directory: /home/bronnikov/.local/state/khz-runs/0.9.2/ (slice plans, rulings, manual/report.md). The audit epic 325 stays open for the rest of 347-361.
 
 Released before: 0.9.1 (epic 318), 2026-12-31, tag v0.9.1 on 0b6faf6.
 
@@ -8,7 +8,7 @@ Released before: 0.9.1 (epic 318), 2026-12-31, tag v0.9.1 on 0b6faf6.
 2. Design session of 218 with the user, from /mem/projects/khz-player/notes/ab-loop-spike.md, together with 341. Then 0.10.0 (DJ panel), 0.11.0 (246).
 3. Smaller work without a release yet: 362 to 369, and the open items of 347 to 361.
 
-Waiting for the user: 230 (magnifier), 239 (video sound), 189 (stalled downloads), 304 (old tags), 369 item 6 (black video window after Stop).
+Waiting for the user: 230 (magnifier), 239 (video sound), 189 (stalled downloads), 304 (old tags).
 Implementers ran on Claude Sonnet: the DeepSeek quota is used up until 2027-01-05 16:00 UTC.
 
 Box tool for headless checks: ~/.claude/plans/khz-0.7.3/uibox/box.sh. The stand /tmp/khz-ui/hc is lost at a reboot.
@@ -39,7 +39,7 @@ Limits and defaults of the five releases, for the user:
 - 0.9.1 codex findings not taken: slice 5 run 1 S1, S3, run 2 S1 to S9; slice 2 F2 and S3, slice 3 S1, slice 4 S1 (see the findings files). Of the review of the manual-test fixes: S4 (the number of failed files is not shown).
 - 0.9.1 slice 5: the lead of a seek is 0.4 s for Opus and 2.5 s for MP3 below 32 kHz, set by the agent, not the user.
 - 0.9.1 manual test (P = ~/.claude/plans/khz-0.9.1, P/manual/report.md), not checked: the Omarchy panel, Mail.ru and Bilibili live in the player, the GNOME proxy, Hyprland (sway was used), portal dialogs, drag from a file manager, tray, notifications, scale 2 for seeking and downloads. It ran on 4de18d9; the later fixes have tests and real downloads, no second manual test.
-- 0.9.2 slices 1 to 17: findings not taken stand in the rulings at the end of the slice plans and in slice-*-rulings.md in the run directory. Asked on 2027-01-02, no answer yet: may `src/ytdlp_plugin.py` in the project CLAUDE.md become `src/ytdlp/`? Manual test of 308a9cb: real downloads from YouTube, Mail.ru and Bilibili worked; not checked: the Omarchy plugin live, real sound cards and Bluetooth, a real logout, Hyprland, Measure loudness, cover window, spectrum modes, scale 0.75, hung mounts, live streams, playlist URLs.
+- 0.9.2 slices 1 to 17: findings not taken stand in the rulings at the end of the slice plans and in slice-*-rulings.md in the run directory. Manual test of 308a9cb: real downloads from YouTube, Mail.ru and Bilibili worked; not checked: the Omarchy plugin live, real sound cards and Bluetooth, a real logout, Hyprland, Measure loudness, cover window, spectrum modes, scale 0.75, hung mounts, live streams, playlist URLs.
 - 0.9.2 defaults told to the user on 2027-01-01, no answer yet: slice 2 (start at 0:00 after a failed start; shuffle on or a pick after a finished round starts a new one), slice 3 (`link/../x`; hand-written `..` roots show tracks twice), slice 4 (Retry downloads again; `kept-*` folders stay; `$HOME` in the download folder is not expanded), slice 5 (told 2027-01-02: a click on a message presses nothing under it; "Details" opens Downloads above the open dialog), slices 6 to 16 (the rulings at the end of each plan; slice 7: Speed and Interface scale apply on release, a number still being typed is lost when the program is closed).
 
 ## Blocked / open questions
