@@ -14,3 +14,7 @@ Item 1 (damaged packets) is in work: slice 9 of 0.9.2, Task 4.
 
 Item 1 (damaged packets) is done: slice 9 of 0.9.2, 40103ef, 71b3a93, 5feb02d. A limit stays in Ogg: yman 365.
 
+## 2027-01-02T14:35:05Z — claude
+
+0.9.2 slice 15: item 4 is done (cc58646, both orders and real playback). Item 5 is left out: mpv's ontop toggle works only on X11, so it is no fallback under Hyprland; its Done when needs another way.
+
