@@ -51,11 +51,12 @@ impl App {
                         .as_ref()
                         .and_then(|p| p.file_name())
                         .map(|n| n.to_string_lossy().into_owned());
-                    match name {
-                        Some(n) => self.toast(format!("{n}: {msg}")),
-                        // A held arrow key repeats it.
-                        None => self.say_once(&msg, Severity::Failure),
-                    }
+                    // A held arrow key, or repeat one on a broken file, repeats it.
+                    let msg = match name {
+                        Some(n) => format!("{n}: {msg}"),
+                        None => msg,
+                    };
+                    self.say_once(&msg, Severity::Failure);
                 }
             }
         }
@@ -1970,6 +1971,18 @@ mod routing_tests {
                 .0
                 .is_empty()
         );
+    }
+
+    /// Repeat one on a file that breaks at its first packet reports it again and again.
+    #[test]
+    fn a_repeated_message_about_a_file_is_shown_anew() {
+        let (mut app, _ports) = App::for_test(Config::default(), None);
+        app.feed_engine((0..4).map(|_| Event::Error {
+            path: Some("/nonexistent/khz/a.wav".into()),
+            msg: "no way".into(),
+        }));
+        let said: Vec<_> = app.ui.toasts.iter().map(|t| (t.0.as_str(), t.2)).collect();
+        assert_eq!(said, [("a.wav: no way", Severity::Failure)]);
     }
 
     #[test]
