@@ -62,6 +62,14 @@ function objectAround(source, type, marker) {
   return block
 }
 
+// The first one-line binding of `name` in `source`, also behind `readonly
+// property <type>`, as a function of a scope that holds the names it reads.
+function bindingOf(source, name) {
+  const found = new RegExp(`^\\s*(?:readonly property \\w+ )?${name}:[ \\t]*(.+)$`, "m").exec(source)
+  assert.ok(found, `the QML has no binding ${name}`)
+  return new Function("scope", `with (scope) { return (${found[1]}) }`)
+}
+
 // Panel.qml's key handler, run on a press of `event`: what reached apply and
 // whether the event was accepted.
 function keyPress(event) {
@@ -80,4 +88,4 @@ function panelApply() {
   return (root, a) => apply(root, Model, a)
 }
 
-module.exports = { readQml, objectBlock, blockAfter, objectAround, panelApply, keyPress }
+module.exports = { readQml, objectBlock, blockAfter, objectAround, bindingOf, panelApply, keyPress }

@@ -165,7 +165,7 @@ function formatTime(seconds) {
 // markup is never interpreted or escaped here.
 function barLabel(title, maxChars) {
   if (title === null || title === undefined) return ""
-  var points = Array.from(String(title))
+  var points = Array.from(String(title).trim())
   var limit = Number(maxChars)
   if (!isFinite(limit) || limit <= 0 || points.length <= limit) return points.join("")
   return points.slice(0, limit - 1).join("") + "…"

@@ -15,8 +15,12 @@ BarWidget {
   readonly property var player: Model.pickPlayer(Mpris.players)
 
   visible: player !== null
-  implicitWidth: visible ? row.implicitWidth : 0
-  implicitHeight: barSize
+  implicitWidth: !visible ? 0 : vertical ? barSize : buttons.implicitWidth
+  implicitHeight: !vertical ? barSize : visible ? buttons.implicitHeight : 0
+
+  // Never empty: WidgetButton hides itself without text, and the panel opens
+  // from that button.
+  readonly property string title: Model.barLabel(player ? player.trackTitle : "", 40) || strings.t("bar.noTitle")
 
   // ---- Panel. Shape contract for shell.summon/hide/toggle routing:
   //      Bar.findPanelWidget requires open/close/opened on the bar-widget root.
@@ -76,8 +80,11 @@ BarWidget {
     function toggle(): void { root.togglePanel() }
   }
 
-  Row {
-    id: row
+  // A row on a horizontal bar, a column on a vertical one, where a note stands
+  // for the title.
+  Grid {
+    id: buttons
+    columns: root.vertical ? 1 : 2
 
     WidgetButton {
       id: playButton
@@ -92,8 +99,8 @@ BarWidget {
     WidgetButton {
       id: titleButton
       bar: root.bar
-      text: root.player ? Model.barLabel(root.player.trackTitle, 40) : ""
-      tooltipText: root.player && root.player.trackArtist ? root.player.trackArtist : ""
+      text: root.vertical ? "\u{F075A}" : root.title
+      tooltipText: root.vertical ? root.title : root.player && root.player.trackArtist ? root.player.trackArtist : ""
       onPressed: function() { root.togglePanel() }
     }
   }

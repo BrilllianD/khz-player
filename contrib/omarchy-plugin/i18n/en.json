@@ -6,5 +6,6 @@
   "tooltip.repeatOne": "Repeat: one",
   "panel.notRunning": "khz-player is not running",
   "panel.volume": "Volume",
-  "panel.speed": "%1x"
+  "panel.speed": "%1x",
+  "bar.noTitle": "khz-player"
 }

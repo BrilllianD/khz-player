@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- On a vertical bar the Omarchy widget is one bar wide: a note button below play/pause stands for
+  the title, which is its tooltip.
+- The Omarchy panel can be opened by mouse when there is no track title: the bar then shows
+  "khz-player".
 - In the Omarchy panel a held play, pause, previous, next, stop or speed key acts once, as in
   the window.
 - The end of a video no longer shows "Paused" for a moment.

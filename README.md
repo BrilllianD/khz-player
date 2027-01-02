@@ -490,7 +490,9 @@ busctl --user set-property org.mpris.MediaPlayer2.khz-player /org/mpris/MediaPla
 
 An Omarchy shell plugin shows play/pause and the current title in the bar and opens a
 control panel from a hotkey. It only ever talks to the `khz-player` MPRIS player: with
-khz-player not running the widget takes no space and leaves other players alone.
+khz-player not running the widget takes no space and leaves other players alone. With no title
+the widget shows `khz-player`. On a bar at the left or right edge a note stands for the title:
+its tooltip names the track, and a click on it opens the panel.
 
 Install it with the command for how you got khz-player:
 
