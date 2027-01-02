@@ -273,7 +273,7 @@ mod tests {
 
     struct Panel {
         app: App,
-        _ports: Box<dyn std::any::Any>,
+        ports: crate::app::TestPorts,
         ctx: egui::Context,
         width: f32,
         time: f64,
@@ -337,7 +337,7 @@ mod tests {
             app.theme.apply(&ctx);
             let mut panel = Panel {
                 app,
-                _ports: Box::new(ports),
+                ports,
                 ctx,
                 width,
                 time: 0.0,
@@ -430,6 +430,23 @@ mod tests {
                 i => self.app.cfg.eq.bands[i - 1],
             }
         }
+
+        /// The curve the audio engine has, checked against the config.
+        fn assert_curve(&self, at: &str) {
+            let params = self.ports.shared.eq_params();
+            assert_eq!(params.enabled, self.app.cfg.eq.enabled, "{at}: enabled");
+            for (column, label) in columns() {
+                let want = self.value(column);
+                let engine = match column {
+                    0 => params.preamp_db,
+                    i => params.bands_db[i - 1],
+                };
+                assert!(
+                    (engine - want).abs() <= 1e-5,
+                    "{at} {label}: engine {engine}, config {want}"
+                );
+            }
+        }
     }
 
     fn columns() -> impl Iterator<Item = (usize, &'static str)> {
@@ -489,6 +506,179 @@ mod tests {
                 let got = panel.value(column);
                 assert_eq!(got, 0.0, "{width} {label}: double click");
             }
+        }
+    }
+
+    #[test]
+    fn a_dragged_slider_acts_before_the_release() {
+        let button = |pos, pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let key = |key| Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+
+        // Each column: two moves in one drag, each in force before the next, and kept after release.
+        for (column, label) in columns() {
+            let at = format!("{label} drag");
+            let mut panel = Panel::new(560.0);
+            let painted = panel.frame(Vec::new());
+            let x = painted.rails[column].center().x;
+            let zero = painted.text("0").center().y;
+            let top = painted.text("+12").center().y;
+            let start = pos2(x, zero);
+            panel.frame(vec![Event::PointerMoved(start)]);
+            panel.frame(vec![button(start, true)]);
+            let mut last = panel.value(column);
+            for (i, frac) in [0.3, 0.7].into_iter().enumerate() {
+                let y = zero + (top - zero) * frac;
+                panel.frame(vec![Event::PointerMoved(pos2(x, y))]);
+                let got = panel.value(column);
+                assert!(
+                    got > last,
+                    "{at} move {}: {got} did not rise from {last}",
+                    i + 1
+                );
+                let engine = panel.ports.shared.eq_params();
+                let param = match column {
+                    0 => engine.preamp_db,
+                    i => engine.bands_db[i - 1],
+                };
+                assert!(
+                    (param - got).abs() <= 1e-5,
+                    "{at} move {}: engine {param} != {got}",
+                    i + 1
+                );
+                panel.assert_curve(&format!("{at} move {}", i + 1));
+                last = got;
+            }
+            let end = pos2(x, zero + (top - zero) * 0.7);
+            panel.frame(vec![button(end, false)]);
+            assert_eq!(panel.value(column), last, "{at}: release changed the value");
+            panel.assert_curve(&format!("{at} release"));
+            panel.frame(Vec::new());
+            assert_eq!(
+                panel.value(column),
+                last,
+                "{at}: the next frame changed the value"
+            );
+            panel.assert_curve(&format!("{at} next frame"));
+        }
+
+        // Dragged past the top and past the bottom: the ends of the range.
+        {
+            let mut panel = Panel::new(560.0);
+            let painted = panel.frame(Vec::new());
+            let (column, label) = (1, BAND_LABELS[0]);
+            let x = painted.rails[column].center().x;
+            let zero = painted.text("0").center().y;
+            let top = painted.text("+12").center().y;
+            let bottom = painted.text("-12").center().y;
+            let start = pos2(x, zero);
+            panel.frame(vec![Event::PointerMoved(start)]);
+            panel.frame(vec![button(start, true)]);
+            let past_top = pos2(x, top - 25.0);
+            panel.frame(vec![Event::PointerMoved(past_top)]);
+            let high = panel.value(column);
+            assert!((high - MAX_DB).abs() <= 1e-4, "{label} past top: {high}");
+            panel.assert_curve("past top");
+            let past_bottom = pos2(x, bottom + 25.0);
+            panel.frame(vec![Event::PointerMoved(past_bottom)]);
+            let low = panel.value(column);
+            assert!((low + MAX_DB).abs() <= 1e-4, "{label} past bottom: {low}");
+            panel.assert_curve("past bottom");
+            panel.frame(vec![button(past_bottom, false)]);
+            assert!(
+                (panel.value(column) + MAX_DB).abs() <= 1e-4,
+                "{label} release past bottom: {}",
+                panel.value(column)
+            );
+            panel.assert_curve("past bottom release");
+        }
+
+        // Arrow key on a Tab-focused slider: one step at once.
+        {
+            let mut panel = Panel::new(560.0);
+            let painted = panel.frame(Vec::new());
+            let x = painted.rails[0].center().x;
+            let zero = painted.text("0").center().y;
+            let target = pos2(x, zero);
+            let mut focused = false;
+            for _ in 0..40 {
+                panel.frame(vec![key(egui::Key::Tab)]);
+                panel.frame(Vec::new());
+                let Some(id) = panel.ctx.memory(|m| m.focused()) else {
+                    continue;
+                };
+                if panel
+                    .ctx
+                    .read_response(id)
+                    .is_some_and(|r| r.rect.contains(target))
+                {
+                    focused = true;
+                    break;
+                }
+            }
+            assert!(focused, "Tab never reached the PRE slider");
+            let old = panel.value(0);
+            panel.frame(vec![key(egui::Key::ArrowDown)]);
+            let down = panel.value(0);
+            assert!(down < old, "ArrowDown: {old} -> {down}");
+            panel.assert_curve("arrow down");
+            panel.frame(vec![key(egui::Key::ArrowUp)]);
+            let up = panel.value(0);
+            assert!(up > down, "ArrowUp: {down} -> {up}");
+            panel.assert_curve("arrow up");
+        }
+
+        // Double click: the slider returns to 0 dB.
+        {
+            let mut panel = Panel::new(560.0);
+            let painted = panel.frame(Vec::new());
+            let x = painted.rails[0].center().x;
+            let top = painted.text("+12").center().y;
+            let at = pos2(x, top);
+            panel.click(at);
+            let high = panel.value(0);
+            assert!(high > 6.0, "a click near the top: {high}");
+            panel.press_and_release(at);
+            assert_eq!(panel.value(0), 0.0, "double click");
+            panel.assert_curve("double click");
+        }
+
+        // Equalizer off: the curve is still sent, with `enabled` false.
+        {
+            let mut panel = Panel::new(560.0);
+            panel.app.update_cfg(|c| c.eq.enabled = false);
+            let painted = panel.frame(Vec::new());
+            let (column, label) = (1, BAND_LABELS[0]);
+            let x = painted.rails[column].center().x;
+            let zero = painted.text("0").center().y;
+            let top = painted.text("+12").center().y;
+            let start = pos2(x, zero);
+            panel.frame(vec![Event::PointerMoved(start)]);
+            panel.frame(vec![button(start, true)]);
+            let moved = pos2(x, zero + (top - zero) * 0.5);
+            panel.frame(vec![Event::PointerMoved(moved)]);
+            let value = panel.value(column);
+            assert!(value > 0.0, "{label} while off: {value}");
+            let params = panel.ports.shared.eq_params();
+            assert!(!params.enabled, "equalizer off was sent as enabled");
+            assert!(
+                (params.bands_db[column - 1] - value).abs() <= 1e-5,
+                "equalizer off: engine {:?}, config {value}",
+                params.bands_db
+            );
+            panel.assert_curve("equalizer off");
+            panel.frame(vec![button(moved, false)]);
+            panel.assert_curve("equalizer off release");
         }
     }
 

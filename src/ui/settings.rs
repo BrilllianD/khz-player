@@ -1127,6 +1127,116 @@ mod tests {
         cfg
     }
 
+    #[derive(Clone, Copy, Debug)]
+    enum DragSlider {
+        Preamp,
+        Untagged,
+        FrameRate,
+        PlaylistText,
+        Speed,
+        InterfaceScale,
+    }
+
+    const DRAG_SLIDERS: [DragSlider; 6] = [
+        DragSlider::Preamp,
+        DragSlider::Untagged,
+        DragSlider::FrameRate,
+        DragSlider::PlaylistText,
+        DragSlider::Speed,
+        DragSlider::InterfaceScale,
+    ];
+
+    impl DragSlider {
+        fn section(self) -> Section {
+            match self {
+                DragSlider::Preamp | DragSlider::Untagged => Section::Audio,
+                DragSlider::FrameRate | DragSlider::PlaylistText | DragSlider::InterfaceScale => {
+                    Section::Appearance
+                }
+                DragSlider::Speed => Section::Playback,
+            }
+        }
+
+        fn label(self) -> &'static str {
+            match self {
+                DragSlider::Preamp => "Preamp",
+                DragSlider::Untagged => "Untagged tracks",
+                DragSlider::FrameRate => "Frame rate",
+                DragSlider::PlaylistText => "Playlist text",
+                DragSlider::Speed => "Speed",
+                DragSlider::InterfaceScale => "Interface scale",
+            }
+        }
+
+        fn shown(self) -> &'static str {
+            match self {
+                DragSlider::Preamp | DragSlider::Untagged => "0.0",
+                DragSlider::FrameRate => "30",
+                DragSlider::PlaylistText => "12",
+                DragSlider::Speed | DragSlider::InterfaceScale => "1.00",
+            }
+        }
+
+        fn old(self) -> f32 {
+            match self {
+                DragSlider::Preamp | DragSlider::Untagged => 0.0,
+                DragSlider::FrameRate => 30.0,
+                DragSlider::PlaylistText => 12.0,
+                DragSlider::Speed | DragSlider::InterfaceScale => 1.0,
+            }
+        }
+
+        fn step(self) -> f32 {
+            match self {
+                DragSlider::Preamp | DragSlider::Untagged => 0.5,
+                DragSlider::FrameRate | DragSlider::PlaylistText => 1.0,
+                DragSlider::Speed | DragSlider::InterfaceScale => 0.05,
+            }
+        }
+
+        fn holds(self) -> bool {
+            matches!(self, DragSlider::Speed | DragSlider::InterfaceScale)
+        }
+
+        fn held(self, app: &App) -> Option<f32> {
+            match self {
+                DragSlider::Speed => app.ui.speed_drag,
+                DragSlider::InterfaceScale => app.ui.scale_drag,
+                _ => None,
+            }
+        }
+
+        fn value(self, app: &App) -> f32 {
+            match self {
+                DragSlider::Preamp => app.cfg.replaygain.preamp_db,
+                DragSlider::Untagged => app.cfg.replaygain.untagged_db,
+                DragSlider::FrameRate => app.cfg.animation_fps as f32,
+                DragSlider::PlaylistText => app.cfg.playlist_text_size,
+                DragSlider::Speed => app.cfg.speed,
+                DragSlider::InterfaceScale => app.cfg.ui_scale,
+            }
+        }
+
+        fn check(self, app: &App, ports: &crate::app::TestPorts, want: f32, at: &str) {
+            let got = self.value(app);
+            assert!(
+                (got - want).abs() <= 1e-4,
+                "{at}: {self:?} config {got} != {want}"
+            );
+            let engine = match self {
+                DragSlider::Preamp => Some(ports.shared.rg_preamp_db.load()),
+                DragSlider::Untagged => Some(ports.shared.rg_untagged_db.load()),
+                _ => None,
+            };
+            if let Some(engine) = engine {
+                assert!(
+                    (engine - want).abs() <= 1e-4,
+                    "{at}: {self:?} engine {engine} != {want}"
+                );
+            }
+        }
+    }
+
     /// Opens `field`, clicks its value, selects it and types `text`, one event per frame.
     /// Returns the app, ports and context.
     fn start_typing(field: &NumberField) -> (App, crate::app::TestPorts, egui::Context) {
@@ -1594,6 +1704,175 @@ mod tests {
         frame(&mut app, vec![key(egui::Key::Enter, egui::Modifiers::NONE)]);
         frame(&mut app, Vec::new());
         assert_eq!(app.cfg.playlist_text_size, 16.0);
+    }
+
+    #[test]
+    fn dragged_settings_act_before_the_release() {
+        let rail_at = |app: &mut App, ctx: &egui::Context, slider: DragSlider, frac: f32| -> Pos2 {
+            let found = settings_frame(app, ctx, SCREEN, Vec::new());
+            let value = on_row(&found, slider.label(), slider.shown());
+            let spacing = ctx.global_style().spacing.clone();
+            let rail_right = value.left() - spacing.button_padding.x - spacing.item_spacing.x;
+            Pos2::new(
+                rail_right - spacing.slider_width * (1.0 - frac),
+                value.center().y,
+            )
+        };
+
+        for slider in DRAG_SLIDERS {
+            let at = format!("{slider:?}");
+            let (mut app, ports) = App::for_test(test_cfg(), None);
+            let ctx = ctx();
+            settings_at(&mut app, &ctx, slider.section());
+            let from = rail_at(&mut app, &ctx, slider, 0.5);
+            let step = |app: &mut App, events| {
+                settings_frame(app, &ctx, SCREEN, events);
+            };
+            step(&mut app, vec![Event::PointerMoved(from)]);
+            step(&mut app, vec![press(from, true)]);
+            let mut last = slider.value(&app);
+            let mut last_held = slider.held(&app);
+            if slider.holds() {
+                slider.check(
+                    &app,
+                    &ports,
+                    slider.old(),
+                    &format!("{at}: applied on press"),
+                );
+                assert!(last_held.is_some(), "{at}: no held value on press");
+            }
+            for (i, dx) in [15.0, 30.0].into_iter().enumerate() {
+                let at_move = format!("{at} move {}", i + 1);
+                step(
+                    &mut app,
+                    vec![Event::PointerMoved(from + egui::vec2(dx, 0.0))],
+                );
+                if slider.holds() {
+                    slider.check(
+                        &app,
+                        &ports,
+                        slider.old(),
+                        &format!("{at_move}: applied during the drag"),
+                    );
+                    let held = slider
+                        .held(&app)
+                        .unwrap_or_else(|| panic!("{at_move}: no held value"));
+                    assert_ne!(
+                        Some(held),
+                        last_held,
+                        "{at_move}: held value did not change"
+                    );
+                    last_held = Some(held);
+                } else {
+                    let got = slider.value(&app);
+                    assert_ne!(
+                        got, last,
+                        "{at_move}: value {got} did not change from {last}"
+                    );
+                    slider.check(&app, &ports, got, &at_move);
+                    last = got;
+                }
+            }
+            let end = from + egui::vec2(30.0, 0.0);
+            step(&mut app, vec![press(end, false)]);
+            let want = if slider.holds() {
+                last_held.unwrap()
+            } else {
+                last
+            };
+            slider.check(&app, &ports, want, &format!("{at}: after release"));
+            step(&mut app, Vec::new());
+            slider.check(&app, &ports, want, &format!("{at}: next frame"));
+            if slider.holds() {
+                assert_eq!(slider.held(&app), None, "{at}: held value after release");
+            }
+        }
+
+        // A click on the rail without a move: applied by its release, Speed too.
+        for slider in DRAG_SLIDERS {
+            let at = format!("{slider:?} click");
+            let (mut app, ports) = App::for_test(test_cfg(), None);
+            let ctx = ctx();
+            settings_at(&mut app, &ctx, slider.section());
+            let point = rail_at(&mut app, &ctx, slider, 0.75);
+            let step = |app: &mut App, events| {
+                settings_frame(app, &ctx, SCREEN, events);
+            };
+            step(&mut app, vec![Event::PointerMoved(point)]);
+            step(&mut app, vec![press(point, true)]);
+            let held = slider.held(&app);
+            let want = if slider.holds() {
+                slider.check(
+                    &app,
+                    &ports,
+                    slider.old(),
+                    &format!("{at}: applied on press"),
+                );
+                let held = held.unwrap_or_else(|| panic!("{at}: no held value on press"));
+                assert_ne!(held, slider.old(), "{at}: held {held} is the old value");
+                step(&mut app, vec![press(point, false)]);
+                slider.check(&app, &ports, held, &format!("{at}: after release"));
+                held
+            } else {
+                let got = slider.value(&app);
+                assert_ne!(got, slider.old(), "{at}: press changed nothing");
+                slider.check(&app, &ports, got, &format!("{at}: press"));
+                step(&mut app, vec![press(point, false)]);
+                slider.check(&app, &ports, got, &format!("{at}: after release"));
+                got
+            };
+            step(&mut app, Vec::new());
+            slider.check(&app, &ports, want, &format!("{at}: next frame"));
+        }
+
+        // Arrow key on a focused slider: one step at once, Speed too.
+        for slider in DRAG_SLIDERS {
+            let at = format!("{slider:?} arrow");
+            let (mut app, ports) = App::for_test(test_cfg(), None);
+            let ctx = ctx();
+            settings_at(&mut app, &ctx, slider.section());
+            let point = rail_at(&mut app, &ctx, slider, 0.5);
+            let mut focused = false;
+            for _ in 0..100 {
+                settings_frame(
+                    &mut app,
+                    &ctx,
+                    SCREEN,
+                    vec![key(egui::Key::Tab, egui::Modifiers::NONE)],
+                );
+                settings_frame(&mut app, &ctx, SCREEN, Vec::new());
+                let Some(id) = ctx.memory(|m| m.focused()) else {
+                    continue;
+                };
+                if ctx
+                    .read_response(id)
+                    .is_some_and(|r| r.rect.contains(point))
+                {
+                    focused = true;
+                    break;
+                }
+            }
+            assert!(focused, "{at}: Tab never focused the slider");
+            settings_frame(
+                &mut app,
+                &ctx,
+                SCREEN,
+                vec![key(egui::Key::ArrowRight, egui::Modifiers::NONE)],
+            );
+            slider.check(
+                &app,
+                &ports,
+                slider.old() + slider.step(),
+                &format!("{at}: ArrowRight"),
+            );
+            settings_frame(
+                &mut app,
+                &ctx,
+                SCREEN,
+                vec![key(egui::Key::ArrowLeft, egui::Modifiers::NONE)],
+            );
+            slider.check(&app, &ports, slider.old(), &format!("{at}: ArrowLeft"));
+        }
     }
 
     #[test]

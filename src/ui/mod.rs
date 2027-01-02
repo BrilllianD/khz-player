@@ -1654,6 +1654,115 @@ mod tests {
         }
     }
 
+    /// The volume and balance bars apply the dragged place in the same frame, before the
+    /// pointer is released, and the engine hears each one.
+    #[test]
+    fn volume_and_balance_follow_the_drag() {
+        use crate::theme::Theme;
+
+        let size = vec2(900.0, 700.0);
+        let cfg = Config {
+            show_library: false,
+            ..Config::default()
+        };
+        let (mut app, ports, ctx) = painted_window(&Theme::winamp(), cfg, size);
+        let mut time = 0.0;
+        let mut frame = |app: &mut App, events: Vec<Event>| {
+            time += 0.1;
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+                time: Some(time),
+                events,
+                ..Default::default()
+            };
+            let out = ctx.run_ui(input, |ui| show(app, ui));
+            let found = painted_texts(&out);
+            let rects = painted_rects(&out);
+            out.drop_without_applying_deltas();
+            (found, rects)
+        };
+        let button = |pos, pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let fractions = [0.2_f32, 0.45, 0.7];
+        for (name, balance) in [("VOL", false), ("BAL", true)] {
+            let (found, rects) = frame(&mut app, Vec::new());
+            let label = rect_of(&found, name);
+            let track = rects
+                .iter()
+                .copied()
+                .filter(|r| {
+                    (r.height() - 6.0).abs() < 0.1
+                        && r.width() > 50.0
+                        && r.left() > label.left()
+                        && (r.center().y - label.center().y).abs() < 2.0
+                })
+                .min_by(|a, b| a.left().total_cmp(&b.left()))
+                .unwrap_or_else(|| panic!("{name}: no bar track beside {label:?}"));
+            let at = |f: f32| pos2(track.left() + f * track.width(), track.center().y);
+            let expected = |f: f32| {
+                if balance {
+                    let b = f * 2.0 - 1.0;
+                    if b.abs() < 0.04 {
+                        0.0
+                    } else {
+                        b.clamp(-1.0, 1.0)
+                    }
+                } else {
+                    f.clamp(0.0, 1.0)
+                }
+            };
+            let in_cfg = |app: &App| {
+                if balance {
+                    app.cfg.balance
+                } else {
+                    app.cfg.volume
+                }
+            };
+            let in_engine = || {
+                if balance {
+                    ports.shared.balance.load()
+                } else {
+                    ports.shared.volume.load()
+                }
+            };
+
+            let start = at(fractions[0]);
+            frame(&mut app, vec![Event::PointerMoved(start)]);
+            frame(&mut app, vec![button(start, true)]);
+            let mut last = in_cfg(&app);
+            for &f in &fractions[1..] {
+                frame(&mut app, vec![Event::PointerMoved(at(f))]);
+                let want = expected(f);
+                let now = in_cfg(&app);
+                assert!(
+                    (now - want).abs() < 1e-4,
+                    "{name}: drag to {f}: cfg {now}, want {want}"
+                );
+                assert!(
+                    (in_engine() - now).abs() < 1e-6,
+                    "{name}: drag to {f}: engine {}, cfg {now}",
+                    in_engine()
+                );
+                assert_ne!(now, last, "{name}: drag to {f} changed nothing");
+                last = now;
+            }
+            let end = at(fractions[2]);
+            frame(&mut app, vec![button(end, false)]);
+            assert_eq!(in_cfg(&app), last, "{name}: release");
+            assert!((in_engine() - last).abs() < 1e-6, "{name}: release engine");
+            frame(&mut app, Vec::new());
+            assert_eq!(in_cfg(&app), last, "{name}: after release");
+            assert!(
+                (in_engine() - last).abs() < 1e-6,
+                "{name}: after release engine"
+            );
+        }
+    }
+
     #[test]
     fn hover_moves_no_text() {
         let size = vec2(980.0, 736.0);
@@ -5719,7 +5828,7 @@ mod tests {
         theme: &crate::theme::Theme,
         cfg: Config,
         size: Vec2,
-    ) -> (App, impl Sized + use<>, egui::Context) {
+    ) -> (App, crate::app::TestPorts, egui::Context) {
         let (mut app, ports) = App::for_test(cfg, None);
         app.playlists = vec![Playlist::new("Default")];
         app.active = 0;
