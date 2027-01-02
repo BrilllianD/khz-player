@@ -1,5 +1,7 @@
 {
   "tooltip.playPause": "Play/pause",
+  "tooltip.previous": "Previous",
+  "tooltip.next": "Next",
   "tooltip.shuffle": "Shuffle",
   "tooltip.repeatOff": "Repeat: off",
   "tooltip.repeatAll": "Repeat: all",

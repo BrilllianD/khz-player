@@ -198,6 +198,7 @@ Panel {
 
           Button {
             iconText: "\u{F04AE}"
+            tooltipText: strings.t("tooltip.previous")
             foreground: bar ? bar.foreground : Commons.Color.foreground
             horizontalPadding: Style.spacing.controlPaddingX
             verticalPadding: Style.spacing.controlPaddingY
@@ -208,6 +209,7 @@ Panel {
 
           Button {
             iconText: root.player && root.player.isPlaying ? "\u{F03E4}" : "\u{F040A}"
+            tooltipText: strings.t("tooltip.playPause")
             foreground: bar ? bar.foreground : Commons.Color.foreground
             horizontalPadding: Style.spacing.panelGap
             verticalPadding: Style.spacing.controlPaddingY
@@ -219,6 +221,7 @@ Panel {
 
           Button {
             iconText: "\u{F04AD}"
+            tooltipText: strings.t("tooltip.next")
             foreground: bar ? bar.foreground : Commons.Color.foreground
             horizontalPadding: Style.spacing.controlPaddingX
             verticalPadding: Style.spacing.controlPaddingY

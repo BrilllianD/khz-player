@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Previous, play/pause and next in the Omarchy panel have tooltips.
 - On a vertical bar the Omarchy widget is one bar wide: a note button below play/pause stands for
   the title, which is its tooltip.
 - The Omarchy panel can be opened by mouse when there is no track title: the bar then shows

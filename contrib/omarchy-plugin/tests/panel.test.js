@@ -198,3 +198,22 @@ test("the shuffle and repeat buttons show the player's state and call apply", ()
     assert.ok(panel.includes(`strings.t("tooltip.${key}")`), key)
   }
 })
+
+test("every button of the panel has a tooltip", () => {
+  const strings = require("../i18n/en.json")
+  const tooltips = {}
+  for (const found of panel.matchAll(/\bButton\s*\{/g)) {
+    const button = objectBlock(panel, panel.indexOf("{", found.index))
+    const action = /root\.apply\(\{ action: "(\w+)" \}\)/.exec(button)
+    assert.ok(action, "a Button without an action")
+    assert.equal((button.match(/\btooltipText:/g) || []).length, 1, `tooltipText of ${action[1]}`)
+    tooltips[action[1]] = Array.from(button.matchAll(/strings\.t\("([\w.]+)"\)/g), (key) => strings[key[1]])
+  }
+  assert.deepEqual(tooltips, {
+    shuffle: ["Shuffle"],
+    previous: ["Previous"],
+    togglePlaying: ["Play/pause"],
+    next: ["Next"],
+    repeat: ["Repeat: off", "Repeat: one", "Repeat: all"]
+  })
+})
