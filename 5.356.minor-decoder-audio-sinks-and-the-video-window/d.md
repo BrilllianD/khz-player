@@ -10,3 +10,7 @@ Item 5 (stale Hyprland signature, Alt+V) leaves 0.9.2. Measured while designing 
 
 Item 1 (damaged packets) is in work: slice 9 of 0.9.2, Task 4.
 
+## 2027-01-02T04:29:34Z — claude
+
+Item 1 (damaged packets) is done: slice 9 of 0.9.2, 40103ef, 71b3a93, 5feb02d. A limit stays in Ogg: yman 365.
+
