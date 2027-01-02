@@ -897,6 +897,7 @@ fn resolved(path: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use std::cell::RefCell;
+    use std::collections::BTreeSet;
     use std::fs;
     use std::io::ErrorKind;
     use std::os::unix::ffi::OsStrExt;
@@ -2532,20 +2533,36 @@ mod tests {
         write_wav(&m.join("full/b.wav"), 10);
         let watcher = start_fast(vec![m.clone()]);
         ready(&watcher);
-        let next = || match watcher.events.recv_timeout(LIMIT) {
-            Ok(WatchEvent::Changed(changes)) => (changes.paths, changes.left),
-            other => panic!("{other:?}"),
+        // One removal may come in several batches: all since the start count together.
+        let (mut paths, mut left) = (BTreeSet::new(), BTreeSet::new());
+        let mut wait = |gone: &Path, all_left: &[&Path]| {
+            let deadline = Instant::now() + LIMIT;
+            while !(paths.contains(gone) && all_left.iter().all(|p| left.contains(*p))) {
+                match watcher.events.recv_deadline(deadline) {
+                    Ok(WatchEvent::Changed(changes)) => {
+                        paths.extend(changes.paths);
+                        left.extend(changes.left);
+                    }
+                    other => panic!("waiting for {gone:?} and {all_left:?}: {other:?}"),
+                }
+            }
+            let want: BTreeSet<PathBuf> = all_left.iter().map(|p| p.to_path_buf()).collect();
+            assert_eq!(left, want);
         };
+        let [a, bare, full, b, moved] =
+            ["a.wav", "bare", "full", "full/b.wav", "moved"].map(|p| m.join(p));
 
-        fs::remove_file(m.join("a.wav")).unwrap();
-        assert_eq!(next(), (vec![m.join("a.wav")], vec![m.join("a.wav")]));
+        fs::remove_file(&a).unwrap();
+        wait(&a, &[&a]);
         // As the folder of a drive that is away.
-        fs::remove_dir(m.join("bare")).unwrap();
-        assert_eq!(next(), (vec![m.join("bare")], vec![]));
-        fs::remove_dir_all(m.join("full")).unwrap();
-        assert_eq!(next(), (vec![m.join("full")], vec![m.join("full/b.wav")]));
-        fs::rename(m.join("moved"), dir.join("moved")).unwrap();
-        assert_eq!(next(), (vec![m.join("moved")], vec![m.join("moved")]));
+        fs::remove_dir(&bare).unwrap();
+        wait(&bare, &[&a]);
+        fs::remove_dir_all(&full).unwrap();
+        wait(&full, &[&a, &b]);
+        fs::rename(&moved, dir.join("moved")).unwrap();
+        wait(&moved, &[&a, &b, &moved]);
+        let told = BTreeSet::from([a, bare, full, b, moved]);
+        assert!(paths.is_subset(&told), "{paths:?}");
     }
 
     #[test]
@@ -2558,21 +2575,24 @@ mod tests {
             let _ = released.recv();
             Ok(Vec::new())
         };
-        let started = Instant::now();
-        let watcher = start_with(
-            vec![dir.clone()],
-            egui::Context::default(),
-            Times::default(),
-            mounts,
-        )
-        .unwrap();
-        let mut took = started.elapsed();
-        entered.recv_timeout(LIMIT).unwrap();
-        let started = Instant::now();
-        watcher.set_roots(vec![dir]);
-        drop(watcher);
-        took += started.elapsed();
-        assert!(took < Duration::from_millis(100), "{took:?}");
+        // The owner, on its own thread: while `release` is held, the watcher's thread is stuck.
+        let (done_tx, done) = unbounded();
+        let stuck = entered.clone();
+        std::thread::spawn(move || {
+            let watcher = start_with(
+                vec![dir.clone()],
+                egui::Context::default(),
+                Times::default(),
+                mounts,
+            )
+            .unwrap();
+            stuck.recv_timeout(LIMIT).unwrap();
+            watcher.set_roots(vec![dir]);
+            drop(watcher);
+            done_tx.send(())
+        });
+        done.recv_timeout(LIMIT * 2)
+            .expect("the owner waited for the watcher's thread");
         drop(release);
         // The thread ends and drops the reader with its sender.
         assert_eq!(

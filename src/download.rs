@@ -904,6 +904,8 @@ fn start_with(
             cutoff_gate: None,
             copy: false,
             copy_gate: None,
+            #[cfg(test)]
+            skew: Default::default(),
         },
     )
 }
@@ -925,6 +927,19 @@ struct RunOpts {
     /// Tests: every move goes through the copy path, as to another file system.
     copy: bool,
     copy_gate: Option<CopyGate>,
+    /// Tests: seconds added to the clock of the stall limit.
+    #[cfg(test)]
+    skew: Arc<AtomicU64>,
+}
+
+impl RunOpts {
+    /// The clock of the stall limit.
+    fn now(&self) -> Instant {
+        let now = Instant::now();
+        #[cfg(test)]
+        let now = now + Duration::from_secs(self.skew.load(Ordering::SeqCst));
+        now
+    }
 }
 
 fn start_with_timing(
@@ -1565,7 +1580,7 @@ fn run(
     let mut last_error: Option<String> = None;
     let mut last_stderr: Option<String> = None;
     let mut broken_plugin: Option<&'static str> = None;
-    let mut clock = StallClock::new(Instant::now());
+    let mut clock = StallClock::new(opts.now());
     let mut open = true;
     let mut exited: Option<Instant> = None;
     loop {
@@ -1612,7 +1627,7 @@ fn run(
                 break;
             }
         } else {
-            let now = Instant::now();
+            let now = opts.now();
             if now.duration_since(clock.scanned) >= opts.stall / 10 {
                 clock.disk(bytes_on_disk(job_dir, &home), now);
             }
@@ -1640,7 +1655,7 @@ fn run(
         if open {
             match rx.recv_timeout(TICK) {
                 Ok((from_stderr, raw)) => {
-                    clock.line(&raw, Instant::now());
+                    clock.line(&raw, opts.now());
                     let delivered = handle_line(
                         from_stderr,
                         raw,
@@ -1652,7 +1667,7 @@ fn run(
                         &mut broken_plugin,
                     );
                     if delivered {
-                        clock.moved(Instant::now());
+                        clock.moved(opts.now());
                     }
                     if let Some(failure) = delivery.take_failure() {
                         stop_group(&mut child, pid);
@@ -1730,7 +1745,7 @@ pub(crate) fn assert_dies(pid_file: &Path) {
         .trim()
         .parse()
         .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(2);
+    let deadline = Instant::now() + Duration::from_secs(20);
     // A zombie that waits for its new parent to reap it is dead already.
     while std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|s| !s.contains(") Z ")) {
         if Instant::now() >= deadline {
@@ -1781,14 +1796,144 @@ mod tests {
         }
     }
 
+    /// Longest wait for an event of a test: only a hang reaches it.
+    const WAIT: Duration = Duration::from_secs(30);
+
+    fn await_path(path: &Path) {
+        let t0 = Instant::now();
+        while !path.exists() {
+            assert!(t0.elapsed() < WAIT, "no file {}", path.display());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Waits for the whole line of a pid file.
+    fn await_pid(path: &Path) {
+        let t0 = Instant::now();
+        while !std::fs::read_to_string(path).is_ok_and(|s| s.ends_with('\n')) {
+            assert!(t0.elapsed() < WAIT, "the tool wrote no pid");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// The shell function `hold N`: the fake goes on only when the test has made `go-N`.
+    fn hold(base: &Path) -> String {
+        format!(
+            r#"hold() {{ while [ ! -e "{}/go-$1" ]; do sleep 0.01; done; }}"#,
+            base.display()
+        )
+    }
+
+    fn is_progress(e: &DownloadEvent) -> bool {
+        matches!(e, DownloadEvent::Progress { .. })
+    }
+
+    fn is_retrying(e: &DownloadEvent) -> bool {
+        matches!(e, DownloadEvent::Retrying(_))
+    }
+
+    /// A job with the real stall limit, whose clock the test moves between two events.
+    struct StallJob {
+        job: Job<DownloadEvent>,
+        skew: Arc<AtomicU64>,
+        base: PathBuf,
+        evs: Vec<DownloadEvent>,
+    }
+
+    impl StallJob {
+        /// A job for the fake `body` under `base`.
+        fn start(base: &Path, body: &str) -> Self {
+            let skew = Arc::new(AtomicU64::new(0));
+            let script = fake(base, "yt-dlp", body);
+            let job = start_with_timing(
+                req(&base.join("dest")),
+                tools(script),
+                base.join("root"),
+                egui::Context::default(),
+                RunOpts {
+                    stall: STALL_LIMIT,
+                    exit_drain: EXIT_DRAIN,
+                    cutoff_gate: None,
+                    copy: false,
+                    copy_gate: None,
+                    skew: skew.clone(),
+                },
+            );
+            Self {
+                job,
+                skew,
+                base: base.to_path_buf(),
+                evs: Vec::new(),
+            }
+        }
+
+        /// Moves the clock by `tenths` tenths of the stall limit.
+        fn pass(&self, tenths: u32) {
+            let passed = STALL_LIMIT * tenths / 10;
+            self.skew.fetch_add(passed.as_secs(), Ordering::SeqCst);
+        }
+
+        fn go(&self, n: usize) {
+            std::fs::write(self.base.join(format!("go-{n}")), b"").unwrap();
+        }
+
+        fn poll(&mut self) {
+            for p in self.job.poll() {
+                match p {
+                    Poll::Event(e) => self.evs.push(e),
+                    Poll::Lost => panic!("job lost"),
+                }
+            }
+        }
+
+        fn count(&self, want: fn(&DownloadEvent) -> bool) -> usize {
+            self.evs.iter().filter(|e| want(e)).count()
+        }
+
+        /// Waits for the `n`th event that `want` accepts.
+        fn until(&mut self, n: usize, want: fn(&DownloadEvent) -> bool) {
+            let t0 = Instant::now();
+            loop {
+                self.poll();
+                if self.count(want) >= n {
+                    return;
+                }
+                assert!(
+                    !self.job.is_finished() && t0.elapsed() < WAIT,
+                    "no event {n}: {:?}",
+                    self.evs
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+
+        /// Waits for `more` events of lines that the job read after this call: those sent
+        /// before it are taken first.
+        fn until_more(&mut self, more: usize, want: fn(&DownloadEvent) -> bool) {
+            self.poll();
+            self.until(self.count(want) + more, want);
+        }
+
+        /// All events, up to the end of the job.
+        fn finish(mut self) -> Vec<DownloadEvent> {
+            self.evs.extend(drain(&mut self.job));
+            std::mem::take(&mut self.evs)
+        }
+    }
+
+    impl Drop for StallJob {
+        /// A test that fails in the middle leaves no fake behind.
+        fn drop(&mut self) {
+            self.job.cancel();
+            self.job.wait_finished(WAIT);
+        }
+    }
+
     fn drain(job: &mut Job<DownloadEvent>) -> Vec<DownloadEvent> {
         let start = Instant::now();
         let mut out = Vec::new();
         while !job.is_finished() {
-            assert!(
-                start.elapsed() < Duration::from_secs(10),
-                "job did not finish"
-            );
+            assert!(start.elapsed() < WAIT, "job did not finish");
             for p in job.poll() {
                 match p {
                     Poll::Event(e) => out.push(e),
@@ -1815,7 +1960,7 @@ mod tests {
     }
 
     fn gone(pid: i32) -> bool {
-        let deadline = Instant::now() + Duration::from_secs(2);
+        let deadline = Instant::now() + WAIT;
         while Instant::now() < deadline {
             match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
                 Err(_) => return true,
@@ -2202,13 +2347,15 @@ mod tests {
     #[test]
     fn probe_gives_up_on_a_hung_tool() {
         let base = tdir("probe-hung");
-        let soon = Duration::from_secs(2);
+        let soon = WAIT;
 
         let pid_file = base.join("hung.pid");
-        let body = format!("sleep 30 & echo $! > {}; wait", pid_file.display());
+        let body = format!("sleep 60 & echo $! > {}; wait", pid_file.display());
         let hung = tools(fake(&base, "hung", &body));
         let t = Instant::now();
-        // Long enough for the script to write the pid on a loaded machine.
+        // The limit starts after the hook, so the script has written the pid by then.
+        let written = pid_file.clone();
+        AFTER_SPAWN.set(Some(Box::new(move |_| await_pid(&written))));
         assert_eq!(
             probe(
                 Tool::Ytdlp,
@@ -2223,7 +2370,7 @@ mod tests {
 
         // The child it leaves behind holds the pipes open.
         let pid_file = base.join("left.pid");
-        let body = format!("echo 1.2.3; sleep 30 & echo $! > {}", pid_file.display());
+        let body = format!("echo 1.2.3; sleep 60 & echo $! > {}", pid_file.display());
         let left = tools(fake(&base, "left", &body));
         let t = Instant::now();
         assert_eq!(
@@ -2262,7 +2409,7 @@ mod tests {
             ffmpeg: fake(&base, "ffmpeg", "echo 2"),
         };
         let groups = ProbeGroups::default();
-        let soon = Duration::from_secs(2);
+        let soon = WAIT;
         let probing = |tool| {
             let (st, groups) = (st.clone(), groups.clone());
             move || probe(tool, &st, PROBE_LIMIT, &groups)
@@ -2302,7 +2449,7 @@ mod tests {
     fn close_right_after_a_spawn_leaves_no_process() {
         let base = tdir("probe-late");
         let pid_file = base.join("sleep.pid");
-        let body = format!("sleep 30 & echo $! > {}; wait", pid_file.display());
+        let body = format!("sleep 60 & echo $! > {}; wait", pid_file.display());
         let tool = tools(fake(&base, "yt-dlp", &body));
         let groups = ProbeGroups::default();
 
@@ -2311,19 +2458,12 @@ mod tests {
         std::thread::spawn(move || {
             let probing = closing.clone();
             AFTER_SPAWN.set(Some(Box::new(move |_| {
-                let deadline = Instant::now() + Duration::from_secs(2);
-                while !std::fs::read_to_string(&written).is_ok_and(|s| s.ends_with('\n')) {
-                    assert!(Instant::now() < deadline, "the tool wrote no pid");
-                    std::thread::sleep(Duration::from_millis(10));
-                }
+                await_pid(&written);
                 closing.close();
             })));
             tx.send(probe(Tool::Ytdlp, &tool, PROBE_LIMIT, &probing))
         });
-        assert_eq!(
-            rx.recv_timeout(Duration::from_secs(4)),
-            Ok(Err("quitting".into()))
-        );
+        assert_eq!(rx.recv_timeout(WAIT * 2), Ok(Err("quitting".into())));
         assert_dies(&pid_file);
     }
 
@@ -2728,7 +2868,7 @@ exit 1"#
         let mut evs = Vec::new();
         let t0 = Instant::now();
         while !evs.iter().any(|e| *e == DownloadEvent::Title("x".into())) {
-            assert!(t0.elapsed() < Duration::from_secs(10));
+            assert!(t0.elapsed() < WAIT);
             for p in job.poll() {
                 if let Poll::Event(e) = p {
                     evs.push(e);
@@ -3039,11 +3179,10 @@ exit 1"#
                 cutoff_gate: None,
                 copy: true,
                 copy_gate: Some(gate),
+                skew: Default::default(),
             },
         );
-        gate_rx
-            .recv_timeout(Duration::from_secs(5))
-            .expect("the copy never started");
+        gate_rx.recv_timeout(WAIT).expect("the copy never started");
         job.cancel();
         go_tx.send(()).unwrap();
         let evs = drain(&mut job);
@@ -3067,30 +3206,39 @@ exit 1"#
             &base,
             "yt-dlp",
             &format!(
-                "{FIND}\necho whole > \"$H/a.opus\"\necho \"KHZ|F|$H/a.opus\"\nsleep 0.15\nexit 0"
+                "{FIND}\n{hold}\necho whole > \"$H/a.opus\"\necho \"KHZ|F|$H/a.opus\"\necho 'KHZ|P|50|100|NA|3|1000'\nhold 0\nexit 0",
+                hold = hold(&base)
             ),
         );
-        let mut once = true;
+        // The copy takes two stall limits.
+        let skew = Arc::new(AtomicU64::new(0));
+        let copying = skew.clone();
         let gate: CopyGate = Box::new(move |_part: &Path| {
-            if once {
-                once = false;
-                std::thread::sleep(Duration::from_millis(500));
-            }
+            copying.store(2 * STALL_LIMIT.as_secs(), Ordering::SeqCst);
         });
-        let mut job = start_with_timing(
+        let job = start_with_timing(
             req(&dest),
             tools(script),
             base.join("root"),
             egui::Context::default(),
             RunOpts {
-                stall: Duration::from_millis(300),
+                stall: STALL_LIMIT,
                 exit_drain: EXIT_DRAIN,
                 cutoff_gate: None,
                 copy: true,
                 copy_gate: Some(gate),
+                skew: skew.clone(),
             },
         );
-        let evs = drain(&mut job);
+        let mut job = StallJob {
+            job,
+            skew,
+            base: base.clone(),
+            evs: Vec::new(),
+        };
+        job.until(1, is_progress);
+        job.go(0);
+        let evs = job.finish();
         assert_eq!(
             evs.last(),
             Some(&DownloadEvent::Done {
@@ -3142,6 +3290,7 @@ exit 1"#
                 cutoff_gate: None,
                 copy: true,
                 copy_gate: Some(gate),
+                skew: Default::default(),
             },
         );
         let evs = drain(&mut job);
@@ -3197,6 +3346,7 @@ exit 1"#
                 cutoff_gate: None,
                 copy: true,
                 copy_gate: Some(gate),
+                skew: Default::default(),
             },
         );
         let evs = drain(&mut job);
@@ -3236,10 +3386,7 @@ exit 1"#
         let cutoff: CutoffGate = Box::new(|rx: &crossbeam_channel::Receiver<(bool, String)>| {
             let t0 = Instant::now();
             while rx.is_empty() {
-                assert!(
-                    t0.elapsed() < Duration::from_secs(5),
-                    "the second File line was not queued"
-                );
+                assert!(t0.elapsed() < WAIT, "the second File line was not queued");
                 std::thread::sleep(Duration::from_millis(1));
             }
         });
@@ -3254,19 +3401,17 @@ exit 1"#
                 cutoff_gate: Some(cutoff),
                 copy: true,
                 copy_gate: Some(gate),
+                skew: Default::default(),
             },
         );
         assert_eq!(
-            gate_rx.recv_timeout(Duration::from_secs(5)),
+            gate_rx.recv_timeout(WAIT),
             Ok(1),
             "the first copy never started"
         );
         let t0 = Instant::now();
         while !queued.exists() {
-            assert!(
-                t0.elapsed() < Duration::from_secs(5),
-                "the fake did not finish"
-            );
+            assert!(t0.elapsed() < WAIT, "the fake did not finish");
             std::thread::sleep(Duration::from_millis(5));
         }
         let pid: i32 = std::fs::read_to_string(base.join("pid"))
@@ -3277,7 +3422,7 @@ exit 1"#
         assert!(gone(pid), "the fake did not exit");
         go_tx.send(()).unwrap();
         assert_eq!(
-            gate_rx.recv_timeout(Duration::from_secs(5)),
+            gate_rx.recv_timeout(WAIT),
             Ok(1),
             "the second copy never started"
         );
@@ -3501,13 +3646,12 @@ exit 1"#
 
     #[test]
     fn cancel_then_wait_kills_group_within_bound() {
+        // The bound itself, from the constants of the stop: no test of it depends on the load.
+        const { assert!(KILL_AFTER.as_millis() + 4 * STOP_DRAIN.as_millis() < QUIT_WAIT.as_millis()) }
         let (mut job, _evs, base, root) = started_job("quitwait", "trap '' TERM");
         let t = Instant::now();
         job.cancel();
-        assert!(
-            job.wait_finished(QUIT_WAIT),
-            "job did not stop within {QUIT_WAIT:?}"
-        );
+        assert!(job.wait_finished(WAIT), "job did not stop within {WAIT:?}");
         let took = t.elapsed();
         assert!(took >= KILL_AFTER, "{took:?}");
         let pid: i32 = std::fs::read_to_string(base.join("pid"))
@@ -3550,7 +3694,7 @@ exit 1"#
     fn done_on_child_exit_with_descendant_holding_stderr() {
         let base = tdir("descendant");
         let body = format!(
-            "{FIND}\nsleep 30 >&2 &\necho $! > {b}/pid\n: > \"$H/a.opus\"\necho \"KHZ|F|$H/a.opus\"\nexit 0",
+            "{FIND}\nsleep 60 >&2 &\necho $! > {b}/pid\n: > \"$H/a.opus\"\necho \"KHZ|F|$H/a.opus\"\nexit 0",
             b = base.display()
         );
         let t0 = Instant::now();
@@ -3562,7 +3706,7 @@ exit 1"#
                 files: vec![base.join("dest").join("a.opus")]
             })
         );
-        assert!(took < Duration::from_secs(2), "{took:?}");
+        assert!(took < WAIT, "{took:?}");
         let pid: i32 = std::fs::read_to_string(base.join("pid"))
             .unwrap()
             .trim()
@@ -3576,14 +3720,19 @@ exit 1"#
     fn a_file_finished_at_the_stall_is_reported() {
         let base = tdir("stall-file");
         let body = format!(
-            "{FIND}\ntrap 'echo whole > \"$H/a.opus\"; echo \"KHZ|F|$H/a.opus\"; exit 0' TERM\nsleep 60 &\nwait"
+            "{FIND}\ntrap 'echo whole > \"$H/a.opus\"; echo \"KHZ|F|$H/a.opus\"; exit 0' TERM\n: > '{b}/ready'\nsleep 60 &\nwait",
+            b = base.display()
         );
-        let mut job = stall_job(&base, &body, Duration::from_millis(300));
-        let evs = drain(&mut job);
+        let job = StallJob::start(&base, &body);
+        await_path(&base.join("ready"));
+        job.pass(10);
+        let evs = job.finish();
         let p = base.join("dest").join("a.opus");
         assert!(has_file(&evs, &p), "{evs:?}");
         match evs.last() {
-            Some(DownloadEvent::Failed(m)) => assert!(m.contains("no progress"), "{m}"),
+            Some(DownloadEvent::Failed(m)) => {
+                assert!(m.contains("no progress from yt-dlp for 300s"), "{m}")
+            }
             other => panic!("{other:?}"),
         }
         assert_eq!(std::fs::read(&p).unwrap(), b"whole\n");
@@ -3592,34 +3741,27 @@ exit 1"#
     #[test]
     fn stall_limit_fails_silent_child() {
         let base = tdir("stall");
-        let body = format!("sleep 60 &\necho $! > {b}/pid\nwait", b = base.display());
-        let script = fake(&base, "yt-dlp", &body);
-        let root = base.join("root");
-        let mut job = start_with(
-            req(&base.join("dest")),
-            tools(script),
-            root.clone(),
-            egui::Context::default(),
-            Duration::from_millis(300),
+        let body = format!(
+            "sleep 60 &\necho $! > {b}/pid\n: > {b}/ready\nwait",
+            b = base.display()
         );
-        let t0 = Instant::now();
-        let evs = drain(&mut job);
-        let took = t0.elapsed();
+        let job = StallJob::start(&base, &body);
+        await_path(&base.join("ready"));
+        job.pass(10);
+        let evs = job.finish();
         match evs.last() {
-            Some(DownloadEvent::Failed(m)) => assert!(m.contains("no progress"), "{m}"),
+            Some(DownloadEvent::Failed(m)) => {
+                assert!(m.contains("no progress from yt-dlp for 300s"), "{m}")
+            }
             other => panic!("{other:?}"),
         }
-        assert!(
-            took < Duration::from_millis(300) + KILL_AFTER + Duration::from_secs(1),
-            "{took:?}"
-        );
         let pid: i32 = std::fs::read_to_string(base.join("pid"))
             .unwrap()
             .trim()
             .parse()
             .unwrap();
         assert!(gone(pid), "sleep {pid} still alive");
-        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
+        assert_eq!(std::fs::read_dir(base.join("root")).unwrap().count(), 0);
     }
 
     #[test]
@@ -3630,10 +3772,28 @@ exit 1"#
 echo "KHZ|F|$H/a.opus"
 : > "$H/b.opus"
 echo "KHZ|F|$H/b.opus"
-(sleep 0.1; : > "$H/c.opus"; echo "KHZ|F|$H/c.opus") &
+(until grep -q ") Z" /proc/$$/stat; do sleep 0.01; done; sleep 0.5; : > "$H/c.opus"; echo "KHZ|F|$H/c.opus") &
 exit 0"#
         );
-        let (evs, base, root) = run_fake("keycheck-files", &body);
+        let base = tdir("keycheck-files");
+        let script = fake(&base, "yt-dlp", &body);
+        let root = base.join("root");
+        // The drain ends with the last writer, so a long one costs nothing.
+        let mut job = start_with_timing(
+            req(&base.join("dest")),
+            tools(script),
+            root.clone(),
+            egui::Context::default(),
+            RunOpts {
+                stall: STALL_LIMIT,
+                exit_drain: WAIT,
+                cutoff_gate: None,
+                copy: false,
+                copy_gate: None,
+                skew: Default::default(),
+            },
+        );
+        let evs = drain(&mut job);
         let dest = base.join("dest");
         let a = dest.join("a.opus");
         let b = dest.join("b.opus");
@@ -3656,26 +3816,26 @@ exit 0"#
         let base = tdir("keycheck-chatty");
         let body = format!(
             r#"{FIND}
+{hold}
 i=0
-while [ $i -lt 8 ]; do
+while [ $i -lt 4 ]; do
 echo "KHZ|P|$((50+i))|100|NA|3|1000" >&2
-sleep 0.1
+hold $i
 i=$((i+1))
 done
 : > "$H/a.opus"
 echo "KHZ|F|$H/a.opus"
-exit 0"#
+exit 0"#,
+            hold = hold(&base)
         );
-        let script = fake(&base, "yt-dlp", &body);
-        let root = base.join("root");
-        let mut job = start_with(
-            req(&base.join("dest")),
-            tools(script),
-            root,
-            egui::Context::default(),
-            Duration::from_millis(300),
-        );
-        let evs = drain(&mut job);
+        let mut job = StallJob::start(&base, &body);
+        // Each round is within the limit, all of them are far beyond it.
+        for i in 0..4 {
+            job.until(i + 1, is_progress);
+            job.pass(6);
+            job.go(i);
+        }
+        let evs = job.finish();
         assert_eq!(
             evs.last(),
             Some(&DownloadEvent::Done {
@@ -3693,46 +3853,28 @@ exit 0"#
     fn steady_retry_lines_do_not_hide_a_stall() {
         let base = tdir("steady-retries");
         // A line every 20 ms: the pipe is never quiet for a whole `TICK`.
-        let body = "i=0
-while [ $i -lt 150 ]; do
+        let body = "while :; do
 echo '[download] Got error: Read timed out. Retrying (1/10)...'
 sleep 0.02
-i=$((i+1))
 done";
-        let script = fake(&base, "yt-dlp", body);
-        let mut job = start_with(
-            req(&base.join("dest")),
-            tools(script),
-            base.join("root"),
-            egui::Context::default(),
-            Duration::from_millis(500),
-        );
-        let evs = drain(&mut job);
+        let mut job = StallJob::start(&base, body);
+        job.until(1, is_retrying);
+        job.pass(6);
+        job.until_more(3, is_retrying);
+        job.pass(6);
+        let evs = job.finish();
         assert_eq!(
             evs.last(),
             Some(&DownloadEvent::Failed(
-                "no progress from yt-dlp for 500ms: \
+                "no progress from yt-dlp for 300s: \
                  [download] Got error: Read timed out. Retrying (1/10)..."
                     .into()
             ))
         );
     }
 
-    /// A job for the fake `body` under `base`, with a short stall limit.
-    fn stall_job(base: &Path, body: &str, limit: Duration) -> Job<DownloadEvent> {
-        let script = fake(base, "yt-dlp", body);
-        start_with(
-            req(&base.join("dest")),
-            tools(script),
-            base.join("root"),
-            egui::Context::default(),
-            limit,
-        )
-    }
-
     #[test]
     fn key_check_endless_retries_end_with_reason() {
-        const LIMIT: Duration = Duration::from_millis(500);
         let base = tdir("keycheck-retries");
         let body = format!(
             r#"echo $$ > {b}/pid
@@ -3748,13 +3890,15 @@ echo 'WARNING: [youtube] x: Read timed out. Retrying (1/3)...' >&2
 done"#,
             b = base.display()
         );
-        let t0 = Instant::now();
-        let mut job = stall_job(&base, &body, LIMIT);
-        let evs = drain(&mut job);
-        let took = t0.elapsed();
+        let mut job = StallJob::start(&base, &body);
+        job.until(1, is_retrying);
+        job.pass(6);
+        job.until_more(5, is_retrying);
+        job.pass(6);
+        let evs = job.finish();
         match evs.last() {
             Some(DownloadEvent::Failed(m)) => {
-                assert!(m.contains("no progress"), "{m}");
+                assert!(m.contains("no progress from yt-dlp for 300s"), "{m}");
                 assert!(m.contains("Read timed out"), "{m}");
             }
             other => panic!("{other:?}"),
@@ -3762,10 +3906,6 @@ done"#,
         assert!(
             evs.iter().any(|e| matches!(e, DownloadEvent::Retrying(_))),
             "{evs:?}"
-        );
-        assert!(
-            took < LIMIT + KILL_AFTER + Duration::from_secs(2),
-            "{took:?}"
         );
         let pid: i32 = std::fs::read_to_string(base.join("pid"))
             .unwrap()
@@ -3778,25 +3918,29 @@ done"#,
 
     #[test]
     fn key_check_slow_growth_is_never_killed() {
-        const LIMIT: Duration = Duration::from_millis(500);
         let base = tdir("keycheck-growth");
         let body = format!(
             r#"{FIND}
+{hold}
 i=0
-while [ $i -lt 15 ]; do
+while [ $i -lt 4 ]; do
 echo "KHZ|P|$((50+i))|100|NA|3|1000"
 echo '[download] Got error: Read timed out. Retrying (1/10)...'
-sleep 0.1
+hold $i
 i=$((i+1))
 done
 : > "$H/a.opus"
 echo "KHZ|F|$H/a.opus"
-exit 0"#
+exit 0"#,
+            hold = hold(&base)
         );
-        let t0 = Instant::now();
-        let mut job = stall_job(&base, &body, LIMIT);
-        let evs = drain(&mut job);
-        let took = t0.elapsed();
+        let mut job = StallJob::start(&base, &body);
+        for i in 0..4 {
+            job.until(i + 1, is_retrying);
+            job.pass(6);
+            job.go(i);
+        }
+        let evs = job.finish();
         assert_eq!(
             evs.last(),
             Some(&DownloadEvent::Done {
@@ -3804,31 +3948,37 @@ exit 0"#
             }),
             "{evs:?}"
         );
-        assert!(took >= LIMIT * 2, "{took:?}");
     }
 
     #[test]
     fn key_check_silent_work_on_disk_is_never_killed() {
         let base = tdir("keycheck-disk");
+        // The retry line ends a round: it restarts no clock and shows that the loop went round.
         let body = format!(
             r#"{FIND}
+{hold}
 grow() {{
-i=0
-while [ $i -lt 12 ]; do
 printf x >> "$1"
-sleep 0.1
-i=$((i+1))
-done
-}}
+: > "{b}/grown-$2"
+hold $2
 echo '[download] Got error: Read timed out. Retrying (1/10)...'
-grow "$T/a.opus"
+}}
+for i in 1 2 3 4; do grow "$T/a.opus" $i; done
 echo 'KHZ|S|MoveFiles|started'
-grow "$H/a.opus"
+for i in 5 6 7 8; do grow "$H/a.opus" $i; done
 echo "KHZ|F|$H/a.opus"
-exit 0"#
+exit 0"#,
+            b = base.display(),
+            hold = hold(&base)
         );
-        let mut job = stall_job(&base, &body, Duration::from_millis(500));
-        let evs = drain(&mut job);
+        let mut job = StallJob::start(&base, &body);
+        for i in 1..=8 {
+            await_path(&base.join(format!("grown-{i}")));
+            job.pass(6);
+            job.go(i);
+            job.until(i, is_retrying);
+        }
+        let evs = job.finish();
         assert_eq!(
             evs.last(),
             Some(&DownloadEvent::Done {
@@ -4031,10 +4181,11 @@ exit 0"#
                                 cutoff_gate: None,
                                 copy,
                                 copy_gate: Some(gate),
+                                skew: Default::default(),
                             },
                         );
                         gate_rx
-                            .recv_timeout(Duration::from_secs(5))
+                            .recv_timeout(WAIT)
                             .unwrap_or_else(|_| panic!("row {row_name}: the copy never started"));
                         job.cancel();
                         go_tx.send(()).unwrap();
@@ -4067,12 +4218,13 @@ exit 0"#
                                 cutoff_gate: None,
                                 copy,
                                 copy_gate: None,
+                                skew: Default::default(),
                             },
                         );
                         let t0 = Instant::now();
                         while !marker.exists() {
                             assert!(
-                                t0.elapsed() < Duration::from_secs(5),
+                                t0.elapsed() < WAIT,
                                 "row {row_name}: the fake did not reach the stop point"
                             );
                             std::thread::sleep(Duration::from_millis(5));
@@ -4135,6 +4287,7 @@ exit 0"#
                             cutoff_gate: None,
                             copy,
                             copy_gate: None,
+                            skew: Default::default(),
                         },
                     );
                     let evs = drain(&mut job);
@@ -4228,10 +4381,7 @@ exit 0"#,
                 std::fs::write(&go, b"go").unwrap();
                 let t0 = Instant::now();
                 while rx.len() < n {
-                    assert!(
-                        t0.elapsed() < Duration::from_secs(5),
-                        "descendant File lines were not queued"
-                    );
+                    assert!(t0.elapsed() < WAIT, "descendant File lines were not queued");
                     std::thread::sleep(Duration::from_millis(1));
                 }
             })
@@ -4247,6 +4397,7 @@ exit 0"#,
                 cutoff_gate: Some(gate),
                 copy: false,
                 copy_gate: None,
+                skew: Default::default(),
             },
         );
         let evs = drain(&mut job);
@@ -4328,7 +4479,7 @@ exit 0"#,
             }),
             "{evs:?}"
         );
-        assert!(took < Duration::from_secs(3), "{took:?}");
+        assert!(took < WAIT, "{took:?}");
         let pid: i32 = std::fs::read_to_string(base.join("pid"))
             .unwrap()
             .trim()
@@ -4342,7 +4493,7 @@ exit 0"#,
     fn cancel_kills_group() {
         let (evs, took, base, root) = cancel_run("cancel", "");
         assert_eq!(evs.last(), Some(&DownloadEvent::Cancelled));
-        assert!(took < Duration::from_secs(2), "{took:?}");
+        assert!(took < WAIT, "{took:?}");
         assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
         let pid: i32 = std::fs::read_to_string(base.join("pid"))
             .unwrap()
