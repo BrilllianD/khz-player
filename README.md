@@ -166,7 +166,7 @@ only the Arch package, with no Docker, from a dirty or untagged tree.
 | `Z` `X` `C` `V` `B` | Previous, play (restarts when playing), pause / resume, stop, next |
 | `Space` | Play / pause |
 | `←` `→` | Seek 5 s back / forward (in the library tree, on a group: close / open it) |
-| `↑` `↓`, `+` `=` `-` | Volume up / down (`↑` `↓` move the cursor instead while the playlist has focus) |
+| `↑` `↓`, `+` `=` `-` | Volume up / down (`↑` `↓` move the cursor instead while the playlist or the library tree has focus) |
 | `R` | Cycle repeat (off, all, one) |
 | `S` | Toggle shuffle |
 | `L` | Add files (opens the file dialog) |
@@ -180,7 +180,7 @@ only the Arch package, with no Docker, from a dirty or untagged tree.
 | `Shift+Backspace` | Switch the speed mode: varispeed (pitch follows) or tempo (keeps pitch) |
 | `Tab` `Shift+Tab` | Move keyboard focus through the buttons, EQ sliders and presets; `↑` `↓` move a focused slider, `Space` `Enter` press a focused button; `Esc` or a click returns the keys to the player |
 | `J` | Jump to a track by name (also the search button at the right of the playlist tabs) |
-| `↑` `↓` `PgUp` `PgDn` `Ctrl+Home` `Ctrl+End` (jump dialog) | Select a track, move by a page, go to the first / last hit |
+| `↑` `↓` `PgUp` `PgDn` `Ctrl+Home` `Ctrl+End` (jump dialog) | Select a track, move by a page, go to the first / last hit shown |
 | `Q` (playlist or library focused) | Queue / unqueue the selected tracks, or the cursor track when none is selected (played next, in order; Ctrl+Enter in the jump dialog); in the library tree, enqueue the selection |
 | `↑` `↓` (playlist or library focused) | Move the cursor (in the library tree, through the visible lines) |
 | `Shift+↑` `Shift+↓` | Extend the selection (in the library tree, from the cursor's anchor) |
