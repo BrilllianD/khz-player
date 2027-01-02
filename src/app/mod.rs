@@ -29,7 +29,7 @@ use crate::theme::Theme;
 use crate::theme_watch::{self, ThemeWatcher};
 use crate::ui;
 use crate::ui::settings::Section;
-use crate::video::{Closer, MpvPort, VideoEvent, VideoPlayer};
+use crate::video::{Closer, MpvPort, VideoEvent};
 use crate::{fonts, m3u};
 
 mod downloads;
@@ -378,6 +378,11 @@ pub(crate) fn init_zoom(ctx: &egui::Context, cfg: &Config) {
 
 type OpenVideo = Box<dyn Fn(egui::Context) -> anyhow::Result<Box<dyn MpvPort>>>;
 
+/// The `OpenVideo` of this build; every player it opens is closed through `closer`.
+fn video_opener(closer: Closer) -> OpenVideo {
+    Box::new(move |ctx| crate::video::open(ctx, closer.clone()))
+}
+
 /// Everything `App::build` needs to assemble an `App`; `App::new` and `App::for_test`
 /// provide the parts, the latter inert.
 struct Parts {
@@ -670,12 +675,7 @@ impl App {
         let cover_req = events::start_cover_worker(cover_tx.clone(), ctx.clone());
         let sink_watch = SinkWatch::spawn(ctx.clone());
         let closer = Closer::default();
-        let open_video: OpenVideo = {
-            let closer = closer.clone();
-            Box::new(move |ctx| {
-                Ok(Box::new(VideoPlayer::new(ctx, closer.clone())?) as Box<dyn MpvPort>)
-            })
-        };
+        let open_video = video_opener(closer.clone());
         let mut app = Self::build(Parts {
             ctx,
             cfg,

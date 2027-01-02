@@ -43,10 +43,10 @@ src/
   ytdlp/khz_bilibili.py yt-dlp plugin: Bilibili with a language in the address
   proxy.rs           proxy variables for yt-dlp from the GNOME settings, through `gsettings`
   dialog.rs          portal file and folder dialogs on their own thread
-  video/mod.rs       VideoPlayer API, VideoEvent
+  video/mod.rs       `open`, `MpvPort`, `VideoEvent`
   video/events.rs    pure mpv event mapping, window keys, volume and device mapping
   video/fake.rs      test only: `MpvPort` that logs calls and replays queued events
-  video/player.rs    libmpv core with its own window, app-id `khz-player-video`; stub without feature `video`
+  video/player.rs    libmpv core with its own window, app-id `khz-player-video`; compiled only with feature `video`
   video/hypr.rs      focuses the video window through Hyprland's control socket
   config.rs          Config (serde) load/save ~/.config/khz-player/config.toml via `directories`
   paths.rs           resolves a path from outside, tells whether it is below a folder
