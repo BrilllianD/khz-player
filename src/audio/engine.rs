@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
+use anyhow::Context as _;
 use crossbeam_channel::{Receiver, Sender, select};
 
 use crate::audio::chain::Chain;
@@ -1365,7 +1366,7 @@ impl Engine {
             return;
         };
         let g = self.shared.rg_factor(&cur.gain);
-        match more {
+        let done = match more {
             Ok(true) => {
                 // Chained streams may change rate mid-track: flush the
                 // old rate's tail, then rebuild the chain at the new rate.
@@ -1381,32 +1382,32 @@ impl Engine {
                         Ok(())
                     });
                 }
-                if let Err(e) = rebuilt {
-                    tracing::warn!("resampler rebuild: {e:#}");
-                    self.eof = true;
-                } else if let Err(e) = cur.chain.process(&mut frames, g, &mut self.buf) {
-                    tracing::warn!("resampler: {e:#}");
-                    self.eof = true;
-                }
+                rebuilt
+                    .and_then(|()| cur.chain.process(&mut frames, g, &mut self.buf))
+                    .context(Plain("The sound of this file cannot be converted"))
             }
             Ok(false) => {
                 // A held tail is drained once the successor question is
                 // settled, in the `eof` branch of `fill`.
                 cur.chain.finish();
                 self.eof = true;
+                Ok(())
             }
             Err(e) => {
-                let path = cur.decoder.info.path.clone();
-                tracing::warn!("decode {}: {e:#}", path.display());
                 // The resampler or stretcher still holds good frames: the
                 // `eof` branch drains or carries them.
                 cur.chain.finish();
-                self.emit(Event::Error {
-                    path: Some(path),
-                    msg: plain_words(&e),
-                });
-                self.eof = true;
+                Err(e)
             }
+        };
+        if let Err(e) = done {
+            let path = cur.decoder.info.path.clone();
+            tracing::warn!("{}: {e:#}", path.display());
+            self.emit(Event::Error {
+                path: Some(path),
+                msg: plain_words(&e),
+            });
+            self.eof = true;
         }
         frames.clear();
         self.scratch = frames;
@@ -3805,6 +3806,47 @@ mod tests {
         let heard = callback(&e.shared, ring, frames);
         out.extend(heard.iter().step_by(2));
         heard.len() / 2
+    }
+
+    #[test]
+    fn a_chain_error_names_the_track() {
+        let dir = crate::config::test_dir("engine-chain-error");
+        let path = dir.join("t.wav");
+        write_tone_wav(&path, 48000, 0, 48000 * 2, 440.0);
+        let (mut e, events, mut ring) = test_engine();
+        e.load(path.clone(), true, ReplayGain::default(), 1);
+        callback(&e.shared, &mut ring, 0);
+        e.fill();
+        let made = e.pushed_total as usize + (e.buf.len() - e.buf_pos) / 2;
+        assert!(made > 0 && made < 48000 * 2, "not in mid-track: {made}");
+        // The next packet now needs a new chain, and none can be made for 0 Hz.
+        e.cur.as_mut().unwrap().chain =
+            Chain::new(44100, 48000, 1.0, SpeedMode::Varispeed).unwrap();
+        e.out_rate = 0;
+
+        let mut heard = Vec::new();
+        let mut errors = Vec::new();
+        let mut ended = false;
+        for _ in 0..2000 {
+            e.fill();
+            e.check_progress();
+            for ev in events.try_iter() {
+                match ev {
+                    Event::Error { path, msg } => errors.push((path, msg)),
+                    Event::TrackEnded { .. } => ended = true,
+                    _ => {}
+                }
+            }
+            if ended {
+                break;
+            }
+            take_left(&e, &mut ring, 777, &mut heard);
+        }
+        assert!(ended, "no TrackEnded");
+        let msg = "The sound of this file cannot be converted".to_string();
+        assert_eq!(errors, [(Some(path), msg)]);
+        assert_eq!(heard.len(), made);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// Plays to the end, collecting the left channel.
