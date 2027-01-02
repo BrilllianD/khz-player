@@ -1530,3 +1530,154 @@ fn another_container_named_mp3_or_aac_is_refused() {
     }
     no_temp_files(&dir);
 }
+
+/// Every extension of the table against every kind of content. The expected results are written
+/// out here, not taken from the table: a format that the table marks as written without proof is
+/// a difference.
+#[test]
+fn key_check_only_proven_formats_are_written() {
+    use crate::audio::decoder::fixtures::{chained_fixture, ffmpeg_fixture};
+    use crate::library::formats::FORMATS;
+
+    /// A content, the names it is written under and the names that find it chained.
+    struct Content {
+        name: &'static str,
+        bytes: Vec<u8>,
+        written: &'static [&'static str],
+        chained: &'static [&'static str],
+    }
+
+    const MPEG: &[&str] = &["mp3", "mp2", "mp1", "MP3"];
+    const AIFF: &[&str] = &["aif", "aiff", "aifc"];
+    let mut contents = Vec::new();
+    let mut add = |name, bytes, written, chained| {
+        contents.push(Content {
+            name,
+            bytes,
+            written,
+            chained,
+        });
+    };
+
+    let proven: [(&str, &[&str]); 11] = [
+        ("mp3", MPEG),
+        ("mp2", MPEG),
+        ("mp1", MPEG),
+        ("flac", &["flac"]),
+        ("ogg", &["ogg", "oga"]),
+        ("opus", &["opus", "oga"]),
+        ("m4a", &["m4a", "mp4"]),
+        ("aac", &["aac"]),
+        ("wav", &["wav"]),
+        ("aiff", AIFF),
+        ("aifc", AIFF),
+    ];
+    for (content, written) in proven {
+        let Some(bytes) = fixture("key", content, true) else {
+            return;
+        };
+        add(content, bytes, written, &[]);
+    }
+
+    let sine: &[&str] = &["-f", "lavfi", "-i", "sine=duration=0.5"];
+    let picture: &[&str] = &["-f", "lavfi", "-i", "testsrc=s=64x64:d=0.5"];
+    let made = |args: &[&str], name: &str| {
+        let path = ffmpeg_fixture(args, name).expect("ffmpeg");
+        std::fs::read(path).unwrap()
+    };
+    for (name, codec, file) in [
+        ("flac in oga", "flac", "key-flac.oga"),
+        ("opus in webm", "libopus", "key-opus.webm"),
+        ("flac in mka", "flac", "key-flac.mka"),
+        ("aac in mkv", "aac", "key-aac.mkv"),
+    ] {
+        let args = [sine, &["-c:a", codec]].concat();
+        add(name, made(&args, file), &[], &[]);
+    }
+
+    let mp3 = put(
+        &crate::config::test_dir("tag-write-key-source"),
+        "a.mp3",
+        &sound("key", "mp3").expect("ffmpeg"),
+    );
+    let attach = [
+        "-c:a",
+        "flac",
+        "-attach",
+        mp3.to_str().unwrap(),
+        "-metadata:s:t",
+        "mimetype=audio/mpeg",
+    ];
+    let attached = made(&[sine, &attach].concat(), "key-attached.mka");
+    add("mp3 attached in mka", attached, &[], &[]);
+
+    for (name, format, file) in [
+        ("video in mp4", "mp4", "key-video.mp4"),
+        ("video in mkv", "matroska", "key-video.mkv"),
+        ("video in mka", "matroska", "key-video.mka"),
+    ] {
+        let codecs = ["-c:v", "mpeg4", "-c:a", "aac", "-f", format];
+        let args = [picture, sine, &codecs].concat();
+        add(name, made(&args, file), &[], &[]);
+    }
+
+    let chains: [(&str, &str, u32, &[&str]); 2] = [
+        ("vorbis chain", "libvorbis", 44100, &["ogg", "oga"]),
+        ("opus chain", "libopus", 48000, &["opus", "oga"]),
+    ];
+    for (name, codec, rate, chained) in chains {
+        let links = [(codec, rate, "0.2"), (codec, rate, "0.2")];
+        let path = chained_fixture(&links, &format!("key-{codec}-chain.ogg")).expect("ffmpeg");
+        add(name, std::fs::read(path).unwrap(), &[], chained);
+    }
+    add("text", b"just some words, no sound\n".to_vec(), &[], &[]);
+
+    let names: Vec<&str> = FORMATS
+        .iter()
+        .map(|f| f.ext)
+        .chain(["txt", "MP3"])
+        .collect();
+    let mut differences = Vec::new();
+    let mut to_keep = Vec::new();
+    for content in &contents {
+        for name in content.written.iter().chain(content.chained) {
+            assert!(names.contains(name), "no row for {name}");
+        }
+        let dir = crate::config::test_dir(&format!("tag-write-key-{}", content.name));
+        for &ext in &names {
+            let path = put(&dir, &format!("a.{ext}"), &content.bytes);
+            let expected = if content.written.contains(&ext) {
+                "written"
+            } else if content.chained.contains(&ext) {
+                "Chained"
+            } else {
+                "Unsupported"
+            };
+            let result = match write(&path, &title("New")) {
+                Ok(_) => "written".to_string(),
+                Err(TagWriteError::Unsupported) => "Unsupported".to_string(),
+                Err(TagWriteError::Chained) => "Chained".to_string(),
+                Err(e) => format!("error: {e}"),
+            };
+            let same = std::fs::read(&path).unwrap() == content.bytes;
+            // A written file differs from what it was, a refused one does not.
+            if result != expected || same == (expected == "written") {
+                differences.push(format!(
+                    "{} as a.{ext}: expected {expected}, got {result}, same bytes: {same}",
+                    content.name
+                ));
+            }
+        }
+        no_temp_files(&dir);
+        for &ext in content.written {
+            to_keep.push((content, dir.join(format!("a.{ext}"))));
+        }
+    }
+    assert!(differences.is_empty(), "{differences:#?}");
+
+    for (content, path) in to_keep {
+        std::fs::write(&path, &content.bytes).unwrap();
+        kept(&path, &title("New"));
+        no_temp_files(path.parent().unwrap());
+    }
+}
