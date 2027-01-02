@@ -4,6 +4,7 @@
 
 - In a narrow and low window the library stands below the player instead of covering its
   controls.
+- Showing or hiding a panel no longer widens a window that is narrower than 560 points.
 - A deleted equalizer preset no longer stays shown when a built-in preset has its name; the
   equalizer says "Presets" and no preset is active.
 - Equalizer presets without a name or with a repeated one are left out when the list is loaded,

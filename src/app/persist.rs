@@ -87,11 +87,12 @@ impl App {
             ctx.set_zoom_factor(want);
             self.zoom_pending = true;
             self.held = [None; 2];
+            self.narrow_w = None;
         } else if self.zoom_pending {
             self.zoom_pending = false;
             self.zoom_changed = true;
             ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(self.min_size()));
-            self.resize_window(ctx);
+            self.request_size(ctx);
             self.zoom_settle = Some(now + ZOOM_SETTLE);
             self.settle_pins = true;
         }
@@ -1303,6 +1304,194 @@ mod tests {
             shown
         );
         assert_eq!(painted(&mut app, &mut window, &ctx), (true, true, true));
+    }
+
+    /// A floating window on a wide monitor, started and settled, then made 1200x800 and
+    /// 400x706 points.
+    fn narrow_floating(
+        zoom: f32,
+        show_library: bool,
+    ) -> (App, FakeWindow, egui::Context, [Option<f32>; 4]) {
+        let cfg = Config {
+            ui_scale: zoom,
+            show_library,
+            ..Default::default()
+        };
+        let (mut app, _ports) = App::for_test(cfg, None);
+        let monitor = Some(egui::vec2(5000.0, 3000.0));
+        let (mut window, ctx) = FakeWindow::start(&mut app, monitor, None);
+        settled(&mut app, &mut window, &ctx);
+        for (w, h) in [(1200.0, 800.0), (400.0, 706.0)] {
+            window.px = egui::vec2(w, h) * zoom;
+            window.run(&mut app, &ctx, Instant::now());
+        }
+        let saved = saved_all(&app);
+        (app, window, ctx, saved)
+    }
+
+    #[test]
+    fn a_switch_keeps_the_width_of_a_narrow_window() {
+        use crate::shortcuts::Action::{
+            FocusLibrarySearch, ToggleEq, ToggleLibrary, TogglePlaylist,
+        };
+        let switches = [
+            TogglePlaylist,
+            TogglePlaylist,
+            ToggleLibrary,
+            ToggleEq,
+            FocusLibrarySearch,
+        ];
+        for zoom in [0.75, 1.0, 2.0] {
+            for show_library in [true, false] {
+                let state = format!("zoom {zoom}, library {show_library}");
+                let (mut app, mut window, ctx, saved) = narrow_floating(zoom, show_library);
+                for (i, &action) in switches.iter().enumerate() {
+                    app.dispatch(&ctx, action);
+                    settled(&mut app, &mut window, &ctx);
+                    assert_eq!(window.px.x, 400.0 * zoom, "{state}: {action:?} {}", i + 1);
+                    assert_eq!(saved_all(&app), saved, "{state}: {action:?} {}", i + 1);
+                    if i == 0 && show_library {
+                        assert_eq!(
+                            painted_panels(&mut app, &mut window, &ctx),
+                            (true, false),
+                            "{state}: first Alt+E"
+                        );
+                    }
+                }
+                // Two fast switches at 400 points.
+                app.dispatch(&ctx, TogglePlaylist);
+                app.dispatch(&ctx, TogglePlaylist);
+                settled(&mut app, &mut window, &ctx);
+                assert_eq!(window.px.x, 400.0 * zoom, "{state}: fast switches");
+                assert_eq!(saved_all(&app), saved, "{state}: fast switches");
+
+                // 559.5 and 560 points count as 560: a switch asks for the saved width.
+                for width in [559.5, 560.0] {
+                    let (mut app, mut window, ctx, _) = narrow_floating(zoom, show_library);
+                    window.px = egui::vec2(width, 706.0) * zoom;
+                    window.run(&mut app, &ctx, Instant::now());
+                    let saved = saved_all(&app);
+                    app.dispatch(&ctx, ToggleEq);
+                    settled(&mut app, &mut window, &ctx);
+                    let want = crate::app::window_size(&app.cfg).x * zoom;
+                    assert_eq!(window.px.x, want, "{state}: width {width}");
+                    assert_eq!(saved_all(&app), saved, "{state}: width {width}");
+                }
+
+                // A switch after a drag to 700 saves and keeps 700, with the library off.
+                let (mut app, mut window, ctx, _) = narrow_floating(zoom, show_library);
+                app.dispatch(&ctx, TogglePlaylist);
+                settled(&mut app, &mut window, &ctx);
+                assert_eq!(window.px.x, 400.0 * zoom, "{state}: before the drag");
+                window.px.x = 700.0 * zoom;
+                window.run(&mut app, &ctx, Instant::now());
+                assert_eq!(app.cfg.window.w, Some(700.0), "{state}: 700 saved");
+                let saved = saved_all(&app);
+                app.dispatch(&ctx, ToggleEq);
+                settled(&mut app, &mut window, &ctx);
+                assert_eq!(window.px.x, 700.0 * zoom, "{state}: drag kept");
+                assert_eq!(saved_all(&app), saved, "{state}: drag kept");
+            }
+
+            // The playlist text size asks for a new height and keeps the width.
+            for show_library in [true, false] {
+                let state = format!("zoom {zoom}, library {show_library}, text size");
+                let mut cfg = Config {
+                    ui_scale: zoom,
+                    show_library,
+                    playlist_text_size: 12.0,
+                    ..Default::default()
+                };
+                cfg.window.h = Some(crate::ui::MAIN_H + crate::ui::EQ_H + 200.0);
+                let (mut app, _ports) = App::for_test(cfg, None);
+                let monitor = Some(egui::vec2(5000.0, 3000.0));
+                let (mut window, ctx) = FakeWindow::start(&mut app, monitor, None);
+                settled(&mut app, &mut window, &ctx);
+                window.px = egui::vec2(400.0, 606.0) * zoom;
+                window.run(&mut app, &ctx, Instant::now());
+                let saved = saved_all(&app);
+                app.set_playlist_text_size(&ctx, 24.0);
+                settled(&mut app, &mut window, &ctx);
+                let want = (egui::vec2(400.0, 718.0) * zoom).round();
+                assert_eq!(window.px, want, "{state}");
+                assert_eq!(saved_all(&app), saved, "{state}");
+            }
+
+            // A low window grows for the playlist when it opens, width kept.
+            for show_library in [true, false] {
+                let state = format!("zoom {zoom}, library {show_library}, low window");
+                let mut cfg = Config {
+                    ui_scale: zoom,
+                    show_library,
+                    show_playlist: false,
+                    ..Default::default()
+                };
+                cfg.window.h = Some(crate::ui::MAIN_H + crate::ui::EQ_H);
+                let (mut app, _ports) = App::for_test(cfg, None);
+                let monitor = Some(egui::vec2(5000.0, 3000.0));
+                let (mut window, ctx) = FakeWindow::start(&mut app, monitor, None);
+                settled(&mut app, &mut window, &ctx);
+                window.px = egui::vec2(400.0, 406.0) * zoom;
+                window.run(&mut app, &ctx, Instant::now());
+                let saved = saved_all(&app);
+                app.dispatch(&ctx, TogglePlaylist);
+                settled(&mut app, &mut window, &ctx);
+                let want = (egui::vec2(400.0, 606.0) * zoom).round();
+                assert_eq!(window.px, want, "{state}");
+                assert_eq!(saved_all(&app), saved, "{state}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_zoom_change_forgets_the_narrow_width() {
+        use crate::shortcuts::Action::TogglePlaylist;
+        let file = test_dir("persist-narrow-width-zoom").join("config.toml");
+        let monitor = Some(egui::vec2(5000.0, 3000.0));
+        let (mut app, _ports) = App::for_test(config_with_saved_window(), None);
+        let (mut window, ctx) = FakeWindow::start(&mut app, monitor, None);
+        settled(&mut app, &mut window, &ctx);
+        let saved = saved_all(&app);
+        // At 400 points a switch keeps the width.
+        window.px = egui::vec2(400.0, 734.0);
+        window.run(&mut app, &ctx, Instant::now());
+        app.dispatch(&ctx, TogglePlaylist);
+        settled(&mut app, &mut window, &ctx);
+        assert_eq!(window.px.x, 400.0);
+        assert_eq!(saved_all(&app), saved);
+        // A zoom change asks for the saved width again.
+        for double in [true, false] {
+            app.cfg.double_size = double;
+            settled(&mut app, &mut window, &ctx);
+            let want = (crate::app::window_size(&app.cfg) * zoom(&app.cfg)).round();
+            assert_eq!(window.px, want, "double size {double}");
+            assert_eq!(saved_all(&app), saved, "double size {double}");
+        }
+        // A restart opens at the saved width.
+        let (mut app, _ports) = restarted(&app, &file);
+        let (mut window, ctx) = FakeWindow::start(&mut app, monitor, None);
+        settled(&mut app, &mut window, &ctx);
+        let want = (crate::app::window_size(&app.cfg) * zoom(&app.cfg)).round();
+        assert_eq!(window.px, want, "restart");
+        assert_eq!(saved_all(&app), saved, "restart");
+
+        // From 1000 points, a zoom change in a tile: the 500-point content that passes while
+        // the window settles is not taken.
+        window.px = egui::vec2(1000.0, 734.0);
+        window.run(&mut app, &ctx, Instant::now());
+        let saved = saved_all(&app);
+        window.tiled = true;
+        app.cfg.double_size = true;
+        window.run(&mut app, &ctx, Instant::now());
+        assert_eq!(ctx.content_rect().width(), 500.0, "content while settling");
+        assert!(app.window_settling(), "still settling");
+        app.dispatch(&ctx, TogglePlaylist);
+        window.tiled = false;
+        app.dispatch(&ctx, TogglePlaylist);
+        settled(&mut app, &mut window, &ctx);
+        let want = (crate::app::window_size(&app.cfg) * zoom(&app.cfg)).round();
+        assert_eq!(window.px, want, "tile and zoom");
+        assert_eq!(saved_all(&app), saved, "tile and zoom");
     }
 
     #[test]

@@ -302,6 +302,9 @@ pub struct App {
     zoom_changed: bool,
     /// Content size when settling last ended, per axis; `None` once the user changed that axis.
     held: [Option<f32>; 2],
+    /// Width to ask for instead of the saved one, in points: that of a window narrower than
+    /// `MAIN_W` at the last panel switch. Never saved; a zoom change drops it.
+    narrow_w: Option<f32>,
     /// Monitor size in points at zoom 1.0.
     monitor: Option<egui::Vec2>,
     /// Zoom factor of the previous `sync_zoom`.
@@ -543,6 +546,7 @@ impl App {
             settle_pins: true,
             zoom_changed: false,
             held: [None; 2],
+            narrow_w: None,
             monitor: None,
             last_zoom: 0.0,
             #[cfg(test)]
@@ -1168,7 +1172,18 @@ impl App {
         self.mark_cfg();
     }
 
+    /// A panel switch or a text size asks for the size of the shown panels.
     pub fn resize_window(&mut self, ctx: &egui::Context) {
+        // While the window settles its width may be one on the way to another.
+        if !self.window_settling() {
+            let w = ctx.content_rect().width();
+            self.narrow_w = (w.round() < ui::MAIN_W).then_some(w);
+        }
+        self.request_size(ctx);
+    }
+
+    /// The body of today's `resize_window`.
+    pub(crate) fn request_size(&mut self, ctx: &egui::Context) {
         // Remember the playlist height so it comes back the same size.
         let size = self.target_size();
         ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
@@ -1181,6 +1196,9 @@ impl App {
     /// The window size to ask for, in points.
     fn target_size(&self) -> egui::Vec2 {
         let mut size = window_size(&self.cfg);
+        if let Some(w) = self.narrow_w {
+            size.x = w;
+        }
         // A window the monitor keeps narrow gets the height to show the library below the player.
         let width = self.fit_monitor(size).x;
         if ui::library_in_place(&self.cfg, egui::vec2(width, f32::INFINITY)) {
