@@ -945,6 +945,123 @@ mod tests {
         }
     }
 
+    #[cfg(not(feature = "video"))]
+    #[test]
+    fn key_check_without_the_feature_a_video_plays_as_sound() {
+        const ERR: &str = "built without the video feature";
+        const MSG: &str = "Video playback unavailable (built without the video feature), \
+                           playing video files as audio";
+        let file = |n: &str| PathBuf::from("/nonexistent/khz-nofeature").join(n);
+        // The one file the engine got since the last call, with its start position.
+        let engine_load = |ports: &crate::app::TestPorts, what: &str| {
+            let mut got: Vec<_> = ports
+                .commands
+                .try_iter()
+                .filter_map(|c| match c {
+                    Command::Load { path, token, .. } => Some((path, None, token)),
+                    Command::Resume {
+                        path, at, token, ..
+                    } => Some((path, Some(at), token)),
+                    _ => None,
+                })
+                .collect();
+            let newest = got
+                .pop()
+                .unwrap_or_else(|| panic!("{what}: no engine load"));
+            assert!(got.is_empty(), "{what}: {got:?} before {newest:?}");
+            newest
+        };
+
+        for way in ["pick", "resume", "parked", "track end", "video on"] {
+            let (mut app, ports) = App::for_test(Config::default(), None);
+            app.open_video = crate::app::video_opener(app.closer.clone());
+            let (tx, rx) = crossbeam_channel::unbounded();
+            app.audio.events = rx;
+            let mut list = crate::playlist::Playlist::new("t");
+            for (name, video) in [
+                ("a.mp3", false),
+                ("v.mkv", true),
+                ("w.mkv", true),
+                ("b.mp3", false),
+            ] {
+                list.add([crate::library::Track::from_path(file(name))]);
+                app.video_probe.insert(file(name), video);
+            }
+            app.playlists = vec![list];
+            app.active = 0;
+            app.playing_list = 0;
+            let loaded = |app: &mut App, path: PathBuf, token: LoadToken| {
+                let mut info = loaded_info();
+                info.path = path;
+                tx.send(Event::Loaded { info, token }).unwrap();
+                tx.send(Event::StateChanged(PlayerState::Playing)).unwrap();
+                app.handle_audio_events();
+            };
+            let end = |app: &mut App, token: LoadToken| {
+                tx.send(Event::TrackEnded { token }).unwrap();
+                app.handle_audio_events();
+            };
+
+            match way {
+                "pick" => app.play_index(0, 1),
+                "resume" => {
+                    app.playlists[0].set_current(1);
+                    let at = Duration::from_secs(7);
+                    app.t_resume(file("v.mkv"), at, ReplayGain::default());
+                }
+                "parked" => {
+                    app.video_probe.remove(&file("v.mkv"));
+                    app.play_index(0, 1);
+                    assert!(app.pick_parked(), "{way}");
+                    app.on_probed(file("v.mkv"), true);
+                }
+                "track end" => {
+                    app.play_index(0, 0);
+                    let (path, _, token) = engine_load(&ports, way);
+                    assert_eq!(path, file("a.mp3"), "{way}");
+                    loaded(&mut app, path, token);
+                    end(&mut app, token);
+                }
+                _ => {
+                    app.cfg.video.enabled = false;
+                    app.play_index(0, 1);
+                }
+            }
+
+            for name in ["v.mkv", "w.mkv", "b.mp3"] {
+                let what = format!("{way}, {name}");
+                let (path, at, token) = engine_load(&ports, way);
+                assert_eq!(path, file(name), "{what}");
+                let restored = way == "resume" && name == "v.mkv";
+                assert_eq!(at, restored.then_some(Duration::from_secs(7)), "{what}");
+                loaded(&mut app, path, token);
+                assert_eq!(app.state, PlayerState::Playing, "{what}");
+                if way == "video on" && name == "v.mkv" {
+                    app.set_video_enabled(true);
+                    // The sound goes on.
+                    let sent: Vec<_> = ports.commands.try_iter().collect();
+                    assert!(
+                        !sent.iter().any(|c| matches!(
+                            c,
+                            Command::Load { .. } | Command::Resume { .. } | Command::Stop
+                        )),
+                        "{what}: {sent:?}"
+                    );
+                    assert_eq!(app.state, PlayerState::Playing, "{what}");
+                }
+                if name != "b.mp3" {
+                    end(&mut app, token);
+                }
+            }
+
+            let toasts: Vec<_> = app.ui.toasts.iter().map(|t| t.0.as_str()).collect();
+            assert_eq!(toasts, [MSG], "{way}");
+            assert_eq!(app.video_error(), Some(ERR), "{way}");
+            assert_eq!(app.backend(), Backend::Engine, "{way}");
+            assert_eq!(ports.video.take_calls(), [], "{way}");
+        }
+    }
+
     #[test]
     fn video_switched_on_keeps_the_gain_that_counts() {
         let (mut app, _ports) = video_app();
