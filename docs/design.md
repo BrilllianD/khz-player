@@ -28,6 +28,7 @@ src/
   app/downloads.rs   FIFO queue, one running job, library upsert or playlist-only, flush after scan
   app/eq.rs          per-track AUTO preset memory
   app/events.rs      drains engine, video, scan and cover events; output loss and reopen
+  app/opening.rs     the file being opened: one wait for the user, from the pick through the video probe to the open by the engine or mpv
   app/persist.rs     debounced config save, window size, session restore
   app/playback.rs    sleep timer, stop-after, ReplayGain publish, volume and balance inputs
   app/playlists.rs   add jobs, scan start, play queue, entry refresh
@@ -45,6 +46,7 @@ src/
   dialog.rs          portal file and folder dialogs on their own thread
   video/mod.rs       `open`, `MpvPort`, `VideoEvent`
   video/events.rs    pure mpv event mapping, window keys, volume and device mapping
+  video/close.rs     closes mpv cores on a thread of their own with a bounded wait, and counts stuck ones
   video/fake.rs      test only: `MpvPort` that logs calls and replays queued events
   video/player.rs    libmpv core with its own window, app-id `khz-player-video`; compiled only with feature `video`
   video/hypr.rs      focuses the video window through Hyprland's control socket
@@ -61,9 +63,9 @@ src/
   audio/decoder.rs   symphonia 0.6 wrapper: open (own CodecRegistry with libopus adapter), next_frames (interleaved f32), seek
   audio/mp4.rs       hides an mp4's non-audio tracks from symphonia; reads audio edit lists and sample sizes
   audio/chain.rs     speed chain of one track: varispeed resampling, or Tempo time-stretch then rate conversion; ReplayGain
-  audio/resample.rs  rubato Fft wrapper, bypass when track rate == device rate
+  audio/resample.rs  rubato Fft wrapper, bypass when track rate == device rate and speed is 1.0
   audio/stretch.rs   streaming stereo time-stretcher (Signalsmith Stretch), library latency dropped
-  audio/output.rs    cpal stream at device default rate; realtime callback: ring -> EQ -> vol/bal -> spectrum tap
+  audio/output.rs    cpal stream at device default rate; realtime callback: ring -> EQ -> spectrum tap -> vol/bal
   audio/sink_watch.rs follows the default sink: `sink-watch` poll thread, `Follow` decides when to reopen
   audio/sink_pin.rs  keeps a named output's stream on its sink when the default changes (`sink-pin` thread)
   audio/dsp.rs       Biquad (RBJ peaking), Equalizer (10 bands x 2 ch, preamp, smoothing), volume/balance
@@ -72,6 +74,7 @@ src/
   library/mod.rs     Track, ReplayGain, grouping and duration helpers
   library/formats.rs one row per file extension: container, scanned or not, content types whose tags are written, MIME types
   library/db.rs      rusqlite open/migrate, tracks + playlists CRUD, + `upsert_one`
+  library/matroska.rs the segment title of a Matroska file, which symphonia keeps private and lofty does not read
   library/scanner.rs on `job::Job`: walkdir, mtime/size compare, lofty, batched inserts, progress
   library/adder.rs   on `job::Job`: expands files, folders and M3U lists into tracks for a playlist
   library/tag_write.rs the only code that writes to a music file: a checked copy beside it takes its place
@@ -100,9 +103,11 @@ src/
   ui/jobs_dialog.rs  Downloads modal: rows newest first, Cancel, Retry, Clear, tool versions
   ui/about_dialog.rs About modal: version, licence, project link, tool versions, main keys
   ui/jump_dialog.rs  J or the search button by the tabs: filter current playlist, count all hits, show the first 200; Enter plays
+  ui/key_menu.rs     the context menu of a list row opened by the keyboard (Shift+F10), and its keys
+  ui/row_motion.rs   the short effect after rows leave the shown playlist; geometry only, no painting
   ui/search.rs       search terms shared by the jump dialog and the library panel
   ui/prompt_dialog.rs text prompt modal, one dialog for every `PromptKind`
-  ui/settings.rs     Ctrl+P Modal: section list (Library + clear cover cache, Playback + video toggle, Audio + output device, Appearance + show cover + visualization + interface scale + double size, Downloads), one fn per section
+  ui/settings.rs     Ctrl+P Modal: section list (Library, Playback, Audio, Appearance, Downloads), one fn per section
 ```
 
 ## Threading
@@ -111,7 +116,7 @@ src/
 |---|---|---|
 | UI (eframe) | drains engine `Event`, `VideoEvent`, job `Poll`s (`ScanEvent`, `AddEvent`, `DownloadEvent`, `LoudnessEvent`, `TagEvent`, `Upserted`, `Probed`, `DeadPaths`), `MprisAction`, the theme-watch signal, dialog `Picked`, cover results, the default sink name; sends `Command`, `MprisUpdate` | crossbeam-channel, `async_channel` for mpris |
 | `signals` | waits for the first signal | flag + repaint to `App::logic` |
-| `audio-engine` | `recv_timeout(2-5ms)` loop, has the file's thread decode, resample, push to `rtrb::Producer<f32>` | sends `Event` + `ctx.request_repaint()` |
+| `audio-engine` | waits in `select!` for commands, finished opens (prefetched and picked) and answers of the file's thread; has that thread decode, then resamples the frames itself and pushes them to `rtrb::Producer<f32>`. A 5 ms tick runs only while it plays, a picked file is opening, a call has no answer, or for 200 ms after a pause with a gapless mark pending; otherwise it blocks | sends `Event` + `ctx.request_repaint()` |
 | `track-open` | one per picked file (`Load`, `Resume`, Play after Stop): opens the decoder, then stays with its file: it decodes, seeks and closes it. A pick with no answer after 10 s is reported; with 8 opens waiting, a folder that has one of them gets no other | returns it with the id of the pick |
 | `prefetch` | one per `PrefetchNext`: opens the decoder, under the same limit of 8, then stays with its file like `track-open` | returns it with its generation |
 | `track-reopen` | one per reopen in the gapless window: opens the predecessor and seeks it, hands it to the engine and then serves it like `track-open` | returns it with the position reached |
@@ -123,6 +128,8 @@ src/
 | `library-scan` | job for a `ScanRequest::{Full, Paths}`; own rusqlite Connection, WAL, 200-row transactions | `ScanEvent::{Progress, Done(Vec<Track>, walk errors), Error}` |
 | `loudness` | job; decodes library files one at a time at nice 19 and stores what it measures; own rusqlite Connection; cancel acts between two packets | `LoudnessEvent::{Progress, Done}` |
 | `tag-write` | job; one run at a time writes tags file by file, takes each into the database (own rusqlite Connection) and loads the library at the end; cancel acts between two files | `TagEvent::{File, Done}` |
+| `tag-read` | job; reads the present values for "Edit tags…" | `ReadEvent::{File, Done}` |
+| `info-read` | job for File info: the source address, whether the tags can be written, and the fields when Edit starts | `Answer` |
 | `playlist-add` | job; expands files, folders and M3U lists | `AddEvent` |
 | `remove-dead` | job; checks which files of a list are gone | `DeadPaths` |
 | `download` | job; yt-dlp child in its own process group, two pipe reader threads | `DownloadEvent` via `job::Sink` |
@@ -135,11 +142,12 @@ src/
 | `mpv-events` | long-lived, not a job; mpv event loop | `VideoEvent` over crossbeam + repaint |
 | `mpv-close` | closes an mpv core, bounded wait; left waiting while mpv is stuck | none |
 | `hypr-raise` | short-lived Hyprland focus request | none |
+| `opener` | checks that the folder can be listed, runs `xdg-open` | sends a failure back as a message + repaint |
 | `mpris` | `zbus::block_on(zip(player.run(), update_loop))` | sends `MprisAction`; receives `async_channel::Receiver<MprisUpdate>` |
 | `theme-watch` | notify callback, debounce | `crossbeam_channel::bounded::<()>(1)` + repaint |
 | `library-watch` | owns the watcher of the library folders and all its file system calls; hands over after 2 s of quiet, at the latest after 60 s; ends when the app drops the `LibraryWatcher` | `WatchEvent::{Ready, Changed, Overflow, Limited}` + repaint; new roots come in over a channel |
 
-Unnamed helper threads are the download pipe readers (`src/download.rs`) and the `fc-match` stdout reader (`src/fonts.rs`).
+Unnamed helper threads are the stdout reader of `run_with_timeout` (`src/fonts.rs`), which serves `fc-match` and `gsettings` (`src/proxy.rs`), and in `src/download.rs` the threads that wait for a killed tool and the pipe readers of yt-dlp and of the tool probes.
 
 Ring buffer: stereo interleaved f32 at output rate, ~300 ms capacity. Engine upmixes mono / downmixes >2ch before push. AAC (LC only, no HE-AAC) and Opus decode with one or two channels; more are refused.
 
@@ -157,8 +165,8 @@ pub enum Event { Loaded { info, token }, Advanced { info, token }, StateChanged(
                  LoadFailed { path, msg, play, token }, Error { path, msg } }
 ```
 - Tokens: the app assigns them in `src/app/transport.rs` (`LoadTokens`); the engine only stores and echoes them. The app drops `Loaded`, `LoadFailed`, `TrackEnded` and `Seeked` whose token is not current, and `Advanced` whose token is not the announced successor's.
-- Position read by UI from `position_frames / out_rate` each frame (no events).
-- States: Stopped / Playing / Paused. Pause = stop pushing; callback outputs silence when ring empty, stream never paused.
+- Position read by UI from `position_frames / out_rate * speed` each frame (no events).
+- States: Stopped / Playing / Paused. Pause = the engine stops pushing; the callback fades out over 20 ms and then writes silence. The frames not played by then stay in the ring, and the stream is never paused.
 - Seek: `reader.seek(SeekMode::Accurate, SeekTo::Timestamp{..})` to one lead before the target, `decoder.reset()`, resampler reset, set `flush` flag, wait (<=120 ms) for callback to drain ring, set `position_frames`, the decoder drops the frames up to the target, so the first frame it gives is the one at the returned position (`Timing` in `decoder.rs` places the packets; position 0 of an Opus file is its first sample after the pre-skip). The lead is decoded and dropped while the codec settles: 0.2 s for MP3 and AAC, 0.4 s for Opus, which needs longer to come back to the straight decode, and 2.5 s for MPEG audio below 32 kHz, where a frame can take its bits from many frames back. In WebM and MKV each seek opens the file anew and sends the new reader 33,767 of the file's ticks (34 s at the usual 1 ms) before the lead (near the start it reads from the start), as symphonia's mkv reader gives wrong packet times after a seek and keeps old packets. The seek runs on the file's thread and the engine waits 50 ms for it. A later answer is applied when it comes; until then the ring plays on and a failed seek still changes nothing. A seek after the ring was dropped (speed, mode or output change, start position) that is late moves the clock to the target at once, and back to the decoder position if it fails.
 - Load: the engine silences the old track, opens the file on a `track-open` thread and goes on handling commands; only the newest pick's answer is used, and `Stop` drops the pick. Until the answer, `Play`, `Pause`, `Seek` and `SeekRelMs` set the state and position the file opens with; speed and output changes apply as usual, and `PrefetchNext` sets or drops the pick's successor. A file that fails with an error is skipped if it was asked to play; one with no answer after 10 s sends `LoadFailed` with `play: false`, so playback stops and its successor is dropped. At most 8 open threads can be stuck, plus one per further folder; a held-back pick starts when one returns, a held-back successor is not prefetched.
 - A read, seek or reopen that does not return: the engine waits 50 ms on the spot, then goes on and takes the late answer as a wake-up. What was decoded keeps playing, then there is silence and the state stays `Playing`; there is no `TrackEnded` and no gapless switch; while a reopen is out, the successor's mark is not announced either. `Load`, `Resume`, `Stop`, `Pause` and `Shutdown` act at once; seeks (the newest target, a relative one counted from the target that is out), `Play` while playing, prefetches and speed and output changes wait for the answer, and a pick applies the held speed and output. After 10 s without an answer `LoadFailed` with `play: false` reports the file and playback stops. A thread still stuck in an open, a read, a seek or a close counts toward the limit of 8. When the reopen of a predecessor gets no answer, playback stops although the successor would play.
@@ -166,24 +174,24 @@ pub enum Event { Loaded { info, token }, Advanced { info, token }, StateChanged(
 - Video speed mode: mpv stretches, not our engine; in Tempo at a speed other than 1.0 the player adds mpv's `rubberband` filter under the label `@khz-tempo` where libmpv has it (else mpv's default stretches), and removes only that label.
 - ReplayGain: each `Current` keeps its track's raw `ReplayGain` (sent with `Load`, `Resume`, `PrefetchNext`). The gain sent is `Track::gain`: the file's own values or, when the file has no gain, the measured ones, never a mix; the untagged gain is for tracks with neither. A measured gain (`loudness.rs`) is -18 LUFS minus the integrated loudness of what the decoder gives (ReplayGain 2; a mono file as one channel, more than two after the downmix), its peak the largest absolute sample. An album (`Track::album_key`, the grouping of the library tree) has one gain from the loudness of all its files together and the largest of their peaks; videos, unreadable and undecodable members are left out, as is a file whose version is not the one the library has read (its row gets no album values, so it asks again after the next scan), and a track without an album tag has no album gain. An album is measured whole, and only when a member without gain tags has no fresh row, or one with a peak and no track gain, or one with a track gain and no album gain; its rows are stored in one transaction, without the members that changed meanwhile. `fill` computes `Shared::rg_factor` (mode, preamp, untagged gain from atomics) per iteration and the speed chain (`audio/chain.rs`) applies it once per frame, in both modes to the decoded frames, before the resampler or stretcher, so a gapless successor's gain starts at the join, smoothed over the resampler's filter (a few ms). A gain that changes while a track plays is reached over 10 ms. A seek, a new track, a join and a rebuilt chain (output, speed or speed-mode change, a new rate inside a chained file) start at theirs, so a change in the last 10 ms before a join, or just at a new rate, is still one step. A settings change is heard, in varispeed, after about 0.3 s (the ring buffer draining); in Tempo, only after the ring buffer and the audio already inside the stretcher, which still has the old gain, have played. Auto resolves to album/track in the App from the shuffle flag.
 - Gapless: `PrefetchNext` opens the successor on a `prefetch` thread. At EOF the engine swaps decoders without a flush and queues a transition. `Advanced { info, token }` is sent when the successor's first frame is heard (the callback's consumed mark). `TrackEnded` is sent only when nothing follows. Inside the window before the swap is heard, `Seek`, `SeekRelMs` and `Play` (while playing) reopen the predecessor and seek it on a `track-reopen` thread, and only then make it current and announce the successor again (only if the reopen succeeds; otherwise, also when the limit of stuck threads allows its folder no further open, `seek` advances to the successor), so the seek lands in the audible track (`Seeked` carries the predecessor's token); a failed seek of the reopened predecessor changes nothing, the successor follows at its mark; `PrefetchNext(None)` revokes the successor, the callback stops at the mark (`Shared::play_until`) and the leftover is flushed at `TrackEnded`, so the predecessor ends with `TrackEnded` and no `Advanced`. A revoke that arrives after the callback has passed the mark leaves the successor playing and `Advanced` follows; commit and revoke meet in one compare-exchange on `Shared::play_until`. Speed, speed-mode and output changes keep the prefetched successor.
-- symphonia 0.6 API: `probe(&hint, mss, fmt_opts, meta_opts)`, `default_track(TrackType::Audio)`, `codec_params.audio()`, `make_audio_decoder`, `next_packet -> Result<Option<Packet>>`, `decode -> GenericAudioBufferRef`, `copy_to_vec_interleaved`. `enable_gapless: true`.
-- cpal 0.18 API: `default_output_config()` (expect 48000), force 2 ch, `BufferSize::Fixed(1024)` with Default fallback, request f32 else iterate `supported_output_configs`; `build_output_stream(config, cb, err, None)`, `stream.start()`.
+- symphonia 0.6 API: `probe(&hint, mss, fmt_opts, meta_opts)`, `default_track(TrackType::Audio)`, `codec_params.audio()`, `make_audio_decoder`, `next_packet -> Result<Option<Packet>>`, `decode -> GenericAudioBufferRef`, `copy_to_vec_interleaved`. No gapless option is set: the MP3, Vorbis and Opus decoders drop the frames a packet marks as delay or padding (`trim_start`, `trim_end`), and `audio/decoder.rs` cuts what an mp4 edit list or the Opus pre-skip leaves out (`Timing` places the packets).
+- cpal 0.18 API: the stream takes the rate of `default_output_config()`. `attempt_list` orders the configs to try: stereo, then more channels (the extra ones get silence), then mono; within each by format F32, I32, I24, I16, U16, rest; each with `BufferSize::Fixed(1024)` where allowed, then `Default`; the default config comes last. `build_output_stream`, then `stream.play()`.
 - cpal host: `cpal::default_host()` (PulseAudio via the pure-Rust `pulseaudio` crate, ALSA fallback; init timeout 2 s, so `reopen` can block the UI for up to 2 s while the server is gone). The host is logged on every open. `output_device` (`DeviceId` string) is resolved against `output_devices()` of the current host on every open; an unknown id or one of another host opens the default with a warning and a toast. A settings change reopens through `App::switch_output`, which calls `AudioHandle::switch_output`; the loss retry, the sink follow and this switch share one reopen inside the handle, reported through `AudioHandle::tick`.
-- rubato 5: `Fft::<f32>::new(in_rate, out_rate, 1024, 2, FixedSync::Input)` with interleaved adapters; accumulate 1024-frame input chunks; reset on seek. Fallback: reopen stream at track rate.
+- rubato 5: `Fft::<f32>::new(in_rate * k, out_rate * 20, 1024, 2, FixedSync::Input)` with `k` = speed × 20, rounded, and interleaved adapters; input is accumulated into chunks of `input_frames_next()` frames; the first `output_delay()` frames are dropped; reset on seek.
 
 ### EQ (`audio/dsp.rs`)
-Bands Hz `[60,170,310,600,1000,3000,6000,12000,14000,16000]`, ±12 dB, Q = 1.2, clamp f0 to `min(f, out_rate*0.45)`. RBJ peaking:
+Bands Hz `[60,170,310,600,1000,3000,6000,12000,14000,16000]`, ±12 dB, Q = 1.2; a band above 0.45 × the output rate is bypassed. RBJ peaking:
 ```
 A = 10^(g/40); w0 = 2πf0/fs; α = sin(w0)/(2Q)
 b0 = 1+αA   b1 = -2cos(w0)   b2 = 1-αA
 a0 = 1+α/A  a1 = -2cos(w0)   a2 = 1-α/A   (normalize by a0)
 ```
-Transposed DF2 per channel. Smoothing: every 64 frames `cur += (target-cur)*0.15`, recompute coeffs when `|Δ|>0.01`. Preamp linear, smoothed. Volume: 50 dB taper, `g = 10^(50(v-1)/20)`, 0 at `v = 0`; balance `l = vol*min(1,1-bal)`, `r = vol*min(1,1+bal)`.
+Transposed DF2 per channel. Smoothing: every 64 frames `cur += (target-cur)*0.15`, and a value within 0.01 dB of its target lands on it; while a band moves, its coefficients are computed again at each step. The preamp is smoothed the same way in dB and applied as linear gain. Volume: 50 dB taper, `g = 10^(50(v-1)/20)`, 0 at `v = 0`; balance `l = vol*min(1,1-bal)`, `r = vol*min(1,1+bal)`.
 
 Presets: XMMS/Audacious Winamp table (±20 scale) × 0.6 → ±12: Classical, Club, Dance, Full Bass, Full Bass & Treble, Full Treble, Laptop Speakers/Headphones, Large Hall, Live, Party, Pop, Reggae, Rock, Ska, Soft, Soft Rock, Techno (values as in agent table, e.g. Rock `8 4.8 -5.6 -8 -3.2 4 8.8 11.2 11.2 11.2`). User presets → `~/.config/khz-player/eq_presets.toml` `[[preset]] name, preamp, bands=[..10]`.
 
 ### Spectrum (`audio/spectrum.rs`, UI thread)
-Drain tap into rolling 2048-sample buffer; Hann; realfft; 20 log bands 50 Hz–16 kHz (`f_k = 50*(320)^(k/20)`), max magnitude per band; dB `[-60,0] → [0,1]`; divide by `vol_lin` (floor 0.05) before dB; fall 0.08/frame, peak hold 15 frames then 0.02/frame; `request_repaint_after(1/animation_fps)` while playing (default 30).
+Drain tap into rolling 2048-sample buffer; Hann; realfft; 20 log bands 50 Hz–16 kHz (`f_k = 50*(320)^(k/20)`), max magnitude per band, a full-scale sine being 0 dB; levels tilted by 3 dB per octave around 1 kHz; dB `[-60,0] → [0,1]`. The tap is before the volume, so nothing is divided by it. Bars rise at once and fall 2.4 per second; a peak holds 0.5 s, then falls 0.6 per second. After 0.15 s without samples the source counts as silent. `request_repaint_after(1/animation_fps)` while the engine plays or bars still move (default 30).
 
 ## UI layout (logical points, Winamp 275×116 ≈ ×2)
 
@@ -212,13 +220,13 @@ Row motion (playlist): after a removal from the shown list (Del, Remove selected
 
 Row magnifier (playlist): a key that moves the cursor (arrows, Shift+arrows, Page, Home, End) paints its row a second time over its neighbours, at 1.25 times the font size in whole points and with the height that size gives, moved inside the list at its edges. It stays so for 0.4 s after the last move and returns within 150 ms. A mouse press, a change of the row count or of the cursor, or a list that was not painted in the last pass ends it. It is paint only: hits, drops and row places do not change. The pause needs one wake-up; frames are requested only during the return. `row_effects` turns it off.
 
-Stock egui: Slider (seek/vol/bal/`Slider::vertical()` EQ), Button, SelectableLabel, ComboBox, ScrollArea, CollapsingHeader, TextEdit, menu_button, ProgressBar. Custom paint via `allocate_painter`: `lcd`, `digits` (seven-segment, dim unlit segments), `marquee` (clipped galley, 40 px/s), `spectrum` bars (gradient lo→hi, 2px peak line), `scope`, `led_toggle`, `button`, `bar`, `small_label`. Style: `Visuals::dark()` + overrides, `CornerRadius::ZERO`, tight spacing → flat Winamp look.
+Widgets: selectable rows are `widgets::steady_selectable`, `steady_selectable_min` and `steady_value`; `clippy.toml` forbids `Ui::selectable_label`, `Ui::selectable_value` and `Button::selectable`. Seek, volume and balance are `widgets::bar`. The sliders of Settings and of the EQ (`Slider::vertical()`) go through `widgets::slider`. Stock egui: Button, checkbox, DragValue, ComboBox, ScrollArea (`widgets::scroll_body` in dialogs), CollapsingHeader, TextEdit, `menu_button`, ProgressBar. Custom paint via `allocate_painter`: `lcd`, `digits` (seven-segment, dim unlit segments), `marquee` (clipped galley, 40 px/s), `spectrum` bars (gradient lo→hi, 2px peak line), `scope`, `led_toggle`, `button`, `bar`, `small_label`. Style: `Visuals::dark()` or `light()` by the theme, + overrides, `CornerRadius::ZERO`, tight spacing → flat Winamp look.
 
-Fonts: try `config.font_path`, JetBrainsMono NF, CaskaydiaMono NF, then `fc-match -f '%{file}' monospace`; insert as first in Monospace and Proportional families; `set_fonts` once at startup.
+Fonts: try `config.font_path`, then the font files of JetBrainsMono NF, CaskaydiaMono NF and JetBrainsMonoNL NF, then `fc-match` for those families, then `fc-match -f '%{file}' monospace`; insert as first in Monospace and Proportional families; `set_fonts` once at startup.
 
 ### Theme
 ```rust
-pub struct Theme { bg, bg_dark, bg_darker, panel, frame, text, text_dim, text_bright, digits,
+pub struct Theme { name: String, bg, bg_dark, bg_darker, panel, frame, text, text_dim, text_bright, digits,
                    accent, selection, selection_text, muted, spectrum_lo, spectrum_hi, peak, warn: Color32, dark: bool, control: Color32,
                    row_alt, row_hover, row_current: Color32 }
 ```
@@ -228,7 +236,9 @@ Omarchy mapping: bg=background, bg_dark=dark_background, bg_darker=darker_backgr
 
 Watch parent `~/.local/state/omarchy/current/` NonRecursive (symlink swapped atomically); re-resolve path on each reload.
 
-### Shortcuts (only when `!ctx.wants_keyboard_input()`)
+### Shortcuts
+The gate is `shortcuts::frame_actions` with `keys_allowed`. Keys do nothing while a dialog or a row menu opened by the keyboard is open, while a text field has the focus, or while a widget reached with Tab holds it. Tab sets that mark; a click, or no focus at all, clears it.
+
 Z prev, X play, C pause, V stop, B next, Space toggle, L add files (file dialog), J jump dialog, Ctrl+F library search, Ctrl+PgDn / Ctrl+PgUp next / previous playlist, Ctrl+Z bring back the tracks last removed from a playlist or the playlist last deleted, Ctrl+P settings, F1 about, +/= and - vol ±2%, Left/Right ±5 s (tree focused, cursor on a group: close/open it), Up/Down vol ±2% when the playlist is not focused (while focused: Up/Down cursor, Shift extends, PgUp/PgDn page, Home/End ends, Ctrl+Up/Down reorder selected, Delete remove selected, Enter play the cursor row (or first selected), Q queue, Ctrl+A select all; `PLAYLIST_BINDINGS`, consumed first; focus is set by a primary press in the CentralPanel while the playlist is painted there), R repeat cycle Off/All/One, S shuffle, Alt+G EQ (while the library has the equalizer's place, it closes the library and shows the equalizer), Alt+E playlist (while the library stands below the player, it closes the library and shows the playlist), Alt+L library, Alt+3 file info, Ctrl+T elapsed/remaining time, Ctrl+V stop after current (fired on the V release when no plain V press preceded it: egui-winit turns the press into Paste), Ctrl+S sleep timer, Ctrl+D double size, Ctrl+0 interface scale 1 and double size off, Ctrl+L download URL, ] / [ speed ±0.05 (pitch per `speed_mode`), Backspace speed 1.0, Shift+Backspace speed mode, Alt+V raise video window. In the video window mpv gets the keys; `WINDOW_KEYS` (`video/events.rs`) is the table of those sent to the app or ignored; Left and Right of the video window go through the same table, so they seek as in the main window. Toggles ignore key repeat (only seek, volume, cursor and block moves repeat).
 
 Shift+F10 (playlist or library tree focused) opens the context menu of the cursor row: in the playlist the cursor row (or first selected), in the tree the cursor line. It selects as a right click on that row would. While this menu is open no shortcut fires; arrows, Tab, Home, End, Enter, Space and Escape act in the menu. A row menu, opened by key or mouse, never scrolls the list behind it. A playlist menu closes when its row is no longer selected, a tree menu when the search changes. A row, tree or footer menu entry with a key shows the key of the binding table (`key_of`) at the right edge of the menu, in the colour of the name (`key_menu::menu_button`); the tree's File info shows none, as Alt+3 there acts on the playlist's track. Each footer menu button has a tooltip that says what its menu holds.
@@ -236,6 +246,21 @@ Shift+F10 (playlist or library tree focused) opens the context menu of the curso
 Copy path and Open folder (playlist row menu, File info) act on the row or track they belong to (`App::copy_path`, `App::open_folder`). The path is made absolute; one that is not valid UTF-8 cannot be copied. Folders and links go to `xdg-open` without a shell, from a thread named `opener` that checks that the folder can be listed, waits for the program and sends failures back as messages (`handle_opener`). A failed exit later than 10 seconds after the start is only logged, as some file managers exit with an error when closed.
 
 Ctrl+Z takes from a stack of at most 20 removals, in memory only. An entry holds either rows removed from a list, which it names by number, or a deleted playlist with its place. Entries are never renumbered or dropped when a list is deleted: the deletion is an entry itself and new lists are only appended, so by the time an older entry is on top the lists are numbered as when it was recorded. Removed rows are re-inserted into the list as it is now, never an old copy of the list swapped in, so later additions survive. A deleted list is moved into its entry and back to its old place, and the numbers held by adds, checks, downloads and the playing list move up with it. Deleting the last list pushes an empty "Default"; if that one is still empty, keeps its name and nothing is on its way to it, the restored list takes its place and database row, otherwise it stays behind the restored list. An undone deletion is saved at once. Undo does not change playback, and what the deletion cancelled stays cancelled.
+
+## Omarchy plugin
+
+`contrib/omarchy-plugin/` is a bar widget and panel for the Omarchy shell, written in QML (quickshell).
+
+- `manifest.json`: id, name, version and the entry point.
+- `BarWidget.qml`: play/pause and title, hosts the panel; the only place that reads the MPRIS player list.
+- `Panel.qml`: art, title, artist, time, seek, transport, shuffle, repeat, volume, rate and keys.
+- `Model.js`: pure decisions, loaded by both QML files and the tests.
+- `i18n/en.json`: the texts.
+- `install.sh`: copies the plugin from a checkout or an archive, or links the system directory of a package; has `--enable` and `--uninstall`.
+
+It talks to the player over MPRIS only, and only to the one whose identity is `khz-player`, never to another and never to `playerctld`. Without that player the widget takes no space. Key steps and repeat rules mirror `src/shortcuts.rs`.
+
+Tests are `contrib/omarchy-plugin/tests/*.test.js` with the helper `qml.js`, run by `node --test contrib/omarchy-plugin/tests/`; they are not packaged. `scripts/stage-omarchy-plugin.sh` puts the files into the packages. The manifest version follows the release.
 
 ## Persistence
 
