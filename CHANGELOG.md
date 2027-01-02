@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- The file manager offers the player for WebM, MP4, Opus and MKA files too.
 - MKA files are found in folders and in the library, and an MKV file with sound only can be added
   by picking, dropping or naming it, or through an M3U list.
 - The seek bar says so when a file does not name its length. A drag on it that began on one track

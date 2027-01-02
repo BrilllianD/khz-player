@@ -181,6 +181,13 @@ const MIME_TYPES: &[&str] = &[
     "audio/x-aiff",
     "audio/x-aifc",
     "audio/x-wav",
+    "audio/x-opus+ogg",
+    "audio/x-flac+ogg",
+    "audio/vnd.wave",
+    "audio/matroska",
+    "audio/x-matroska",
+    "video/webm",
+    "video/mp4",
     "audio/x-mpegurl",
     "audio/mpegurl",
 ];
@@ -873,7 +880,10 @@ async fn serve(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+
     use super::*;
+    use crate::library::formats::FORMATS;
 
     fn tid(n: u64) -> TrackId {
         track_id(n)
@@ -1290,6 +1300,63 @@ mod tests {
             .find(|l| l.starts_with("MimeType="))
             .unwrap();
         assert_eq!(line, format!("MimeType={};", MIME_TYPES.join(";")));
+    }
+
+    #[test]
+    fn mime_types_are_those_of_the_formats_and_playlists() {
+        let listed: BTreeSet<&str> = MIME_TYPES.iter().copied().collect();
+        assert_eq!(listed.len(), MIME_TYPES.len(), "a type is listed twice");
+        let expected: BTreeSet<&str> = FORMATS
+            .iter()
+            .flat_map(|f| f.mime.iter().copied())
+            .chain(["audio/x-mpegurl", "audio/mpegurl"])
+            .collect();
+        assert_eq!(listed, expected);
+    }
+
+    /// The types of the shared MIME database, as literals: a type dropped from its row, the list
+    /// and the desktop file together passes the comparisons above.
+    #[test]
+    fn each_extension_has_the_type_of_the_mime_database() {
+        for (ext, mime) in [
+            ("webm", "video/webm"),
+            ("mp4", "video/mp4"),
+            ("opus", "audio/x-opus+ogg"),
+            ("oga", "audio/x-vorbis+ogg"),
+            ("oga", "audio/x-opus+ogg"),
+            ("mka", "audio/matroska"),
+            ("wav", "audio/vnd.wave"),
+            ("mp2", "audio/mp2"),
+            ("aifc", "audio/x-aifc"),
+        ] {
+            let row = FORMATS.iter().find(|f| f.ext == ext).expect(ext);
+            assert!(row.mime.contains(&mime), "{ext}: {mime}");
+        }
+        for f in FORMATS.iter().filter(|f| f.scanned) {
+            assert!(!f.mime.is_empty(), "{}", f.ext);
+        }
+    }
+
+    #[test]
+    fn no_mime_type_of_0_9_1_is_gone() {
+        for mime in [
+            "audio/mpeg",
+            "audio/mp2",
+            "audio/flac",
+            "audio/x-flac",
+            "audio/ogg",
+            "audio/x-vorbis+ogg",
+            "audio/mp4",
+            "audio/aac",
+            "audio/x-m4a",
+            "audio/x-aiff",
+            "audio/x-aifc",
+            "audio/x-wav",
+            "audio/x-mpegurl",
+            "audio/mpegurl",
+        ] {
+            assert!(MIME_TYPES.contains(&mime), "{mime}");
+        }
     }
 
     #[test]
