@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- A ReplayGain change while a track plays no longer clicks.
 - An exported M3U list keeps file names with a blank at the start or end, with `\` or like a
   Windows drive letter; some are written as `file://` addresses. A name with a line break is left
   out of the list and the message says so.

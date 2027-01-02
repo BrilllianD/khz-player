@@ -3267,6 +3267,72 @@ mod tests {
     }
 
     #[test]
+    fn a_gain_change_while_playing_makes_no_step() {
+        use crate::audio::{RG_OFF, RG_TRACK};
+
+        let dir = crate::config::test_dir("engine-gain-step");
+        let path = dir.join("t.wav");
+        write_tone_wav(&path, 48000, 0, 48000 * 8, 440.0);
+        // Plays the tone and alternates between two ReplayGain modes as it sounds.
+        let play = |mode: SpeedMode, speed: f32, modes: [u8; 2]| {
+            let (mut e, events, mut ring) = test_engine();
+            e.shared.rg_mode.store(modes[0], Ordering::Relaxed);
+            e.handle(Command::SetSpeedMode(mode));
+            e.handle(Command::SetSpeed(speed));
+            e.load(path.clone(), true, gain_db(-12.0), 1);
+            consume(&e, &mut ring, 0);
+            let mut out = Vec::new();
+            let mut switches = 0;
+            let mut ended = false;
+            for _ in 0..2000 {
+                e.fill();
+                e.check_progress();
+                if events
+                    .try_iter()
+                    .any(|ev| matches!(ev, Event::TrackEnded { .. }))
+                {
+                    ended = true;
+                    break;
+                }
+                take_left(&e, &mut ring, 777, &mut out);
+                if switches < 16 && out.len() >= (switches + 1) * 10_000 {
+                    switches += 1;
+                    e.shared
+                        .rg_mode
+                        .store(modes[switches % 2], Ordering::Relaxed);
+                }
+            }
+            assert!(ended, "no TrackEnded");
+            assert_eq!(switches, 16);
+            out
+        };
+        let step = |out: &[f32]| {
+            out.windows(2)
+                .fold(0.0f32, |m, w| m.max((w[1] - w[0]).abs()))
+        };
+        for (mode, speed) in [(SpeedMode::Varispeed, 1.0), (SpeedMode::Tempo, 1.5)] {
+            let tone = step(&play(mode, speed, [RG_OFF, RG_OFF]));
+            let out = play(mode, speed, [RG_OFF, RG_TRACK]);
+            let peaks: Vec<f32> = out
+                .as_chunks::<480>()
+                .0
+                .iter()
+                .map(|w| w.iter().fold(0.0f32, |m, s| m.max(s.abs())))
+                .collect();
+            let full = peaks.iter().filter(|&&p| p > 0.4).count();
+            let reduced = peaks.iter().filter(|&&p| p < 0.15).count();
+            assert!(full > 50, "{mode:?}: {full} windows at full level");
+            assert!(reduced > 50, "{mode:?}: {reduced} windows reduced");
+            let got = step(&out);
+            assert!(
+                got <= tone * 1.01,
+                "{mode:?}: a step of {got}, the tone makes {tone}"
+            );
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn tempo_gain_applied_once() {
         let dir = crate::config::test_dir("engine-tempo-gain");
         let path = dir.join("t.wav");

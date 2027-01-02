@@ -6,11 +6,15 @@ use crate::audio::SpeedMode;
 use crate::audio::resample::Resampler;
 use crate::audio::stretch::Stretcher;
 
+/// Time in which a changed gain is reached.
+const RAMP_SECONDS: f32 = 0.010;
+
 /// Turns decoded interleaved stereo frames into output frames at the output
 /// rate and speed.
 pub(crate) struct Chain {
     resampler: Resampler,
     adapter: Adapter,
+    gain: Gain,
     out_rate: u32,
     /// End of stream reached and the tail not yet drained.
     held: bool,
@@ -37,6 +41,43 @@ impl Tempo {
         self.stretch.reset();
         self.emitted = 0;
         self.stretched.clear();
+    }
+}
+
+/// ReplayGain of the frames of one track; a change is reached over
+/// `RAMP_SECONDS`, not in one step.
+#[derive(Default)]
+struct Gain {
+    /// Gain of the last frame and the one it moves to; `None` before the first frame.
+    state: Option<(f32, f32)>,
+    /// Frames left until `state` has arrived.
+    left: usize,
+}
+
+impl Gain {
+    /// Scales interleaved stereo frames at `rate` on the way to `to`. The first
+    /// frame gets `to` at once.
+    fn apply(&mut self, buf: &mut [f32], to: f32, rate: u32) {
+        let (mut now, target) = self.state.unwrap_or((to, to));
+        if to != target {
+            self.left = ((rate as f32 * RAMP_SECONDS) as usize).max(1);
+        }
+        let ramp = self.left.min(buf.len() / 2);
+        let (head, tail) = buf.split_at_mut(ramp * 2);
+        for frame in head.as_chunks_mut::<2>().0 {
+            now += (to - now) / self.left as f32;
+            self.left -= 1;
+            frame[0] *= now;
+            frame[1] *= now;
+        }
+        if self.left == 0 {
+            now = to;
+        }
+        // At 1.0 no sample is multiplied.
+        if to != 1.0 {
+            scale(tail, to);
+        }
+        self.state = Some((now, to));
     }
 }
 
@@ -78,6 +119,7 @@ impl Chain {
         Ok(Chain {
             resampler,
             adapter,
+            gain: Gain::default(),
             out_rate,
             held: false,
         })
@@ -88,8 +130,9 @@ impl Chain {
         self.resampler.in_rate()
     }
 
-    /// Appends the output for `decoded` to `out`, scaled by `gain`. `decoded`
-    /// may be scaled in place.
+    /// Appends the output for `decoded` to `out`, scaled by `gain`; a `gain`
+    /// other than that of the last call is reached over `RAMP_SECONDS`.
+    /// `decoded` may be scaled in place.
     pub(crate) fn process(
         &mut self,
         decoded: &mut [f32],
@@ -98,9 +141,7 @@ impl Chain {
     ) -> anyhow::Result<()> {
         // ReplayGain goes on the decoded frames: a carried resampler or stretcher
         // holds audio of two tracks, each already at its own gain.
-        if gain != 1.0 {
-            scale(decoded, gain);
-        }
+        self.gain.apply(decoded, gain, self.resampler.in_rate());
         match &mut self.adapter {
             Adapter::Varispeed => self.resampler.process(decoded, out),
             Adapter::Tempo(t) => {
@@ -148,6 +189,7 @@ impl Chain {
     /// Drops all buffered audio.
     pub(crate) fn reset(&mut self) {
         self.resampler.reset();
+        self.gain = Gain::default();
         self.held = false;
         if let Adapter::Tempo(t) = &mut self.adapter {
             t.reset();
@@ -187,6 +229,8 @@ impl Chain {
     pub(crate) fn carry(&mut self) -> i64 {
         let in_rate = self.resampler.in_rate() as f64;
         self.held = false;
+        // The successor starts at its own gain.
+        self.gain = Gain::default();
         match &self.adapter {
             Adapter::Varispeed => self.resampler.owed() as i64,
             Adapter::Tempo(t) => {
@@ -231,6 +275,44 @@ mod tests {
         let mut v = [1.0, -2.0, 0.5, 0.0];
         scale(&mut v, 0.5);
         assert_eq!(v, [0.5, -1.0, 0.25, 0.0]);
+    }
+
+    #[test]
+    fn the_gain_ramps_only_on_a_change() {
+        /// Feeds `frames` frames of ones and returns the gain each one got.
+        fn ones(chain: &mut Chain, gain: f32, frames: usize) -> Vec<f32> {
+            let mut out = Vec::new();
+            chain
+                .process(&mut vec![1.0; frames * 2], gain, &mut out)
+                .unwrap();
+            assert_eq!(out.len(), frames * 2);
+            assert!(out.as_chunks::<2>().0.iter().all(|f| f[0] == f[1]));
+            out.into_iter().step_by(2).collect()
+        }
+        let mut chain = Chain::new(48000, 48000, 1.0, SpeedMode::Varispeed).unwrap();
+        assert_eq!(ones(&mut chain, 0.5, 100), vec![0.5; 100], "first gain");
+
+        // 10 ms are 480 frames; the ramp goes on from packet to packet.
+        let mut ramp = ones(&mut chain, 2.0, 7);
+        ramp.extend(ones(&mut chain, 2.0, 233));
+        for (i, &g) in ramp.iter().enumerate() {
+            let want = 0.5 + 1.5 * (i + 1) as f32 / 480.0;
+            assert!((g - want).abs() < 1e-4, "frame {i}: {g}, want {want}");
+        }
+        // A change inside the ramp goes on from the present value.
+        let back = ones(&mut chain, 1.0, 600);
+        let last = ramp[ramp.len() - 1];
+        assert!((back[0] - last).abs() < 0.01, "{} after {last}", back[0]);
+        assert!(back.windows(2).all(|w| w[1] <= w[0]), "not monotone");
+        assert!(back[478] > 1.0, "arrived early");
+        assert_eq!(back[480..], [1.0; 120]);
+
+        let cut = ones(&mut chain, 0.5, 10)[9];
+        assert!((cut - (1.0 - 0.5 * 10.0 / 480.0)).abs() < 1e-4, "{cut}");
+        chain.reset();
+        assert_eq!(ones(&mut chain, 0.25, 10), [0.25; 10], "after reset");
+        chain.carry();
+        assert_eq!(ones(&mut chain, 2.0, 10), [2.0; 10], "after carry");
     }
 
     #[test]
