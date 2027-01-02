@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use crossbeam_channel::{Receiver, Sender, select};
 
 use crate::audio::chain::Chain;
-use crate::audio::decoder::{Decoder, TrackInfo};
+use crate::audio::decoder::{DAMAGED, Decoder, Plain, TrackInfo, plain_words};
 use crate::audio::lent::{self, Answer, Call, Reader, Refused, Released, Reopen};
 use crate::audio::shared::Shared;
 use crate::audio::{
@@ -698,7 +698,7 @@ impl Engine {
         self.abandon();
         self.stop();
         // Never skips on: the next file is likely on the same mount.
-        self.load_failed(path, NO_ANSWER.into(), false);
+        self.load_failed(path, anyhow::anyhow!(NO_ANSWER), false);
     }
 
     fn position(&self) -> Duration {
@@ -788,7 +788,7 @@ impl Engine {
             let path = o.path.clone();
             self.opening = None;
             // Never skips on: the next file is likely on the same mount.
-            self.load_failed(path, NO_ANSWER.into(), false);
+            self.load_failed(path, anyhow::anyhow!(NO_ANSWER), false);
             return;
         }
         if o.started || !self.may_open(&o.path) {
@@ -807,7 +807,8 @@ impl Engine {
             }
             Err(e) => {
                 self.opening = None;
-                self.load_failed(path, format!("spawn: {e}"), then == PlayerState::Playing);
+                let e = anyhow::anyhow!("spawn: {e}");
+                self.load_failed(path, e, then == PlayerState::Playing);
             }
         }
     }
@@ -843,12 +844,12 @@ impl Engine {
                 }
                 self.set_state(o.then);
             }
-            Err(e) => self.load_failed(o.path, format!("{e:#}"), o.then == PlayerState::Playing),
+            Err(e) => self.load_failed(o.path, e, o.then == PlayerState::Playing),
         }
     }
 
-    fn load_failed(&mut self, path: PathBuf, msg: String, play: bool) {
-        tracing::warn!("cannot play {}: {msg}", path.display());
+    fn load_failed(&mut self, path: PathBuf, e: anyhow::Error, play: bool) {
+        tracing::warn!("cannot play {}: {e:#}", path.display());
         // Nothing audible: Play must not retry the failed file while the app
         // still names the previous track.
         self.last_path = None;
@@ -857,7 +858,7 @@ impl Engine {
         self.set_state(PlayerState::Stopped);
         self.emit(Event::LoadFailed {
             path,
-            msg,
+            msg: plain_words(&e),
             play,
             token: self.last_token,
         });
@@ -958,7 +959,7 @@ impl Engine {
         tracing::warn!("seek: {e:#}");
         self.emit(Event::Error {
             path: None,
-            msg: format!("{e:#}"),
+            msg: plain_words(e),
         });
     }
 
@@ -1402,7 +1403,7 @@ impl Engine {
                 cur.chain.finish();
                 self.emit(Event::Error {
                     path: Some(path),
-                    msg: format!("{e:#}"),
+                    msg: plain_words(&e),
                 });
                 self.eof = true;
             }
@@ -1563,7 +1564,7 @@ pub(super) fn guard<T>(f: impl FnOnce() -> anyhow::Result<T>) -> anyhow::Result<
                 .map(|s| s.to_string())
                 .or_else(|| p.downcast_ref::<String>().cloned())
                 .unwrap_or_else(|| "unknown panic".into());
-            Err(anyhow::anyhow!("decoder panicked: {msg}"))
+            Err(anyhow::anyhow!("decoder panicked: {msg}").context(Plain(DAMAGED)))
         }
     }
 }
@@ -6628,9 +6629,9 @@ mod tests {
         consume(&e, &mut ring, 0);
         events.try_iter().for_each(drop);
         let evs = run_to_end(&mut e, &events, &mut ring);
-        let err = evs
-            .iter()
-            .position(|ev| matches!(ev, Event::Error { path: Some(q), .. } if *q == p));
+        let err = evs.iter().position(|ev| {
+            matches!(ev, Event::Error { path: Some(q), msg } if *q == p && msg == "The file cannot be read")
+        });
         let end = evs
             .iter()
             .position(|ev| matches!(ev, Event::TrackEnded { .. }));
@@ -6676,6 +6677,65 @@ mod tests {
         let want = ((44100 + readable) as f64 * 48000.0 / 44100.0).round() as i64;
         assert_eq!(e.consumed(), want);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_failed_load_names_its_cause_in_plain_words() {
+        let path = crate::config::test_dir("engine-plain-load").join("empty.mp3");
+        std::fs::write(&path, []).unwrap();
+        let (mut e, events, _ring) = test_engine();
+        e.load(path.clone(), true, ReplayGain::default(), 1);
+        let msgs: Vec<String> = events
+            .try_iter()
+            .filter_map(|ev| match ev {
+                Event::LoadFailed { msg, .. } => Some(msg),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(msgs, ["The file is empty"]);
+    }
+
+    #[test]
+    fn a_seek_past_the_end_of_a_file_without_a_length_says_so() {
+        use crate::audio::decoder::fixtures::ffmpeg_fixture;
+        let args = [
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=48000:duration=6",
+            "-c:a",
+            "libopus",
+            "-f",
+            "webm",
+            "-live",
+            "1",
+        ];
+        let Some(path) = ffmpeg_fixture(&args, "engine-no-length.webm") else {
+            return;
+        };
+        let (mut e, events, mut ring) = test_engine();
+        e.load(path, true, ReplayGain::default(), 1);
+        assert_eq!(e.cur.as_ref().unwrap().decoder.info.duration, None);
+        let errors = |events: &Receiver<Event>| -> Vec<(Option<PathBuf>, String)> {
+            events
+                .try_iter()
+                .filter_map(|ev| match ev {
+                    Event::Error { path, msg } => Some((path, msg)),
+                    _ => None,
+                })
+                .collect()
+        };
+        e.handle(Command::Seek(Duration::from_secs(3)));
+        consume(&e, &mut ring, 0);
+        assert_eq!(errors(&events), []);
+        let before = e.position();
+        assert!(before >= Duration::from_millis(2900), "{before:?}");
+        e.handle(Command::Seek(Duration::from_secs(30)));
+        assert_eq!(
+            errors(&events),
+            [(None, "Cannot go there: the file ends earlier".to_string())]
+        );
+        assert_eq!(e.position(), before);
     }
 
     #[test]
@@ -6741,7 +6801,7 @@ mod tests {
             .iter()
             .enumerate()
             .filter(|(_, ev)| {
-                matches!(ev, Event::Error { path: Some(q), msg } if *q == p && msg.contains("decoder panicked"))
+                matches!(ev, Event::Error { path: Some(q), msg } if *q == p && msg == "The file is damaged")
             })
             .map(|(i, _)| i)
             .collect();

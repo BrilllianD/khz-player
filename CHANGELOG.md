@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- A file that cannot be played says why in plain words: missing, empty, no permission, no sound,
+  damaged or not supported.
 - The line under the time shows "--" for a sample rate or channel count that is not known, instead
   of "0 kHz" or "stereo". The README names the limits of AAC and Opus.
 - In a narrow and low window the library stands below the player instead of covering its

@@ -13,7 +13,7 @@ use symphonia::core::codecs::audio::well_known::{
 };
 use symphonia::core::codecs::audio::{AudioCodecParameters, AudioDecoder, AudioDecoderOptions};
 use symphonia::core::codecs::registry::CodecRegistry;
-use symphonia::core::errors::Error;
+use symphonia::core::errors::{Error, SeekErrorKind};
 use symphonia::core::formats::probe::Hint;
 use symphonia::core::formats::well_known::{
     FORMAT_ID_FLAC, FORMAT_ID_ISOMP4, FORMAT_ID_MKV, FORMAT_ID_OGG,
@@ -33,6 +33,71 @@ fn codecs() -> &'static CodecRegistry {
         r.register_audio_decoder::<symphonia_adapter_libopus::OpusDecoder>();
         r
     })
+}
+
+/// Plain words for an error, put around it with `context` where it is made: `{e:#}` gives the
+/// words and then the raw chain.
+pub(crate) struct Plain(pub(crate) &'static str);
+
+impl std::fmt::Display for Plain {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::fmt::Debug for Plain {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(self, f)
+    }
+}
+
+/// What to tell the user of `e`: its words, or the whole chain of an error without any.
+pub(crate) fn plain_words(e: &anyhow::Error) -> String {
+    match e.downcast_ref::<Plain>() {
+        Some(words) => words.to_string(),
+        None => format!("{e:#}"),
+    }
+}
+
+const MISSING: Plain = Plain("The file is missing");
+const NO_PERMISSION: Plain = Plain("No permission to read the file");
+const CANNOT_READ: Plain = Plain("The file cannot be read");
+const EMPTY: Plain = Plain("The file is empty");
+const NOT_SUPPORTED: Plain = Plain("Not a supported audio file, or damaged");
+const NO_SOUND: Plain = Plain("The file has no sound");
+const AAC_CHANNELS: Plain = Plain("AAC with more than two channels is not supported");
+const AAC_KIND: Plain = Plain("This kind of AAC (often HE-AAC) is not supported");
+const OPUS_CHANNELS: Plain = Plain("Opus with more than two channels is not supported");
+const OTHER_CODEC: Plain = Plain("The sound format of this file is not supported");
+pub(crate) const DAMAGED: &str = "The file is damaged";
+const ENDS_EARLIER: Plain = Plain("Cannot go there: the file ends earlier");
+const CANNOT_MOVE: Plain = Plain("Cannot move the position in this file");
+
+/// The words for a file that cannot be opened.
+fn open_words(kind: std::io::ErrorKind) -> Plain {
+    match kind {
+        std::io::ErrorKind::NotFound => MISSING,
+        std::io::ErrorKind::PermissionDenied => NO_PERMISSION,
+        _ => CANNOT_READ,
+    }
+}
+
+/// `File::open`, `stat` or `seek` of `path` failed.
+fn open_error(e: std::io::Error, what: &str, path: &Path) -> anyhow::Error {
+    let words = open_words(e.kind());
+    anyhow::Error::new(e)
+        .context(format!("{what} {}", path.display()))
+        .context(words)
+}
+
+/// A seek of a reader failed.
+fn seek_error(e: Error) -> anyhow::Error {
+    let words = match &e {
+        Error::SeekError(SeekErrorKind::OutOfRange) => ENDS_EARLIER,
+        Error::IoError(io) if io.kind() == std::io::ErrorKind::UnexpectedEof => ENDS_EARLIER,
+        _ => CANNOT_MOVE,
+    };
+    anyhow!("seek failed: {e}").context(words)
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -391,7 +456,14 @@ fn probe(path: &Path, source: Box<dyn MediaSource>) -> anyhow::Result<Box<dyn Fo
             FormatOptions::default(),
             MetadataOptions::default(),
         )
-        .map_err(|e| anyhow!("unsupported format: {e}"))
+        .map_err(|e| {
+            // A file that ends early is damaged, not unreadable.
+            let words = match &e {
+                Error::IoError(io) if io.kind() != std::io::ErrorKind::UnexpectedEof => CANNOT_READ,
+                _ => NOT_SUPPORTED,
+            };
+            anyhow!("unsupported format: {e}").context(words)
+        })
 }
 
 fn is_regular_file(file: &File) -> bool {
@@ -436,8 +508,10 @@ impl Decoder {
     }
 
     fn open_plain(path: &Path) -> anyhow::Result<Self> {
-        let mut file = File::open(path).with_context(|| format!("open {}", path.display()))?;
+        let mut file = File::open(path).map_err(|e| open_error(e, "open", path))?;
         let size = file.metadata().map(|m| m.len()).unwrap_or(0);
+        // Of a regular file only: a named pipe has no size.
+        let empty = size == 0 && is_regular_file(&file);
         // A named pipe cannot be scanned or rewound; Symphonia probes it as it is.
         let (chain, hide, mp4) = if is_regular_file(&file) {
             let chain = scan_chain(&mut file);
@@ -450,7 +524,7 @@ impl Decoder {
                 (None, Vec::new())
             };
             file.seek(SeekFrom::Start(0))
-                .with_context(|| format!("seek {}", path.display()))?;
+                .map_err(|e| open_error(e, "seek", path))?;
             (chain, hide, mp4)
         } else {
             (None, None, Vec::new())
@@ -459,7 +533,12 @@ impl Decoder {
             Some(offs) => Box::new(super::mp4::HideTraks::new(file, size, offs)),
             None => Box::new(file),
         };
-        Self::from_source(path, source, size, chain, mp4)
+        let opened = Self::from_source(path, source, size, chain, mp4);
+        if empty {
+            opened.map_err(|e| e.context(EMPTY))
+        } else {
+            opened
+        }
     }
 
     /// Test seam: opens an in-memory or failing source as if it were `path`.
@@ -500,14 +579,14 @@ impl Decoder {
         let reader = probe(path, source)?;
         let track = reader
             .default_track(TrackType::Audio)
-            .ok_or_else(|| anyhow!("no audio track"))?;
+            .ok_or_else(|| anyhow!("no audio track").context(NO_SOUND))?;
         let track_id = track.id;
         let time_base = track.time_base;
         let params = track
             .codec_params
             .as_ref()
             .and_then(|p| p.audio())
-            .ok_or_else(|| anyhow!("no audio codec parameters"))?
+            .ok_or_else(|| anyhow!("no audio codec parameters").context(OTHER_CODEC))?
             .clone();
         let mut timing = Timing::new(reader.as_ref(), track, &params);
         let mkv = reader.format_info().format == FORMAT_ID_MKV;
@@ -639,7 +718,13 @@ impl Decoder {
                     self.spent = true;
                     return Ok(false);
                 }
-                Err(e) => return Err(anyhow!("read error: {e}")),
+                Err(e) => {
+                    let words = match e {
+                        Error::IoError(_) => CANNOT_READ,
+                        _ => Plain(DAMAGED),
+                    };
+                    return Err(anyhow!("read error: {e}").context(words));
+                }
             };
             if packet.track_id != self.track_id {
                 continue;
@@ -714,7 +799,7 @@ impl Decoder {
                     }
                     continue;
                 }
-                Err(e) => return Err(anyhow!("decode error: {e}")),
+                Err(e) => return Err(anyhow!("decode error: {e}").context(Plain(DAMAGED))),
             };
             let frames = buf.frames();
             let unprimed = std::mem::take(&mut self.unprimed);
@@ -844,16 +929,16 @@ impl Decoder {
     /// `self` is touched.
     fn open_link(&self, k: usize) -> anyhow::Result<(Box<dyn FormatReader>, TrackSetup)> {
         let offset = self.chain.as_ref().and_then(|c| c.get(k)).map(|l| l.offset);
-        let offset = offset.ok_or_else(|| anyhow!("no link {k}"))?;
+        let offset = offset.ok_or_else(|| anyhow!("no link {k}").context(Plain(DAMAGED)))?;
         let path = &self.info.path;
-        let mut file = File::open(path).with_context(|| format!("open {}", path.display()))?;
+        let mut file = File::open(path).map_err(|e| open_error(e, "open", path))?;
         let len = file
             .metadata()
-            .with_context(|| format!("stat {}", path.display()))?
+            .map_err(|e| open_error(e, "stat", path))?
             .len()
             .saturating_sub(offset);
         file.seek(SeekFrom::Start(offset))
-            .with_context(|| format!("seek {}", path.display()))?;
+            .map_err(|e| open_error(e, "seek", path))?;
         let source = OffsetSource {
             file,
             start: offset,
@@ -861,15 +946,17 @@ impl Decoder {
         };
         let reader = probe(path, Box::new(source))?;
         let setup = TrackSetup::new(reader.as_ref())?
-            .ok_or_else(|| anyhow!("no audio track in link {k}"))?;
+            .ok_or_else(|| anyhow!("no audio track in link {k}").context(NO_SOUND))?;
         Ok((reader, setup))
     }
 
     /// The file opened anew. Not a named pipe, as its open waits for a writer.
     fn reopen(&self) -> anyhow::Result<Self> {
         let path = &self.info.path;
-        let meta = std::fs::metadata(path).with_context(|| format!("open {}", path.display()))?;
-        anyhow::ensure!(meta.is_file(), "{} is not a file", path.display());
+        let meta = std::fs::metadata(path).map_err(|e| open_error(e, "open", path))?;
+        if !meta.is_file() {
+            return Err(anyhow!("{} is not a file", path.display()).context(CANNOT_READ));
+        }
         Self::open_plain(path)
     }
 
@@ -888,7 +975,7 @@ impl Decoder {
             }
             // symphonia's mp4 reader (0.6.1) gives no packets after its end.
             FORMAT_ID_ISOMP4 if self.spent => {
-                let mut fresh = self.reopen()?;
+                let mut fresh = self.reopen().context(CANNOT_MOVE)?;
                 fresh.last_decoded = self.last_decoded;
                 let reached = fresh.seek_reader(pos)?;
                 *self = fresh;
@@ -905,11 +992,14 @@ impl Decoder {
     /// are at most the cue plus `i16::MAX`: none of them passes for a time in the lead.
     fn open_mkv_at(&self, pos: Duration) -> anyhow::Result<Self> {
         let t = self.timing;
-        let clock = t.clock.context("seek failed: no time base")?;
+        let clock = t
+            .clock
+            .context("seek failed: no time base")
+            .context(CANNOT_MOVE)?;
         // The longest Opus packet is 0.06 s, or 0.12 s when it joins several.
         let from = t.target(pos)? - t.lead - ticks_in(clock, 60);
         let ts = t.reader_tick(from).saturating_sub(MKV_CLUSTER_TICKS);
-        let mut fresh = self.reopen()?;
+        let mut fresh = self.reopen().context(CANNOT_MOVE)?;
         if ts >= 0 {
             // The reader multiplies `ts` by the numerator of its time base before it looks for a
             // cue, whose time is in plain ticks.
@@ -921,18 +1011,18 @@ impl Decoder {
             match fresh.reader.seek(SeekMode::Accurate, to) {
                 Ok(at) if t.ticks(at.actual_ts) <= from => {}
                 // Read from the start; the seek may have moved the reader.
-                _ => fresh = self.reopen()?,
+                _ => fresh = self.reopen().context(CANNOT_MOVE)?,
             }
         }
         loop {
             let packet = fresh.reader.next_packet();
-            match packet.map_err(|e| anyhow!("seek failed: {e}"))? {
+            match packet.map_err(seek_error)? {
                 Some(p) if p.track_id == fresh.track_id && t.ticks(p.pts) >= from => {
                     fresh.head = Some(p);
                     return Ok(fresh);
                 }
                 Some(_) => {}
-                None => return Err(anyhow!("seek failed: past the end")),
+                None => return Err(anyhow!("seek failed: past the end").context(ENDS_EARLIER)),
             }
         }
     }
@@ -965,7 +1055,7 @@ impl Decoder {
             self.spent |= until.is_err();
             until?
         } else {
-            let (mut reader, setup) = self.open_link(k)?;
+            let (mut reader, setup) = self.open_link(k).context(CANNOT_MOVE)?;
             let until = setup.timing.seek(reader.as_mut(), setup.track_id, pos)?;
             self.reader = reader;
             self.link = k;
@@ -1035,7 +1125,16 @@ fn make_decoder(params: &AudioCodecParameters) -> anyhow::Result<Box<dyn AudioDe
     }
     codecs()
         .make_audio_decoder(&params, &AudioDecoderOptions::default())
-        .map_err(|e| anyhow!("unsupported codec: {e}"))
+        .map_err(|e| {
+            let many = named_channels(&params).is_some_and(|c| c > 2);
+            let words = match params.codec {
+                CODEC_ID_AAC if many => AAC_CHANNELS,
+                CODEC_ID_AAC => AAC_KIND,
+                CODEC_ID_OPUS if many => OPUS_CHANNELS,
+                _ => OTHER_CODEC,
+            };
+            anyhow!("unsupported codec: {e}").context(words)
+        })
 }
 
 fn ticks_in(clock: TimeBase, ms: i64) -> i64 {
@@ -1151,7 +1250,10 @@ impl Timing {
 
     /// The tick of position `pos`, rounded to nearest.
     fn target(&self, pos: Duration) -> anyhow::Result<i64> {
-        let tb = self.clock.context("seek failed: no time base")?;
+        let tb = self
+            .clock
+            .context("seek failed: no time base")
+            .context(CANNOT_MOVE)?;
         let tick = (|| {
             let d = u128::from(tb.numer.get()) * 1_000_000_000;
             let n = pos.as_nanos().checked_mul(u128::from(tb.denom.get()))?;
@@ -1159,7 +1261,7 @@ impl Timing {
                 .ok()?
                 .checked_add(self.origin)
         })();
-        tick.ok_or_else(|| anyhow!("seek time out of range: {pos:?}"))
+        tick.ok_or_else(|| anyhow!("seek time out of range: {pos:?}").context(ENDS_EARLIER))
     }
 
     fn position(&self, tick: i64) -> Duration {
@@ -1183,9 +1285,7 @@ impl Timing {
             ts: Timestamp::new(self.reader_tick(from)),
             track_id,
         };
-        reader
-            .seek(SeekMode::Accurate, to)
-            .map_err(|e| anyhow!("seek failed: {e}"))?;
+        reader.seek(SeekMode::Accurate, to).map_err(seek_error)?;
         Ok(target)
     }
 }
@@ -1602,6 +1702,7 @@ pub(crate) mod fixtures {
 
 #[cfg(test)]
 mod tests {
+    use super::fixtures::{TestSource, write_wav_ch};
     use super::*;
     use std::sync::atomic::Ordering;
 
@@ -3193,7 +3294,10 @@ mod tests {
         let mut got = Vec::new();
         assert!(d.next_frames(&mut got).unwrap());
         let past = d.seek(Duration::from_secs(1000)).unwrap_err();
-        assert_eq!(past.to_string(), "seek failed: past the end");
+        assert_eq!(
+            format!("{past:#}"),
+            "Cannot go there: the file ends earlier: seek failed: past the end"
+        );
         assert!(d.next_frames(&mut got).unwrap());
         std::fs::remove_file(&p).unwrap();
         assert!(d.seek(Duration::from_secs(1)).is_err());
@@ -3344,6 +3448,161 @@ mod tests {
         }
     }
 
+    /// What the window says of `p`, which must not open; `{e:#}` keeps `raw` behind the words.
+    fn refused(p: &Path, raw: &str) -> String {
+        let e = match Decoder::open(p) {
+            Ok(_) => panic!("{} opens", p.display()),
+            Err(e) => e,
+        };
+        let words = plain_words(&e);
+        let chain = format!("{e:#}");
+        assert!(
+            chain.starts_with(&format!("{words}: ")) && chain.contains(raw),
+            "{chain}"
+        );
+        words
+    }
+
+    #[test]
+    fn a_file_that_does_not_open_is_named_in_plain_words() {
+        let dir = crate::config::test_dir("decoder-plain-words");
+        let [empty, text, missing] = ["empty.mp3", "text.flac", "missing.mp3"].map(|n| dir.join(n));
+        std::fs::write(&empty, []).unwrap();
+        std::fs::write(&text, &b"<html>not here</html>\n".repeat(200)[..4096]).unwrap();
+        let below = text.join("below.mp3");
+        let cases = [
+            (&empty, "unsupported format: ", "The file is empty"),
+            (
+                &text,
+                "unsupported format: ",
+                "Not a supported audio file, or damaged",
+            ),
+            (&missing, "(os error 2)", "The file is missing"),
+            (&below, "(os error 20)", "The file cannot be read"),
+            (
+                &dir,
+                "unsupported format: ",
+                "Not a supported audio file, or damaged",
+            ),
+        ];
+        for (p, raw, words) in cases {
+            assert_eq!(refused(p, raw), words, "{}", p.display());
+        }
+
+        let sine = [
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=48000:duration=1",
+        ];
+        let made =
+            |name: &str, args: &[&str]| fixtures::ffmpeg_fixture(&[&sine[..], args].concat(), name);
+        let Some(flac) = made("cut.flac", &[]) else {
+            return;
+        };
+        let bytes = std::fs::read(&flac).unwrap();
+        std::fs::write(&flac, &bytes[..30]).unwrap();
+        assert_eq!(
+            refused(&flac, "unsupported format: "),
+            "Not a supported audio file, or damaged"
+        );
+
+        let six_aac = made("six.m4a", &["-ac", "6", "-c:a", "aac"]).unwrap();
+        assert_eq!(
+            refused(&six_aac, "unsupported codec: "),
+            "AAC with more than two channels is not supported"
+        );
+        let six_opus = made("six.opus", &["-ac", "6", "-c:a", "libopus"]).unwrap();
+        assert_eq!(
+            refused(&six_opus, "unsupported codec: "),
+            "Opus with more than two channels is not supported"
+        );
+        let ac3 = made("ac3.m4a", &["-c:a", "ac3", "-f", "mp4"]).unwrap();
+        assert_eq!(
+            refused(&ac3, "unsupported codec: "),
+            "The sound format of this file is not supported"
+        );
+        let silent = fixtures::ffmpeg_fixture(
+            &[
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=red:size=32x32:duration=1",
+                "-an",
+            ],
+            "silent.mp4",
+        )
+        .unwrap();
+        assert_eq!(refused(&silent, "no audio track"), "The file has no sound");
+
+        // An LC file whose AudioSpecificConfig is made to name HE-AAC.
+        let lc = made("he.m4a", &["-ar", "22050", "-ac", "2", "-c:a", "aac"]).unwrap();
+        let mut bytes = std::fs::read(&lc).unwrap();
+        let config = [0x13, 0x90, 0x56, 0xe5, 0x00];
+        let at: Vec<usize> = (0..bytes.len() - 4)
+            .filter(|&i| bytes[i..i + 5] == config)
+            .collect();
+        assert_eq!(at.len(), 1);
+        bytes[at[0]..at[0] + 5].copy_from_slice(&[0x2b, 0x92, 0x08, 0x00, 0x00]);
+        std::fs::write(&lc, bytes).unwrap();
+        assert_eq!(
+            refused(&lc, "unsupported codec: "),
+            "This kind of AAC (often HE-AAC) is not supported"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_empty_named_pipe_is_not_called_an_empty_file() {
+        let pipe = crate::config::test_dir("decoder-plain-pipe").join("pipe.mp3");
+        let made = std::process::Command::new("mkfifo").arg(&pipe).status();
+        assert!(made.is_ok_and(|s| s.success()));
+        let writer = {
+            let pipe = pipe.clone();
+            std::thread::spawn(move || drop(File::options().write(true).open(pipe)))
+        };
+        assert_eq!(
+            refused(&pipe, "unsupported format: "),
+            "Not a supported audio file, or damaged"
+        );
+        writer.join().unwrap();
+    }
+
+    #[test]
+    fn an_error_of_the_disk_is_not_called_a_bad_file() {
+        use std::io::ErrorKind;
+        for (kind, words) in [
+            (ErrorKind::NotFound, "The file is missing"),
+            (
+                ErrorKind::PermissionDenied,
+                "No permission to read the file",
+            ),
+            (ErrorKind::Other, "The file cannot be read"),
+        ] {
+            assert_eq!(open_words(kind).0, words);
+        }
+        let p = crate::config::test_dir("decoder-plain-disk").join("a.wav");
+        write_wav_ch(&p, 80_000, 8000, 1);
+        let bytes = std::fs::read(&p).unwrap();
+        let failing = |seekable| Box::new(TestSource::new(bytes.clone(), Some(65536), seekable));
+        // Probing a seekable source reads its end for trailing tags.
+        let e = Decoder::open_source(&p, failing(true)).err().unwrap();
+        assert_eq!(plain_words(&e), "The file cannot be read", "{e:#}");
+        let mut d = Decoder::open_source(&p, failing(false)).unwrap();
+        let e = loop {
+            match d.next_frames(&mut Vec::new()) {
+                Ok(true) => {}
+                Ok(false) => panic!("the error is not met"),
+                Err(e) => break e,
+            }
+        };
+        assert_eq!(plain_words(&e), "The file cannot be read", "{e:#}");
+        assert!(format!("{e:#}").contains("injected read error"), "{e:#}");
+        // An error without words keeps its own text.
+        let bare = anyhow!("inner").context("outer");
+        assert_eq!(plain_words(&bare), "outer: inner");
+    }
+
     #[test]
     fn a_track_without_a_time_base_cannot_seek() {
         let timing = Timing {
@@ -3353,7 +3612,10 @@ mod tests {
         };
         for secs in [0, 1] {
             let e = timing.target(Duration::from_secs(secs)).unwrap_err();
-            assert_eq!(e.to_string(), "seek failed: no time base");
+            assert_eq!(
+                format!("{e:#}"),
+                "Cannot move the position in this file: seek failed: no time base"
+            );
         }
     }
 
