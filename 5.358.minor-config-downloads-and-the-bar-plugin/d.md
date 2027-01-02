@@ -10,3 +10,7 @@ Items 2 and 3 done in 884911f, item 4 in afe792c (slice 4 of 0.9.2). Items 1 and
 
 Items 1 and 8 are in work: slice 16 of 0.9.2.
 
+## 2027-01-02T14:50:47Z — claude
+
+Items 1 and 8 are done: cf4c2e8 and b461a7b (slice 16 of 0.9.2). Item 7 (config.toml as a link) is planned for slice 17 as a documented behaviour.
+
