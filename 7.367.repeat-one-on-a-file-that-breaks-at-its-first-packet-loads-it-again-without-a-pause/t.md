@@ -1,0 +1,3 @@
+# Repeat one on a file that breaks at its first packet loads it again without a pause
+
+Found by the re-review of slice 10 of 0.9.2, by reading the code; not run. Older than 0.9.2. The open succeeds, which resets the count of failed loads; then comes an error, the end of the track, and the same row is loaded again at once. The player spins until the user stops it. The message is shown once since 0.9.2. Where: src/app/events.rs, on_track_started (load_failures = 0) and on_track_end. Done when: a test with repeat one and such a file sees playback stop, or a file with no frames count as a failed load.
