@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- The seek bar says so when a file does not name its length. A drag on it that began on one track
+  no longer seeks the next one.
 - A file that cannot be played says why in plain words: missing, empty, no permission, no sound,
   damaged or not supported.
 - The line under the time shows "--" for a sample rate or channel count that is not known, instead

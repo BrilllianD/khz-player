@@ -20,6 +20,10 @@ pub struct Opening {
 impl App {
     /// Records that `path` is being opened; the same path again continues the same wait.
     pub(super) fn begin_opening(&mut self, path: &Path, by_play: bool) {
+        // A pick: the track a held press began on is over. Play reopens the same one.
+        if !by_play {
+            self.ui.drop_seek_press();
+        }
         let track = self
             .playlists
             .get(self.playing_list)

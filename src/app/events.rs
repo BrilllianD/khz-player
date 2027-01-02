@@ -53,7 +53,8 @@ impl App {
                         .map(|n| n.to_string_lossy().into_owned());
                     match name {
                         Some(n) => self.toast(format!("{n}: {msg}")),
-                        None => self.toast(msg),
+                        // A held arrow key repeats it.
+                        None => self.say_once(&msg, Severity::Failure),
                     }
                 }
             }
@@ -437,6 +438,7 @@ impl App {
         self.ui.marquee_start = Instant::now();
         // A seek popup of the old track would show the new one at 0:00.
         self.ui.seek_key_at = None;
+        self.ui.drop_seek_press();
         self.ui.scroll_to = self
             .playlists
             .get(self.playing_list)
@@ -1962,6 +1964,27 @@ mod routing_tests {
             forward_requests(&[], PlayerState::Stopped, false)
                 .0
                 .is_empty()
+        );
+    }
+
+    #[test]
+    fn a_repeated_message_without_a_file_is_shown_anew() {
+        let (mut app, _ports) = App::for_test(Config::default(), None);
+        let error = |msg: &str| Event::Error {
+            path: None,
+            msg: msg.into(),
+        };
+        app.feed_engine([error("no way")]);
+        let first = app.ui.toasts[0].1;
+        std::thread::sleep(Duration::from_millis(2));
+        app.feed_engine((0..4).map(|_| error("no way")));
+        assert_eq!(app.ui.toasts.len(), 1, "{:?}", app.ui.toasts);
+        assert!(app.ui.toasts[0].1 > first);
+        app.feed_engine([error("other")]);
+        let said: Vec<_> = app.ui.toasts.iter().map(|t| (t.0.as_str(), t.2)).collect();
+        assert_eq!(
+            said,
+            [("no way", Severity::Failure), ("other", Severity::Failure)]
         );
     }
 

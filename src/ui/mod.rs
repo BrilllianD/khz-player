@@ -539,6 +539,7 @@ mod tests {
     use crate::download::ToolStatus;
     use crate::library::Track;
     use crate::playlist::Playlist;
+    use crate::playlist::Repeat;
     use crate::shortcuts::{self, Action};
     use egui::{Event, PointerButton, Pos2, Rect, Vec2, pos2, vec2};
 
@@ -1305,6 +1306,310 @@ mod tests {
         frame(&mut app, 0.1, vec![button(pos, true)]);
         frame(&mut app, 0.1, vec![button(pos, false)]);
         assert_ne!(app.cfg.volume, before);
+    }
+
+    /// The main window with a pointer on the seek bar, one frame per call.
+    struct SeekBar {
+        app: App,
+        ports: crate::app::TestPorts,
+        ctx: egui::Context,
+        size: Vec2,
+        time: f64,
+        y: f32,
+        /// The token of the last `Load` and of the last track announced as the next.
+        load: Option<crate::audio::LoadToken>,
+        next: Option<crate::audio::LoadToken>,
+    }
+
+    impl SeekBar {
+        fn new() -> Self {
+            let (mut app, ports, ctx, size) = playing_200s();
+            let found = texts(&mut app, &ctx, size, Vec::new());
+            let vol = found.iter().find(|(t, _)| t == "VOL").expect("VOL").1;
+            let y = vol.center().y + 30.0;
+            Self {
+                app,
+                ports,
+                ctx,
+                size,
+                time: 10.0,
+                y,
+                load: None,
+                next: None,
+            }
+        }
+
+        fn frame(&mut self, events: Vec<Event>) {
+            self.time += 0.1;
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, self.size)),
+                time: Some(self.time),
+                events,
+                ..Default::default()
+            };
+            let app = &mut self.app;
+            self.ctx
+                .run_ui(input, |ui| show(app, ui))
+                .drop_without_applying_deltas();
+        }
+
+        fn button(&self, x: f32, pressed: bool) -> Event {
+            Event::PointerButton {
+                pos: Pos2::new(x, self.y),
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            }
+        }
+
+        fn point(&mut self, x: f32) {
+            self.frame(vec![Event::PointerMoved(Pos2::new(x, self.y))]);
+        }
+
+        fn press(&mut self, x: f32) {
+            self.point(x);
+            let down = self.button(x, true);
+            self.frame(vec![down]);
+        }
+
+        fn release(&mut self, x: f32) {
+            let up = self.button(x, false);
+            self.frame(vec![up]);
+        }
+
+        /// The seeks among the commands sent since the last call; keeps the tokens.
+        fn seeks(&mut self) -> usize {
+            use crate::audio::Command;
+            let mut seeks = 0;
+            for c in self.ports.commands.try_iter() {
+                match c {
+                    Command::Seek(_) => seeks += 1,
+                    Command::Load { token, .. } => self.load = Some(token),
+                    Command::PrefetchNext(Some((_, _, token))) => self.next = Some(token),
+                    _ => {}
+                }
+            }
+            seeks
+        }
+
+        /// The seeks sent and the "no length" messages standing since the last call.
+        fn seen(&mut self) -> (usize, usize) {
+            let seeks = self.seeks();
+            let toasts = self.app.ui.toasts.iter();
+            let said = toasts.filter(|t| t.0 == crate::app::NO_BAR_SEEK).count();
+            (seeks, said)
+        }
+
+        /// A drag over ten held frames, a click and a click within one frame: `at_end` at each
+        /// release, nothing before it.
+        fn three_presses(&mut self, at_end: (usize, usize), what: &str) {
+            self.app.ui.toasts.clear();
+            self.press(100.0);
+            assert_eq!(self.seen(), (0, 0), "{what}: press");
+            for i in 0..10 {
+                self.point(150.0 + 10.0 * i as f32);
+                assert_eq!(self.seen(), (0, 0), "{what}: held frame {i}");
+            }
+            self.release(250.0);
+            assert_eq!(self.seen(), at_end, "{what}: end of the drag");
+            self.app.ui.toasts.clear();
+            self.frame(vec![Event::PointerGone]);
+            assert_eq!(self.seen(), (0, 0), "{what}: after the drag");
+
+            self.press(120.0);
+            assert_eq!(self.seen(), (0, 0), "{what}: press of a click");
+            self.release(120.0);
+            assert_eq!(self.seen(), at_end, "{what}: click");
+            self.app.ui.toasts.clear();
+
+            self.frame(vec![Event::PointerGone]);
+            self.point(130.0);
+            let both = vec![self.button(130.0, true), self.button(130.0, false)];
+            self.frame(both);
+            assert_eq!(self.seen(), at_end, "{what}: click within one frame");
+            self.app.ui.toasts.clear();
+            self.frame(vec![Event::PointerGone]);
+            assert_eq!(self.seen(), (0, 0), "{what}: at rest");
+        }
+    }
+
+    #[test]
+    fn seek_bar_without_a_length_says_so_once_per_press() {
+        let mut bar = SeekBar::new();
+        bar.three_presses((1, 0), "a length");
+
+        let length = |bar: &mut SeekBar, d| bar.app.now.as_mut().unwrap().duration = d;
+        let long = Some(std::time::Duration::from_secs(200));
+        length(&mut bar, None);
+        bar.three_presses((0, 1), "no length");
+
+        bar.app.state = crate::audio::PlayerState::Stopped;
+        bar.three_presses((0, 0), "stopped");
+        bar.app.state = crate::audio::PlayerState::Playing;
+        let now = bar.app.now.take();
+        bar.three_presses((0, 0), "nothing loaded");
+        bar.app.now = now;
+
+        // The length arrives during the press.
+        bar.press(100.0);
+        bar.point(200.0);
+        length(&mut bar, long);
+        bar.point(210.0);
+        bar.release(210.0);
+        assert_eq!(bar.seen(), (1, 0), "a length that arrives");
+
+        bar.app.playlists = vec![Playlist::new("A")];
+        bar.app.playlists[0].add([Track::from_path("/nonexistent/khz/b.flac".into())]);
+        bar.app.playing_list = 0;
+        bar.app.play_index(0, 0);
+        bar.app
+            .tick_opening(std::time::Instant::now() + std::time::Duration::from_secs(1));
+        assert!(bar.app.opening_track().is_some());
+        length(&mut bar, None);
+        bar.three_presses((0, 0), "shown as opening");
+    }
+
+    /// The track `name` of the held-press test, `secs` long.
+    fn info(name: &str, secs: Option<u64>) -> crate::audio::TrackInfo {
+        crate::audio::TrackInfo {
+            path: format!("/nonexistent/khz/{name}.flac").into(),
+            sample_rate: Some(48_000),
+            channels: Some(2),
+            duration: secs.map(std::time::Duration::from_secs),
+            kbps: None,
+            codec: String::new(),
+        }
+    }
+
+    /// What ends the track a press began on.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Change {
+        /// The next track starts without a gap.
+        Gapless,
+        /// The track ends, then the next one is loaded.
+        TrackEnd,
+        /// `Next`, as a key or MPRIS sends it; released before the file starts.
+        Pick,
+        /// The same, released after the file failed to load.
+        FailedPick,
+    }
+
+    /// `a` of `first` seconds plays, with `b` of `then` seconds behind it.
+    fn playing_a(repeat: Repeat, first: Option<u64>) -> SeekBar {
+        use crate::audio::{Event as Engine, PlayerState};
+        let mut bar = SeekBar::new();
+        bar.app.set_repeat(repeat);
+        bar.app.playlists = vec![Playlist::new("A")];
+        let tracks = ["a", "b"].map(|n| Track::from_path(info(n, None).path));
+        bar.app.playlists[0].add(tracks);
+        bar.app.playing_list = 0;
+        bar.app.play_index(0, 0);
+        bar.seeks();
+        let token = bar.load.unwrap();
+        bar.app.feed_engine([
+            Engine::Loaded {
+                info: info("a", first),
+                token,
+            },
+            Engine::StateChanged(PlayerState::Playing),
+        ]);
+        bar.seeks();
+        bar
+    }
+
+    #[test]
+    fn a_held_seek_press_never_seeks_the_next_track() {
+        use crate::audio::{Event as Engine, PlayerState};
+        use Change::*;
+        let long = Some(200);
+        let cases = [
+            (Gapless, Repeat::Off, long, long),
+            (TrackEnd, Repeat::Off, long, long),
+            (Gapless, Repeat::One, long, long),
+            (TrackEnd, Repeat::One, long, long),
+            (Pick, Repeat::Off, long, long),
+            (FailedPick, Repeat::Off, long, long),
+            (Gapless, Repeat::Off, long, None),
+            (Gapless, Repeat::Off, None, long),
+            (Pick, Repeat::Off, long, None),
+            (TrackEnd, Repeat::Off, None, long),
+        ];
+        for case @ (change, repeat, first, then) in cases {
+            let what = format!("{case:?}");
+            let mut bar = playing_a(repeat, first);
+            let (name, then) = match repeat {
+                Repeat::One => ("a", first),
+                _ => ("b", then),
+            };
+            let started = |bar: &mut SeekBar| {
+                let token = bar.load.unwrap();
+                let info = info(name, then);
+                bar.app.feed_engine([Engine::Loaded { info, token }]);
+            };
+
+            bar.press(100.0);
+            bar.point(200.0);
+            match change {
+                Gapless => {
+                    let token = bar.next.expect("a prefetch");
+                    let info = info(name, then);
+                    bar.app.feed_engine([Engine::Advanced { info, token }]);
+                }
+                TrackEnd => {
+                    let token = bar.load.unwrap();
+                    bar.app.feed_engine([Engine::TrackEnded { token }]);
+                    bar.seeks();
+                    started(&mut bar);
+                }
+                Pick | FailedPick => {
+                    bar.app.dispatch(&bar.ctx, Action::Next);
+                    bar.seeks();
+                    if change == FailedPick {
+                        let token = bar.load.unwrap();
+                        bar.app.feed_engine([
+                            Engine::LoadFailed {
+                                path: info(name, None).path,
+                                msg: "bad".into(),
+                                play: true,
+                                token,
+                            },
+                            Engine::StateChanged(PlayerState::Stopped),
+                        ]);
+                    }
+                }
+            }
+            bar.app.ui.toasts.clear();
+            bar.point(210.0);
+            assert_eq!(bar.seen(), (0, 0), "{what}: held after the change");
+            let drag = bar.app.ui.seek_drag;
+            bar.release(210.0);
+            assert_eq!(bar.seen(), (0, 0), "{what}: release");
+            assert_eq!(drag, None, "{what}: shown after the change");
+            bar.frame(vec![Event::PointerGone]);
+            if change == FailedPick {
+                continue;
+            }
+            if change == Pick {
+                started(&mut bar);
+            }
+            bar.app.ui.toasts.clear();
+            bar.press(120.0);
+            bar.release(120.0);
+            let next = if then.is_some() { (1, 0) } else { (0, 1) };
+            assert_eq!(bar.seen(), next, "{what}: the next click");
+        }
+
+        // Play reopens the same file: the press stays with it.
+        let mut bar = playing_a(Repeat::Off, long);
+        bar.app
+            .feed_engine([Engine::StateChanged(PlayerState::Stopped)]);
+        bar.press(100.0);
+        bar.app.t_play();
+        bar.app
+            .feed_engine([Engine::StateChanged(PlayerState::Playing)]);
+        bar.point(200.0);
+        bar.release(200.0);
+        assert_eq!(bar.seen(), (1, 0), "a reopened file");
     }
 
     /// One frame of a main panel `width` points wide: the rectangle of every control below the

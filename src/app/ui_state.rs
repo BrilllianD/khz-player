@@ -72,12 +72,25 @@ impl Modals {
     }
 }
 
+impl UiState {
+    /// The track changed: a press held on the seek bar no longer has one to seek.
+    pub(super) fn drop_seek_press(&mut self) {
+        self.seek_drag = None;
+        if self.seek_press.is_some() {
+            self.seek_press = Some(false);
+        }
+    }
+}
+
 /// Per-frame UI state of [`App`](super::App): what the panels and modals show.
 pub struct UiState {
     pub cover_tex: crate::ui::cover::CoverTexture,
     pub info_cover: crate::ui::cover::CoverTexture,
     /// While dragging the seek bar: fraction 0..1.
     pub seek_drag: Option<f32>,
+    /// The press held on the seek bar: `None` with the button up, `Some(true)` while it is for the
+    /// present track, `Some(false)` once the track changed.
+    pub seek_press: Option<bool>,
     /// When a key last moved the position; the seek popup shows for `VALUE_POPUP` after it.
     pub seek_key_at: Option<Instant>,
     /// When a key or the wheel last changed the volume; the volume popup shows for `VALUE_POPUP`
@@ -125,6 +138,7 @@ impl Default for UiState {
             cover_tex: crate::ui::cover::CoverTexture::new("cover"),
             info_cover: crate::ui::cover::CoverTexture::new("info-cover"),
             seek_drag: None,
+            seek_press: None,
             seek_key_at: None,
             volume_key_at: None,
             speed_drag: None,

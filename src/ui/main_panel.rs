@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use egui::{Align2, Color32, FontId, Id, Pos2, Rect, Sense, Ui, Vec2, pos2, vec2};
 
 use super::widgets;
-use crate::app::{App, DownloadRow, DownloadState};
+use crate::app::{App, DownloadRow, DownloadState, NO_BAR_SEEK, Severity};
 use crate::audio::PlayerState;
 use crate::config::Visualization;
 use crate::dialog::Purpose;
@@ -440,16 +440,26 @@ pub fn show(app: &mut App, ui: &mut Ui) {
     };
     let (sresp, s) = widgets::bar(ui, seek_r, frac, false, &theme);
     let mut popup = None;
+    // A press belongs to the track it began on.
+    let held = sresp.is_pointer_button_down_on();
+    if held {
+        app.ui.seek_press.get_or_insert(true);
+    }
+    let ours = app.ui.seek_press.unwrap_or(true);
+    let released = ours && (sresp.drag_stopped() || (sresp.clicked() && !sresp.dragged()));
+    if !held {
+        app.ui.seek_press = None;
+    }
+    let loaded = app.now.is_some() && app.state != PlayerState::Stopped;
     if let Some(d) = dur
-        && app.now.is_some()
-        && app.state != PlayerState::Stopped
+        && loaded
     {
-        if let Some(f) = s {
+        if let Some(f) = s
+            && ours
+        {
             app.ui.seek_drag = Some(f);
         }
-        if (sresp.drag_stopped() || (sresp.clicked() && !sresp.dragged()))
-            && let Some(f) = app.ui.seek_drag.take()
-        {
+        if released && let Some(f) = app.ui.seek_drag.take() {
             app.t_seek(d.mul_f32(f));
             // `pos` is from before this seek: a key's popup would show the old place.
             app.ui.seek_key_at = None;
@@ -469,6 +479,9 @@ pub fn show(app: &mut App, ui: &mut Ui) {
     } else {
         app.ui.seek_drag = None;
         app.ui.seek_key_at = None;
+        if released && loaded && !opening {
+            app.say_once(NO_BAR_SEEK, Severity::Notice);
+        }
     }
 
     // --- transport ---------------------------------------------------------

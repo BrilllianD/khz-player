@@ -264,7 +264,7 @@ keys to the player.
 - Shift-click and Ctrl-click select ranges and single tracks.
 - Click the time display to switch between elapsed and remaining.
 - Click the speed mark (for example 1.25x, shown under the time when the speed is not 1x) to return to normal speed.
-- Hover over the seek bar to see the time under the pointer. Dragging it, or `←` and `→`, shows the new time and the total over the bar.
+- Hover over the seek bar to see the time under the pointer. Dragging it, or `←` and `→`, shows the new time and the total over the bar. A file that does not name its length has no working bar; `←` and `→` still seek.
 - Scroll over the volume bar to change volume; this and the volume keys show the new value over the bar. Double-click the balance bar to center it.
 - Drag the title strip to move the window. Click the version in it to open the About window; in a
   narrow window the version may be hidden, use `F1`.

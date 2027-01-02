@@ -65,6 +65,8 @@ pub const DOUBLE_ZOOM: f32 = 2.0;
 /// target size.
 const ZOOM_SETTLE: Duration = Duration::from_secs(2);
 const TOAST_TIME: Duration = Duration::from_secs(5);
+/// A press on the seek bar of a file that names no length.
+pub(crate) const NO_BAR_SEEK: &str = "This file does not tell its length, so the bar cannot seek. Use the left and right arrow keys.";
 
 /// Text prompt shown as a modal (no native file dialogs).
 #[derive(Debug, Clone, PartialEq)]
@@ -405,6 +407,19 @@ pub(crate) struct TestPorts {
     pub mpris: async_channel::Receiver<MprisUpdate>,
     pub shared: std::sync::Arc<crate::audio::Shared>,
     pub video: crate::video::FakeMpv,
+}
+
+#[cfg(test)]
+impl App {
+    /// Feeds the app engine events as the engine thread would.
+    pub(crate) fn feed_engine(&mut self, events: impl IntoIterator<Item = Event>) {
+        let (tx, rx) = crossbeam_channel::unbounded();
+        self.audio.events = rx;
+        for ev in events {
+            tx.send(ev).unwrap();
+        }
+        self.handle_audio_events();
+    }
 }
 
 impl App {
@@ -789,6 +804,17 @@ impl App {
         let msg = msg.into();
         tracing::info!("{msg}");
         self.ui.toasts.push((msg, Instant::now(), Severity::Notice));
+    }
+
+    /// `toast` or `notice` by `severity`, unless `msg` already stands: then it is shown anew.
+    pub fn say_once(&mut self, msg: &str, severity: Severity) {
+        if let Some(said) = self.ui.toasts.iter_mut().find(|t| t.0 == msg) {
+            said.1 = Instant::now();
+        } else if severity == Severity::Notice {
+            self.notice(msg);
+        } else {
+            self.toast(msg);
+        }
     }
 
     /// The settings MPRIS clients read, published once at start-up.
