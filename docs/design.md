@@ -140,7 +140,7 @@ src/
 
 Unnamed helper threads are the download pipe readers (`src/download.rs`) and the `fc-match` stdout reader (`src/fonts.rs`).
 
-Ring buffer: stereo interleaved f32 at output rate, ~300 ms capacity. Engine upmixes mono / downmixes >2ch before push.
+Ring buffer: stereo interleaved f32 at output rate, ~300 ms capacity. Engine upmixes mono / downmixes >2ch before push. AAC (LC only, no HE-AAC) and Opus decode with one or two channels; more are refused.
 
 ## Audio engine
 

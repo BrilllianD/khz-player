@@ -13,6 +13,11 @@ Without arguments it loads the last track and waits paused at the saved position
 Only one window runs at a time.
 A second start sends its files to the running window over the D-Bus session bus,
 which plays the first one, and exits.
+.SH FORMATS
+AAC plays as AAC\-LC with one or two channels.
+HE\-AAC is not supported: such a file does not play, or plays without its high tones.
+AAC and Opus with more than two channels do not play;
+FLAC, Vorbis, ALAC and WAV with more channels play mixed to stereo.
 .SH OPTIONS
 The first option from the left decides.
 Any other argument that starts with

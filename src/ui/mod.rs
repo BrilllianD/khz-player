@@ -1146,8 +1146,8 @@ mod tests {
         app.playing_list = 0;
         app.now = Some(crate::audio::TrackInfo {
             path: old.path.clone(),
-            sample_rate: 44_000,
-            channels: 2,
+            sample_rate: Some(44_000),
+            channels: Some(2),
             duration: old.duration(),
             kbps: Some(320),
             codec: String::new(),
@@ -1196,8 +1196,8 @@ mod tests {
         let (mut app, ports) = App::for_test(cfg, None);
         app.now = Some(crate::audio::TrackInfo {
             path: "/nonexistent/khz/a.flac".into(),
-            sample_rate: 48_000,
-            channels: 2,
+            sample_rate: Some(48_000),
+            channels: Some(2),
             duration: Some(std::time::Duration::from_secs(200)),
             kbps: None,
             codec: String::new(),
@@ -5040,8 +5040,8 @@ mod tests {
             .collect();
         app.now = Some(crate::audio::TrackInfo {
             path: "/nonexistent/khz/a.flac".into(),
-            sample_rate: 48_000,
-            channels: 2,
+            sample_rate: Some(48_000),
+            channels: Some(2),
             duration: Some(std::time::Duration::from_secs(200)),
             kbps: None,
             codec: String::new(),

@@ -602,8 +602,8 @@ mod tests {
         app.playing_list = 0;
         app.now = Some(crate::audio::decoder::TrackInfo {
             path: "/m/0.mp3".into(),
-            sample_rate: 48_000,
-            channels: 2,
+            sample_rate: Some(48_000),
+            channels: Some(2),
             duration: None,
             kbps: None,
             codec: String::new(),
@@ -1015,8 +1015,8 @@ mod tests {
         app.on_track_started(
             TrackInfo {
                 path: PathBuf::from(format!("/m/{row}.mp3")),
-                sample_rate: 48_000,
-                channels: 2,
+                sample_rate: Some(48_000),
+                channels: Some(2),
                 duration: None,
                 kbps: None,
                 codec: String::new(),
@@ -1196,8 +1196,8 @@ mod tests {
         let gain_is = |got: f32, want: f32| (got - want).abs() <= 0.001;
         let info = |row: usize| TrackInfo {
             path: PathBuf::from(format!("/m/{row}.mp3")),
-            sample_rate: 48_000,
-            channels: 2,
+            sample_rate: Some(48_000),
+            channels: Some(2),
             duration: None,
             kbps: None,
             codec: String::new(),
@@ -1427,8 +1427,8 @@ mod tests {
         app.state = PlayerState::Paused;
         app.now = Some(crate::audio::decoder::TrackInfo {
             path: "/m/0.mp3".into(),
-            sample_rate: 48_000,
-            channels: 2,
+            sample_rate: Some(48_000),
+            channels: Some(2),
             duration: None,
             kbps: None,
             codec: String::new(),
@@ -1507,8 +1507,8 @@ mod tests {
             app.opening = None;
             app.now = Some(crate::audio::decoder::TrackInfo {
                 path: path(rows[before].0),
-                sample_rate: 48_000,
-                channels: 2,
+                sample_rate: Some(48_000),
+                channels: Some(2),
                 duration: None,
                 kbps: None,
                 codec: String::new(),

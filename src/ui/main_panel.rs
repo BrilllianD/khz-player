@@ -221,13 +221,20 @@ pub fn show(app: &mut App, ui: &mut Ui) {
 
     // Info line under the digits.
     let info_y = digits_r.bottom() + 12.0;
-    let (kbps, khz, stereo) = match (&app.now, &app.now_track) {
-        (Some(n), t) if !opening => (
-            n.kbps.or(t.as_ref().and_then(|t| t.bitrate)),
-            Some(n.sample_rate),
-            n.channels >= 2,
-        ),
-        _ => (None, None, true),
+    let (kbps, khz, channels) = match (&app.now, &app.now_track) {
+        (Some(n), t) if !opening => {
+            let row = t.as_ref();
+            (
+                n.kbps.or(row.and_then(|t| t.bitrate)),
+                n.sample_rate
+                    .or(row.and_then(|t| t.sample_rate))
+                    .filter(|r| *r > 0),
+                n.channels
+                    .or(row.and_then(|t| t.channels).map(usize::from))
+                    .filter(|c| *c > 0),
+            )
+        }
+        _ => (None, None, None),
     };
     let kb = kbps.map_or("---".into(), |k| k.to_string());
     let kh = khz.map_or("--".into(), |r| format!("{}", (r as f32 / 1000.0).round()));
@@ -250,7 +257,11 @@ pub fn show(app: &mut App, ui: &mut Ui) {
         ui,
         pos2(x0 + 138.0, info_y),
         Align2::LEFT_CENTER,
-        if stereo { "stereo" } else { "mono" },
+        match channels {
+            Some(1) => "mono",
+            None if loaded => "--",
+            _ => "stereo",
+        },
         if loaded { theme.accent } else { theme.muted },
     );
 
@@ -903,6 +914,7 @@ fn speed_mark_at(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::audio::decoder::fixtures::ffmpeg_fixture;
 
     #[test]
     fn the_title_names_the_opening_file() {
@@ -1020,8 +1032,8 @@ mod tests {
 
             app.now = Some(crate::audio::TrackInfo {
                 path: a.path.clone(),
-                sample_rate: 48_000,
-                channels: 2,
+                sample_rate: Some(48_000),
+                channels: Some(2),
                 duration: None,
                 kbps: None,
                 codec: String::new(),
@@ -1069,8 +1081,8 @@ mod tests {
         ));
         app.now = Some(crate::audio::TrackInfo {
             path: "/nonexistent/khz/a.flac".into(),
-            sample_rate: 48_000,
-            channels: 2,
+            sample_rate: Some(48_000),
+            channels: Some(2),
             duration: None,
             kbps: None,
             codec: String::new(),
@@ -1110,6 +1122,85 @@ mod tests {
             assert_eq!(cover, None, "{show} {width}");
             assert!(!texts.iter().any(|(t, _)| t == note), "{show} {width}");
         }
+    }
+
+    /// The rate and the channels as painted: the "kHz" text and the next one on its row.
+    fn info_line(app: &mut App) -> (String, String) {
+        let (texts, _) = cover_frame(app, 560.0);
+        let khz = texts.iter().find(|(t, _)| {
+            let value = t.strip_suffix(" kHz");
+            value.is_some_and(|v| v == "--" || v.parse::<u32>().is_ok())
+        });
+        let (khz, at) = khz.expect("the rate").clone();
+        let next = texts
+            .iter()
+            .filter(|(_, r)| (r.center().y - at.center().y).abs() < 4.0 && r.left() > at.right())
+            .min_by(|a, b| a.1.left().total_cmp(&b.1.left()));
+        (khz, next.expect("the channels").0.clone())
+    }
+
+    #[test]
+    fn a_mono_mp4_that_names_no_channel_count_reads_mono() {
+        let sine = "sine=frequency=440:sample_rate=44100:duration=1";
+        let args = ["-f", "lavfi", "-i", sine, "-ac", "1", "-c:a", "libmp3lame"];
+        let Some(path) = ffmpeg_fixture(&args, "info-mono-mp3.mp4") else {
+            return;
+        };
+        let mut d = crate::audio::decoder::Decoder::open(&path).unwrap();
+        assert_eq!(d.info.channels, None);
+
+        let mut cfg = crate::config::Config::default();
+        cfg.video.enabled = false;
+        let (mut app, _ports) = App::for_test(cfg, None);
+        app.now = Some(d.info.clone());
+        app.now_track = Some(crate::library::tags::read(&path));
+        assert_eq!(info_line(&mut app), ("44 kHz".into(), "mono".into()));
+
+        assert!(d.next_frames(&mut Vec::new()).unwrap());
+        assert_eq!(d.info.channels, Some(1));
+    }
+
+    #[test]
+    fn the_info_line_says_what_is_unknown() {
+        let mut cfg = crate::config::Config::default();
+        cfg.video.enabled = false;
+        let (mut app, _ports) = App::for_test(cfg, None);
+        let read = |khz: &str, ch: &str| (khz.to_owned(), ch.to_owned());
+        assert_eq!(
+            info_line(&mut app),
+            read("-- kHz", "stereo"),
+            "nothing loaded"
+        );
+
+        let path = std::path::PathBuf::from("/nonexistent/khz/a.flac");
+        let mut loaded = |rate, channels, row: (Option<u32>, Option<u8>)| {
+            app.now = Some(crate::audio::TrackInfo {
+                path: path.clone(),
+                sample_rate: rate,
+                channels,
+                duration: None,
+                kbps: None,
+                codec: String::new(),
+            });
+            let mut track = crate::library::Track::from_path(path.clone());
+            (track.sample_rate, track.channels) = row;
+            app.now_track = Some(track);
+            info_line(&mut app)
+        };
+        let unknown = read("-- kHz", "--");
+        assert_eq!(loaded(None, None, (None, None)), unknown, "no values");
+        assert_eq!(
+            loaded(None, None, (Some(0), Some(0))),
+            unknown,
+            "a row of 0"
+        );
+        let row = (Some(48_000), Some(1));
+        assert_eq!(loaded(None, None, row), read("48 kHz", "mono"), "row fills");
+        assert_eq!(
+            loaded(Some(44_100), Some(2), row),
+            read("44 kHz", "stereo"),
+            "decoder wins"
+        );
     }
 
     #[test]

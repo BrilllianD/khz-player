@@ -2746,8 +2746,8 @@ mod tests {
         rig.app.playing_list = 0;
         rig.app.now = Some(crate::audio::TrackInfo {
             path: track.path.clone(),
-            sample_rate: 44_000,
-            channels: 2,
+            sample_rate: Some(44_000),
+            channels: Some(2),
             duration: track.duration(),
             kbps: None,
             codec: String::new(),

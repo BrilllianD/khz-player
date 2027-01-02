@@ -270,8 +270,8 @@ mod tests {
             app.cfg.eq.auto = true;
             app.now = Some(TrackInfo {
                 path: path.to_path_buf(),
-                sample_rate: 48_000,
-                channels: 2,
+                sample_rate: Some(48_000),
+                channels: Some(2),
                 duration: None,
                 kbps: None,
                 codec: String::new(),
@@ -346,8 +346,8 @@ mod tests {
         app.cfg.eq.auto = true;
         app.now = Some(TrackInfo {
             path: path.to_path_buf(),
-            sample_rate: 48_000,
-            channels: 2,
+            sample_rate: Some(48_000),
+            channels: Some(2),
             duration: None,
             kbps: None,
             codec: String::new(),

@@ -106,7 +106,7 @@ fn want(
         if !at.is_zero() {
             d.seek(at).unwrap();
         }
-        let rate = d.info.sample_rate;
+        let rate = d.info.sample_rate.unwrap();
         let mut chain = match held.take() {
             Some(mut c) if c.can_carry(rate) => {
                 let mark = (samples.len() / 2) as i64 + c.carry();
@@ -135,9 +135,9 @@ fn want(
             if !d.next_frames(&mut scratch).unwrap() {
                 break;
             }
-            if d.info.sample_rate != chain.in_rate() {
+            if d.info.sample_rate.unwrap() != chain.in_rate() {
                 chain.drain(&mut samples).unwrap();
-                chain = new_chain(d.info.sample_rate, speed);
+                chain = new_chain(d.info.sample_rate.unwrap(), speed);
             }
             chain.process(&mut scratch, 1.0, &mut samples).unwrap();
         }
@@ -634,7 +634,8 @@ fn case_resampled_revoke(open: Open, dir: &Path) {
             let mut log = loaded(a);
             log.extend(ended(mark, 1));
             // As the engine asks at the end of A: only a finished chain can be carried.
-            let [rate_a, rate_b] = [a, b].map(|p| Decoder::open(p).unwrap().info.sample_rate);
+            let [rate_a, rate_b] =
+                [a, b].map(|p| Decoder::open(p).unwrap().info.sample_rate.unwrap());
             let mut chain = Chain::new(rate_a, RATE, speed, mode).unwrap();
             chain.finish();
             let carried = chain.can_carry(rate_b);
@@ -707,7 +708,7 @@ fn case_varispeed_change(open: Open, dir: &Path) {
 fn revoked_after_a_packet(mode: SpeedMode, speed: f32, [a, b]: [&Path; 2]) -> (Vec<f32>, usize) {
     let mut a = Decoder::open(a).unwrap();
     let mut b = Decoder::open(b).unwrap();
-    let mut chain = Chain::new(a.info.sample_rate, RATE, speed, mode).unwrap();
+    let mut chain = Chain::new(a.info.sample_rate.unwrap(), RATE, speed, mode).unwrap();
     let mut samples = Vec::new();
     let mut scratch = Vec::new();
     while a.next_frames(&mut scratch).unwrap() {
@@ -715,7 +716,7 @@ fn revoked_after_a_packet(mode: SpeedMode, speed: f32, [a, b]: [&Path; 2]) -> (V
         scratch.clear();
     }
     chain.finish();
-    let mark = if chain.can_carry(b.info.sample_rate) {
+    let mark = if chain.can_carry(b.info.sample_rate.unwrap()) {
         let mark = (samples.len() / 2) as i64 + chain.carry();
         assert!(b.next_frames(&mut scratch).unwrap());
         chain.process(&mut scratch, 1.0, &mut samples).unwrap();

@@ -1238,8 +1238,8 @@ mod tests {
             app.playing_list = 0;
             app.now = loaded.then(|| crate::audio::decoder::TrackInfo {
                 path: "/m/0.mp3".into(),
-                sample_rate: 48_000,
-                channels: 2,
+                sample_rate: Some(48_000),
+                channels: Some(2),
                 duration: None,
                 kbps: None,
                 codec: String::new(),
@@ -2158,8 +2158,8 @@ mod tests {
         app.playing_list = 0;
         app.now = Some(crate::audio::decoder::TrackInfo {
             path: "/m/1".into(),
-            sample_rate: 48_000,
-            channels: 2,
+            sample_rate: Some(48_000),
+            channels: Some(2),
             duration: None,
             kbps: None,
             codec: String::new(),
@@ -2726,8 +2726,8 @@ mod tests {
                         let path = app.playlists[playing].tracks[1].path.clone();
                         app.now = Some(crate::audio::decoder::TrackInfo {
                             path: path.clone(),
-                            sample_rate: 48_000,
-                            channels: 2,
+                            sample_rate: Some(48_000),
+                            channels: Some(2),
                             duration: None,
                             kbps: None,
                             codec: String::new(),

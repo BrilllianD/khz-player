@@ -13,6 +13,9 @@ A Winamp-classic style music player for Linux, written in Rust.
   played, Most played and Never played.
 - Gapless playback (can be turned off); MP3 (and MP1/MP2), FLAC, Ogg Vorbis, Opus (`.opus`, and
   Opus in `.webm`), AAC and ALAC in M4A/MP4, WAV and AIFF. WavPack, APE and Musepack are not supported.
+  AAC plays as AAC-LC with one or two channels. HE-AAC is not supported: such a file does not play,
+  or plays without its high tones. AAC and Opus with more than two channels do not play; FLAC,
+  Vorbis, ALAC and WAV with more channels play mixed to stereo.
 - Download from YouTube and other sites with yt-dlp (Ctrl+L): audio keeps its original codec
   (Opus, AAC), or keep the video as `.mp4`; finished files join the library and the playlist.
 - Video files play in a separate mpv window (Alt+V raises it); their sound goes through mpv, so

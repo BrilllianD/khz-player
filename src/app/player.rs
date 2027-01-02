@@ -1283,8 +1283,8 @@ mod tests {
 
                     let info = crate::audio::decoder::TrackInfo {
                         path: video_file("c.mp3"),
-                        sample_rate: 48_000,
-                        channels: 2,
+                        sample_rate: Some(48_000),
+                        channels: Some(2),
                         duration: None,
                         kbps: None,
                         codec: String::new(),

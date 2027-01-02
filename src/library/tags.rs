@@ -999,8 +999,8 @@ mod tests {
         let path = dir.join("a.aiff");
         crate::library::scanner::tests::write_aiff(&path, 8000);
         let mut d = crate::audio::decoder::Decoder::open(&path).unwrap();
-        assert_eq!(d.info.sample_rate, 8000);
-        assert_eq!(d.info.channels, 1);
+        assert_eq!(d.info.sample_rate, Some(8000));
+        assert_eq!(d.info.channels, Some(1));
         let mut out = Vec::new();
         assert!(d.next_frames(&mut out).unwrap());
         assert!(!out.is_empty());

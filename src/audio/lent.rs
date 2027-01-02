@@ -47,10 +47,10 @@ pub(super) enum Answer {
     Read {
         frames: Vec<f32>,
         more: anyhow::Result<bool>,
-        rate: u32,
-        channels: usize,
+        rate: Option<u32>,
+        channels: Option<usize>,
     },
-    Sought(anyhow::Result<Duration>, u32, usize),
+    Sought(anyhow::Result<Duration>, Option<u32>, Option<usize>),
     /// The candidate of a `Reopen`, seeked, and the position it reached.
     Reopened(Result<(Reader, Duration), Refused>),
 }

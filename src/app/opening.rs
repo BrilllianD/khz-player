@@ -167,8 +167,8 @@ mod tests {
     fn info(name: &str) -> TrackInfo {
         TrackInfo {
             path: path(name),
-            sample_rate: 48_000,
-            channels: 2,
+            sample_rate: Some(48_000),
+            channels: Some(2),
             duration: Some(Duration::from_secs(60)),
             kbps: None,
             codec: String::new(),

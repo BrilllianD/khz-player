@@ -546,8 +546,8 @@ mod app_tests {
     fn info(path: &Path, length: Option<Duration>) -> TrackInfo {
         TrackInfo {
             path: path.to_owned(),
-            sample_rate: 48_000,
-            channels: 2,
+            sample_rate: Some(48_000),
+            channels: Some(2),
             duration: length,
             kbps: None,
             codec: String::new(),
@@ -1164,8 +1164,8 @@ mod key_check {
         fn info(&self, path: PathBuf) -> TrackInfo {
             TrackInfo {
                 path,
-                sample_rate: 48_000,
-                channels: 2,
+                sample_rate: Some(48_000),
+                channels: Some(2),
                 duration: self.length,
                 kbps: None,
                 codec: String::new(),

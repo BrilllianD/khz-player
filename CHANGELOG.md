@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- The line under the time shows "--" for a sample rate or channel count that is not known, instead
+  of "0 kHz" or "stereo". The README names the limits of AAC and Opus.
 - In a narrow and low window the library stands below the player instead of covering its
   controls.
 - Showing or hiding a panel no longer widens a window that is narrower than 560 points.

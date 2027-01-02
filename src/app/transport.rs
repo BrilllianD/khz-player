@@ -579,8 +579,8 @@ impl App {
         let t = self.track_for(path);
         TrackInfo {
             path: path.to_path_buf(),
-            sample_rate: t.sample_rate.unwrap_or(0),
-            channels: t.channels.map_or(2, usize::from),
+            sample_rate: t.sample_rate.filter(|r| *r > 0),
+            channels: t.channels.map(usize::from).filter(|c| *c > 0),
             duration: t.duration(),
             kbps: None,
             codec: "video".into(),
@@ -1005,8 +1005,8 @@ mod tests {
     fn adv(p: &str, token: LoadToken) -> Event {
         let info = crate::audio::decoder::TrackInfo {
             path: p.into(),
-            sample_rate: 0,
-            channels: 2,
+            sample_rate: None,
+            channels: Some(2),
             duration: None,
             kbps: None,
             codec: String::new(),
@@ -1141,6 +1141,13 @@ mod tests {
         App::for_test(crate::config::Config::default(), None)
     }
 
+    #[test]
+    fn a_video_without_values_names_no_rate_and_no_channels() {
+        let (app, _ports) = video_app();
+        let info = app.video_track_info(&probe_path("a.webm"));
+        assert_eq!((info.sample_rate, info.channels), (None, None));
+    }
+
     fn load(app: &mut App, name: &str) {
         app.t_load(probe_path(name), true, ReplayGain::default());
     }
@@ -1267,8 +1274,8 @@ mod tests {
         app.playing_list = 0;
         app.now = Some(crate::audio::decoder::TrackInfo {
             path: cur,
-            sample_rate: 48_000,
-            channels: 2,
+            sample_rate: Some(48_000),
+            channels: Some(2),
             duration: None,
             kbps: None,
             codec: String::new(),

@@ -1997,8 +1997,8 @@ mod routing_tests {
     fn info(p: &str) -> TrackInfo {
         TrackInfo {
             path: p.into(),
-            sample_rate: 0,
-            channels: 2,
+            sample_rate: Some(0),
+            channels: Some(2),
             duration: None,
             kbps: None,
             codec: String::new(),

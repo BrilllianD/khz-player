@@ -38,8 +38,10 @@ fn codecs() -> &'static CodecRegistry {
 #[derive(Debug, Clone, PartialEq)]
 pub struct TrackInfo {
     pub path: PathBuf,
-    pub sample_rate: u32,
-    pub channels: usize,
+    /// `None` while nothing names it, never 0; the first packet tells it.
+    pub sample_rate: Option<u32>,
+    /// `None` while nothing names it, never 0; the first packet tells it.
+    pub channels: Option<usize>,
     pub duration: Option<Duration>,
     /// Average bitrate in kbps over the duration: of the audio samples for mp4, else of the file.
     pub kbps: Option<u32>,
@@ -570,8 +572,8 @@ impl Decoder {
             .to_ascii_uppercase();
         let info = TrackInfo {
             path: path.to_path_buf(),
-            sample_rate: params.sample_rate.unwrap_or(44100),
-            channels: params.channels.as_ref().map_or(2, |c| c.count()),
+            sample_rate: named_rate(&params),
+            channels: named_channels(&params),
             duration,
             kbps,
             codec,
@@ -670,6 +672,7 @@ impl Decoder {
                 // After a seek `due` is the target, and a packet that begins behind it has a
                 // hole before it, however short.
                 if let Some(due) = self.due
+                    && let Some(rate) = self.info.sample_rate
                     && let Some(least) = if self.due_is_target {
                         Some(1)
                     } else {
@@ -678,7 +681,6 @@ impl Decoder {
                 {
                     let gap_ticks = pts.saturating_sub(due);
                     if gap_ticks > 0 {
-                        let rate = self.info.sample_rate;
                         let gap = ticks_to_frames(gap_ticks, self.timing.clock, rate);
                         if gap >= least && gap <= hole_frames(rate) {
                             self.head = Some(packet);
@@ -719,8 +721,7 @@ impl Decoder {
             if frames == 0 {
                 // Vorbis gives nothing for the first packet after a reset. Behind a hole no
                 // packet of a lead takes that place, so its time is silence too.
-                if unprimed {
-                    let rate = self.info.sample_rate;
+                if unprimed && let Some(rate) = self.info.sample_rate {
                     let n = ticks_to_frames(dur, self.timing.clock, rate);
                     if self.emit_silence(out, pts, n, rate) {
                         return Ok(true);
@@ -731,9 +732,11 @@ impl Decoder {
             let frames = frames as i64;
             let ch = buf.spec().channels().count().max(1);
             let rate = buf.spec().rate();
-            if rate != self.info.sample_rate {
-                // Rare (e.g. chained streams); the engine reacts to the change.
-                self.info.sample_rate = rate;
+            self.info.channels.get_or_insert(ch);
+            if Some(rate) != self.info.sample_rate {
+                // The first packet of a file that names no rate, or a chained stream; the engine
+                // reacts to the change.
+                self.info.sample_rate = Some(rate);
                 self.silent_frames = 0;
             }
             buf.copy_to_vec_interleaved(&mut self.tmp);
@@ -779,10 +782,9 @@ impl Decoder {
     /// Silence for a packet the decoder could not decode: its length in frames. Skipped before
     /// the first decoded packet, and once a run of silence reaches `MAX_HOLE_MS`.
     fn silence_for_error(&mut self, out: &mut Vec<f32>, pts: i64, dur: i64, mkv: bool) -> bool {
-        let Some(last) = self.last_decoded else {
+        let (Some(last), Some(rate)) = (self.last_decoded, self.info.sample_rate) else {
             return false;
         };
-        let rate = self.info.sample_rate;
         let n = if mkv {
             last
         } else {
@@ -827,15 +829,11 @@ impl Decoder {
         self.silent_frames = 0;
         self.due = None;
         self.head = None;
-        if let Some(rate) = setup.rate {
-            self.info.sample_rate = rate;
-        }
-        if let Some(ch) = setup.channels {
-            self.info.channels = ch;
-        }
+        self.info.sample_rate = setup.rate.or(self.info.sample_rate);
+        self.info.channels = setup.channels.or(self.info.channels);
         self.skip_until = self.timing.start_skip();
         tracing::debug!(
-            "{}: new stream, {} Hz, {} ch",
+            "{}: new stream, {:?} Hz, {:?} ch",
             self.info.path.display(),
             self.info.sample_rate,
             self.info.channels
@@ -1013,6 +1011,20 @@ const MAX_HOLE_RATE: u32 = 768_000;
 
 fn hole_frames(rate: u32) -> i64 {
     i64::from(rate.min(MAX_HOLE_RATE)) * MAX_HOLE_MS / 1000
+}
+
+/// The rate `params` name; a 0 names none.
+fn named_rate(params: &AudioCodecParameters) -> Option<u32> {
+    params.sample_rate.filter(|r| *r > 0)
+}
+
+/// The channel count `params` name; a 0 names none.
+fn named_channels(params: &AudioCodecParameters) -> Option<usize> {
+    params
+        .channels
+        .as_ref()
+        .map(|c| c.count())
+        .filter(|c| *c > 0)
 }
 
 fn make_decoder(params: &AudioCodecParameters) -> anyhow::Result<Box<dyn AudioDecoder>> {
@@ -1200,8 +1212,8 @@ impl TrackSetup {
             decoder: make_decoder(params)?,
             track_id: track.id,
             timing: Timing::new(reader, track, params),
-            rate: params.sample_rate,
-            channels: params.channels.as_ref().map(|c| c.count()),
+            rate: named_rate(params),
+            channels: named_channels(params),
         }))
     }
 }
@@ -1702,7 +1714,7 @@ mod tests {
         };
         let mut d = Decoder::open(&p).unwrap();
         let reached = d.seek(Duration::from_secs(30)).unwrap();
-        let rate = d.info.sample_rate;
+        let rate = d.info.sample_rate.unwrap();
         let frames = decode_all(&mut d);
         let _ = std::fs::remove_file(&p);
         assert!((reached.as_secs_f64() - 30.0).abs() <= 0.02, "{reached:?}");
@@ -1713,7 +1725,7 @@ mod tests {
     /// Decodes until the reader crosses into the 32 kHz link.
     fn cross_into_link_1(d: &mut Decoder) {
         let mut out = Vec::new();
-        while d.info.sample_rate != 32000 {
+        while d.info.sample_rate != Some(32000) {
             assert!(d.next_frames(&mut out).unwrap(), "ended before link 1");
             out.clear();
         }
@@ -1734,7 +1746,7 @@ mod tests {
         cross_into_link_1(&mut d);
 
         let reached = d.seek(Duration::from_secs(5)).unwrap();
-        let rate = d.info.sample_rate;
+        let rate = d.info.sample_rate.unwrap();
         let frames = decode_all(&mut d);
         assert!((reached.as_secs_f64() - 5.0).abs() <= 0.02, "{reached:?}");
         assert_eq!(rate, 44100);
@@ -1743,7 +1755,7 @@ mod tests {
         let mut d = Decoder::open(&p).unwrap();
         cross_into_link_1(&mut d);
         let reached = d.seek(Duration::from_secs(25)).unwrap();
-        let rate = d.info.sample_rate;
+        let rate = d.info.sample_rate.unwrap();
         let frames = decode_all(&mut d);
         let _ = std::fs::remove_file(&p);
         assert!((reached.as_secs_f64() - 25.0).abs() <= 0.02, "{reached:?}");
@@ -1760,7 +1772,7 @@ mod tests {
         let mut d = Decoder::open(&p).unwrap();
         // Past the end of the last link: link 1 opens and probes, the in-link seek fails.
         let res = d.seek(Duration::from_secs(10_000));
-        let (link, rate) = (d.link, d.info.sample_rate);
+        let (link, rate) = (d.link, d.info.sample_rate.unwrap());
         let frames = decode_all(&mut d);
         let _ = std::fs::remove_file(&p);
         assert!(res.is_err(), "{res:?}");
@@ -1877,7 +1889,7 @@ mod tests {
             return;
         };
         let mut d = Decoder::open(&p).unwrap();
-        assert_eq!(d.info.sample_rate, 48000);
+        assert_eq!(d.info.sample_rate, Some(48000));
         assert_eq!(d.info.codec, "OPUS");
         let n = decode_all(&mut d);
         let _ = std::fs::remove_file(&p);
@@ -1936,7 +1948,7 @@ mod tests {
             return;
         };
         let mut d = Decoder::open(&p).unwrap();
-        assert_eq!(d.info.sample_rate, 48000);
+        assert_eq!(d.info.sample_rate, Some(48000));
         let frames = decode_all(&mut d);
         let _ = std::fs::remove_file(&p);
         assert!((45600..=50400).contains(&frames), "{frames}");
@@ -2512,9 +2524,13 @@ mod tests {
         let (mut out, mut rates) = (Vec::new(), Vec::<(usize, u32)>::new());
         let (mut from, mut link) = (0, 0);
         while d.next_frames(&mut out).unwrap() {
-            if rates.last().is_none_or(|r| r.1 != d.info.sample_rate) || d.link != link {
+            if rates
+                .last()
+                .is_none_or(|r| r.1 != d.info.sample_rate.unwrap())
+                || d.link != link
+            {
                 link = d.link;
-                rates.push((from, d.info.sample_rate));
+                rates.push((from, d.info.sample_rate.unwrap()));
             }
             from = out.len() / 2;
         }
@@ -2662,7 +2678,7 @@ mod tests {
         let mut d = Decoder::open(p).unwrap();
         let got = d.info.duration.expect("duration");
         let frames = decode_all(&mut d);
-        let rate = d.info.sample_rate;
+        let rate = d.info.sample_rate.unwrap();
         let want = Duration::from_secs_f64(frames as f64 / f64::from(rate));
         let frame = Duration::from_secs_f64(1.0 / f64::from(rate));
         assert!(

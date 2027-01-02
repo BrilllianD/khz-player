@@ -816,8 +816,8 @@ pub(super) fn announced(
 pub(super) fn now_playing(path: &Path) -> crate::audio::decoder::TrackInfo {
     crate::audio::decoder::TrackInfo {
         path: path.to_path_buf(),
-        sample_rate: 48_000,
-        channels: 2,
+        sample_rate: Some(48_000),
+        channels: Some(2),
         duration: None,
         kbps: None,
         codec: String::new(),
@@ -2117,8 +2117,8 @@ mod tests {
             app.playing_list = list;
             app.now = Some(crate::audio::decoder::TrackInfo {
                 path: other,
-                sample_rate: 48_000,
-                channels: 2,
+                sample_rate: Some(48_000),
+                channels: Some(2),
                 duration: None,
                 kbps: None,
                 codec: String::new(),

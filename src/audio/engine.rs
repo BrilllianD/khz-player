@@ -722,7 +722,7 @@ impl Engine {
 
     fn open_current(&mut self, decoder: Reader, gain: ReplayGain) -> anyhow::Result<()> {
         let chain = Chain::new(
-            decoder.info.sample_rate,
+            first_rate(&decoder.info),
             self.out_rate,
             self.speed,
             self.mode,
@@ -1176,7 +1176,7 @@ impl Engine {
             return;
         };
         let rebuilt = Chain::new(
-            cur.decoder.info.sample_rate,
+            first_rate(&cur.decoder.info),
             self.out_rate,
             self.speed,
             self.mode,
@@ -1330,7 +1330,7 @@ impl Engine {
                     let carry = self
                         .next
                         .as_ref()
-                        .is_some_and(|(_, d, ..)| cur.chain.can_carry(d.info.sample_rate));
+                        .is_some_and(|(_, d, ..)| cur.chain.can_carry(first_rate(&d.info)));
                     if !carry && cur.chain.held() {
                         if let Err(e) = cur.chain.drain(&mut self.buf) {
                             tracing::warn!("chain drain: {e:#}");
@@ -1369,10 +1369,10 @@ impl Engine {
                 // Chained streams may change rate mid-track: flush the
                 // old rate's tail, then rebuild the chain at the new rate.
                 let mut rebuilt = Ok(());
-                if cur.decoder.info.sample_rate != cur.chain.in_rate() {
+                if first_rate(&cur.decoder.info) != cur.chain.in_rate() {
                     rebuilt = cur.chain.drain(&mut self.buf).and_then(|()| {
                         cur.chain = Chain::new(
-                            cur.decoder.info.sample_rate,
+                            first_rate(&cur.decoder.info),
                             self.out_rate,
                             self.speed,
                             self.mode,
@@ -1421,7 +1421,7 @@ impl Engine {
         if self
             .cur
             .as_ref()
-            .is_some_and(|c| c.chain.can_carry(decoder.info.sample_rate))
+            .is_some_and(|c| c.chain.can_carry(first_rate(&decoder.info)))
         {
             let old = self.cur.take().expect("carried chain needs a current");
             let mut chain = old.chain;
@@ -1541,6 +1541,12 @@ pub(super) fn seek_target(pos: Duration, duration: Option<Duration>) -> Duration
         Some(d) => pos.min(d.saturating_sub(Duration::from_millis(500))),
         None => pos,
     }
+}
+
+/// The rate the chain of a track starts with. A file that names none gets a guess, which the
+/// first packet corrects: `decoded` rebuilds the chain at the rate it tells.
+fn first_rate(info: &TrackInfo) -> u32 {
+    info.sample_rate.unwrap_or(44100)
 }
 
 /// Runs a decoder call and turns a panic into an error, so one bad file cannot end the thread
@@ -2719,8 +2725,8 @@ mod tests {
             0,
             TrackInfo {
                 path: "t.wav".into(),
-                sample_rate: 48000,
-                channels: 2,
+                sample_rate: Some(48000),
+                channels: Some(2),
                 duration: None,
                 kbps: None,
                 codec: "pcm".into(),
@@ -3386,7 +3392,7 @@ mod tests {
             .store(crate::audio::RG_TRACK, Ordering::Relaxed);
         let decode = |(path, gain): (&Path, ReplayGain)| {
             let mut decoder = Decoder::open(path).unwrap();
-            let rate = decoder.info.sample_rate;
+            let rate = decoder.info.sample_rate.unwrap();
             let mut chunks = Vec::new();
             loop {
                 let mut scratch = Vec::new();
@@ -4665,6 +4671,41 @@ mod tests {
             track_gain_db: Some(db),
             ..Default::default()
         }
+    }
+
+    /// A file that names no rate gets a guessed chain, which the first packet corrects.
+    #[test]
+    fn a_file_that_names_no_rate_plays_as_one_that_does() {
+        use crate::audio::decoder::fixtures::TestSource;
+        let dir = crate::config::test_dir("engine-no-rate");
+        let a = dir.join("a.wav");
+        crate::library::scanner::tests::write_wav_rate(&a, 48_000, 48_000);
+        let play = |named: bool| {
+            let (mut e, _events, mut ring) = test_engine();
+            let gain = ReplayGain::default();
+            e.start_load(a.clone(), PlayerState::Playing, Duration::ZERO, gain, 1);
+            let (id, path, _) = recv_opened(&e);
+            let bytes = std::fs::read(&a).unwrap();
+            let source = Box::new(TestSource::new(bytes, Some(65536), false));
+            let mut d = Decoder::open_source(&a, source).unwrap();
+            assert_eq!(d.info.sample_rate, Some(48_000));
+            if !named {
+                d.info.sample_rate = None;
+            }
+            let reader = Reader::spawn(d, &e.released);
+            e.opened((id, path, Ok(reader)));
+            for _ in 0..10_000 {
+                e.fill();
+                let taken = consume(&e, &mut ring, 4096);
+                if e.eof && e.buf.is_empty() && taken == 0 {
+                    break;
+                }
+            }
+            assert!(e.eof && e.buf.is_empty(), "did not drain");
+            (e.pushed_total, e.position())
+        };
+        assert_eq!(play(false), play(true));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -6252,7 +6293,7 @@ mod tests {
             if !d.next_frames(&mut frames).unwrap() {
                 break;
             }
-            let (rate, n) = (d.info.sample_rate, frames.len() as u64 / 2);
+            let (rate, n) = (d.info.sample_rate.unwrap(), frames.len() as u64 / 2);
             match runs.last_mut() {
                 Some((r, f)) if *r == rate => *f += n,
                 _ => runs.push((rate, n)),
@@ -6778,7 +6819,7 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(adv, [(2, 2)], "{evs:?}");
+        assert_eq!(adv, [(Some(2), 2)], "{evs:?}");
         assert_eq!(count_ended(&evs), 1);
         assert!(
             (e.pushed_total - 72000).abs() <= 4,

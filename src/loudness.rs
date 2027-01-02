@@ -347,8 +347,12 @@ fn decode(path: &Path, cancelled: &dyn Fn() -> bool) -> anyhow::Result<Option<So
         }
         peak = frames.iter().fold(peak, |peak, s| peak.max(s.abs()));
         // The decoder gives a mono file on both sides; measured is one channel, as in the file.
-        let channels = if decoder.info.channels == 1 { 1 } else { 2 };
-        let rate = decoder.info.sample_rate;
+        let channels = if decoder.info.channels == Some(1) {
+            1
+        } else {
+            2
+        };
+        let rate = anyhow::Context::context(decoder.info.sample_rate, "no sample rate")?;
         let meter = match &mut meter {
             Some(meter) => {
                 // A chained stream. The history stays; nothing happens when both are equal.
@@ -556,6 +560,21 @@ mod tests {
         );
         assert_eq!(decodings(), Vec::<PathBuf>::new());
         assert_eq!(rows(&conn).into_values().collect::<Vec<_>>(), [row]);
+    }
+
+    #[test]
+    fn a_mono_mp4_without_a_channel_count_is_measured_as_mono() {
+        let sine = "sine=frequency=1000:sample_rate=44100:duration=3";
+        let args = ["-f", "lavfi", "-i", sine, "-ac", "1", "-c:a", "libmp3lame"];
+        let gain = |name| {
+            let path = ffmpeg_fixture(&args, name)?;
+            let sound = decode(&path, &|| false).unwrap().unwrap();
+            Some(sound.gain.expect("no gain"))
+        };
+        let (Some(mp4), Some(mp3)) = (gain("loud-mono-mp3.mp4"), gain("loud-mono.mp3")) else {
+            return;
+        };
+        assert!((mp4 - mp3).abs() <= 0.1, "{mp4} in an mp4, {mp3} alone");
     }
 
     #[test]
