@@ -41,12 +41,21 @@ pub fn in_place_h(cfg: &Config) -> f32 {
     MAIN_H + if cfg.show_eq { EQ_H } else { 0.0 } + PLAYLIST_MIN_H
 }
 
-/// True when the library takes the playlist's place: it is on, the window is too narrow for it
-/// beside the player and high enough for it below. `room` is the content size of the whole window
+/// True when the library takes the playlist's place below the player: it is on, and the window
+/// is narrower than `MAIN_W`, or narrower than `MAIN_W` + `LIBRARY_MIN_W` (820 points) and high
+/// enough for it below the player and equalizer. `room` is the content size of the whole window
 /// in points at the current zoom.
 pub fn library_in_place(cfg: &Config, room: egui::Vec2) -> bool {
     // Rounded as `remember_window` rounds, so that both see the same width.
-    cfg.show_library && room.x.round() < MAIN_W + LIBRARY_MIN_W && room.y.round() >= in_place_h(cfg)
+    cfg.show_library
+        && (room.x.round() < MAIN_W
+            || (room.x.round() < MAIN_W + LIBRARY_MIN_W && room.y.round() >= in_place_h(cfg)))
+}
+
+/// True when the library has the equalizer's place too: it is on, the window is narrower than
+/// `MAIN_W` and lower than `MAIN_H + EQ_H + PLAYLIST_MIN_H`. Does not look at `cfg.show_eq`.
+pub fn library_in_eq_place(cfg: &Config, room: egui::Vec2) -> bool {
+    cfg.show_library && room.x.round() < MAIN_W && room.y.round() < MAIN_H + EQ_H + PLAYLIST_MIN_H
 }
 
 /// The width the user chose for the library.
@@ -172,7 +181,9 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
 
     let mut library_rect = None;
     let cap_id = Id::new("khz.library.cap");
-    let in_place = library_in_place(&app.cfg, ctx.content_rect().size());
+    let room = ctx.content_rect().size();
+    let in_place = library_in_place(&app.cfg, room);
+    let in_eq_place = library_in_eq_place(&app.cfg, room);
     if app.cfg.show_library && !in_place {
         let settling_id = Id::new("khz.library.settling");
         let was_settling = ctx
@@ -251,7 +262,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         .frame(section_frame(app))
         .show(ui, |ui| main_panel::show(app, ui));
 
-    if app.cfg.show_eq {
+    if app.cfg.show_eq && !in_eq_place {
         Panel::top("eq")
             .exact_size(EQ_H)
             .resizable(false)
@@ -641,6 +652,138 @@ mod tests {
     }
 
     #[test]
+    fn the_library_is_below_the_player_under_560_points() {
+        // (width, height, below the player, in the equalizer's place)
+        let rows: &[(f32, f32, bool, bool)] = &[
+            (559.4, 400.0, true, true),
+            (559.5, 400.0, false, false),
+            (400.0, 605.4, true, true),
+            (400.0, 605.5, true, false),
+            (400.0, 400.0, true, true),
+            (400.0, 605.0, true, true),
+            (300.0, 400.0, true, true),
+            (559.0, 400.0, true, true),
+            (560.0, 400.0, false, false),
+            (400.0, 206.0, true, true),
+            (400.0, 500.0, true, true),
+            (400.0, 606.0, true, false),
+            (400.0, 706.0, true, false),
+            (819.0, 606.0, true, false),
+            (820.0, 606.0, false, false),
+        ];
+        for show_eq in [true, false] {
+            for show_library in [true, false] {
+                for &(w, h, below, eq_place) in rows {
+                    let cfg = Config {
+                        show_eq,
+                        show_library,
+                        ..Config::default()
+                    };
+                    let state = format!("{w}x{h}, eq {show_eq}, library {show_library}");
+                    let room = vec2(w, h);
+                    assert_eq!(
+                        library_in_place(&cfg, room),
+                        show_library && below,
+                        "{state}: below the player"
+                    );
+                    assert_eq!(
+                        library_in_eq_place(&cfg, room),
+                        show_library && eq_place,
+                        "{state}: in the equalizer's place"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_low_narrow_window_shows_whole_panels() {
+        for (w, h) in [
+            (400.0, 400.0),
+            (400.0, 605.0),
+            (300.0, 400.0),
+            (559.0, 400.0),
+        ] {
+            for zoom in [0.75, 1.0, 2.0] {
+                let state = format!("{w}x{h}, zoom {zoom}");
+                let window = SmallWindow {
+                    w,
+                    h,
+                    eq: true,
+                    playlist: true,
+                    library: true,
+                };
+                let size = vec2(w, h);
+                let (mut app, _ports) = window.app("window-low-narrow-dl", 12.0);
+                let ctx = themed(&mut app, size, zoom);
+                check_panels(
+                    &mut app,
+                    &ctx,
+                    SmallWindow {
+                        eq: false,
+                        playlist: false,
+                        library: false,
+                        ..window
+                    },
+                    size,
+                    &state,
+                );
+                let found = settle(&mut app, &ctx, size, Vec::new(), 2);
+                assert_eq!(main_width(&ctx), w, "{state}");
+                let below = Rect::from_min_max(pos2(0.0, MAIN_H), pos2(w, h));
+                let library = found.iter().find(|(t, _)| t == "LIBRARY").expect(&state).1;
+                assert!(below.contains_rect(library), "{state}: {library:?}");
+                let rescan = found.iter().find(|(t, _)| t == "Rescan").expect(&state).1;
+                assert!(below.contains_rect(rescan), "{state}: {rescan:?}");
+                for text in ["AUTO", "PRE", "LIST"] {
+                    assert!(!has(&found, text), "{text:?} painted, {state}");
+                }
+            }
+        }
+
+        // The library is below the player and paints nothing over it.
+        let window = SmallWindow {
+            w: 400.0,
+            h: 206.0,
+            eq: true,
+            playlist: true,
+            library: true,
+        };
+        let size = vec2(400.0, 206.0);
+        let (mut app, _ports) = window.app("window-low-narrow-dl", 12.0);
+        let ctx = themed(&mut app, size, 1.0);
+        let found = settle(&mut app, &ctx, size, Vec::new(), 5);
+        // With the library off, only the player's texts lie above `MAIN_H`.
+        let (mut plain, _ports) = SmallWindow {
+            library: false,
+            ..window
+        }
+        .app("window-low-narrow-dl", 12.0);
+        let plain_ctx = themed(&mut plain, size, 1.0);
+        let player: Vec<String> = settle(&mut plain, &plain_ctx, size, Vec::new(), 5)
+            .into_iter()
+            .filter(|(_, r)| r.top() < MAIN_H)
+            .map(|(t, _)| t)
+            .collect();
+        for (t, r) in &found {
+            if r.top() < MAIN_H {
+                assert!(player.contains(t), "{t:?} at {r:?} over the player");
+            }
+        }
+
+        // The EQ light is off while the library has the equalizer's place.
+        let off = eq_light(400.0, 606.0, false, true);
+        let on = eq_light(400.0, 606.0, true, true);
+        assert_ne!(on, off);
+        assert_eq!(eq_light(400.0, 605.0, true, true), off, "in the place");
+        assert_eq!(
+            eq_light(400.0, 606.0, true, true),
+            on,
+            "below the equalizer"
+        );
+    }
+
+    #[test]
     fn narrow_library_stands_below_the_player() {
         let size = vec2(400.0, 706.0);
         for (show_eq, show_playlist) in [(true, true), (true, false), (false, true), (false, false)]
@@ -926,6 +1069,43 @@ mod tests {
         assert_ne!(on, off);
         assert_eq!(pl_light(400.0, true, true), off, "in place");
         assert_eq!(pl_light(1000.0, true, true), on, "beside");
+    }
+
+    /// The fill of the light of the EQ switch in a window `width` × `height` points large.
+    fn eq_light(width: f32, height: f32, show_eq: bool, show_library: bool) -> egui::Color32 {
+        let (mut app, _ports) = strip_app(show_library, false, "ui-eq-light");
+        app.update_cfg(|c| {
+            c.show_eq = show_eq;
+            c.library_roots = Vec::new();
+        });
+        let size = vec2(width, height);
+        let ctx = themed(&mut app, size, 1.0);
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+            ..Default::default()
+        };
+        let out = ctx.run_ui(input, |ui| show(&mut app, ui));
+        let label = painted_texts(&out)
+            .into_iter()
+            .find(|(t, _)| t == "EQ")
+            .expect("EQ")
+            .1;
+        let light = out
+            .shapes
+            .iter()
+            .find_map(|c| match &c.shape {
+                egui::Shape::Rect(r)
+                    if r.rect.size() == vec2(5.0, 5.0)
+                        && (0.0..12.0).contains(&(label.left() - r.rect.right()))
+                        && (r.rect.center().y - label.center().y).abs() < 4.0 =>
+                {
+                    Some(r.fill)
+                }
+                _ => None,
+            })
+            .expect("the light of EQ");
+        out.drop_without_applying_deltas();
+        light
     }
 
     /// The painted shapes of the time readout, its texts (the state glyph) aside.

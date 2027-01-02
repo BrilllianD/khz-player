@@ -191,7 +191,7 @@ only the Arch package, with no Docker, from a dirty or untagged tree.
 | `Ctrl+S` | Start / cancel the sleep timer (fades out over 10 s, then pauses) |
 | `Ctrl+D` | Double size (toggle) |
 | `Ctrl+0` | Interface scale back to 1, double size off |
-| `Alt+G` / `Alt+E` / `Alt+L` | Show or hide equalizer / playlist / library (while the library stands in the playlist's place, `Alt+E` closes it to show the playlist) |
+| `Alt+G` / `Alt+E` / `Alt+L` | Show or hide equalizer / playlist / library (while the library stands below the player, `Alt+E` closes it to show the playlist; in the equalizer's place, `Alt+G` closes it to show the equalizer) |
 | `Alt+V` | Raise the video window |
 | `Alt+3` | File info of the cursor track (or the playing one), where "Edit" changes its tags |
 | `F1` | About window: version, licence, tool versions and the main keys |
@@ -220,8 +220,10 @@ the accent color and the playlist loses it). Ctrl+F also focuses the library tre
 so after Esc leaves the search field the arrows drive the tree. With the tree
 focused and the cursor on a group, `←` closes it and `→` opens it; on a track they
 seek. Clicking anywhere else or hiding the panel returns the arrows to volume. In a
-window narrower than 820 points and high enough, the library takes the playlist's
-place below the player: the arrows then change the volume until the library has the
+window narrower than 560 points the library is always below the player, and in one
+lower than 606 points it takes the equalizer's place too; `Alt+G` then closes it to
+show the equalizer. In a window narrower than 820 points and high enough it is below
+the player too: the arrows then change the volume until the library has the
 focus (a click or Ctrl+F). Holding a key repeats only seek, volume and cursor or
 block moves; toggles and one-shot keys fire once per press.
 

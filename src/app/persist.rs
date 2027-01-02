@@ -1132,7 +1132,7 @@ mod tests {
         let h = crate::ui::in_place_h(&Config::default());
         let wide = egui::vec2(1000.0, h);
         let narrow = egui::vec2(400.0, h);
-        let low = egui::vec2(400.0, h - 1.0);
+        let low = egui::vec2(600.0, h - 1.0);
         let t = true;
         let f = false;
         // Window, (playlist, library) at the start, switches, flags after, painted after.
@@ -1173,6 +1173,136 @@ mod tests {
             );
             assert_eq!(format!("{:?}", app.cfg.window), saved, "{state}");
         }
+    }
+
+    #[test]
+    fn switches_in_a_low_narrow_window() {
+        let tile = |w: f32, h: f32, show_eq: bool, show_playlist: bool, show_library: bool| {
+            let cfg = Config {
+                show_eq,
+                show_playlist,
+                show_library,
+                ..config_with_saved_window()
+            };
+            let (mut app, _ports) = App::for_test(cfg, None);
+            let monitor = Some(egui::vec2(1920.0, 1080.0));
+            let (mut window, ctx) = FakeWindow::start(&mut app, monitor, Some(egui::vec2(w, h)));
+            settled(&mut app, &mut window, &ctx);
+            (app, window, ctx)
+        };
+        // Equalizer ("AUTO"), playlist ("LIST") and library ("Rescan") painted.
+        let painted = |app: &mut App, window: &mut FakeWindow, ctx: &egui::Context| {
+            let found = window.frame(app, ctx, Instant::now(), Vec::new());
+            let has = |text: &str| found.iter().any(|(t, _)| t == text);
+            (has("AUTO"), has("LIST"), has("Rescan"))
+        };
+        let alt_key = |k: egui::Key| {
+            let mut release = key_press(k, egui::Modifiers::ALT);
+            if let egui::Event::Key { pressed, .. } = &mut release {
+                *pressed = false;
+            }
+            vec![
+                egui::Event::ModifiersChanged(egui::Modifiers::ALT),
+                key_press(k, egui::Modifiers::ALT),
+                release,
+                egui::Event::ModifiersChanged(egui::Modifiers::NONE),
+            ]
+        };
+        let press = |app: &mut App, window: &mut FakeWindow, ctx: &egui::Context, k, what: &str| {
+            let saved = format!("{:?}", app.cfg.window);
+            window.frame(app, ctx, Instant::now(), alt_key(k));
+            settled(app, window, ctx);
+            assert_eq!(format!("{:?}", app.cfg.window), saved, "{what}: saved");
+        };
+
+        // Alt+G with the equalizer off: the library closes and the equalizer shows.
+        let (mut app, mut window, ctx) = tile(400.0, 500.0, false, false, true);
+        press(&mut app, &mut window, &ctx, egui::Key::G, "eq off");
+        assert_eq!((app.cfg.show_eq, app.cfg.show_library), (true, false));
+        assert_eq!(painted(&mut app, &mut window, &ctx), (true, false, false));
+
+        // Alt+G twice: first closes the library to show the equalizer, then turns it off.
+        let (mut app, mut window, ctx) = tile(400.0, 605.0, true, false, true);
+        press(&mut app, &mut window, &ctx, egui::Key::G, "first Alt+G");
+        assert_eq!((app.cfg.show_eq, app.cfg.show_library), (true, false));
+        assert_eq!(painted(&mut app, &mut window, &ctx), (true, false, false));
+        press(&mut app, &mut window, &ctx, egui::Key::G, "second Alt+G");
+        assert_eq!((app.cfg.show_eq, app.cfg.show_library), (false, false));
+        assert_eq!(painted(&mut app, &mut window, &ctx), (false, false, false));
+
+        // Alt+E closes the library and shows the playlist, whichever way the flag was.
+        for show_playlist in [true, false] {
+            let state = format!("playlist flag {show_playlist}");
+            let (mut app, mut window, ctx) = tile(400.0, 605.0, true, show_playlist, true);
+            press(&mut app, &mut window, &ctx, egui::Key::E, &state);
+            assert_eq!(
+                (app.cfg.show_playlist, app.cfg.show_library),
+                (true, false),
+                "{state}"
+            );
+            assert_eq!(
+                painted(&mut app, &mut window, &ctx),
+                (true, true, false),
+                "{state}"
+            );
+        }
+
+        // Alt+L closes the library to show the equalizer, and opens it in its place.
+        let (mut app, mut window, ctx) = tile(400.0, 605.0, true, false, true);
+        press(&mut app, &mut window, &ctx, egui::Key::L, "close library");
+        assert_eq!((app.cfg.show_library, app.cfg.show_eq), (false, true));
+        assert_eq!(painted(&mut app, &mut window, &ctx), (true, false, false));
+        let (mut app, mut window, ctx) = tile(400.0, 605.0, true, false, false);
+        press(&mut app, &mut window, &ctx, egui::Key::L, "open library");
+        assert_eq!((app.cfg.show_library, app.cfg.show_eq), (true, true));
+        assert_eq!(painted(&mut app, &mut window, &ctx), (false, false, true));
+
+        // EQ clicked while the search field has the keyboard: the library closes and the keys
+        // go back to the player.
+        let (mut app, mut window, ctx) = tile(400.0, 605.0, false, false, true);
+        app.dispatch(&ctx, crate::shortcuts::Action::FocusLibrarySearch);
+        settled(&mut app, &mut window, &ctx);
+        assert!(app.ui.library_focus && ctx.egui_wants_keyboard_input());
+        let found = window.frame(&mut app, &ctx, Instant::now(), Vec::new());
+        let eq = found
+            .iter()
+            .find(|(t, _)| t == "EQ")
+            .expect("EQ")
+            .1
+            .center();
+        let button = |pressed| egui::Event::PointerButton {
+            pos: eq,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        for events in [
+            vec![egui::Event::PointerMoved(eq)],
+            vec![button(true)],
+            vec![button(false)],
+        ] {
+            window.frame(&mut app, &ctx, Instant::now(), events);
+        }
+        settled(&mut app, &mut window, &ctx);
+        assert_eq!((app.cfg.show_eq, app.cfg.show_library), (true, false));
+        assert!(!app.ui.library_focus && !ctx.egui_wants_keyboard_input());
+        assert_eq!(painted(&mut app, &mut window, &ctx), (true, false, false));
+        let shuffle = app.cfg.shuffle;
+        let key = key_press(egui::Key::S, egui::Modifiers::NONE);
+        window.frame(&mut app, &ctx, Instant::now(), vec![key]);
+        assert_ne!(app.cfg.shuffle, shuffle);
+
+        // A wider window brings the equalizer and the playlist back by themselves.
+        let (mut app, mut window, ctx) = tile(400.0, 605.0, true, true, true);
+        let shown = (app.cfg.show_eq, app.cfg.show_playlist, app.cfg.show_library);
+        assert_eq!(painted(&mut app, &mut window, &ctx), (false, false, true));
+        window.px = egui::vec2(1000.0, 606.0);
+        window.run(&mut app, &ctx, Instant::now());
+        assert_eq!(
+            (app.cfg.show_eq, app.cfg.show_playlist, app.cfg.show_library),
+            shown
+        );
+        assert_eq!(painted(&mut app, &mut window, &ctx), (true, true, true));
     }
 
     #[test]

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- In a narrow and low window the library stands below the player instead of covering its
+  controls.
 - A deleted equalizer preset no longer stays shown when a built-in preset has its name; the
   equalizer says "Presets" and no preset is active.
 - Equalizer presets without a name or with a repeated one are left out when the list is loaded,

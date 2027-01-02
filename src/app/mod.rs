@@ -969,6 +969,12 @@ impl App {
             Action::About => self.open_about(),
             Action::CycleRepeat => self.set_repeat(self.cfg.repeat.cycle()),
             Action::ToggleShuffle => self.set_shuffle(!self.cfg.shuffle),
+            // The library has the equalizer's place: closing it shows the equalizer.
+            Action::ToggleEq if self.library_in_eq_place(ctx) => {
+                self.cfg.show_library = false;
+                self.cfg.show_eq = true;
+                self.resize_window(ctx);
+            }
             Action::ToggleEq => {
                 self.cfg.show_eq = !self.cfg.show_eq;
                 self.resize_window(ctx);
@@ -1093,6 +1099,11 @@ impl App {
     /// True while the library stands in the playlist's place, at the window's size of this frame.
     pub(crate) fn library_in_place(&self, ctx: &egui::Context) -> bool {
         ui::library_in_place(&self.cfg, ctx.content_rect().size())
+    }
+
+    /// True while the library also has the equalizer's place, at the window's size of this frame.
+    pub(crate) fn library_in_eq_place(&self, ctx: &egui::Context) -> bool {
+        ui::library_in_eq_place(&self.cfg, ctx.content_rect().size())
     }
 
     /// One frame of global keys behind the modal gate.

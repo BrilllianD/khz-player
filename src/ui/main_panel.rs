@@ -406,7 +406,9 @@ pub fn show(app: &mut App, ui: &mut Ui) {
             {
                 toggle_actions.push(Action::TogglePlaylist);
             }
-            if widgets::led_toggle(ui, app.cfg.show_eq, "EQ", &theme)
+            // Off while the library has the equalizer's place.
+            let equalizer = app.cfg.show_eq && !app.library_in_eq_place(ui.ctx());
+            if widgets::led_toggle(ui, equalizer, "EQ", &theme)
                 .on_hover_text(hint("Equalizer", Action::ToggleEq))
                 .clicked()
             {
