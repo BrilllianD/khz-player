@@ -10,3 +10,7 @@ Slice 5 of 0.9.2 starts
 
 Dialog frame done (25cc429, 6e0c176): src/ui/dialog_frame.rs holds the layout of all eight dialogs, and a key check opens each in the smallest window at scales 0.75, 1 and 2. Left: the tag text rule (slice 6) and 'seen leaving' (slice 12).
 
+## 2027-01-02T00:10:30Z — claude
+
+Tag edit rule done in dc29ebb: TagText::edit in src/library/tag_write.rs is used by File info and by the edit of several files. The dialog frame was done in slice 5. Left: "seen leaving" in scanner and watcher (slice 12).
+
