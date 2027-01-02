@@ -969,6 +969,14 @@ mod tests {
 
             pub(super) fn default_to(&self, sink: &str) {
                 self.pactl(&["set-default-sink", sink]);
+                // The server answers before the session manager has changed
+                // the default, and a stream opened in between stays on the old
+                // sink.
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while self.pactl(&["get-default-sink"]).trim() != sink {
+                    assert!(Instant::now() < deadline, "the default never became {sink}");
+                    thread::sleep(Duration::from_millis(10));
+                }
             }
 
             /// Our stream is on `want` a second after `step`.

@@ -1,8 +1,10 @@
 //! Follows the system default sink. A background `sink-watch` thread polls the
 //! pulse server for its default sink name; `Follow` decides when the app must
 //! reopen the output on it. Only "System default" (`cfg.output_device` None)
-//! follows: a named device, video playback and an in-flight reopen never do,
-//! and the first observation is only recorded, so startup never reopens.
+//! follows: a named device, video playback and an in-flight reopen never do.
+//! The first observation is compared with the sink the output opened, so a
+//! default that changed in between reopens once; with that sink unknown it is
+//! only recorded.
 
 use std::ffi::CStr;
 use std::future::Future;
@@ -58,11 +60,10 @@ impl Follow {
         let Some(seen) = seen else {
             return false;
         };
-        if self.acted.is_none() {
-            // First observation: remember it, never reopen on startup.
-            self.acted = Some(seen.to_owned());
-            return false;
-        }
+        // The first observation counts as a change from the sink the output
+        // opened: the default may have changed since the output opened.
+        self.acted
+            .get_or_insert_with(|| opened.unwrap_or(seen).to_owned());
         if opened == Some(seen) {
             // The stream is already there, whatever reopened it.
             self.acted = Some(seen.to_owned());
@@ -643,10 +644,22 @@ mod tests {
     }
 
     #[test]
-    fn follow_first_observation_never_reopens() {
+    fn follow_first_observation_is_compared_with_the_opened_sink() {
         let mut follow = Follow::default();
-        assert!(!follow.step(Some("A"), Some("B"), OPEN));
-        assert!(!follow.step(Some("A"), Some("B"), OPEN));
+        assert!(!follow.step(Some("A"), None, OPEN), "no opened sink");
+        assert!(!follow.step(Some("A"), None, OPEN), "no opened sink, again");
+
+        let mut follow = Follow::default();
+        assert!(follow.step(Some("A"), Some("B"), OPEN), "another sink");
+        assert!(!follow.step(Some("A"), Some("B"), OPEN), "the same pair");
+
+        let mut follow = Follow::default();
+        let video = Gate {
+            video_owns: true,
+            ..OPEN
+        };
+        assert!(!follow.step(Some("A"), Some("B"), video), "video owns");
+        assert!(follow.step(Some("A"), Some("B"), OPEN), "the gate opened");
     }
 
     #[test]

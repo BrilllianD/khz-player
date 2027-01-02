@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- With the output on "System default", a default device that changes just while the player starts
+  is followed too.
 - A ReplayGain change while a track plays no longer clicks.
 - A track that is cut short because its sound cannot be converted now gives a message.
 - An exported M3U list keeps file names with a blank at the start or end, with `\` or like a
