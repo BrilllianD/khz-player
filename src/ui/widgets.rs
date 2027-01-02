@@ -102,7 +102,7 @@ pub fn slider(ui: &mut Ui, theme: &Theme, enabled: bool, slider: egui::Slider<'_
         }
     });
     ui.visuals_mut().widgets.inactive.bg_fill = rest;
-    if r.has_focus() {
+    if r.has_focus() && !ui.ctx().text_edit_focused() {
         let grounds = [theme.bg, theme.bg_dark, theme.panel, theme.bg_darker];
         focus_ring(ui.painter(), r.rect, &grounds, theme);
     }
@@ -846,6 +846,72 @@ mod tests {
                 // The pointer is on the slider, so the checkbox rests in every state.
                 assert_eq!(boxes, [theme.panel], "{at}");
             }
+        }
+    }
+
+    #[test]
+    fn slider_ring_leaves_the_value_being_edited() {
+        for theme in Theme::test_palettes() {
+            let ctx = egui::Context::default();
+            theme.apply(&ctx);
+            let run = |events: Vec<egui::Event>| {
+                let input = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(400.0, 200.0))),
+                    events,
+                    ..Default::default()
+                };
+                let mut rect = Rect::NOTHING;
+                let out = ctx.run_ui(input, |ui| {
+                    let mut value = 0.5_f32;
+                    let s = egui::Slider::new(&mut value, 0.0..=1.0).show_value(true);
+                    rect = slider(ui, &theme, true, s).rect;
+                });
+                let ring = out
+                    .shapes
+                    .iter()
+                    .any(|c| matches!(&c.shape, egui::Shape::Rect(r) if r.stroke.width == 2.0));
+                out.drop_without_applying_deltas();
+                (ring, rect)
+            };
+            let tab = vec![egui::Event::Key {
+                key: egui::Key::Tab,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }];
+            run(Vec::new());
+            run(tab);
+            let (rail_ring, rect) = run(Vec::new());
+            assert!(rail_ring, "{}: no ring with the rail focused", theme.name);
+            assert!(
+                !ctx.text_edit_focused(),
+                "{}: rail focus is not a text edit",
+                theme.name
+            );
+            let at = pos2(rect.right() - 10.0, rect.center().y);
+            let press = |pressed| {
+                vec![egui::Event::PointerButton {
+                    pos: at,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                }]
+            };
+            run(vec![egui::Event::PointerMoved(at)]);
+            run(press(true));
+            run(press(false));
+            let (editing_ring, _) = run(Vec::new());
+            assert!(
+                ctx.text_edit_focused(),
+                "{}: value field has no focus",
+                theme.name
+            );
+            assert!(
+                !editing_ring,
+                "{}: ring around the slider while its number is edited",
+                theme.name
+            );
         }
     }
 

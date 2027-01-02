@@ -321,6 +321,118 @@ mod tests {
         assert!(hold_after(true, true));
     }
 
+    /// Gives `app.ctx` a frame with the primary button down or up, as the app's input does.
+    fn pointer_frame(app: &mut App, pressed: bool) {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(400.0, 300.0),
+            )),
+            events: vec![egui::Event::PointerButton {
+                pos: egui::pos2(10.0, 10.0),
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..Default::default()
+        };
+        app.ctx.run_ui(input, |_| {}).drop_without_applying_deltas();
+    }
+
+    #[test]
+    fn auto_preset_holds_while_a_slider_is_held() {
+        let path = Path::new("/nonexistent/khz/held.mp3");
+        let (mut app, ports) = test_app();
+        app.cfg.eq.auto = true;
+        app.now = Some(TrackInfo {
+            path: path.to_path_buf(),
+            sample_rate: 48_000,
+            channels: 2,
+            duration: None,
+            kbps: None,
+            codec: String::new(),
+        });
+        db::eq_auto_set(app.db.as_ref().unwrap(), path, Some("Rock")).unwrap();
+        let rock = app.find_preset("Rock").expect("the built-in Rock preset");
+        let moved_preamp = 2.5;
+        let moved_bands = [0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0, 2.25, 2.5];
+        let check = |app: &App,
+                     ports: &crate::app::TestPorts,
+                     preset: &str,
+                     preamp: f32,
+                     bands: [f32; crate::config::BANDS],
+                     at: &str| {
+            assert_eq!(app.cfg.eq.preset, preset, "{at}: active preset");
+            assert!(
+                (app.cfg.eq.preamp - preamp).abs() <= 1e-6,
+                "{at}: config preamp {} != {preamp}",
+                app.cfg.eq.preamp
+            );
+            assert_eq!(app.cfg.eq.bands, bands, "{at}: config bands");
+            let engine = ports.shared.eq_params();
+            assert_eq!(engine.enabled, app.cfg.eq.enabled, "{at}: engine enabled");
+            assert!(
+                (engine.preamp_db - preamp).abs() <= 1e-6,
+                "{at}: engine preamp {} != {preamp}",
+                engine.preamp_db
+            );
+            assert_eq!(engine.bands_db, bands, "{at}: engine bands");
+        };
+
+        // Press down, then AUTO loads Rock: the held slider cannot overwrite it.
+        pointer_frame(&mut app, true);
+        assert!(
+            app.ctx.input(|i| i.pointer.any_down()),
+            "the context saw no button down"
+        );
+        app.auto_eq_for(path);
+        check(
+            &app,
+            &ports,
+            "Rock",
+            rock.preamp,
+            rock.bands,
+            "after AUTO during the press",
+        );
+        app.set_eq_curve(moved_preamp, moved_bands);
+        check(
+            &app,
+            &ports,
+            "Rock",
+            rock.preamp,
+            rock.bands,
+            "the held slider overwrote Rock",
+        );
+
+        // Release ends the hold; the next press moves the curve again.
+        pointer_frame(&mut app, false);
+        assert!(
+            !app.ctx.input(|i| i.pointer.any_down()),
+            "the context still sees the button down"
+        );
+        app.release_eq_hold(app.ctx.input(|i| i.pointer.any_down()));
+        check(
+            &app,
+            &ports,
+            "Rock",
+            rock.preamp,
+            rock.bands,
+            "the release moved the curve",
+        );
+        pointer_frame(&mut app, true);
+        app.release_eq_hold(app.ctx.input(|i| i.pointer.any_down()));
+        app.set_eq_curve(moved_preamp, moved_bands);
+        check(
+            &app,
+            &ports,
+            "",
+            moved_preamp,
+            moved_bands,
+            "the next press did not move the curve",
+        );
+        pointer_frame(&mut app, false);
+    }
+
     #[test]
     fn auto_target_rules() {
         let p = Path::new("/m/a.mp3");

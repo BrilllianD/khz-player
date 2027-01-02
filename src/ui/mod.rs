@@ -217,8 +217,8 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             let rect = resp.response.rect;
             ui.painter().line_segment(
                 [
-                    pos2(rect.left(), rect.top()),
-                    pos2(rect.left(), rect.bottom()),
+                    pos2(rect.left() + 1.0, rect.top()),
+                    pos2(rect.left() + 1.0, rect.bottom()),
                 ],
                 egui::Stroke::new(2.0, color),
             );
@@ -6268,6 +6268,7 @@ mod tests {
             let mut reached: Vec<(egui::Id, Rect)> = Vec::new();
             let mut first: Option<egui::Id> = None;
             let mut cycled = false;
+            let mut edge_line_checked = false;
             for _ in 0..200 {
                 texts(&mut app, &ctx, SIZE, vec![tab.clone()]);
                 let out = output(&mut app, &ctx, SIZE);
@@ -6282,14 +6283,40 @@ mod tests {
                     cycled = true;
                 }
                 first.get_or_insert(id);
-                let marked = leaf_shapes(&out).into_iter().any(|(s, _)| {
-                    !baseline.contains(s) && s.visual_bounding_rect().intersects(rect)
+                let marked = leaf_shapes(&out).into_iter().any(|(s, clip)| {
+                    !baseline.contains(s)
+                        && s.visual_bounding_rect().intersect(clip).intersects(rect)
                 });
                 assert!(
                     marked,
                     "{}: stop {id:?} at {rect:?} shows no new shape",
                     theme.name
                 );
+                if id == egui::Id::new("library").with("__resize") {
+                    let library = egui::PanelState::load(&ctx, egui::Id::new("library"))
+                        .expect("the library panel")
+                        .outer_rect;
+                    let line = leaf_shapes(&out)
+                        .into_iter()
+                        .find_map(|(s, _)| match s {
+                            egui::Shape::LineSegment { points, stroke }
+                                if stroke.width == 2.0
+                                    && (points[0].x - points[1].x).abs() < 0.01 =>
+                            {
+                                Some(s.visual_bounding_rect())
+                            }
+                            _ => None,
+                        })
+                        .expect("the focus line of the library edge");
+                    let shown = line.intersect(library);
+                    assert!(
+                        (shown.width() - 2.0).abs() <= 1e-3,
+                        "{}: library edge focus line {line:?} shows {} points inside the library {library:?}",
+                        theme.name,
+                        shown.width()
+                    );
+                    edge_line_checked = true;
+                }
                 reached.push((id, rect));
                 for (text, at) in painted_texts(&out) {
                     if !rect.contains(at.center()) {
@@ -6315,6 +6342,11 @@ mod tests {
             assert!(
                 cycled,
                 "{}: the first focused id {first:?} never came again",
+                theme.name
+            );
+            assert!(
+                edge_line_checked,
+                "{}: the library edge was not reached",
                 theme.name
             );
             for text in ["Save…", "ADD", "+"] {

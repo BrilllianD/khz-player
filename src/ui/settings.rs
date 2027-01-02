@@ -84,14 +84,16 @@ struct Split {
 }
 
 /// The section list on the left, the chosen section on the right. A click in the list shows
-/// its section in the same frame.
+/// its section on the next frame; the click frame keeps the old body so a number being edited
+/// there still sees the focus leave.
 fn section_split(
     ui: &mut egui::Ui,
     theme: &Theme,
     section: &mut Section,
     content: impl FnOnce(&mut egui::Ui, Section),
 ) -> Split {
-    let sel = std::cell::Cell::new(*section);
+    let shown = *section;
+    let sel = std::cell::Cell::new(shown);
     let mut items = Vec::with_capacity(SECTIONS.len());
     let line_x = split_row(
         ui,
@@ -113,13 +115,16 @@ fn section_split(
             let h = body_height(ui);
             ui.set_min_size(egui::vec2(ui.available_width(), h));
             let area = egui::ScrollArea::both()
-                .id_salt(("settings-body", sel.get()))
+                .id_salt(("settings-body", shown))
                 .auto_shrink([false, false])
                 .max_height(h);
-            widgets::scroll_body(ui, theme, area, |ui| content(ui, sel.get()));
+            widgets::scroll_body(ui, theme, area, |ui| content(ui, shown));
         },
     );
     *section = sel.get();
+    if *section != shown {
+        ui.ctx().request_repaint();
+    }
     Split { line_x, items }
 }
 
@@ -490,7 +495,12 @@ fn playback(app: &mut App, ui: &mut egui::Ui) {
         row(ui, "Sleep timer", |ui| {
             let mut m = app.cfg.sleep_minutes;
             if ui
-                .add(egui::DragValue::new(&mut m).range(1..=480).suffix(" min"))
+                .add(
+                    egui::DragValue::new(&mut m)
+                        .range(1..=480)
+                        .suffix(" min")
+                        .update_while_editing(false),
+                )
                 .changed()
             {
                 app.update_cfg(|c| c.sleep_minutes = m);
@@ -1019,6 +1029,7 @@ mod tests {
         Untagged,
         FrameRate,
         MaxHeight,
+        SleepTimer,
     }
 
     #[derive(Clone, Copy)]
@@ -1061,11 +1072,14 @@ mod tests {
                 Reading::MaxHeight => {
                     assert_eq!(app.cfg.download.max_height, want as u32, "{at}: max height");
                 }
+                Reading::SleepTimer => {
+                    assert_eq!(app.cfg.sleep_minutes, want as u32, "{at}: sleep minutes");
+                }
             }
         }
     }
 
-    const NUMBER_FIELDS: [NumberField; 5] = [
+    const NUMBER_FIELDS: [NumberField; 6] = [
         NumberField {
             section: Section::Playback,
             label: "Speed",
@@ -1111,6 +1125,15 @@ mod tests {
             new: 720.0,
             read: Reading::MaxHeight,
         },
+        NumberField {
+            section: Section::Playback,
+            label: "Sleep timer",
+            shown: "30",
+            typed: "45",
+            old: 30.0,
+            new: 45.0,
+            read: Reading::SleepTimer,
+        },
     ];
 
     #[derive(Clone, Copy, Debug)]
@@ -1119,6 +1142,7 @@ mod tests {
         Tab,
         Click,
         Escape,
+        Section,
     }
 
     fn test_cfg() -> crate::config::Config {
@@ -1258,7 +1282,13 @@ mod tests {
     #[test]
     fn typed_values_wait_for_the_end() {
         for field in NUMBER_FIELDS {
-            for ending in [Ending::Enter, Ending::Tab, Ending::Click, Ending::Escape] {
+            for ending in [
+                Ending::Enter,
+                Ending::Tab,
+                Ending::Click,
+                Ending::Escape,
+                Ending::Section,
+            ] {
                 let at = format!("{} / {ending:?}", field.label);
                 let (mut app, ports, ctx) = start_typing(&field);
                 for (i, c) in field.typed.chars().enumerate() {
@@ -1309,6 +1339,27 @@ mod tests {
                         on_row(&found, field.label, field.shown);
                         field.check(&app, &ports, field.old, &format!("{at}: after reopening"));
                         continue;
+                    }
+                    Ending::Section => {
+                        let target = if field.section == Section::Library {
+                            Section::Playback
+                        } else {
+                            Section::Library
+                        };
+                        let label = SECTIONS
+                            .iter()
+                            .find(|(s, _)| *s == target)
+                            .expect("a section label")
+                            .1;
+                        let found = settings_frame(&mut app, &ctx, SCREEN, Vec::new());
+                        let at = find(&found, label)
+                            .unwrap_or_else(|| panic!("{at}: no {label} in the section list"))
+                            .center();
+                        click(&mut app, &ctx, at);
+                        assert!(
+                            app.ui.modals.settings_open,
+                            "{at}: the section click closed Settings"
+                        );
                     }
                 }
                 settings_frame(&mut app, &ctx, SCREEN, Vec::new());
@@ -1425,6 +1476,82 @@ mod tests {
         );
         settings_frame(&mut app, &wheel_ctx, SCREEN, Vec::new());
         preamp.check(&app, &ports, 0.0, "Preamp: wheel over the rail changed it");
+    }
+
+    #[test]
+    fn sleep_timer_drags_at_once_and_keeps_a_running_timer() {
+        let (mut app, _ports) = App::for_test(test_cfg(), None);
+        let ctx = ctx();
+        settings_at(&mut app, &ctx, Section::Playback);
+        let found = settings_frame(&mut app, &ctx, SCREEN, Vec::new());
+        let at = on_row(&found, "Sleep timer", "30").center();
+        settings_frame(&mut app, &ctx, SCREEN, vec![Event::PointerMoved(at)]);
+        settings_frame(&mut app, &ctx, SCREEN, vec![press(at, true)]);
+        let mut last = app.cfg.sleep_minutes;
+        for dx in [15.0, 30.0] {
+            let to = at + egui::vec2(dx, 0.0);
+            settings_frame(&mut app, &ctx, SCREEN, vec![Event::PointerMoved(to)]);
+            let got = app.cfg.sleep_minutes;
+            assert!(got > last, "Sleep timer drag: {last} -> {got}");
+            last = got;
+        }
+        settings_frame(
+            &mut app,
+            &ctx,
+            SCREEN,
+            vec![press(at + egui::vec2(30.0, 0.0), false)],
+        );
+        assert!(
+            app.cfg.sleep_minutes > 30,
+            "Sleep timer did not change on drag: {}",
+            app.cfg.sleep_minutes
+        );
+
+        // A running timer keeps running while its number is edited; confirming the number
+        // changes what the next timer starts with, not the one already counting.
+        let (mut app, _ports) = App::for_test(test_cfg(), None);
+        let ctx = self::ctx();
+        settings_at(&mut app, &ctx, Section::Playback);
+        app.toggle_sleep();
+        assert!(app.sleep_running(), "Start did not run the timer");
+        let found = settings_frame(&mut app, &ctx, SCREEN, Vec::new());
+        assert!(
+            find(&found, "Cancel").is_some(),
+            "no Cancel for the running timer"
+        );
+        let at = on_row(&found, "Sleep timer", "30").center();
+        click(&mut app, &ctx, at);
+        settings_frame(
+            &mut app,
+            &ctx,
+            SCREEN,
+            vec![key(egui::Key::A, egui::Modifiers::COMMAND)],
+        );
+        for c in ["4", "5"] {
+            settings_frame(&mut app, &ctx, SCREEN, vec![Event::Text(c.to_owned())]);
+            assert!(app.sleep_running(), "typing {c} canceled the running timer");
+            assert_eq!(
+                app.cfg.sleep_minutes, 30,
+                "typing {c} changed sleep minutes before confirmation"
+            );
+        }
+        settings_frame(
+            &mut app,
+            &ctx,
+            SCREEN,
+            vec![key(egui::Key::Enter, egui::Modifiers::NONE)],
+        );
+        settings_frame(&mut app, &ctx, SCREEN, Vec::new());
+        assert_eq!(app.cfg.sleep_minutes, 45);
+        assert!(
+            app.sleep_running(),
+            "confirming the number canceled the running timer"
+        );
+        let found = settings_frame(&mut app, &ctx, SCREEN, Vec::new());
+        assert!(
+            find(&found, "Cancel").is_some(),
+            "Cancel gone after editing the number"
+        );
     }
 
     /// The texts painted after scrolling the open Settings body to its end.
@@ -2206,7 +2333,7 @@ mod tests {
     }
 
     #[test]
-    fn click_shows_the_section_in_the_same_frame() {
+    fn click_shows_the_section_in_the_next_frame() {
         let ctx = ctx();
         let mut section = Section::Library;
         let rest = settle(&ctx, Vec::new(), &mut section);
@@ -2220,6 +2347,9 @@ mod tests {
         modal_frame(&ctx, vec![Event::PointerMoved(target)], &mut section);
         modal_frame(&ctx, vec![button(true)], &mut section);
         let r = modal_frame(&ctx, vec![button(false)], &mut section);
+        assert_eq!(r.shown, SECTIONS[0].0, "body changed in the click frame");
+        assert_eq!(section, SECTIONS[2].0);
+        let r = modal_frame(&ctx, Vec::new(), &mut section);
         assert_eq!(r.shown, SECTIONS[2].0, "right column lagged the click");
         assert_eq!(section, SECTIONS[2].0);
     }

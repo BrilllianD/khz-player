@@ -628,13 +628,20 @@ mod tests {
             }
             assert!(focused, "Tab never reached the PRE slider");
             let old = panel.value(0);
+            let step = 0.2;
             panel.frame(vec![key(egui::Key::ArrowDown)]);
             let down = panel.value(0);
-            assert!(down < old, "ArrowDown: {old} -> {down}");
+            assert!(
+                ((old - down) - step).abs() <= 1e-4,
+                "ArrowDown: {old} -> {down}, want one step of {step}"
+            );
             panel.assert_curve("arrow down");
             panel.frame(vec![key(egui::Key::ArrowUp)]);
             let up = panel.value(0);
-            assert!(up > down, "ArrowUp: {down} -> {up}");
+            assert!(
+                ((up - down) - step).abs() <= 1e-4,
+                "ArrowUp: {down} -> {up}, want one step of {step}"
+            );
             panel.assert_curve("arrow up");
         }
 
