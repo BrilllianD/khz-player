@@ -6,3 +6,7 @@ User, 2027-01-01: of the minor tasks, 0.9.2 takes only items in code it changes 
 
 Done in 0.9.2, slice 2: item 1 in 02ce9b2, item 4 in 0e6a2ec.
 
+## 2027-01-02T19:13:17Z — claude
+
+Item 9 is a duplicate of 349.12 and goes with 372; item 7 is 349.11, a correction of the docs.
+
