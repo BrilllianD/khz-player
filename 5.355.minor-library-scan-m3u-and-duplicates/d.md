@@ -10,3 +10,7 @@ Item 2 is done in 9ee5f4e.
 
 Item 1 is closed: fixed in efa1ba1, delete_outside_roots also keeps the row of the root itself. Item 5: RB42 is fixed in 0.9.3, the others are written down as accepted limits in docs/design.md.
 
+## 2027-01-02T20:44:48Z — claude
+
+Items 3, 4 and RB42 of item 5 are done in da4fdc0. Open: the rest of item 5 (docs, slice 14) and item 6.
+
