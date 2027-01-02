@@ -2256,6 +2256,99 @@ mod routing_tests {
         assert!(!skip_after_failure(Some(cur), cur, 3, &mut n));
         assert_eq!(n, 0);
     }
+
+    /// A shuffle round of six rows with loaded, stopped, paused, queued and picked rows,
+    /// and in every second round an undone removal of the current one, plays each row once.
+    #[test]
+    fn key_check_every_row_once() {
+        use crate::library::Track;
+        use crate::playlist::Playlist;
+        use rand::Rng;
+        use rand::seq::IndexedRandom;
+
+        /// The engine reports the current row as started, then `state`.
+        fn start(app: &mut App, state: PlayerState) -> usize {
+            let row = app.playlists[0].current.expect("a current row");
+            let path = app.playlists[0].tracks[row].path.to_str().unwrap();
+            app.on_track_started(info(path), false);
+            app.set_state(state);
+            row
+        }
+
+        let mut rng = rand::rng();
+        for round in 0..300 {
+            let mut cfg = Config {
+                shuffle: true,
+                repeat: Repeat::Off,
+                ..Config::default()
+            };
+            cfg.video.enabled = false;
+            let (mut app, _ports) = App::for_test(cfg, None);
+            let mut list = Playlist::new("a");
+            list.add((0..6).map(|i| Track::from_path(format!("/k/{i}.mp3").into())));
+            list.current = Some(rng.random_range(0..6));
+            app.playlists = vec![list];
+            app.active = 0;
+            app.playing_list = 0;
+            // Loaded, not played.
+            start(&mut app, PlayerState::Stopped);
+            app.playlists[0].peek_next(Repeat::Off, true, true);
+
+            let mut heard: Vec<usize> = Vec::new();
+            let mut unheard = |app: &App, heard: &[usize]| -> usize {
+                let rows: Vec<usize> = (0..6)
+                    .filter(|r| !heard.contains(r) && app.playlists[0].current != Some(*r))
+                    .collect();
+                *rows.choose(&mut rng).expect("an unheard row")
+            };
+            for state in [
+                PlayerState::Stopped,
+                PlayerState::Paused,
+                PlayerState::Playing,
+                PlayerState::Playing,
+            ] {
+                let row = unheard(&app, &heard);
+                app.play_index(0, row);
+                start(&mut app, state);
+                if state == PlayerState::Playing {
+                    heard.push(row);
+                }
+            }
+
+            let queued = unheard(&app, &heard);
+            app.playlists[0].enqueue(queued);
+            app.next();
+            assert_eq!(
+                start(&mut app, PlayerState::Playing),
+                queued,
+                "round {round}"
+            );
+            heard.push(queued);
+
+            if round % 2 == 1 {
+                app.remove_rows(0, |p| p.remove(&[queued].into()));
+                app.undo_removal();
+                assert_eq!(app.playlists[0].current, Some(queued), "round {round}");
+                heard = vec![queued];
+            }
+
+            let mut stopped = false;
+            for _ in 0..12 {
+                let before = app.playlists[0].current;
+                app.set_state(PlayerState::Stopped);
+                app.on_track_end();
+                if app.playlists[0].current == before {
+                    stopped = true;
+                    break;
+                }
+                heard.push(start(&mut app, PlayerState::Playing));
+            }
+            assert!(stopped, "round {round}: playback goes on: {heard:?}");
+            let mut rows = heard.clone();
+            rows.sort_unstable();
+            assert_eq!(rows, [0, 1, 2, 3, 4, 5], "round {round}: heard {heard:?}");
+        }
+    }
 }
 
 #[cfg(all(test, unix))]
