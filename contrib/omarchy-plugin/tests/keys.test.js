@@ -7,39 +7,9 @@
 
 const test = require("node:test")
 const assert = require("node:assert/strict")
-const fs = require("node:fs")
-const path = require("node:path")
 
 const Model = require("../Model.js")
-
-const panel = fs.readFileSync(path.join(__dirname, "..", "Panel.qml"), "utf8")
-
-// The source of the QML object whose opening brace is at `openIndex`, counting
-// braces outside quoted strings and line comments. A copy of the one in
-// panel.test.js: requiring that file would run its tests.
-function objectBlock(source, openIndex) {
-  let depth = 0
-  for (let i = openIndex; i < source.length; i++) {
-    const ch = source[i]
-    if (ch === '"') {
-      for (i++; i < source.length && source[i] !== '"'; i++) {
-        if (source[i] === "\\") i++
-      }
-      continue
-    }
-    if (ch === "/" && source[i + 1] === "/") {
-      const end = source.indexOf("\n", i)
-      i = end === -1 ? source.length : end
-      continue
-    }
-    if (ch === "{") depth++
-    if (ch === "}") {
-      depth--
-      if (depth === 0) return source.slice(openIndex, i + 1)
-    }
-  }
-  return null
-}
+const { panelApply } = require("./qml.js")
 
 const previous = { action: "previous" }
 const play = { action: "play" }
@@ -155,16 +125,12 @@ test("no key acts with Ctrl, Alt or Meta", () => {
 })
 
 test("without a player Escape closes the panel and no other key does anything", () => {
-  const markerIndex = panel.indexOf("function apply(a)")
-  assert.notEqual(markerIndex, -1, "Panel.qml has no apply function")
-  const block = objectBlock(panel, panel.indexOf("{", markerIndex))
-  assert.notEqual(block, null, "unclosed apply function")
-  const apply = new Function("root", "Model", "a", block.slice(1, -1))
+  const apply = panelApply()
 
   for (const [layout, name, key, scan, , own = 0] of rows) {
     let closed = 0
     const root = { player: null, close: () => closed++ }
-    apply(root, Model, Model.keyAction(key, own, scan))
+    apply(root, Model.keyAction(key, own, scan))
     assert.equal(closed, name === "Escape" ? 1 : 0, `${layout} ${name}`)
   }
 })

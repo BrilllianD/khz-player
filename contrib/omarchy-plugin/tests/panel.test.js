@@ -7,49 +7,11 @@
 
 const test = require("node:test")
 const assert = require("node:assert/strict")
-const fs = require("node:fs")
-const path = require("node:path")
 
 const Model = require("../Model.js")
+const { readQml, objectBlock, blockAfter, objectAround, panelApply, keyPress } = require("./qml.js")
 
-const panel = fs.readFileSync(path.join(__dirname, "..", "Panel.qml"), "utf8")
-
-// The source of the QML object whose opening brace is at `openIndex`, counting
-// braces outside quoted strings and line comments.
-function objectBlock(source, openIndex) {
-  let depth = 0
-  for (let i = openIndex; i < source.length; i++) {
-    const ch = source[i]
-    if (ch === '"') {
-      for (i++; i < source.length && source[i] !== '"'; i++) {
-        if (source[i] === "\\") i++
-      }
-      continue
-    }
-    if (ch === "/" && source[i + 1] === "/") {
-      const end = source.indexOf("\n", i)
-      i = end === -1 ? source.length : end
-      continue
-    }
-    if (ch === "{") depth++
-    if (ch === "}") {
-      depth--
-      if (depth === 0) return source.slice(openIndex, i + 1)
-    }
-  }
-  return null
-}
-
-// The object of type `type` that encloses `marker`.
-function objectAround(source, type, marker) {
-  const markerIndex = source.indexOf(marker)
-  assert.notEqual(markerIndex, -1, `Panel.qml has no ${marker}`)
-  const typeIndex = source.lastIndexOf(type, markerIndex)
-  assert.notEqual(typeIndex, -1, `${marker} is not inside a ${type}`)
-  const block = objectBlock(source, source.indexOf("{", typeIndex))
-  assert.notEqual(block, null, `unclosed ${type} around ${marker}`)
-  return block
-}
+const panel = readQml("Panel.qml")
 
 test("the seek slider writes Position on release, not while dragging", () => {
   const seek = objectAround(panel, "PanelSlider", "id: seekSlider")
@@ -61,29 +23,17 @@ test("the seek slider writes Position on release, not while dragging", () => {
 })
 
 test("the key handler accepts every key the table handles", () => {
-  const marker = "Keys.onPressed:"
-  const markerIndex = panel.indexOf(marker)
-  assert.notEqual(markerIndex, -1, "Panel.qml has no key handler")
-  const handler = objectBlock(panel, panel.indexOf("{", markerIndex))
-  assert.notEqual(handler, null, "unclosed key handler")
+  const handler = blockAfter(panel, "Keys.onPressed:")
   assert.match(handler, /Model\.keyAction\(event\.key,\s*event\.modifiers,\s*event\.nativeScanCode\)/)
   assert.equal((handler.match(/event\.accepted\s*=\s*true/g) || []).length, 1)
   assert.match(handler, /if\s*\(a\)\s*\{[^}]*root\.apply\(a\)\s*event\.accepted\s*=\s*true/)
 })
 
-// Panel.qml's key handler, run on a press of `event`: what reached apply and
-// whether the event was accepted.
-function keyPress(event) {
-  const markerIndex = panel.indexOf("Keys.onPressed:")
-  assert.notEqual(markerIndex, -1, "Panel.qml has no key handler")
-  const block = objectBlock(panel, panel.indexOf("{", markerIndex))
-  assert.notEqual(block, null, "unclosed key handler")
-  const handle = new Function("root", "Model", "event", block.slice(1, -1))
-
-  const applied = []
-  handle({ apply: (a) => applied.push(a) }, Model, event)
-  return { applied, accepted: event.accepted === true }
-}
+test("objectBlock skips braces in strings and comments", () => {
+  const block = '{ a: "}\\"}" // }\n b: { } }'
+  assert.equal(objectBlock(`X ${block} }`, 2), block)
+  assert.equal(objectBlock("X { {} ", 2), null)
+})
 
 test("the key handler passes the scan code of the event", () => {
   const press = (modifiers) => keyPress({ key: 0x42f, modifiers, nativeScanCode: 52, isAutoRepeat: false })
@@ -121,17 +71,6 @@ function fakePlayer(playbackState, canSeek) {
     stop() { calls.push("Stop") },
     set position(value) { if (this.canSeek) calls.push(`SetPosition ${value}`) }
   }
-}
-
-// Panel.qml's apply, run on `root` in place of the panel.
-function panelApply() {
-  const marker = "function apply(a)"
-  const markerIndex = panel.indexOf(marker)
-  assert.notEqual(markerIndex, -1, "Panel.qml has no apply function")
-  const block = objectBlock(panel, panel.indexOf("{", markerIndex))
-  assert.notEqual(block, null, "unclosed apply function")
-  const apply = new Function("root", "Model", "a", block.slice(1, -1))
-  return (root, a) => apply(root, Model, a)
 }
 
 test("X and C send what the window would do in each state", () => {
