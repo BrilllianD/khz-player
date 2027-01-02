@@ -1,12 +1,13 @@
-status: doing
+status: done
 tags:
 - audio
 assignee: claude
 created: 2026-12-29T23:05:03Z
-updated: 2027-01-02T06:36:17Z
+updated: 2027-01-02T07:22:13Z
 attachments: []
 links: []
 related:
 - '262'
 - '319'
 type: bug
+closed: 2027-01-02T07:22:13Z
