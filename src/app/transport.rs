@@ -515,6 +515,15 @@ impl App {
         self.set_state(PlayerState::Stopped);
     }
 
+    /// Drops a player that holds no video, as mpv keeps its window, black, without a file. Not
+    /// while a pick waits for its probe: it may be the next video for the same window.
+    pub(super) fn close_idle_video(&mut self) {
+        let loaded = self.video_cur.as_ref().is_some_and(|c| c.loaded);
+        if self.backend == Backend::Video && !loaded && !self.pick_parked() {
+            self.video = None;
+        }
+    }
+
     /// The player of `b`, borrowing what it drives.
     fn player(&mut self, b: Backend) -> Box<dyn Player + '_> {
         match b {
@@ -648,6 +657,7 @@ impl App {
         if let Some(state) = entered {
             self.set_state(state);
         }
+        self.close_idle_video();
     }
 
     /// Seek to an absolute position.

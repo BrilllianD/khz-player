@@ -657,6 +657,16 @@ mod tests {
             speed: cfg.speed,
             pitch_correction: cfg.speed_mode == SpeedMode::Tempo,
         };
+        // What a new player gets first, then the load.
+        let opened = vec![
+            MpvCall::SetVolume {
+                volume: cfg.volume,
+                sleep_gain: 1.0,
+            },
+            MpvCall::SetDevice(None),
+            speed.clone(),
+            mpv_load(true, 0),
+        ];
         let started = || Some(VideoEvent::Started(KEY_PATH.into()));
         let play: fn(&mut App) = |app| app.t_play();
         let pause: fn(&mut App) = |app| app.t_pause();
@@ -668,15 +678,7 @@ mod tests {
                 press: |app| app.t_load(KEY_PATH.into(), true, ReplayGain::default()),
                 engine_sent: |c| matches!(c, [Command::Load { play: true, .. }]),
                 engine_reply: Some(Playing),
-                mpv_sent: vec![
-                    MpvCall::SetVolume {
-                        volume: cfg.volume,
-                        sleep_gain: 1.0,
-                    },
-                    MpvCall::SetDevice(None),
-                    speed.clone(),
-                    mpv_load(true, 0),
-                ],
+                mpv_sent: opened.clone(),
                 mpv_reply: started(),
                 state: Playing,
             },
@@ -748,7 +750,8 @@ mod tests {
                 press: play,
                 engine_sent: engine_play,
                 engine_reply: Some(Playing),
-                mpv_sent: vec![speed.clone(), mpv_load(true, 0)],
+                // Stop closed the window, so this is a new player.
+                mpv_sent: opened,
                 mpv_reply: started(),
                 state: Playing,
             },
@@ -987,6 +990,58 @@ mod tests {
             assert_eq!(app.playlists[0].current, Some(0), "{error:?}");
             assert_eq!(app.state, PlayerState::Stopped, "{error:?}");
         }
+    }
+
+    /// mpv keeps its window without a file, so the player is closed when nothing follows.
+    #[test]
+    fn the_window_closes_when_no_video_follows() {
+        let end = |app: &mut App, ports: &crate::app::TestPorts, name: &str, error| {
+            ports.video.emit(VideoEvent::Started(video_file(name)));
+            ports.video.emit(VideoEvent::Ended {
+                path: video_file(name),
+                error,
+            });
+            app.handle_video_events();
+        };
+
+        for (row, error) in [("end", None), ("error", Some("bad".to_string()))] {
+            let (mut app, ports) = open_app(&["a.mkv", "b.mkv"]);
+            app.cfg.repeat = crate::playlist::Repeat::Off;
+            let closed = closed_ports(&ports);
+            app.play_index(0, 0);
+            end(&mut app, &ports, "a.mkv", error.clone());
+            assert_eq!(loads(&ports).len(), 2, "{row}");
+            assert_eq!(closed.load(Ordering::SeqCst), 0, "{row}: between videos");
+            end(&mut app, &ports, "b.mkv", error);
+            assert_eq!(closed.load(Ordering::SeqCst), 1, "{row}: after the last");
+            assert!(app.video.is_none(), "{row}");
+            assert_eq!(app.state, PlayerState::Stopped, "{row}");
+        }
+
+        // The next row may be a video too: the window waits for its probe.
+        let (mut app, ports) = open_app(&["a.mkv", "b.mkv"]);
+        app.video_probe.remove(&video_file("b.mkv"));
+        app.play_index(0, 0);
+        end(&mut app, &ports, "a.mkv", None);
+        assert!(app.pick_parked());
+        assert!(app.video.is_some());
+        app.t_stop();
+        assert!(app.video.is_none());
+
+        // Stop, then Play: the same video in a new window.
+        let (mut app, ports) = open_app(&["a.mkv"]);
+        app.play_index(0, 0);
+        ports.video.emit(VideoEvent::Started(video_file("a.mkv")));
+        app.handle_video_events();
+        app.t_stop();
+        assert!(app.video.is_none());
+        assert_eq!(app.state, PlayerState::Stopped);
+        ports.video.take_calls();
+        app.t_play();
+        assert_eq!(loads(&ports).len(), 1);
+        ports.video.emit(VideoEvent::Started(video_file("a.mkv")));
+        app.handle_video_events();
+        assert_eq!(app.state, PlayerState::Playing);
     }
 
     #[test]

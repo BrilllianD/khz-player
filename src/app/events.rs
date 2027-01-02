@@ -244,6 +244,7 @@ impl App {
                 }
             }
         }
+        self.close_idle_video();
         if length_changed {
             self.fill_length();
         }

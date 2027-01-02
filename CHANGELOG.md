@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- The video window closes after Stop and after the last video of the list; it stayed open, black
+  and over the player.
+
 ## 0.9.2 — 2027-01-02
 
 - The man page names the log file, `XDG_STATE_HOME`, the proxy variables and the keys of the
