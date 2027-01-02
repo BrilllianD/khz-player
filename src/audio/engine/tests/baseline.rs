@@ -246,12 +246,7 @@ impl Rig {
         let start = Instant::now();
         loop {
             // As the callback acknowledges a flush.
-            if self.e.shared.flush.load(Ordering::Acquire) {
-                let n = self.ring.slots();
-                self.ring.read_chunk(n).unwrap().commit_all();
-                self.e.shared.play_until.store(u64::MAX, Ordering::Release);
-                self.e.shared.flush.store(false, Ordering::Release);
-            }
+            callback(&self.e.shared, &mut self.ring, 0);
             while self.e.pending.is_some() {
                 let (generation, path, result) = recv_prefetch(&self.e);
                 let result = result
@@ -321,22 +316,9 @@ impl Rig {
 
     /// Takes up to `n` frames, as one callback does.
     fn take(&mut self, n: usize) -> usize {
-        let shared = &self.e.shared;
-        let consumed = shared.consumed.load(Ordering::Acquire);
-        let seen = shared.play_until.load(Ordering::Acquire);
-        let limit = shared
-            .play_limit()
-            .map_or(usize::MAX, |l| l.saturating_sub(consumed) as usize);
-        let n = n.min(self.ring.slots() / 2).min(limit);
-        let end = shared.commit(seen, consumed + n as u64);
-        let n = end.saturating_sub(consumed) as usize;
-        let chunk = self.ring.read_chunk(n * 2).unwrap();
-        let (first, second) = chunk.as_slices();
-        self.heard.extend_from_slice(first);
-        self.heard.extend_from_slice(second);
-        chunk.commit_all();
-        shared.consumed.fetch_add(n as u64, Ordering::AcqRel);
-        n
+        let heard = callback(&self.e.shared, &mut self.ring, n);
+        self.heard.extend_from_slice(&heard);
+        heard.len() / 2
     }
 
     /// Plays until `end` frames were heard, or until the track ends.

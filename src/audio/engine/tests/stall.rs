@@ -526,25 +526,9 @@ fn run_quits_while_a_pipe_read_hangs() {
 /// Frames of the noise tracks here: 10 s, more than the source reads ahead.
 const LEN: usize = 480_000;
 
-/// Takes up to `frames` frames into `heard`, as the callback does.
+/// One `callback` that appends what sounded to `heard`.
 fn hear(e: &Engine, ring: &mut rtrb::Consumer<f32>, frames: usize, heard: &mut Vec<f32>) {
-    if e.shared.flush.load(Ordering::Acquire) {
-        let n = ring.slots();
-        ring.read_chunk(n).unwrap().commit_all();
-        e.shared.flush.store(false, Ordering::Release);
-    }
-    let frames = if e.shared.paused.load(Ordering::Relaxed) {
-        0
-    } else {
-        frames
-    };
-    let n = ring.slots().min(frames * 2) & !1;
-    let chunk = ring.read_chunk(n).unwrap();
-    let (first, second) = chunk.as_slices();
-    heard.extend_from_slice(first);
-    heard.extend_from_slice(second);
-    chunk.commit_all();
-    e.shared.consumed.fetch_add(n as u64 / 2, Ordering::AcqRel);
+    heard.extend(callback(&e.shared, ring, frames));
 }
 
 /// `a.wav`, noise from seed 1, playing from behind the switch with the real `CALL_WAIT`.

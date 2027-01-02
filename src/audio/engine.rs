@@ -1577,22 +1577,115 @@ mod tests {
     mod baseline;
     mod stall;
 
+    /// One call of the sound card: answers a flush, and unless paused takes up to
+    /// `frames` frames, no further than a revoke allows. Returns the interleaved
+    /// samples that sound. It has no fades.
+    fn callback(shared: &Shared, ring: &mut rtrb::Consumer<f32>, frames: usize) -> Vec<f32> {
+        if shared.flush.load(Ordering::Acquire) {
+            let n = ring.slots();
+            ring.read_chunk(n).unwrap().commit_all();
+            shared.play_until.store(u64::MAX, Ordering::Release);
+            shared.flush.store(false, Ordering::Release);
+        }
+        if shared.paused.load(Ordering::Relaxed) {
+            return Vec::new();
+        }
+        let consumed = shared.consumed.load(Ordering::Acquire);
+        let seen = shared.play_until.load(Ordering::Acquire);
+        let until = seen.saturating_sub(consumed);
+        let n = (ring.slots() / 2).min(until.min(frames as u64) as usize);
+        if n == 0 {
+            return Vec::new();
+        }
+        let chunk = ring.read_chunk(n * 2).unwrap();
+        let (first, second) = chunk.as_slices();
+        let mut heard = [first, second].concat();
+        chunk.commit_all();
+        let end = shared.commit(seen, consumed + n as u64);
+        let got = end.saturating_sub(consumed);
+        shared.consumed.fetch_add(got, Ordering::SeqCst);
+        heard.truncate(got as usize * 2);
+        heard
+    }
+
+    /// `callback` is what the other tests play the ring with, so it must not
+    /// differ from the real one in what sounds or in what the engine reads back.
+    /// The real one fades in, so its frames are counted, not compared.
+    #[test]
+    fn callback_acts_as_the_real_one() {
+        const START: u64 = 1000;
+        const ASKED: usize = 777;
+        // Name, `play_until`, flush, paused.
+        let cases = [
+            ("nothing set", None, false, false),
+            ("a limit inside the chunk", Some(START + 500), false, false),
+            (
+                "a limit at the end of the chunk",
+                Some(START + 777),
+                false,
+                false,
+            ),
+            ("a limit reached", Some(START), false, false),
+            ("a limit already behind", Some(START - 100), false, false),
+            (
+                "a flush while a limit is set",
+                Some(START + 500),
+                true,
+                false,
+            ),
+            ("paused", None, false, true),
+            ("paused with a flush", Some(START + 500), true, true),
+        ];
+        // No sample is zero, so silence of the real callback is not a frame.
+        let input: Vec<f32> = (1..=3000).map(|i| i as f32 / 8192.0).collect();
+        for (name, limit, flush, paused) in cases {
+            let setup = || {
+                let shared = Arc::new(Shared::new(1.0, 0.0));
+                shared.consumed.store(START, Ordering::Release);
+                if let Some(limit) = limit {
+                    shared.play_until.store(limit, Ordering::Release);
+                }
+                shared.flush.store(flush, Ordering::Release);
+                shared.paused.store(paused, Ordering::Relaxed);
+                let (mut tx, rx) = rtrb::RingBuffer::<f32>::new(4096);
+                for &s in &input {
+                    tx.push(s).unwrap();
+                }
+                (shared, tx, rx)
+            };
+            let state = |shared: &Shared, tx: &rtrb::Producer<f32>| {
+                (
+                    shared.consumed.load(Ordering::Acquire),
+                    shared.play_until.load(Ordering::Acquire),
+                    shared.flush.load(Ordering::Acquire),
+                    tx.slots(),
+                )
+            };
+
+            let (shared, tx, mut rx) = setup();
+            let heard = callback(&shared, &mut rx, ASKED);
+            let helper = (heard.len() / 2, state(&shared, &tx));
+
+            let (shared, tx, rx) = setup();
+            let mut data = vec![0.0f32; ASKED * 2];
+            crate::audio::output::test_callback(shared.clone(), rx, 48000)(&mut data);
+            let sounded = data
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .filter(|&&f| f != [0.0, 0.0])
+                .count();
+            let real = (sounded, state(&shared, &tx));
+
+            assert_eq!(helper, real, "{name}");
+            assert_eq!(heard, input[..heard.len()], "{name}");
+        }
+    }
+
     /// Simulates the realtime callback at roughly 4x real time.
     fn fake_callback(shared: Arc<Shared>, mut ring: rtrb::Consumer<f32>, stop: Arc<AtomicBool>) {
-        let mut buf = vec![0.0f32; 2048];
         while !stop.load(Ordering::Relaxed) {
-            if shared.flush.load(Ordering::Acquire) {
-                let n = ring.slots();
-                if let Ok(c) = ring.read_chunk(n) {
-                    c.commit_all();
-                }
-                shared.flush.store(false, Ordering::Release);
-            }
-            if !shared.paused.load(Ordering::Relaxed) {
-                let (got, _) = ring.pop_partial_slice(&mut buf);
-                let frames = got.len() / 2;
-                shared.consumed.fetch_add(frames as u64, Ordering::AcqRel);
-            }
+            callback(&shared, &mut ring, 1024);
             std::thread::sleep(Duration::from_millis(5));
         }
     }
@@ -3636,31 +3729,16 @@ mod tests {
         }
     }
 
-    /// Plays like the realtime callback: acknowledges a flush, then takes up
-    /// to `frames` frames from the ring, appends the left channel to `out` and
-    /// advances `consumed` by as many frames.
+    /// One `callback` that appends the left channel to `out`.
     fn take_left(
         e: &Engine,
         ring: &mut rtrb::Consumer<f32>,
         frames: usize,
         out: &mut Vec<f32>,
     ) -> usize {
-        if e.shared.flush.load(Ordering::Acquire) {
-            let n = ring.slots();
-            ring.read_chunk(n).unwrap().commit_all();
-            e.shared.flush.store(false, Ordering::Release);
-        }
-        let mut got = 0;
-        while got < frames {
-            let Ok(left) = ring.pop() else { break };
-            if ring.pop().is_err() {
-                break;
-            }
-            out.push(left);
-            got += 1;
-        }
-        e.shared.consumed.fetch_add(got as u64, Ordering::AcqRel);
-        got
+        let heard = callback(&e.shared, ring, frames);
+        out.extend(heard.iter().step_by(2));
+        heard.len() / 2
     }
 
     /// Plays to the end, collecting the left channel.
@@ -4654,17 +4732,10 @@ mod tests {
         assert_eq!(e.shared.speed(), 1.45, "stale published speed");
         std::fs::remove_dir_all(dir).unwrap();
     }
-    /// to `frames` frames from the ring and advances `consumed` by as many.
+
+    /// One `callback` of up to `frames` frames; returns how many sounded.
     fn consume(e: &Engine, ring: &mut rtrb::Consumer<f32>, frames: usize) -> usize {
-        if e.shared.flush.load(Ordering::Acquire) {
-            let n = ring.slots();
-            ring.read_chunk(n).unwrap().commit_all();
-            e.shared.flush.store(false, Ordering::Release);
-        }
-        let n = ring.slots().min(frames * 2) & !1;
-        ring.read_chunk(n).unwrap().commit_all();
-        e.shared.consumed.fetch_add(n as u64 / 2, Ordering::AcqRel);
-        n / 2
+        callback(&e.shared, ring, frames).len() / 2
     }
 
     fn gain_db(db: f32) -> ReplayGain {
