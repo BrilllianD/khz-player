@@ -1,11 +1,11 @@
-use std::collections::{BTreeSet, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use rand::seq::SliceRandom;
 use serde::{Deserialize, Serialize};
 
-use crate::library::Track;
+use crate::library::{Track, group_key};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -180,7 +180,10 @@ impl Playlist {
     }
 
     pub fn total_duration_ms(&self) -> u64 {
-        self.tracks.iter().filter_map(|t| t.duration_ms).sum()
+        self.tracks
+            .iter()
+            .filter_map(|t| t.duration_ms)
+            .fold(0, u64::saturating_add)
     }
 
     pub fn selected_duration_ms(&self) -> u64 {
@@ -188,7 +191,7 @@ impl Playlist {
             .iter()
             .filter_map(|&i| self.tracks.get(i))
             .filter_map(|t| t.duration_ms)
-            .sum()
+            .fold(0, u64::saturating_add)
     }
 
     /// Queue entries, stale ones included, which `queue_pos` of a row cannot show.
@@ -417,25 +420,36 @@ impl Playlist {
     /// title (case-insensitive) and durations within 2 s. Tracks without both
     /// tags are kept.
     pub fn remove_duplicate_songs(&mut self) -> Removed {
-        let mut kept: Vec<(String, String, Option<u64>)> = Vec::new();
+        /// The kept rows of one artist and title.
+        #[derive(Default)]
+        struct Kept {
+            lengths: BTreeSet<u64>,
+            /// One of them has no length, so any later row is its duplicate.
+            unknown: bool,
+        }
+        let mut kept: HashMap<(String, String), Kept> = HashMap::new();
         let mut dups = BTreeSet::new();
         for (i, t) in self.tracks.iter().enumerate() {
             let (Some(artist), Some(title)) = (&t.artist, &t.title) else {
                 continue;
             };
-            let key = (artist.trim().to_lowercase(), title.trim().to_lowercase());
-            let same = kept.iter().any(|(a, ti, d)| {
-                *a == key.0
-                    && *ti == key.1
-                    && match (d, t.duration_ms) {
-                        (Some(a), Some(b)) => a.abs_diff(b) <= 2000,
-                        _ => true,
+            let song = kept
+                .entry((group_key(artist), group_key(title)))
+                .or_default();
+            let same = song.unknown
+                || match t.duration_ms {
+                    Some(d) => {
+                        let near = d.saturating_sub(2000)..=d.saturating_add(2000);
+                        song.lengths.range(near).next().is_some()
                     }
-            });
+                    None => !song.lengths.is_empty(),
+                };
             if same {
                 dups.insert(i);
+            } else if let Some(d) = t.duration_ms {
+                song.lengths.insert(d);
             } else {
-                kept.push((key.0, key.1, t.duration_ms));
+                song.unknown = true;
             }
         }
         self.remove(&dups)
@@ -455,24 +469,21 @@ impl Playlist {
     pub fn sort(&mut self, key: SortKey) {
         let lc = |s: &Option<String>| s.as_deref().unwrap_or("").to_lowercase();
         match key {
-            SortKey::Title => self.sort_by(|a, b| {
-                a.display_title()
-                    .to_lowercase()
-                    .cmp(&b.display_title().to_lowercase())
-            }),
-            SortKey::Artist => self.sort_by(|a, b| {
-                (lc(&a.artist), lc(&a.album), a.disc_no, a.track_no).cmp(&(
-                    lc(&b.artist),
-                    lc(&b.album),
-                    b.disc_no,
-                    b.track_no,
-                ))
-            }),
-            SortKey::Album => self.sort_by(|a, b| {
-                (lc(&a.album), a.disc_no, a.track_no).cmp(&(lc(&b.album), b.disc_no, b.track_no))
-            }),
+            SortKey::Title => self.sort_by_key_once(|t| t.display_title().to_lowercase()),
+            SortKey::Artist => {
+                self.sort_by_key_once(|t| (lc(&t.artist), lc(&t.album), t.disc_no, t.track_no))
+            }
+            SortKey::Album => self.sort_by_key_once(|t| (lc(&t.album), t.disc_no, t.track_no)),
             SortKey::Path => self.sort_by(|a, b| a.path.cmp(&b.path)),
         }
+    }
+
+    /// `sort_by` for a key that costs something to make: each row's key is made
+    /// once. Rows with equal keys keep their order.
+    fn sort_by_key_once<K: Ord>(&mut self, mut key: impl FnMut(&Track) -> K) {
+        let mut order: Vec<usize> = (0..self.len()).collect();
+        order.sort_by_cached_key(|&i| key(&self.tracks[i]));
+        self.reorder(order);
     }
 
     /// Moves the tracks into `order` (`order[new] = old`) and takes current,
@@ -2273,5 +2284,185 @@ mod tests {
         // No album sorts first; "x" and "X" are equal keys.
         assert_eq!(sorted(SortKey::Album), "/m/a /m/d /m/b /m/c");
         assert_eq!(sorted(SortKey::Path), "/m/a /m/b /m/c /m/d");
+    }
+
+    #[test]
+    fn summed_lengths_stop_at_the_maximum() {
+        let mut p = pl(2);
+        for t in &mut p.tracks {
+            t.duration_ms = Some(18_000_000_000_000_000_000);
+        }
+        p.selected = [0, 1].into();
+        assert_eq!(p.total_duration_ms(), u64::MAX);
+        assert_eq!(p.selected_duration_ms(), u64::MAX);
+    }
+
+    fn song(i: usize, artist: Option<&str>, title: Option<&str>, ms: Option<u64>) -> Track {
+        let mut t = Track::from_path(PathBuf::from(format!("/m/{i}.mp3")));
+        t.artist = artist.map(str::to_string);
+        t.title = title.map(str::to_string);
+        t.duration_ms = ms;
+        t
+    }
+
+    /// The pairwise comparison `remove_duplicate_songs` replaced, as the reference.
+    fn duplicate_songs_pairwise(tracks: &[Track]) -> BTreeSet<usize> {
+        let mut kept: Vec<(String, String, Option<u64>)> = Vec::new();
+        let mut dups = BTreeSet::new();
+        for (i, t) in tracks.iter().enumerate() {
+            let (Some(artist), Some(title)) = (&t.artist, &t.title) else {
+                continue;
+            };
+            let key = (artist.trim().to_lowercase(), title.trim().to_lowercase());
+            let same = kept.iter().any(|(a, ti, d)| {
+                *a == key.0
+                    && *ti == key.1
+                    && match (d, t.duration_ms) {
+                        (Some(a), Some(b)) => a.abs_diff(b) <= 2000,
+                        _ => true,
+                    }
+            });
+            if same {
+                dups.insert(i);
+            } else {
+                kept.push((key.0, key.1, t.duration_ms));
+            }
+        }
+        dups
+    }
+
+    #[test]
+    fn duplicate_songs_match_the_pairwise_comparison() {
+        use rand::{Rng, SeedableRng, rngs::StdRng};
+
+        const NAMES: [Option<&str>; 5] = [Some("a"), Some(" A "), Some("b"), Some("B"), None];
+        for seed in 0..500 {
+            let mut rng = StdRng::seed_from_u64(seed);
+            let mut p = Playlist::new("t");
+            p.add((0..30).map(|i| {
+                let artist = NAMES[rng.random_range(0..NAMES.len())];
+                let title = NAMES[rng.random_range(0..NAMES.len())];
+                let ms = match rng.random_range(0..8) {
+                    0 => None,
+                    1 => Some(u64::MAX),
+                    _ => Some(rng.random_range(0..=12_000)),
+                };
+                song(i, artist, title, ms)
+            }));
+            let want = duplicate_songs_pairwise(&p.tracks);
+            let got: BTreeSet<usize> = p
+                .remove_duplicate_songs()
+                .rows
+                .iter()
+                .map(|(i, _)| *i)
+                .collect();
+            assert_eq!(got, want, "seed {seed}");
+        }
+    }
+
+    #[test]
+    fn duplicate_song_lengths_are_compared_with_kept_rows() {
+        let removed = |lengths: &[Option<u64>]| -> Vec<usize> {
+            let mut p = Playlist::new("t");
+            p.add(
+                lengths
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &ms)| song(i, Some("a"), Some("t"), ms)),
+            );
+            let rows = p.remove_duplicate_songs().rows;
+            rows.iter().map(|(i, _)| *i).collect()
+        };
+        assert_eq!(removed(&[Some(0), Some(1500), Some(3000)]), [1]);
+        assert_eq!(removed(&[Some(0), Some(2000)]), [1]);
+        assert_eq!(removed(&[Some(0), Some(2001)]), [0usize; 0]);
+        assert_eq!(removed(&[Some(2001), Some(0)]), [0usize; 0]);
+        assert_eq!(removed(&[None, Some(0)]), [1]);
+        assert_eq!(removed(&[Some(0), None]), [1]);
+        assert_eq!(removed(&[Some(u64::MAX), Some(u64::MAX - 2000)]), [1]);
+        assert_eq!(removed(&[Some(u64::MAX), Some(0)]), [0usize; 0]);
+    }
+
+    /// Comparing rows pairwise takes far over the limit on either list.
+    #[test]
+    fn duplicate_songs_of_a_long_list_are_fast() {
+        const ROWS: usize = 50_000;
+        for (label, one_key) in [("different keys", false), ("one key", true)] {
+            let mut p = Playlist::new("t");
+            p.add((0..ROWS).map(|i| {
+                let title = if one_key { 0 } else { i }.to_string();
+                song(i, Some("a"), Some(&title), Some(3000 * i as u64))
+            }));
+            let start = std::time::Instant::now();
+            let removed = p.remove_duplicate_songs();
+            let took = start.elapsed();
+            println!("{label}: {took:?}");
+            assert!(removed.is_empty(), "{label}");
+            assert!(took.as_secs() < 3, "{label}: {took:?}");
+        }
+    }
+
+    #[test]
+    fn a_sort_key_is_made_once_per_row() {
+        let mut p = pl(100);
+        let mut calls = 0;
+        p.sort_by_key_once(|t| {
+            calls += 1;
+            t.path.clone()
+        });
+        assert_eq!(calls, 100);
+    }
+
+    /// The comparisons `sort` used before it made one key per row, as the reference.
+    #[test]
+    fn sort_matches_the_pairwise_comparison() {
+        use rand::{Rng, SeedableRng, rngs::StdRng};
+
+        const TEXT: [Option<&str>; 5] = [None, Some(""), Some("a"), Some("A"), Some("b")];
+        let lc = |s: &Option<String>| s.as_deref().unwrap_or("").to_lowercase();
+        for seed in 0..300 {
+            let mut rng = StdRng::seed_from_u64(seed);
+            let mut p = Playlist::new("t");
+            p.add((0..30).map(|i| {
+                let mut text = || TEXT[rng.random_range(0..TEXT.len())].map(str::to_string);
+                let (title, artist, album) = (text(), text(), text());
+                // A file name of its own kind per row: rows without a title sort by it.
+                let mut t = Track::from_path(PathBuf::from(format!("/{i}/{}", i % 3)));
+                (t.title, t.artist, t.album) = (title, artist, album);
+                t.disc_no = rng.random_bool(0.5).then(|| rng.random_range(1..3));
+                t.track_no = rng.random_bool(0.5).then(|| rng.random_range(1..3));
+                t
+            }));
+            for key in [
+                SortKey::Title,
+                SortKey::Artist,
+                SortKey::Album,
+                SortKey::Path,
+            ] {
+                let mut want = p.tracks.clone();
+                want.sort_by(|a, b| match key {
+                    SortKey::Title => a
+                        .display_title()
+                        .to_lowercase()
+                        .cmp(&b.display_title().to_lowercase()),
+                    SortKey::Artist => (lc(&a.artist), lc(&a.album), a.disc_no, a.track_no).cmp(&(
+                        lc(&b.artist),
+                        lc(&b.album),
+                        b.disc_no,
+                        b.track_no,
+                    )),
+                    SortKey::Album => (lc(&a.album), a.disc_no, a.track_no).cmp(&(
+                        lc(&b.album),
+                        b.disc_no,
+                        b.track_no,
+                    )),
+                    SortKey::Path => a.path.cmp(&b.path),
+                });
+                let mut got = p.clone();
+                got.sort(key);
+                let paths = |t: &[Track]| t.iter().map(|t| t.path.clone()).collect::<Vec<_>>();
+                assert_eq!(paths(&got.tracks), paths(&want), "seed {seed}, {key:?}");
+            }
+        }
     }
 }

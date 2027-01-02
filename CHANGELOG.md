@@ -10,6 +10,8 @@
 - Repeat one stops with a message at a file that fails or has no sound; a list of only such files
   stops too.
 - Tracks shown grey turn normal again when their folder comes back.
+- Removing duplicate songs from a very long list no longer holds the window.
+- Absurd track lengths no longer give a wrong total.
 
 ## 0.9.2 — 2027-01-02
 
