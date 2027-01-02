@@ -85,10 +85,10 @@ function nextLoopState(state) {
   return LoopState.None
 }
 
-// Whether a held key does this action once only: repeating it would flip a
-// mode back and forth.
+// Whether a held key does this action once only. The rule is that of the
+// window, Action::repeats in src/shortcuts.rs: only seek and volume repeat.
 function oncePerPress(action) {
-  return action === "shuffle" || action === "repeat" || action === "rateReset"
+  return action !== "seek" && action !== "volume"
 }
 
 // {action, value} for a panel key press, or null. Ctrl, Alt and Meta reject so

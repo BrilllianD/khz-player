@@ -7,6 +7,8 @@
 
 const test = require("node:test")
 const assert = require("node:assert/strict")
+const fs = require("node:fs")
+const path = require("node:path")
 
 const Model = require("../Model.js")
 const { readQml, objectBlock, blockAfter, objectAround, panelApply, keyPress } = require("./qml.js")
@@ -42,16 +44,48 @@ test("the key handler passes the scan code of the event", () => {
   assert.deepEqual(press(Model.Mod.Control), { applied: [], accepted: false })
 })
 
-test("a held key repeats the volume but not shuffle, repeat or speed reset", () => {
-  const held = (key) => keyPress({ key, modifiers: 0, nativeScanCode: 0, isAutoRepeat: true })
+// The window's keys without a modifier (key name to action name), and the
+// actions it repeats while a key is held, both read from src/shortcuts.rs.
+function windowKeys() {
+  const source = fs.readFileSync(path.join(__dirname, "../../../src/shortcuts.rs"), "utf8")
+  const table = /const BINDINGS:[^=]*= &\[([\s\S]*?)\n\];/.exec(source)
+  assert.ok(table, "shortcuts.rs has no BINDINGS table")
+  const rows = table[1].matchAll(/\(\s*Modifiers::NONE,\s*Key::(\w+),\s*Action::(\w+)/g)
+  const bindings = new Map(Array.from(rows, (row) => [row[1], row[2]]))
+  assert.ok(bindings.size > 0, "shortcuts.rs has no row in BINDINGS")
+  const body = blockAfter(source, "fn repeats")
+  const repeats = new Set(Array.from(body.matchAll(/Action::(\w+)/g), (found) => found[1]))
+  assert.ok(repeats.size > 0, "shortcuts.rs has no action in repeats")
+  return { bindings, repeats }
+}
 
-  for (const name of ["S", "R", "Backspace"]) {
-    assert.deepEqual(held(Model.Key[name]), { applied: [], accepted: true }, name)
+test("a held key acts as often as in the window", () => {
+  const { bindings, repeats } = windowKeys()
+  const eguiNames = {
+    Left: "ArrowLeft",
+    Right: "ArrowRight",
+    Up: "ArrowUp",
+    Down: "ArrowDown",
+    Equal: "Equals",
+    BracketLeft: "OpenBracket",
+    BracketRight: "CloseBracket"
   }
-  for (const name of ["Up", "Plus"]) {
-    const key = Model.Key[name]
-    assert.deepEqual(held(key), { applied: [{ action: "volume", value: 0.02 }], accepted: true }, name)
+  const repeated = []
+  for (const [name, key] of Object.entries(Model.Key)) {
+    if (name === "Escape" || name === "Unknown") continue
+    const action = bindings.get(eguiNames[name] || name)
+    assert.ok(action, `the window has no key ${name}`)
+    const press = (isAutoRepeat) => keyPress({ key, modifiers: 0, nativeScanCode: 0, isAutoRepeat })
+
+    const first = press(false)
+    assert.equal(first.applied.length, 1, `pressed ${name}`)
+    assert.equal(first.accepted, true, `pressed ${name}`)
+    const held = press(true)
+    assert.equal(held.applied.length, repeats.has(action) ? 1 : 0, `held ${name}`)
+    assert.equal(held.accepted, true, `held ${name}`)
+    if (held.applied.length) repeated.push(name)
   }
+  assert.deepEqual(repeated.sort(), ["Down", "Equal", "Left", "Minus", "Plus", "Right", "Up"])
 })
 
 // A fake player that sends what Quickshell's MprisPlayer sends: play() and

@@ -147,9 +147,13 @@ test("nextLoopState steps off, all, one, off", () => {
   assert.equal(Model.nextLoopState(undefined), None)
 })
 
-test("only shuffle, repeat and speed reset act once per press", () => {
-  for (const action of ["shuffle", "repeat", "rateReset"]) assert.equal(Model.oncePerPress(action), true, action)
-  for (const action of ["volume", "seek", "rate", "next"]) assert.equal(Model.oncePerPress(action), false, action)
+test("only seek and volume repeat while a key is held", () => {
+  const once = [
+    "previous", "play", "pauseToggle", "stop", "next", "togglePlaying",
+    "rate", "shuffle", "repeat", "rateReset", "close"
+  ]
+  for (const action of once) assert.equal(Model.oncePerPress(action), true, action)
+  for (const action of ["seek", "volume"]) assert.equal(Model.oncePerPress(action), false, action)
 })
 
 test("keyAction tolerates Shift", () => {
