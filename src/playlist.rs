@@ -144,6 +144,9 @@ pub struct Playlist {
     resume_at: Option<usize>,
     shuffle_order: Vec<usize>,
     shuffle_pos: usize,
+    /// The current row had its turn in the round: finished, skipped or left while
+    /// playing. A pick leaves a row without it among the rows still to come.
+    played: bool,
     /// Play queue, session only: row indices played before anything else.
     queue: VecDeque<usize>,
 }
@@ -629,6 +632,7 @@ impl Playlist {
     pub(crate) fn invalidate_shuffle(&mut self) {
         self.shuffle_order.clear();
         self.shuffle_pos = 0;
+        self.played = false;
     }
 
     /// Builds a fresh shuffle order with the current track first.
@@ -668,17 +672,38 @@ impl Playlist {
     }
 
     /// Makes `row` current after an explicit pick or a queued step, keeping the
-    /// shuffle round on the rows not played yet.
-    fn jump(&mut self, row: usize) {
+    /// shuffle round on the rows not played yet. With `stays`, the row left behind
+    /// is one of them.
+    fn jump(&mut self, row: usize, stays: bool) {
         if self.current.is_some() {
             self.ensure_shuffle();
         } else {
             // Its slot 0 was never played.
             self.invalidate_shuffle();
         }
+        self.sync_shuffle_pos();
+        let same = self.current == Some(row);
+        let pos = self.shuffle_pos;
+        let slot = self.shuffle_order.iter().position(|&i| i == row);
         self.current = Some(row);
         self.resume_at = None;
-        self.sync_shuffle_pos();
+        match slot {
+            // The row at the cursor, the one left, moves into the rows to come.
+            Some(p) if stays && p > pos => self.shuffle_order.swap(pos, p),
+            Some(p) if stays && p < pos => {
+                self.shuffle_order[p..pos].rotate_left(1);
+                self.shuffle_pos = pos - 1;
+            }
+            _ => self.sync_shuffle_pos(),
+        }
+        if !same {
+            self.played = slot.is_some_and(|p| p < pos);
+        }
+    }
+
+    /// The current row had its turn: a pick away from it does not bring it back.
+    pub fn mark_played(&mut self) {
+        self.played = self.current.is_some();
     }
 
     /// Predicts the row `next` with the same arguments would return. Never
@@ -733,7 +758,8 @@ impl Playlist {
             return None;
         }
         if let Some(q) = self.queue.pop_front() {
-            self.jump(q);
+            self.mark_played();
+            self.jump(q, false);
             return self.current;
         }
         if auto && repeat == Repeat::One {
@@ -761,14 +787,17 @@ impl Playlist {
                 }
                 self.shuffle_pos = 0;
             } else {
+                self.played = true;
                 return None;
             }
+            self.played = false;
             self.current = Some(self.shuffle_order[self.shuffle_pos]);
             self.current
         } else {
             let n = self.peek_next(repeat, false, auto)?;
             self.current = Some(n);
             self.resume_at = None;
+            self.played = false;
             Some(n)
         }
     }
@@ -782,6 +811,8 @@ impl Playlist {
             self.sync_shuffle_pos();
             if self.current.is_some() && self.shuffle_pos > 0 {
                 self.shuffle_pos -= 1;
+                // The row gone back to had its turn.
+                self.played = true;
             }
             self.current = Some(self.shuffle_order[self.shuffle_pos]);
             self.resume_at = None;
@@ -793,22 +824,35 @@ impl Playlist {
             (Some(_), _) | (None, Some(_)) if repeat != Repeat::Off => self.tracks.len() - 1,
             _ => 0,
         };
+        if self.current.is_some_and(|c| c != n) {
+            self.played = true;
+        }
         self.current = Some(n);
         self.resume_at = None;
         Some(n)
     }
 
-    /// Explicitly jumps to `index` (double click, Enter, jump dialog).
+    /// Explicitly jumps to `index` (double click, Enter, jump dialog), counting the
+    /// row left as played.
     /// Like `next`/`prev`, this does not mark the list dirty: the current
     /// track is saved through the config, not the playlist table.
     pub fn set_current(&mut self, index: usize) {
+        self.mark_played();
+        self.pick(index);
+    }
+
+    /// `set_current` for the user's pick: a row not marked played stays in the
+    /// shuffle round.
+    pub fn pick(&mut self, index: usize) {
         if index < self.tracks.len() {
-            let over = self.shuffle_pos + 1 == self.shuffle_order.len();
             let same = self.current == Some(index);
-            self.jump(index);
+            let stays = self.current.is_some() && !self.played && !same;
+            let over = !stays && self.shuffle_pos + 1 == self.shuffle_order.len();
+            self.jump(index, stays);
             self.queue.retain(|&q| q != index);
             if over && !same {
                 self.reshuffle();
+                self.played = false;
             }
         }
     }
@@ -1051,6 +1095,63 @@ mod tests {
         p.peek_next(Repeat::Off, true, true);
         p.set_current(3);
         assert_eq!(rest(&mut p), [0, 1, 2, 4, 5]);
+    }
+
+    #[test]
+    fn a_pick_leaves_a_row_not_played_in_the_round() {
+        for _ in 0..300 {
+            let mut p = pl(6);
+            p.current = Some(2);
+            p.peek_next(Repeat::Off, true, true);
+            p.pick(4);
+            assert_eq!(rest(&mut p), [0, 1, 2, 3, 5]);
+        }
+    }
+
+    #[test]
+    fn a_round_hears_every_row_once_around_picks_and_the_queue() {
+        use rand::{Rng, SeedableRng, rngs::StdRng};
+        let mut rounds = 0;
+        for seed in 0..3000 {
+            let mut rng = StdRng::seed_from_u64(seed);
+            let mut p = pl(6);
+            p.current = Some(rng.random_range(0..6));
+            let mut heard = BTreeSet::new();
+            let mut log = Vec::new();
+            for _ in 0..rng.random_range(0..=5) {
+                let row = rng.random_range(0..6);
+                let action = rng.random_range(0..3);
+                let left = p.current.unwrap();
+                log.push((action, row));
+                match action {
+                    0 => {
+                        p.mark_played();
+                        heard.insert(left);
+                        p.pick(row);
+                    }
+                    1 => p.pick(row),
+                    _ => {
+                        heard.insert(left);
+                        p.enqueue(row);
+                        assert_eq!(p.next(Repeat::Off, true, true), Some(row));
+                    }
+                }
+                if heard.len() == 6 {
+                    break;
+                }
+            }
+            // A round already heard out has nothing left to check.
+            if heard.len() == 6 {
+                continue;
+            }
+            rounds += 1;
+            heard.insert(p.current.unwrap());
+            while let Some(i) = p.next(Repeat::Off, true, true) {
+                assert!(heard.insert(i), "seed {seed}: row {i} again after {log:?}");
+            }
+            assert_eq!(heard.len(), 6, "seed {seed}: {log:?}");
+        }
+        assert!(rounds > 2000, "{rounds}");
     }
 
     #[test]

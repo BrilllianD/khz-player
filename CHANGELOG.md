@@ -4,6 +4,7 @@
 
 - The video window closes after Stop and after the last video of the list; it stayed open, black
   and over the player.
+- Shuffle plays a track that was only loaded or stopped later in the round; it was left out.
 
 ## 0.9.2 — 2027-01-02
 

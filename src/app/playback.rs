@@ -13,6 +13,7 @@ pub(super) fn advance_after_end(
     shuffle: bool,
     sleep: Sleep,
 ) -> Option<usize> {
+    pl.mark_played();
     if matches!(sleep, Sleep::Pausing { .. }) || std::mem::take(stop_after) {
         None
     } else {
@@ -169,17 +170,35 @@ impl App {
         // A pick begins a new session, unless the caller says otherwise afterwards.
         self.listening.continues = false;
         self.load_failures = 0;
-        let Some(pl) = self.playlists.get_mut(list) else {
+        let Some(pl) = self.playlists.get(list) else {
             return;
         };
         if index >= pl.len() {
             return;
         }
-        pl.set_current(index);
+        let leaves = list != self.playing_list || pl.current != Some(index);
+        if leaves && self.state == PlayerState::Playing {
+            self.mark_row_played();
+        }
+        let pl = &mut self.playlists[list];
+        pl.pick(index);
         let path = pl.tracks[index].path.clone();
         let gain = pl.tracks[index].gain();
         self.playing_list = list;
         self.t_load(path, true, gain);
+    }
+
+    /// Counts the playing row as played in its shuffle round. While a pick opens, the
+    /// state can still be that of the old track, so the row must hold what plays.
+    pub(super) fn mark_row_played(&mut self) {
+        let Some(now) = &self.now else {
+            return;
+        };
+        if let Some(pl) = self.playlists.get_mut(self.playing_list)
+            && pl.current_track().is_some_and(|t| t.path == now.path)
+        {
+            pl.mark_played();
+        }
     }
 
     pub(super) fn playing(&mut self) -> &mut Playlist {
@@ -693,6 +712,126 @@ mod tests {
         app.ui.toasts.clear();
         app.set_speed_mode(SpeedMode::Tempo);
         assert!(app.ui.toasts.is_empty(), "Settings changes it silently");
+    }
+
+    /// Two lists of six rows, shuffle on; row 2 of the first is restored as current.
+    fn shuffle_app() -> (App, crate::app::TestPorts) {
+        let mut cfg = Config {
+            shuffle: true,
+            repeat: Repeat::Off,
+            ..Default::default()
+        };
+        cfg.video.enabled = false;
+        let (mut app, ports) = App::for_test(cfg, None);
+        let list = |name: &str| {
+            let mut p = Playlist::new(name);
+            p.add((0..6).map(|i| Track::from_path(PathBuf::from(format!("/{name}/{i}.mp3")))));
+            p.current = Some(2);
+            p
+        };
+        app.playlists = vec![list("a"), list("b")];
+        app.active = 0;
+        app.playing_list = 0;
+        app.playlists[0].peek_next(Repeat::Off, true, true);
+        (app, ports)
+    }
+
+    /// The engine reports the current row of the playing list as started.
+    fn started(app: &mut App, state: PlayerState) {
+        let path = app.playing().current_track().unwrap().path.clone();
+        app.on_track_started(
+            crate::audio::decoder::TrackInfo {
+                path,
+                sample_rate: Some(48_000),
+                channels: Some(2),
+                duration: Some(Duration::from_secs(60)),
+                kbps: None,
+                codec: String::new(),
+            },
+            false,
+        );
+        app.set_state(state);
+    }
+
+    /// The rows of the first list that ends of tracks still reach.
+    fn ends(app: &mut App) -> Vec<usize> {
+        let mut rows = Vec::new();
+        for _ in 0..12 {
+            let before = app.playlists[0].current;
+            app.set_state(PlayerState::Stopped);
+            app.on_track_end();
+            let now = app.playlists[0].current;
+            if now == before {
+                break;
+            }
+            rows.extend(now);
+        }
+        rows.sort();
+        rows
+    }
+
+    #[test]
+    fn a_pick_leaves_a_row_only_loaded_or_stopped_in_the_round() {
+        use PlayerState::{Paused, Playing, Stopped};
+        for (label, state, want) in [
+            ("stopped", Some(Stopped), &[0, 1, 2, 3, 5][..]),
+            ("paused", Some(Paused), &[0, 1, 2, 3, 5]),
+            ("playing", Some(Playing), &[0, 1, 3, 5]),
+            ("opening", None, &[0, 1, 2, 3, 5]),
+        ] {
+            for _ in 0..50 {
+                let (mut app, _ports) = shuffle_app();
+                match state {
+                    Some(state) => started(&mut app, state),
+                    // The state can still be that of a track before it.
+                    None => app.set_state(Playing),
+                }
+                app.play_index(0, 4);
+                assert_eq!(ends(&mut app), want, "{label}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_pick_over_an_opening_marks_neither_row() {
+        for _ in 0..50 {
+            let (mut app, _ports) = shuffle_app();
+            started(&mut app, PlayerState::Playing);
+            // Row 2 is left while playing, row 3 while it opens.
+            app.play_index(0, 3);
+            app.play_index(0, 4);
+            assert_eq!(ends(&mut app), [0, 1, 3, 5]);
+        }
+    }
+
+    #[test]
+    fn a_track_ended_by_stop_after_is_not_heard_again_after_a_pick() {
+        for _ in 0..50 {
+            let (mut app, _ports) = shuffle_app();
+            started(&mut app, PlayerState::Playing);
+            app.stop_after = true;
+            app.set_state(PlayerState::Stopped);
+            app.on_track_end();
+            app.play_index(0, 4);
+            assert_eq!(ends(&mut app), [0, 1, 3, 5]);
+        }
+    }
+
+    #[test]
+    fn a_pick_in_another_list_marks_only_a_playing_row() {
+        for (state, want) in [
+            (PlayerState::Playing, &[0, 1, 3, 5][..]),
+            (PlayerState::Paused, &[0, 1, 2, 3, 5]),
+        ] {
+            for _ in 0..50 {
+                let (mut app, _ports) = shuffle_app();
+                started(&mut app, state);
+                // The same row number in the other list.
+                app.play_index(1, 2);
+                app.play_index(0, 4);
+                assert_eq!(ends(&mut app), want, "{state:?}");
+            }
+        }
     }
 
     #[test]
