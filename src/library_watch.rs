@@ -907,6 +907,7 @@ mod tests {
 
     use super::*;
     use crate::config::test_dir;
+    use crate::library::db;
     use crate::library::scanner::tests::{run_changes, run_roots, write_wav};
 
     const LIMIT: Duration = Duration::from_secs(10);
@@ -1747,6 +1748,188 @@ mod tests {
             }
         }
         assert!(failed.is_empty(), "\n{}", failed.join("\n"));
+    }
+
+    /// Hands over what waits and adds it to `waiting`, as `ScanAsk::merge` does.
+    fn report(bed: &mut Bed, waiting: &mut Changes) {
+        for event in bed.hand_over_whole() {
+            match event {
+                WatchEvent::Changed(changes) => waiting.extend(changes),
+                other => panic!("{other:?}"),
+            }
+        }
+    }
+
+    /// In every state the rows are those of the files that exist, also those of a drive that is
+    /// away, after a scan of what the watcher reports and after a full scan.
+    ///
+    /// Not covered: a drive mounted inside a library folder and away during a full scan. Its rows
+    /// go, as the scan does not know the mounts, and return with the next scan that sees it.
+    #[test]
+    fn key_check_no_row_goes_while_its_file_exists() {
+        const ALL: &[&str] = &[
+            "drive/d.wav",
+            "music/a.wav",
+            "music/shut/s.wav",
+            "music/sub/c.wav",
+        ];
+        const MOVED: &[&str] = &[
+            "drive/d.wav",
+            "music/shut/s.wav",
+            "music/sub/c.wav",
+            "music/sub/n.wav",
+        ];
+
+        /// Makes `music/shut` readable again, also after a panic.
+        struct Readable(PathBuf);
+        impl Drop for Readable {
+            fn drop(&mut self) {
+                let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o755));
+            }
+        }
+
+        type Act = fn(&mut Bed, &mut Changes);
+
+        // A watched folder whose mode changes is not reported, so it is reported as moved in.
+        fn shut(bed: &mut Bed) {
+            let mode = fs::Permissions::from_mode(0o000);
+            fs::set_permissions(bed.path("music/shut"), mode).unwrap();
+            bed.event(TO, "music/shut");
+        }
+        fn sub_away_and_back(bed: &mut Bed, back_reported: bool) {
+            fs::rename(bed.path("music/sub"), bed.path("elsewhere")).unwrap();
+            bed.event(FROM, "music/sub");
+            fs::rename(bed.path("elsewhere"), bed.path("music/sub")).unwrap();
+            if back_reported {
+                bed.event(TO, "music/sub");
+            }
+        }
+        fn unmount(bed: &Bed) {
+            fs::remove_dir_all(bed.path("drive")).unwrap();
+            bed.mounted(&[]);
+        }
+
+        let states: [(&str, Act, &[&str]); 9] = [
+            ("nothing happened", |bed, waiting| report(bed, waiting), ALL),
+            (
+                "a folder of mode 000",
+                |bed, waiting| {
+                    shut(bed);
+                    report(bed, waiting);
+                },
+                ALL,
+            ),
+            (
+                "a folder of mode 000, its file is reported as deleted",
+                |bed, waiting| {
+                    shut(bed);
+                    bed.event(REMOVE_FILE, "music/shut/s.wav");
+                    report(bed, waiting);
+                },
+                ALL,
+            ),
+            (
+                "a folder moved away and back",
+                |bed, waiting| {
+                    sub_away_and_back(bed, true);
+                    report(bed, waiting);
+                },
+                ALL,
+            ),
+            (
+                "a folder moved away and back, the return not reported",
+                |bed, waiting| {
+                    sub_away_and_back(bed, false);
+                    report(bed, waiting);
+                },
+                ALL,
+            ),
+            (
+                "a file moved",
+                |bed, waiting| {
+                    fs::rename(bed.path("music/a.wav"), bed.path("music/sub/n.wav")).unwrap();
+                    bed.event(FROM, "music/a.wav");
+                    bed.event(TO, "music/sub/n.wav");
+                    report(bed, waiting);
+                },
+                MOVED,
+            ),
+            (
+                "a drive unmounted, its folder gone",
+                |bed, waiting| {
+                    unmount(bed);
+                    bed.event(REMOVE_DIR, "drive");
+                    report(bed, waiting);
+                },
+                ALL,
+            ),
+            (
+                "a drive unmounted, its folder left empty",
+                |bed, waiting| {
+                    unmount(bed);
+                    bed.mkdir("drive");
+                    report(bed, waiting);
+                },
+                ALL,
+            ),
+            (
+                "a file back in a second report, then its drive gone",
+                |bed, waiting| {
+                    fs::remove_file(bed.path("drive/d.wav")).unwrap();
+                    bed.event(REMOVE_FILE, "drive/d.wav");
+                    report(bed, waiting);
+                    bed.file("drive/d.wav");
+                    bed.event(CREATE_FILE, "drive/d.wav");
+                    report(bed, waiting);
+                    unmount(bed);
+                },
+                ALL,
+            ),
+        ];
+
+        // File modes do not bind root.
+        let as_root = unsafe { libc::geteuid() } == 0;
+        let mut wrong = Vec::new();
+        for (i, (state, act, expected)) in states.into_iter().enumerate() {
+            if as_root && state.contains("mode 000") {
+                continue;
+            }
+            for full in [false, true] {
+                let mut bed = Bed::new(&format!("watch-key-rows-{i}-{full}"));
+                for folder in ["music/shut", "music/sub", "drive"] {
+                    bed.mkdir(folder);
+                }
+                for file in ALL {
+                    bed.file(file);
+                }
+                bed.mounted(&[(2, "drive")]);
+                let roots = bed.paths(&["music", "drive"]);
+                let db = bed.path("lib.db");
+                run_roots(&roots, &db);
+                bed.start(&["music", "drive"]);
+
+                let _readable = Readable(bed.path("music/shut"));
+                let mut waiting = Changes::default();
+                act(&mut bed, &mut waiting);
+                let mut got = if full {
+                    run_roots(&roots, &db);
+                    let conn = db::open(&db).unwrap();
+                    db::load_tracks(&conn)
+                        .unwrap()
+                        .iter()
+                        .map(|t| t.path.strip_prefix(&bed.dir).unwrap().display().to_string())
+                        .collect()
+                } else {
+                    rows(&bed, &roots, &waiting)
+                };
+                got.sort();
+                if got != expected {
+                    let scan = if full { "full scan" } else { "watcher" };
+                    wrong.push(format!("{state}, {scan}: {got:?}"));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
     }
 
     #[test]
