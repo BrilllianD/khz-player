@@ -1427,16 +1427,20 @@ mod tests {
                 if all_set {
                     cfg.window.library_shown = Some(300.0);
                 }
+                let before = {
+                    let w = &cfg.window;
+                    [w.w, w.h, w.library_w, w.library_shown]
+                };
                 let (mut app, _ports) = App::for_test(cfg, None);
                 let (mut window, ctx) = FakeWindow::start(&mut app, monitor, None);
                 settled(&mut app, &mut window, &ctx);
-                let saved = saved_all(&app);
+                assert_eq!(saved_all(&app), before, "{state}: first start");
                 let px = window.px;
                 assert!(px.x / z >= crate::ui::MAIN_W, "{state}: width");
                 let (mut app, _ports) = restarted(&app, &file);
                 let (mut window, ctx) = FakeWindow::start(&mut app, monitor, None);
                 settled(&mut app, &mut window, &ctx);
-                assert_eq!(saved_all(&app), saved, "{state}: saved");
+                assert_eq!(saved_all(&app), before, "{state}: saved");
                 assert_eq!(window.px, px, "{state}: px");
             }
         }
@@ -1628,6 +1632,68 @@ mod tests {
         let want = (crate::app::window_size(&app.cfg) * zoom(&app.cfg)).round();
         assert_eq!(window.px, want, "tile and zoom");
         assert_eq!(saved_all(&app), saved, "tile and zoom");
+    }
+
+    #[test]
+    fn a_settling_width_of_560_or_more_clears_the_narrow_width() {
+        let (mut app, mut window, ctx) = tiled(true, true, egui::vec2(400.0, 400.0));
+        let saved = saved_all(&app);
+        // In a 400x400 tile Alt+E closes the library and takes the 400 points.
+        app.dispatch(&ctx, crate::shortcuts::Action::TogglePlaylist);
+        assert!(app.window_settling());
+        // Before the settle wait ends the window is floating at 1200 points.
+        window.tiled = false;
+        window.px.x = 1200.0;
+        window.frame(&mut app, &ctx, Instant::now(), Vec::new());
+        assert_eq!(ctx.content_rect().width(), 1200.0);
+        app.dispatch(&ctx, crate::shortcuts::Action::TogglePlaylist);
+        settled(&mut app, &mut window, &ctx);
+        let want = crate::app::window_size(&app.cfg).x;
+        assert_eq!(window.px.x, want, "asks for the saved width");
+        assert_ne!(window.px.x, 400.0);
+        assert_eq!(saved_all(&app), saved, "saved sizes");
+    }
+
+    #[test]
+    fn a_switch_keeps_a_fractional_pixel_width() {
+        use crate::shortcuts::Action::ToggleEq;
+        for (zoom, px_x) in [(0.75, 301.0), (2.0, 801.0)] {
+            let state = format!("zoom {zoom}, {px_x} px");
+            let (mut app, mut window, ctx, saved) = narrow_floating(zoom, true);
+            window.px = egui::vec2(px_x, 706.0 * zoom);
+            window.run(&mut app, &ctx, Instant::now());
+            assert_eq!(window.px.x, px_x, "{state}: made");
+            for turn in 1..=2 {
+                app.dispatch(&ctx, ToggleEq);
+                settled(&mut app, &mut window, &ctx);
+                assert_eq!(window.px.x, px_x, "{state}: switch {turn}");
+                assert_eq!(saved_all(&app), saved, "{state}: switch {turn}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_switch_at_the_start_ends_at_the_saved_width() {
+        use crate::shortcuts::Action::ToggleEq;
+        let monitor = Some(egui::vec2(5000.0, 3000.0));
+        for zoom in [1.0, 2.0] {
+            let state = format!("zoom {zoom}");
+            let mut cfg = config_with_saved_window();
+            cfg.ui_scale = zoom;
+            let saved = {
+                let w = &cfg.window;
+                [w.w, w.h, w.library_w, w.library_shown]
+            };
+            let (mut app, _ports) = App::for_test(cfg, None);
+            let (mut window, ctx) = FakeWindow::start(&mut app, monitor, None);
+            let px = window.px.x;
+            app.dispatch(&ctx, ToggleEq);
+            settled(&mut app, &mut window, &ctx);
+            let want = (crate::app::window_size(&app.cfg).x * zoom).round();
+            assert_eq!(px, want, "{state}: initial width");
+            assert_eq!(window.px.x, want, "{state}: after the switch");
+            assert_eq!(saved_all(&app), saved, "{state}: saved sizes");
+        }
     }
 
     #[test]

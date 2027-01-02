@@ -222,11 +222,12 @@ focused and the cursor on a group, `←` closes it and `→` opens it; on a trac
 seek. Clicking anywhere else or hiding the panel returns the arrows to volume. In a
 window narrower than 560 points the library is always below the player, and in one
 lower than 606 points it takes the equalizer's place too; `Alt+G` then closes it to
-show the equalizer. Such a window keeps its width when a panel is switched, and the
-next start uses the last width of 560 points or more. In a window narrower than 820
-points and high enough it is below the player too: the arrows then change the volume
-until the library has the focus (a click or Ctrl+F). Holding a key repeats only seek,
-volume and cursor or block moves; toggles and one-shot keys fire once per press.
+show the equalizer. A window narrower than 560 points keeps its width when a panel is
+switched, and the next start uses the last width of 560 points or more. In a window
+narrower than 820 points and high enough it is below the player too: the arrows then
+change the volume until the library has the focus (a click or Ctrl+F). Holding a key
+repeats only seek, volume and cursor or block moves; toggles and one-shot keys fire once
+per press.
 
 `Tab` / `Shift+Tab` move keyboard focus through the widgets. While a widget reached this way
 holds focus, the global keys wait, so arrows move a focused slider and `Space` / `Enter` press a

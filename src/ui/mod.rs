@@ -773,7 +773,7 @@ mod tests {
 
         // The EQ light is off while the library has the equalizer's place.
         let off = eq_light(400.0, 606.0, false, true);
-        let on = eq_light(400.0, 606.0, true, true);
+        let on = eq_light(400.0, 606.0, true, false);
         assert_ne!(on, off);
         assert_eq!(eq_light(400.0, 605.0, true, true), off, "in the place");
         assert_eq!(

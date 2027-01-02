@@ -303,7 +303,8 @@ pub struct App {
     /// Content size when settling last ended, per axis; `None` once the user changed that axis.
     held: [Option<f32>; 2],
     /// Width to ask for instead of the saved one, in points: that of a window narrower than
-    /// `MAIN_W` at the last panel switch. Never saved; a zoom change drops it.
+    /// `MAIN_W` at the last panel switch. Never saved; a zoom change or a settling width of
+    /// `MAIN_W` or more drops it.
     narrow_w: Option<f32>,
     /// Monitor size in points at zoom 1.0.
     monitor: Option<egui::Vec2>,
@@ -1175,14 +1176,16 @@ impl App {
     /// A panel switch or a text size asks for the size of the shown panels.
     pub fn resize_window(&mut self, ctx: &egui::Context) {
         // While the window settles its width may be one on the way to another.
+        let w = ctx.content_rect().width();
         if !self.window_settling() {
-            let w = ctx.content_rect().width();
             self.narrow_w = (w.round() < ui::MAIN_W).then_some(w);
+        } else if w.round() >= ui::MAIN_W {
+            self.narrow_w = None;
         }
         self.request_size(ctx);
     }
 
-    /// The body of today's `resize_window`.
+    /// Asks for `target_size` and starts the settle wait. Does not take the window's width.
     pub(crate) fn request_size(&mut self, ctx: &egui::Context) {
         // Remember the playlist height so it comes back the same size.
         let size = self.target_size();
