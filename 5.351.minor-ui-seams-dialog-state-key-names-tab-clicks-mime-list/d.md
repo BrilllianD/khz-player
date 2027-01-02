@@ -14,3 +14,7 @@ Item 6 is done in 261d0a8.
 
 Item 8 is done in f021c9e.
 
+## 2027-01-02T19:13:17Z — claude
+
+Item 3 moves to 341 (same as 349.7). Items 9 and 10 are duplicates of 349.12 and 351.2. The rest goes with 372.
+
