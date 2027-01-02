@@ -4687,7 +4687,7 @@ mod tests {
             e.start_load(a.clone(), PlayerState::Playing, Duration::ZERO, gain, 1);
             let (id, path, _) = recv_opened(&e);
             let bytes = std::fs::read(&a).unwrap();
-            let source = Box::new(TestSource::new(bytes, Some(65536), false));
+            let source = Box::new(TestSource::new(bytes, None, false));
             let mut d = Decoder::open_source(&a, source).unwrap();
             assert_eq!(d.info.sample_rate, Some(48_000));
             if !named {
@@ -4705,7 +4705,72 @@ mod tests {
             assert!(e.eof && e.buf.is_empty(), "did not drain");
             (e.pushed_total, e.position())
         };
-        assert_eq!(play(false), play(true));
+        let named = play(true);
+        assert_eq!(named, (48_000, Duration::from_secs(1)));
+        assert_eq!(play(false), named);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_rate_of_zero_is_reported_and_the_track_ends() {
+        let dir = crate::config::test_dir("engine-rate-zero");
+        let a = dir.join("zero.wav");
+        write_tone_wav(&a, 0, 0, 800, 440.0);
+        let (mut e, events, mut ring) = test_engine();
+        e.load(a.clone(), true, ReplayGain::default(), 1);
+        let evs = run_to_end(&mut e, &events, &mut ring);
+        let errors: Vec<_> = evs
+            .iter()
+            .filter_map(|ev| match ev {
+                Event::Error { path, msg } => Some((path.clone(), msg.as_str())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(errors, [(Some(a), "The file is damaged")], "{evs:?}");
+        assert_eq!(count_ended(&evs), 1, "{evs:?}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The successor is carried on the guessed 44100 Hz, and its first packet rebuilds the chain.
+    #[test]
+    fn a_join_into_a_file_that_names_no_rate_is_the_join_of_one_that_does() {
+        let dir = crate::config::test_dir("engine-no-rate-join");
+        let [a, b] = ["a.wav", "b.wav"].map(|n| dir.join(n));
+        write_tone_wav(&a, 44100, 0, 44100, 440.0);
+        write_tone_wav(&b, 48000, 0, 48000, 880.0);
+        let play = |named: bool| {
+            let (mut e, events, mut ring) = test_engine();
+            e.load(a.clone(), true, ReplayGain::default(), 1);
+            consume(&e, &mut ring, 0);
+            prefetch_now(&mut e, b.clone());
+            let mut d = Decoder::open(&b).unwrap();
+            if !named {
+                d.info.sample_rate = None;
+            }
+            e.next.as_mut().unwrap().1 = Reader::spawn(d, &e.released);
+            events.try_iter().for_each(drop);
+            let (mut out, mut mark, mut ended) = (Vec::new(), None, false);
+            for _ in 0..2000 {
+                e.fill();
+                mark = mark.or_else(|| e.transitions.front().map(|&(m, ..)| m));
+                e.check_progress();
+                if events
+                    .try_iter()
+                    .any(|ev| matches!(ev, Event::TrackEnded { .. }))
+                {
+                    ended = true;
+                    break;
+                }
+                take_left(&e, &mut ring, 777, &mut out);
+            }
+            assert!(ended, "no TrackEnded");
+            (mark.expect("no gapless transition"), e.pushed_total, out)
+        };
+        let (mark, pushed, out) = play(true);
+        let (guessed_mark, guessed_pushed, guessed_out) = play(false);
+        assert_eq!((guessed_mark, guessed_pushed), (mark, pushed));
+        assert_eq!((mark, pushed), (48_000, 96_000));
+        assert!(guessed_out == out, "the joins differ in sound");
         std::fs::remove_dir_all(dir).unwrap();
     }
 

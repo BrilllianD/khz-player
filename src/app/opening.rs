@@ -54,6 +54,13 @@ impl App {
         self.opening.as_ref().filter(|o| o.shown).map(|o| &o.track)
     }
 
+    /// Play on a stopped track is loading `path` anew.
+    pub(super) fn reopens(&self, path: &Path) -> bool {
+        self.opening
+            .as_ref()
+            .is_some_and(|o| o.by_play && o.track.path == path)
+    }
+
     /// `path` started or failed; the opening of another file goes on.
     pub(super) fn end_opening(&mut self, path: &Path) {
         if self.opening.as_ref().is_some_and(|o| o.track.path == path) {

@@ -403,6 +403,8 @@ impl App {
     pub(super) fn on_track_started(&mut self, info: TrackInfo, gapless: bool) {
         self.load_failures = 0;
         self.failed.remove(&info.path);
+        // Before the opening ends.
+        let reopened = self.reopens(&info.path);
         self.end_opening(&info.path);
         if gapless && self.playing_list < self.playlists.len() {
             let (repeat, shuffle) = self.play_order();
@@ -438,7 +440,10 @@ impl App {
         self.ui.marquee_start = Instant::now();
         // A seek popup of the old track would show the new one at 0:00.
         self.ui.seek_key_at = None;
-        self.ui.drop_seek_press();
+        // A press held while Play loads the same track anew stays with it.
+        if !reopened {
+            self.ui.drop_seek_press();
+        }
         self.ui.scroll_to = self
             .playlists
             .get(self.playing_list)
@@ -2020,7 +2025,7 @@ mod routing_tests {
     fn info(p: &str) -> TrackInfo {
         TrackInfo {
             path: p.into(),
-            sample_rate: Some(0),
+            sample_rate: None,
             channels: Some(2),
             duration: None,
             kbps: None,

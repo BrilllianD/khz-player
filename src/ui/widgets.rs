@@ -630,6 +630,11 @@ fn paint_button(
     }
 }
 
+/// The place of `x` on a `bar` drawn in `rect`: 0 at its left end, 1 at its right.
+pub fn bar_frac(rect: Rect, x: f32) -> f32 {
+    ((x - rect.left()) / rect.width()).clamp(0.0, 1.0)
+}
+
 /// Horizontal bar slider (seek / volume / balance). Returns the new fraction while
 /// dragging or on click, plus the response.
 pub fn bar(
@@ -687,7 +692,7 @@ pub fn bar(
 
     let new = if resp.dragged() || resp.clicked() || resp.drag_started() {
         resp.interact_pointer_pos()
-            .map(|pos: Pos2| ((pos.x - track.left()) / track.width()).clamp(0.0, 1.0))
+            .map(|pos: Pos2| bar_frac(rect, pos.x))
     } else {
         None
     };

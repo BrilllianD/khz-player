@@ -65,6 +65,7 @@ const CANNOT_READ: Plain = Plain("The file cannot be read");
 const EMPTY: Plain = Plain("The file is empty");
 const NOT_SUPPORTED: Plain = Plain("Not a supported audio file, or damaged");
 const NO_SOUND: Plain = Plain("The file has no sound");
+const NO_KNOWN_SOUND: Plain = Plain("The file has no sound in a supported format");
 const AAC_CHANNELS: Plain = Plain("AAC with more than two channels is not supported");
 const AAC_KIND: Plain = Plain("This kind of AAC (often HE-AAC) is not supported");
 const OPUS_CHANNELS: Plain = Plain("Opus with more than two channels is not supported");
@@ -88,6 +89,16 @@ fn open_error(e: std::io::Error, what: &str, path: &Path) -> anyhow::Error {
     anyhow::Error::new(e)
         .context(format!("{what} {}", path.display()))
         .context(words)
+}
+
+/// The words for a reader without an audio track. A track without parameters is sound of a codec
+/// that symphonia does not know, or data.
+fn no_audio_words(reader: &dyn FormatReader) -> Plain {
+    if reader.tracks().iter().any(|t| t.codec_params.is_none()) {
+        NO_KNOWN_SOUND
+    } else {
+        NO_SOUND
+    }
 }
 
 /// A seek of a reader failed.
@@ -579,7 +590,7 @@ impl Decoder {
         let reader = probe(path, source)?;
         let track = reader
             .default_track(TrackType::Audio)
-            .ok_or_else(|| anyhow!("no audio track").context(NO_SOUND))?;
+            .ok_or_else(|| anyhow!("no audio track").context(no_audio_words(reader.as_ref())))?;
         let track_id = track.id;
         let time_base = track.time_base;
         let params = track
@@ -817,6 +828,10 @@ impl Decoder {
             let frames = frames as i64;
             let ch = buf.spec().channels().count().max(1);
             let rate = buf.spec().rate();
+            // Never stored: 0 names no rate, and nothing can be played at it.
+            if rate == 0 {
+                return Err(anyhow!("decode error: sample rate 0").context(Plain(DAMAGED)));
+            }
             self.info.channels.get_or_insert(ch);
             if Some(rate) != self.info.sample_rate {
                 // The first packet of a file that names no rate, or a chained stream; the engine
@@ -945,8 +960,9 @@ impl Decoder {
             len,
         };
         let reader = probe(path, Box::new(source))?;
-        let setup = TrackSetup::new(reader.as_ref())?
-            .ok_or_else(|| anyhow!("no audio track in link {k}").context(NO_SOUND))?;
+        let setup = TrackSetup::new(reader.as_ref())?.ok_or_else(|| {
+            anyhow!("no audio track in link {k}").context(no_audio_words(reader.as_ref()))
+        })?;
         Ok((reader, setup))
     }
 
@@ -3534,6 +3550,34 @@ mod tests {
         )
         .unwrap();
         assert_eq!(refused(&silent, "no audio track"), "The file has no sound");
+        // Sound of a codec that symphonia does not know leaves a track without parameters.
+        let speex_mka = made("speex.mka", &["-ar", "16000", "-c:a", "libspeex"]).unwrap();
+        let amr_args = [
+            "-ar",
+            "8000",
+            "-ac",
+            "1",
+            "-c:a",
+            "libopencore_amrnb",
+            "-f",
+            "3gp",
+        ];
+        let amr = made("amr.mp4", &amr_args).unwrap();
+        for p in [&speex_mka, &amr] {
+            assert_eq!(
+                refused(p, "no audio track"),
+                "The file has no sound in a supported format",
+                "{}",
+                p.display()
+            );
+        }
+        // symphonia's Ogg reader (0.6.1) reads a stream of a codec it does not know to the end of
+        // the file, and fails the probe there.
+        let speex_ogg = made("speex.ogg", &["-ar", "16000", "-c:a", "libspeex"]).unwrap();
+        assert_eq!(
+            refused(&speex_ogg, "unsupported format: unexpected end of file"),
+            "Not a supported audio file, or damaged"
+        );
 
         // An LC file whose AudioSpecificConfig is made to name HE-AAC.
         let lc = made("he.m4a", &["-ar", "22050", "-ac", "2", "-c:a", "aac"]).unwrap();
@@ -3549,6 +3593,18 @@ mod tests {
             refused(&lc, "unsupported codec: "),
             "This kind of AAC (often HE-AAC) is not supported"
         );
+    }
+
+    #[test]
+    fn a_packet_rate_of_zero_is_an_error_and_is_not_stored() {
+        let p = crate::config::test_dir("decoder-rate-zero").join("zero.wav");
+        write_wav_ch(&p, 800, 0, 1);
+        let mut d = Decoder::open(&p).unwrap();
+        let mut out = Vec::new();
+        let e = d.next_frames(&mut out).unwrap_err();
+        assert_eq!(plain_words(&e), "The file is damaged", "{e:#}");
+        assert!(format!("{e:#}").contains("sample rate 0"), "{e:#}");
+        assert_eq!((d.info.sample_rate, out.len()), (None, 0));
     }
 
     #[cfg(unix)]

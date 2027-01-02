@@ -459,7 +459,14 @@ pub fn show(app: &mut App, ui: &mut Ui) {
         {
             app.ui.seek_drag = Some(f);
         }
-        if released && let Some(f) = app.ui.seek_drag.take() {
+        // A length that arrived with the release left no place from the held frames.
+        if released
+            && let Some(f) = app.ui.seek_drag.take().or_else(|| {
+                sresp
+                    .interact_pointer_pos()
+                    .map(|p| widgets::bar_frac(seek_r, p.x))
+            })
+        {
             app.t_seek(d.mul_f32(f));
             // `pos` is from before this seek: a key's popup would show the old place.
             app.ui.seek_key_at = None;

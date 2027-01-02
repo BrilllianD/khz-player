@@ -1392,6 +1392,17 @@ mod tests {
             seeks
         }
 
+        /// Where the seeks sent since the last call go.
+        fn targets(&mut self) -> Vec<std::time::Duration> {
+            let commands = self.ports.commands.try_iter();
+            commands
+                .filter_map(|c| match c {
+                    crate::audio::Command::Seek(to) => Some(to),
+                    _ => None,
+                })
+                .collect()
+        }
+
         /// The seeks sent and the "no length" messages standing since the last call.
         fn seen(&mut self) -> (usize, usize) {
             let seeks = self.seeks();
@@ -1457,6 +1468,23 @@ mod tests {
         bar.point(210.0);
         bar.release(210.0);
         assert_eq!(bar.seen(), (1, 0), "a length that arrives");
+
+        // It arrives between the last held frame and the release.
+        length(&mut bar, None);
+        bar.press(100.0);
+        bar.point(200.0);
+        length(&mut bar, long);
+        bar.app.ui.toasts.clear();
+        bar.release(200.0);
+        let late = bar.targets();
+        assert_eq!(late.len(), 1, "a length that arrives with the release");
+        assert_eq!(bar.seen(), (0, 0), "and no message");
+        bar.frame(vec![Event::PointerGone]);
+        bar.press(100.0);
+        bar.point(200.0);
+        bar.release(200.0);
+        assert_eq!(bar.targets(), late, "the place of an ordinary drag");
+        bar.frame(vec![Event::PointerGone]);
 
         bar.app.playlists = vec![Playlist::new("A")];
         bar.app.playlists[0].add([Track::from_path("/nonexistent/khz/b.flac".into())]);
@@ -1587,7 +1615,16 @@ mod tests {
             assert_eq!(drag, None, "{what}: shown after the change");
             bar.frame(vec![Event::PointerGone]);
             if change == FailedPick {
-                continue;
+                bar.app.play_index(0, 0);
+                bar.seeks();
+                let token = bar.load.unwrap();
+                bar.app.feed_engine([
+                    Engine::Loaded {
+                        info: info("a", first),
+                        token,
+                    },
+                    Engine::StateChanged(PlayerState::Playing),
+                ]);
             }
             if change == Pick {
                 started(&mut bar);
@@ -1605,8 +1642,15 @@ mod tests {
             .feed_engine([Engine::StateChanged(PlayerState::Stopped)]);
         bar.press(100.0);
         bar.app.t_play();
-        bar.app
-            .feed_engine([Engine::StateChanged(PlayerState::Playing)]);
+        // The engine's stop closed the file, so its Play loads it anew.
+        let token = bar.load.unwrap();
+        bar.app.feed_engine([
+            Engine::Loaded {
+                info: info("a", long),
+                token,
+            },
+            Engine::StateChanged(PlayerState::Playing),
+        ]);
         bar.point(200.0);
         bar.release(200.0);
         assert_eq!(bar.seen(), (1, 0), "a reopened file");
