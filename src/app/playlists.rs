@@ -305,6 +305,7 @@ impl App {
         let polled = add.job.poll();
         let finished = add.job.is_finished();
         let (target, play) = (add.target, add.play);
+        let mut fill: Vec<Track> = Vec::new();
         for ev in polled {
             let ev = match ev {
                 Poll::Event(ev) => ev,
@@ -354,7 +355,7 @@ impl App {
                         for t in &tracks {
                             self.failed.remove(&t.path);
                         }
-                        self.fill_metadata(tracks);
+                        fill.extend(tracks);
                     }
                     _ => {}
                 },
@@ -365,6 +366,9 @@ impl App {
                 }
                 AddEvent::Done => {}
             }
+        }
+        if !fill.is_empty() {
+            self.fill_metadata(fill);
         }
         if finished {
             self.tags.overtaken.clear();
@@ -1409,6 +1413,46 @@ mod tests {
         assert_eq!(pls[0].tracks[0].meta, Meta::Read { mtime: 9 });
         assert_eq!(pls[0].tracks[1].meta, Meta::Read { mtime: 9 });
         assert_eq!(pls[0].tracks[2].meta, Meta::Read { mtime: 3 });
+    }
+
+    #[test]
+    fn a_fill_poll_refreshes_the_rows_in_one_pass() {
+        let (mut app, _ports) = App::for_test(Config::default(), None);
+        let rows: Vec<Track> = (0..50_000)
+            .map(|i| Track {
+                path: format!("/m/{i}.mp3").into(),
+                meta: Meta::Missing,
+                ..Default::default()
+            })
+            .collect();
+        app.playlists[0].tracks = rows.clone();
+        app.failed = rows.iter().map(|t| t.path.clone()).collect();
+        let (tx, job) = crate::job::fake::<AddEvent>();
+        for t in &rows {
+            tx.send(AddEvent::Tracks(vec![Track::from_path(t.path.clone())]))
+                .unwrap();
+        }
+        app.add_job = Some(AddJob {
+            job,
+            target: AddTarget::Fill,
+            play: false,
+            played: false,
+            unanswered: rows.iter().map(|t| t.path.clone()).collect(),
+        });
+        let start = Instant::now();
+        app.handle_add_events();
+        let elapsed = start.elapsed();
+        assert!(app.failed.is_empty(), "a failed path stays grey");
+        let grey = app.playlists[0]
+            .tracks
+            .iter()
+            .filter(|t| t.meta == Meta::Missing)
+            .count();
+        assert_eq!(grey, 0, "a missing row stays grey");
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "a fill poll took {elapsed:?}"
+        );
     }
 
     #[test]

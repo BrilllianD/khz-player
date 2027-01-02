@@ -643,11 +643,11 @@ impl Engine {
             match cur.decoder.returned(a) {
                 Answer::Read { frames, more, .. } => self.decoded(frames, more),
                 Answer::Sought(reached, ..) => {
-                    let restart = match call {
-                        Some((Call::Seek { restart, .. }, _)) => restart,
-                        _ => None,
+                    let (target, restart) = match call {
+                        Some((Call::Seek { target, restart }, _)) => (target, restart),
+                        _ => (Duration::ZERO, None),
                     };
-                    self.sought(reached, restart);
+                    self.sought(reached, target, restart);
                 }
                 Answer::Reopened(_) => debug_assert!(false, "a reopen from a file's thread"),
             }
@@ -985,7 +985,7 @@ impl Engine {
         let target = seek_target(pos, cur.decoder.info.duration);
         // Before any flush: a failed seek must leave the ring playing.
         match cur.decoder.seek(target, restart, self.call_wait) {
-            Some(Answer::Sought(reached, ..)) => self.sought(reached, restart),
+            Some(Answer::Sought(reached, ..)) => self.sought(reached, target, restart),
             Some(_) => debug_assert!(false, "a seek answered as another call"),
             // Nothing else is left to show: the clock goes to the target at once.
             None if restart.is_some() => self.anchor_at(target),
@@ -993,15 +993,25 @@ impl Engine {
         }
     }
 
-    /// A failed seek changes nothing but the error event: the ring, the clock
-    /// and pending transitions stay as they were. With `restart` nothing was
-    /// flushed or reset either: the decoder goes on where it stopped, so the
-    /// clock is the decoder position.
-    fn sought(&mut self, reached: anyhow::Result<Duration>, restart: Option<Duration>) {
+    /// A failed seek changes nothing but the error event, and a target past the
+    /// start counts as sounded: the ring, the clock and pending transitions stay
+    /// as they were. With `restart` nothing was flushed or reset either: the
+    /// decoder goes on where it stopped, so the clock is the decoder position.
+    fn sought(
+        &mut self,
+        reached: anyhow::Result<Duration>,
+        target: Duration,
+        restart: Option<Duration>,
+    ) {
         match reached {
             Ok(reached) => self.seeked(reached),
             Err(e) => {
                 self.emit_seek_error(&e);
+                if target > Duration::ZERO
+                    && let Some(cur) = self.cur.as_mut()
+                {
+                    cur.sounded = true;
+                }
                 if let Some(decoded) = restart {
                     self.anchor_at(decoded);
                 }
@@ -3177,6 +3187,70 @@ mod tests {
         std::fs::write(path, b).unwrap();
     }
 
+    /// Writes a valid 8 kHz mono 16-bit FLAC of `blocks` silent 16-sample blocks.
+    /// Returns the length of the metadata and first frame.
+    fn write_silent_flac(path: &std::path::Path, blocks: u32) -> usize {
+        fn crc8(bytes: &[u8]) -> u8 {
+            let mut c = 0u8;
+            for &b in bytes {
+                c ^= b;
+                for _ in 0..8 {
+                    c = if c & 0x80 != 0 {
+                        (c << 1) ^ 0x07
+                    } else {
+                        c << 1
+                    };
+                }
+            }
+            c
+        }
+        fn crc16(bytes: &[u8]) -> u16 {
+            let mut c = 0u16;
+            for &b in bytes {
+                c ^= u16::from(b) << 8;
+                for _ in 0..8 {
+                    c = if c & 0x8000 != 0 {
+                        (c << 1) ^ 0x8005
+                    } else {
+                        c << 1
+                    };
+                }
+            }
+            c
+        }
+        const BLOCK: u16 = 16;
+        let total = u64::from(BLOCK) * u64::from(blocks);
+        let mut b = Vec::new();
+        b.extend_from_slice(b"fLaC");
+        b.extend_from_slice(&[0x80, 0, 0, 34]);
+        b.extend_from_slice(&BLOCK.to_be_bytes());
+        b.extend_from_slice(&BLOCK.to_be_bytes());
+        b.extend_from_slice(&[0; 6]);
+        let packed: u64 = (8000u64 << 44) | (15u64 << 36) | total;
+        b.extend_from_slice(&packed.to_be_bytes());
+        b.extend_from_slice(&[0; 16]);
+        let mut first_end = b.len();
+        for n in 0..blocks {
+            let mut f = vec![0xff, 0xf8, 0x64, 0x08];
+            if n < 0x80 {
+                f.push(n as u8);
+            } else {
+                f.extend_from_slice(&[0xC0 | (n >> 6) as u8, 0x80 | (n & 0x3f) as u8]);
+            }
+            f.push((BLOCK - 1) as u8);
+            f.push(crc8(&f));
+            f.extend_from_slice(&[0x00, 0x00, 0x00]);
+            let crc = crc16(&f);
+            f.extend_from_slice(&crc.to_be_bytes());
+            if n == 0 {
+                first_end = b.len() + f.len();
+            }
+            b.extend_from_slice(&f);
+        }
+        std::fs::write(path, b).unwrap();
+        first_end
+    }
+
     #[test]
     fn tempo_chain_only_off_unit_speed() {
         let dir = crate::config::test_dir("engine-tempo-chain");
@@ -5098,6 +5172,40 @@ mod tests {
                 assert_eq!(count_ended(&evs), 1, "{p:?} {resume}: {evs:?}");
             }
         }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A header that names more length than the file has, with a seek past its
+    /// real end before the first frame is decoded, ends the track.
+    #[test]
+    fn a_seek_past_the_real_end_of_a_truncated_flac_is_a_normal_end() {
+        let dir = crate::config::test_dir("engine-flac-seek-past-end");
+        let p = dir.join("short.flac");
+        let cut = write_silent_flac(&p, 500);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&p)
+            .unwrap()
+            .set_len(cut as u64)
+            .unwrap();
+        let end = Duration::from_secs(1);
+        let (mut e, events, mut ring) = test_engine();
+        e.handle(Command::Load {
+            path: p.clone(),
+            play: true,
+            gain: ReplayGain::default(),
+            token: 1,
+        });
+        e.handle(Command::Seek(end));
+        settle_load(&mut e);
+        let mut evs: Vec<Event> = events.try_iter().collect();
+        consume(&e, &mut ring, 0);
+        evs.extend(run_to_end(&mut e, &events, &mut ring));
+        assert!(
+            !evs.iter().any(|ev| matches!(ev, Event::LoadFailed { .. })),
+            "{evs:?}"
+        );
+        assert_eq!(count_ended(&evs), 1, "{evs:?}");
         std::fs::remove_dir_all(dir).unwrap();
     }
 

@@ -188,9 +188,12 @@ impl App {
         self.t_load(path, true, gain);
     }
 
-    /// Counts the playing row as played in its shuffle round. While a pick opens, the
-    /// state can still be that of the old track, so the row must hold what plays.
+    /// Counts the playing row as played in its shuffle round. A pick over an
+    /// opening marks neither row: the state can still be that of the old track.
     pub(super) fn mark_row_played(&mut self) {
+        if self.opening.is_some() {
+            return;
+        }
         let Some(now) = &self.now else {
             return;
         };
@@ -798,6 +801,21 @@ mod tests {
             let (mut app, _ports) = shuffle_app();
             started(&mut app, PlayerState::Playing);
             // Row 2 is left while playing, row 3 while it opens.
+            app.play_index(0, 3);
+            app.play_index(0, 4);
+            assert_eq!(ends(&mut app), [0, 1, 3, 5]);
+        }
+    }
+
+    #[test]
+    fn a_pick_over_an_opening_of_the_same_file_does_not_mark_its_row() {
+        for _ in 0..50 {
+            let (mut app, _ports) = shuffle_app();
+            let same = app.playlists[0].tracks[2].path.clone();
+            app.playlists[0].tracks[3].path = same.clone();
+            app.playlists[0].tracks[4].path = same;
+            started(&mut app, PlayerState::Playing);
+            // Rows 2, 3 and 4 hold one file: row 2 plays, row 3 opens, row 4 is picked at once.
             app.play_index(0, 3);
             app.play_index(0, 4);
             assert_eq!(ends(&mut app), [0, 1, 3, 5]);

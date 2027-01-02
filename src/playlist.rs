@@ -848,8 +848,10 @@ impl Playlist {
     /// Like `next`/`prev`, this does not mark the list dirty: the current
     /// track is saved through the config, not the playlist table.
     pub fn set_current(&mut self, index: usize) {
-        self.mark_played();
-        self.pick(index);
+        if index < self.tracks.len() {
+            self.mark_played();
+            self.pick(index);
+        }
     }
 
     /// `set_current` for the user's pick: a row not marked played stays in the
@@ -1330,6 +1332,9 @@ mod tests {
     fn set_current_does_not_dirty() {
         let mut p = pl(3);
         p.dirty = false;
+        p.set_current(0);
+        p.set_current(3);
+        assert!(!p.played, "a rejected pick does not mark the row played");
         p.set_current(1);
         p.next(Repeat::Off, false, false);
         p.prev(Repeat::Off, false);
